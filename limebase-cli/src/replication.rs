@@ -18,6 +18,10 @@ impl Follower {
             matches!(primary.scheme(), "http" | "https"),
             "expected an HTTP(S) primary"
         );
+        ensure!(
+            primary.scheme() != "https" || cfg!(any(feature = "replication-tls", feature = "s3")),
+            "HTTPS replication requires a build with TLS support"
+        );
         let endpoint = primary.join("/replication/v1/next")?;
         let client = Client::builder()
             .redirect(Policy::none())

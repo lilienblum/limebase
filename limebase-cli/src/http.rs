@@ -149,8 +149,6 @@ async fn pipeline(
     State(app): State<App>,
     Json(body): Json<p::PipelineReqBody>,
 ) -> Result<Json<p::PipelineRespBody>, Failure> {
-    let mut session = app.take(body.baton)?;
-    let mut results = Vec::new();
     let close = matches!(body.requests.last(), Some(p::StreamRequest::Close(_)));
     if body
         .requests
@@ -164,6 +162,8 @@ async fn pipeline(
             "close must end the pipeline".into(),
         ));
     }
+    let mut session = app.take(body.baton)?;
+    let mut results = Vec::new();
     for request in body.requests {
         results.push(match dispatch(&app.engine, &mut session, request).await {
             Ok(response) => p::StreamResult::Ok { response },
@@ -194,9 +194,12 @@ async fn dispatch(
         Q::Execute(q) => R::Execute(p::ExecuteStreamResp {
             result: s.execute(engine, q.stmt).await?,
         }),
-        Q::Batch(q) => R::Batch(p::BatchStreamResp {
-            result: batch(engine, s, q.batch).await?,
-        }),
+        Q::Batch(q) => {
+            validate_batch(&q.batch)?;
+            R::Batch(p::BatchStreamResp {
+                result: batch(engine, s, q.batch).await,
+            })
+        }
         Q::StoreSql(q) => {
             ensure!(!s.stored.contains_key(&q.sql_id), "duplicate SQL ID");
             s.stored.insert(q.sql_id, q.sql);
@@ -228,43 +231,52 @@ async fn dispatch(
     })
 }
 
-fn condition(c: &p::BatchCond, result: &p::BatchResult, autocommit: bool) -> Result<bool> {
-    use p::BatchCond as C;
-    Ok(match c {
-        C::Ok { step } => result
-            .step_results
-            .get(*step as usize)
-            .ok_or_else(|| anyhow::anyhow!("invalid batch step"))?
-            .is_some(),
-        C::Error { step } => result
-            .step_errors
-            .get(*step as usize)
-            .ok_or_else(|| anyhow::anyhow!("invalid batch step"))?
-            .is_some(),
-        C::Not { cond } => !condition(cond, result, autocommit)?,
-        C::And(list) | C::Or(list) => {
-            let all = matches!(c, C::And(_));
-            let mut value = all;
-            for cond in &list.conds {
-                let v = condition(cond, result, autocommit)?;
-                if all {
-                    value &= v;
-                } else {
-                    value |= v;
+fn validate_batch(batch: &p::Batch) -> Result<()> {
+    // Validate every reference before any step can change the database.
+    fn validate(cond: &p::BatchCond, current: usize) -> Result<()> {
+        use p::BatchCond as C;
+        match cond {
+            C::Ok { step } | C::Error { step } => {
+                ensure!((*step as usize) < current, "invalid batch step");
+            }
+            C::Not { cond } => validate(cond, current)?,
+            C::And(list) | C::Or(list) => {
+                for cond in &list.conds {
+                    validate(cond, current)?;
                 }
             }
-            value
+            C::IsAutocommit {} => {}
+            C::None => bail!("missing condition"),
         }
-        C::IsAutocommit {} => autocommit,
-        C::None => bail!("missing condition"),
-    })
+        Ok(())
+    }
+
+    for (index, step) in batch.steps.iter().enumerate() {
+        if let Some(cond) = &step.condition {
+            validate(cond, index)?;
+        }
+    }
+    Ok(())
 }
 
-async fn batch(engine: &Engine, session: &mut Session, batch: p::Batch) -> Result<p::BatchResult> {
+fn condition(c: &p::BatchCond, result: &p::BatchResult, autocommit: bool) -> bool {
+    use p::BatchCond as C;
+    match c {
+        C::Ok { step } => result.step_results[*step as usize].is_some(),
+        C::Error { step } => result.step_errors[*step as usize].is_some(),
+        C::Not { cond } => !condition(cond, result, autocommit),
+        C::And(list) => list.conds.iter().all(|c| condition(c, result, autocommit)),
+        C::Or(list) => list.conds.iter().any(|c| condition(c, result, autocommit)),
+        C::IsAutocommit {} => autocommit,
+        C::None => unreachable!("validated batch condition"),
+    }
+}
+
+async fn batch(engine: &Engine, session: &mut Session, batch: p::Batch) -> p::BatchResult {
     let mut result = p::BatchResult::default();
     for step in batch.steps {
         let run = match step.condition {
-            Some(c) => condition(&c, &result, session.autocommit())?,
+            Some(c) => condition(&c, &result, session.autocommit()),
             None => true,
         };
         let (value, error) = if run {
@@ -278,17 +290,16 @@ async fn batch(engine: &Engine, session: &mut Session, batch: p::Batch) -> Resul
         result.step_results.push(value);
         result.step_errors.push(error);
     }
-    Ok(result)
+    result
 }
 
 async fn cursor(
     State(app): State<App>,
     Json(body): Json<p::CursorReqBody>,
 ) -> Result<Response, Failure> {
+    validate_batch(&body.batch).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
     let mut session = app.take(body.baton)?;
-    let batch = batch(&app.engine, &mut session, body.batch)
-        .await
-        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let batch = batch(&app.engine, &mut session, body.batch).await;
     let mut body = Vec::new();
     let mut line = |value: serde_json::Value| {
         serde_json::to_writer(&mut body, &value).expect("writing JSON to Vec");

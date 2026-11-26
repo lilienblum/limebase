@@ -13,7 +13,7 @@ impl Database {
     /// Read the current epoch from the authoritative history. Legacy databases
     /// have no epoch until their first promotion.
     pub async fn primary_epoch(&self) -> Result<Option<Receipt>> {
-        Ok(self.begin().await?.observed_epoch)
+        Ok(self.open_snapshot(None).await?.observed_epoch)
     }
 
     /// Replace a crashed primary or activate fencing on a legacy database.

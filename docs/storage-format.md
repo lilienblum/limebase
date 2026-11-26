@@ -93,7 +93,7 @@ Native writers with paged checkpoints enabled add an optional `ranges_v1` field 
 
 The map stores the byte length and two standard padded Base64 strings, `hashes` and `mac`. The first encodes consecutive SHA-256 digests of 64 KiB ciphertext ranges, including the final short range. The second authenticates the map with HMAC-SHA256 under the database key. Its input concatenates the ASCII domain `limebase/checkpoint-ranges/v1`, one zero byte, the raw whole-image digest, the unsigned 64-bit big-endian length and the raw range digests.
 
-On a multithreaded Tokio runtime, a paged reader verifies the map and fetches each range when Turso first touches it. Each transaction keeps its own fetched ranges. A point lookup can succeed with damage elsewhere in the image. Reading a damaged range fails before Turso receives its bytes. Cold scans can fetch the entire image in multiple requests. WAL recovery still verifies complete segments and committing a write can materialize the entire checkpoint. Other runtimes use full-image recovery.
+On a multithreaded Tokio runtime, a paged reader verifies the map and fetches each range when Turso first touches it. Each transaction keeps its own fetched ranges. A point lookup can succeed with damage elsewhere in the image. Reading a damaged range fails before Turso receives its bytes. Cold scans can fetch the entire image in multiple requests. WAL recovery still verifies complete segments and committing a write can materialize the entire checkpoint. Other runtimes use full-image recovery. Paged I/O uses `block_in_place`, so hosts with a Tokio `LocalSet` should run the entire paged transaction in a task spawned with `tokio::spawn`.
 
 ### Local checkpoint index
 

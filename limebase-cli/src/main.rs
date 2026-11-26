@@ -140,7 +140,11 @@ async fn serve(args: Serve) -> Result<()> {
     if let Some(directory) = checkpoint_index {
         db = db.with_checkpoint_index(directory);
     }
-    let replication_token = env::var("LIMEBASE_REPLICATION_TOKEN").ok();
+    let replication_token = match env::var("LIMEBASE_REPLICATION_TOKEN") {
+        Ok(token) => Some(token),
+        Err(env::VarError::NotPresent) => None,
+        Err(env::VarError::NotUnicode(_)) => anyhow::bail!("invalid LIMEBASE_REPLICATION_TOKEN"),
+    };
     if let Some(secret) = &replication_token {
         ensure!(
             !secret.is_empty() && secret.bytes().all(|b| b.is_ascii_graphic()),

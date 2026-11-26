@@ -245,7 +245,9 @@ impl History {
             return Ok(None);
         };
         let mut remaining = db.read_cache_bytes;
-        if !image.paged {
+        if image.paged {
+            remaining -= checkpoint.payload.as_ref().map_or(0, Bytes::len);
+        } else {
             image.load(&checkpoint.load(db, &mut remaining).await?)?;
         }
 
@@ -385,5 +387,47 @@ impl WalVerifier {
             committed = read_u32(frame, 4) != 0;
         }
         committed
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use std::sync::Arc;
+
+    use object_store::memory::InMemory;
+
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn paged_restore_accounts_for_cached_checkpoint() -> Result<()> {
+        let writer = Database::new(Arc::new(InMemory::new()), Path::from("paged"), [0x5a; 32])
+            .with_incremental_writes()
+            .with_paged_checkpoints();
+        let tx = writer.begin().await?;
+        tx.execute(
+            "CREATE TABLE padding AS SELECT zeroblob(1048576) AS body",
+            (),
+        )
+        .await?;
+        tx.execute("CREATE TABLE counter AS SELECT 0 AS value", ())
+            .await?;
+        tx.commit().await?;
+        let checkpoint = writer.record(1).await?.unwrap();
+        let budget = checkpoint.ranges.unwrap().len as usize;
+
+        let eager = Database::new(writer.store.clone(), writer.prefix.clone(), writer.key)
+            .with_read_cache_bytes(budget);
+        eager.begin().await?;
+        writer.execute("UPDATE counter SET value = 1", ()).await?;
+        let tx = eager.clone().with_paged_checkpoints().begin().await?;
+        assert!(tx.image.paged);
+
+        let history = eager.read_cache.lock().unwrap();
+        assert_eq!(history.revision(), 2);
+        assert_eq!(history.tail.len(), 1);
+        let checkpoint = history.checkpoint.as_ref().unwrap();
+        assert_eq!(checkpoint.payload.as_ref().unwrap().len(), budget);
+        assert!(history.tail[0].payload.is_none());
+        Ok(())
     }
 }

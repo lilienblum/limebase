@@ -124,6 +124,8 @@ impl Database {
     }
 
     /// Publish range checksums on large checkpoints and fetch verified ranges on first read.
+    /// Paged I/O uses [`tokio::task::block_in_place`] on multithreaded runtimes.
+    /// Use ordinary Tokio tasks for paged transactions when embedding with a `LocalSet`.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn with_paged_checkpoints(mut self) -> Self {
         self.paged = true;
@@ -162,6 +164,15 @@ impl Database {
     pub async fn begin(&self) -> Result<Transaction> {
         let permit = self.admission.clone().read_owned().await;
         self.open_snapshot(Some(permit)).await
+    }
+
+    /// Open a snapshot without waiting for transaction admission.
+    /// Returns `Ok(None)` if a writer handoff has closed admission.
+    pub async fn try_begin(&self) -> Result<Option<Transaction>> {
+        let Ok(permit) = self.admission.clone().try_read_owned() else {
+            return Ok(None);
+        };
+        self.open_snapshot(Some(permit)).await.map(Some)
     }
 
     async fn open_snapshot(

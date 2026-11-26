@@ -176,7 +176,12 @@ db.close();
 
 `@tursodatabase/serverless` also accepts this URL and token with `connect({ url, authToken })`. The CLI implements the JSON HTTP pipelines at `/v2/pipeline` and `/v3/pipeline`, plus the NDJSON cursor response at `/v3/cursor`. It supports parameterized queries, persistent schema and data changes, batches and interactive transactions. Idle transaction sessions expire after 30 seconds. Cursor responses currently buffer the result in memory. WebSockets, protobuf, savepoints, session settings and offline sync are outside this prototype.
 
-Run the SDK smoke test with `cargo build --locked -p limebase-cli`, then `npm ci --prefix limebase-cli/tests/sdk` and `npm test --prefix limebase-cli/tests/sdk`.
+Run the end-to-end tests from the repository root:
+
+```sh
+cargo build --locked -p limebase-cli
+(cd e2e && bun install --frozen-lockfile && bun test)
+```
 
 ## Testing
 
@@ -190,4 +195,4 @@ cargo test --locked -p limebase --lib tests::s3_ -- --ignored
 
 ## License
 
-[MIT](LICENSE)
+[MIT](https://github.com/lilienblum/limebase/blob/v0/LICENSE)

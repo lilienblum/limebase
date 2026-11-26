@@ -58,6 +58,10 @@ async fn handoff_drains_admitted_writes_before_publishing_successor() -> crate::
             .await
             .is_err()
     );
+    let current = tokio::time::timeout(Duration::from_secs(2), owner.primary_epoch())
+        .await
+        .expect("epoch lookup should finish while handoff drains")?;
+    assert_eq!(current, Some(epoch));
     let last = tx.commit().await?;
     let successor = handoff.await?;
     assert_eq!(successor.revision, last.revision + 1);

@@ -12,6 +12,9 @@ use turso_parser::{
     token::TokenType,
 };
 
+#[cfg(test)]
+mod tests;
+
 #[derive(Default)]
 pub struct Session {
     transaction: Option<Transaction>,
@@ -34,6 +37,20 @@ impl Engine {
             .clone()
             .try_acquire_owned()
             .map_err(|_| anyhow!("database is busy"))
+    }
+
+    async fn begin(&self, write: bool) -> Result<(Option<OwnedSemaphorePermit>, Transaction)> {
+        if !write {
+            return Ok((None, self.db.begin().await?));
+        }
+        let writer = self.reserve()?;
+        // Waiting here would stop an admitted deferred transaction from reserving the writer.
+        let tx = self
+            .db
+            .try_begin()
+            .await?
+            .ok_or_else(|| anyhow!("database is busy"))?;
+        Ok((Some(writer), tx))
     }
 }
 
@@ -61,13 +78,12 @@ impl Session {
         match &cmd {
             Cmd::Stmt(Stmt::Begin { typ, .. }) => {
                 ensure!(self.autocommit(), "transaction already open");
-                let writer = match typ {
-                    Some(TransactionType::Immediate | TransactionType::Exclusive) => {
-                        Some(engine.reserve()?)
-                    }
-                    _ => None,
-                };
-                self.transaction = Some(engine.db.begin().await?);
+                let write = matches!(
+                    typ,
+                    Some(TransactionType::Immediate | TransactionType::Exclusive)
+                );
+                let (writer, tx) = engine.begin(write).await?;
+                self.transaction = Some(tx);
                 self.writer = writer;
                 return Ok(p::StmtResult::default());
             }
@@ -100,7 +116,7 @@ impl Session {
             if write && self.writer.is_none() {
                 self.writer = Some(engine.reserve()?);
             }
-            let result = tx.run(&sql, params).await;
+            let result = run_statement(tx, &sql, &cmd, params, want_rows).await;
             // SQLite conflict policies may roll back the whole transaction.
             if !tx.is_active()? {
                 self.transaction = None;
@@ -109,12 +125,11 @@ impl Session {
             } else {
                 self.dirty |= write;
             }
-            return format_result(result?, want_rows);
+            return result;
         }
 
-        let _permit = if write { Some(engine.reserve()?) } else { None };
-        let tx = engine.db.begin().await?;
-        let result = format_result(tx.run(&sql, params).await?, want_rows)?;
+        let (_permit, tx) = engine.begin(write).await?;
+        let result = run_statement(&tx, &sql, &cmd, params, want_rows).await?;
         if write {
             tx.commit().await?;
         }
@@ -146,7 +161,7 @@ impl Session {
                 .into_iter()
                 .map(|name| p::DescribeParam { name })
                 .collect(),
-            is_readonly: cmd.is_explain() || cmd.readonly(),
+            is_readonly: writes_database(&cmd).map_or_else(|_| cmd.readonly(), |write| !write),
             is_explain: cmd.is_explain(),
         })
     }
@@ -281,7 +296,59 @@ fn value(value: p::Value) -> Result<Value> {
     })
 }
 
-fn format_result(result: turso::BatchResult, want_rows: bool) -> Result<p::StmtResult> {
+async fn run_statement(
+    tx: &Transaction,
+    sql: &str,
+    cmd: &Cmd,
+    params: Params,
+    want_rows: bool,
+) -> Result<p::StmtResult> {
+    let returning = match cmd {
+        Cmd::Stmt(Stmt::Insert { returning, .. } | Stmt::Delete { returning, .. }) => {
+            !returning.is_empty()
+        }
+        Cmd::Stmt(Stmt::Update(update)) => !update.returning.is_empty(),
+        _ => false,
+    };
+    let savepoint = returning && want_rows;
+    if savepoint {
+        tx.execute("SAVEPOINT limebase_returning", ()).await?;
+    }
+
+    let result = tx.run(sql, params).await;
+    let executed = result.is_ok();
+    let response = match result {
+        Ok(result) => format_result(tx, result, returning, want_rows).await,
+        Err(err) => Err(err.into()),
+    };
+    if savepoint && tx.is_active()? {
+        // Undo a successful write if its result cannot be encoded. Preserve SQL conflict policies.
+        if executed && response.is_err() {
+            tx.execute("ROLLBACK TO limebase_returning", ()).await?;
+        }
+        tx.execute("RELEASE limebase_returning", ()).await?;
+    }
+    response
+}
+
+async fn format_result(
+    tx: &Transaction,
+    result: turso::BatchResult,
+    returning: bool,
+    want_rows: bool,
+) -> Result<p::StmtResult> {
+    let affected_row_count = if returning {
+        // Turso's batch API reports zero changes for every statement with result columns.
+        let changes = tx.run("SELECT changes()", ()).await?;
+        let row = changes
+            .rows()
+            .first()
+            .ok_or_else(|| anyhow!("missing statement change count"))?;
+        u64::try_from(row.get::<i64>(0)?)?
+    } else {
+        result.rows_affected()
+    };
+
     let cols: Vec<_> = result
         .columns()
         .iter()
@@ -298,7 +365,10 @@ fn format_result(result: turso::BatchResult, want_rows: bool) -> Result<p::StmtR
                 values.push(match row.get_value(i)? {
                     Value::Null => p::Value::Null,
                     Value::Integer(value) => p::Value::Integer { value },
-                    Value::Real(value) => p::Value::Float { value },
+                    Value::Real(value) => {
+                        ensure!(value.is_finite(), "non-finite floating-point result");
+                        p::Value::Float { value }
+                    }
                     Value::Text(value) => p::Value::Text {
                         value: value.into(),
                     },
@@ -313,7 +383,7 @@ fn format_result(result: turso::BatchResult, want_rows: bool) -> Result<p::StmtR
     Ok(p::StmtResult {
         cols,
         rows,
-        affected_row_count: result.rows_affected(),
+        affected_row_count,
         last_insert_rowid: result.last_insert_rowid(),
         ..Default::default()
     })

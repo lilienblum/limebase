@@ -27,8 +27,8 @@ struct Submission {
 pub struct GroupWriter(mpsc::Sender<Submission>);
 
 impl GroupWriter {
-    /// Start a writer on the current Tokio runtime. A group closes when it is
-    /// full or the window after its first submission expires.
+    /// Start a writer on the current Tokio runtime with timers enabled. A group
+    /// closes when it is full or the window after its first submission expires.
     pub fn new(db: Database, max_statements: NonZeroUsize, window: Duration) -> Result<Self> {
         let limit = max_statements.get();
         if limit > tokio::sync::Semaphore::MAX_PERMITS
@@ -47,11 +47,14 @@ impl GroupWriter {
                 let deadline = tokio::time::Instant::now()
                     .checked_add(window)
                     .unwrap_or_else(tokio::time::Instant::now);
-                while group.len() < limit {
-                    match tokio::time::timeout_at(deadline, recv.recv()).await {
-                        Ok(Some(next)) => group.push(next),
-                        _ => break,
-                    }
+                while group.len() < limit && tokio::time::Instant::now() < deadline {
+                    let next = tokio::select! {
+                        biased;
+                        () = tokio::time::sleep_until(deadline) => break,
+                        next = recv.recv() => next,
+                    };
+                    let Some(next) = next else { break };
+                    group.push(next);
                 }
                 let outcome = publish(&db, &mut group).await.map_err(Arc::new);
                 for submission in group {

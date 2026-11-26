@@ -575,6 +575,23 @@ async fn s3_paged_checkpoint() -> Result<()> {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
+async fn zero_group_window_publishes_each_submission_separately() -> Result<()> {
+    use std::{num::NonZeroUsize, time::Duration};
+
+    let db = database(Arc::new(InMemory::new()));
+    seed(&db).await?;
+    let groups = GroupWriter::new(db.clone(), NonZeroUsize::new(2).unwrap(), Duration::ZERO)?;
+    let (first, second) = tokio::join!(
+        groups.execute("UPDATE accounts SET balance = balance + 2", ()),
+        groups.execute("UPDATE accounts SET balance = balance + 3", ()),
+    );
+    assert_eq!((first.unwrap().revision, second.unwrap().revision), (2, 3));
+    assert_eq!(balance(&db).await?, 15);
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
 async fn group_commit_survives_loss_of_all_nodes_and_cleanup() -> Result<()> {
     use std::{num::NonZeroUsize, time::Duration};
 
