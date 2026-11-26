@@ -1,4 +1,4 @@
-![limebase — Turso, backed by your object storage.](docs/brand/readme-header.png)
+![limebase — Turso, backed by your object storage](docs/brand/readme-header.png)
 
 # limebase
 
