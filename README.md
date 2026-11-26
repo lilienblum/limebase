@@ -11,7 +11,7 @@ Existing clionedb databases open with their original object prefix and key. The 
 Use a macOS or Linux shell with Git, current stable Rust and Cargo, a C toolchain, OpenSSL, and curl. Clone the repository once using a GitHub account with access.
 
 ```sh
-git clone --branch v0 https://github.com/lilienblum/clionedb.git limebase
+git clone --branch v0 https://github.com/lilienblum/limebase.git
 cd limebase
 ```
 
@@ -49,9 +49,11 @@ The SELECT result contains `{"type":"text","value":"hello from limebase"}`. Pres
 
 ## Rust dependencies
 
+We prefer Rust implementations when they offer comparable durability, security, performance and maintenance costs. For S3 and R2 we use Apache's `object_store`. Its create-only writes ensure that just one writer can claim a given commit slot. [S3 client choices](docs/storage-format.md#s3-client-choices)
+
 The SQL engine, database-page encryption and Hrana server use Rust. On Linux, the pinned Turso 0.8.4 bindings also compile SimSIMD's C vector routines. The default `s3` Cargo feature adds `ring`, which compiles C and assembly for S3/R2 signing and TLS. The local quickstart omits that feature. An embedding application supplying its own object store can likewise set `default-features = false` on its `limebase` dependency.
 
-In a separate Linux build, Turso 0.9.0-pre.6 with SIMD disabled built and tested the local CLI with both C and C++ compilers disabled. That engine read the frozen format-1 and format-2 histories. Turso 0.8.4 also recovered and extended fresh checkpoints and a WAL segment written by the prerelease. The repository pins 0.8.4 pending a stable release with the SIMD switch. [Turso crate features](https://docs.rs/crate/turso/0.9.0-pre.6/features)
+In a separate Linux build, Turso 0.9.0-pre.6 with SIMD disabled built and tested the local CLI with both C and C++ compilers disabled. That engine read the frozen format-1 and format-2 histories. Turso 0.8.4 also recovered and extended fresh checkpoints and a WAL segment written by the prerelease. This experiment covered compatibility and recovery. Vector performance was unmeasured. [Turso crate features](https://docs.rs/crate/turso/0.9.0-pre.6/features)
 
 ## TODO
 
@@ -59,7 +61,6 @@ In a separate Linux build, Turso 0.9.0-pre.6 with SIMD disabled built and tested
 - [x] Run a standalone, token-authenticated HTTP server from the unpublished CLI package. Test Turso and libSQL clients against a database created by the original v0 writer.
 - [x] Exercise lost upload replies, throttling and storage outages through the S3 client for both formats on a local emulator.
 - [ ] Run the same durability suite on live AWS S3 and Cloudflare R2.
-- [ ] Build the local server and the S3/R2 server without compiling C dependencies. Qualify the stable Turso SIMD switch and a Rust-only S3 signing and TLS path against the recovery and storage fault tests.
 - [x] Publish encrypted Turso WAL segments and periodic checkpoints. Test recovery across a format upgrade and measure commit latency, object requests and cold recovery on a local S3 emulator.
 - [x] Reuse verified commit records, encrypted checkpoints and WAL segments across transactions in the same process. Check the next slot on each open so external commits become visible.
 - [ ] Reduce cold-restart costs with a disposable on-disk index and on-demand page reads through Turso's I/O interface.

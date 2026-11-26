@@ -137,3 +137,13 @@ The closest alternative to storing raw WAL frames is publishing changed pages pl
 **Decision for v0.** Preserve the two existing interpretations and keep incremental WAL opt-in. Defer a third format until segmented checkpoints or another codec demonstrate a concrete benefit on limebase workloads. Checkpoint interval, cache capacity and object upload batching are implementation choices as long as they preserve the record meanings and acknowledgement rule. Changes to these operational settings need no bucket migration.
 
 **Release evidence.** Run the frozen fixtures on every engine upgrade. For a writer that continues to emit an existing format, also check that its new output reopens with that format's reference reader. Production qualification still needs cold restores and conditional-write races on live S3 and R2. Safe deletion additionally needs a reachability rule covering pinned readers, checkpoints and in-flight writers.
+
+### S3 client choices
+
+The default S3 adapter in `object_store` 0.12.5 sends `If-None-Match: *` for `PutMode::Create`. If two writers race, the store can create the numbered commit slot only once. If a reply is lost, limebase reads the slot and compares its receipt before reporting success. We use the same storage interface for S3, R2 and local recovery tests. [Apache object_store](https://github.com/apache/arrow-rs-object-store) · [S3 implementation](https://docs.rs/object_store/0.12.5/src/object_store/aws/mod.rs.html)
+
+| Alternative | What adopting it would mean |
+| --- | --- |
+| `rusty-s3` | Its pure-Rust signer can sign a conditional PUT. The caller supplies HTTP, TLS and retry handling, which puts those integration choices in limebase. [rusty-s3](https://github.com/paolobarbolini/rusty-s3) |
+| `rust-s3` | Its async client accepts per-PUT headers and has an R2 example. It defaults to native TLS and offers rustls features. An adapter would need to preserve conflict and lost-reply handling. [rust-s3](https://github.com/durch/rust-s3) |
+| AWS SDK for Rust | Its S3 client exposes `if_none_match("*")` directly. It would be a candidate if an AWS-specific feature justified maintaining a separate adapter. [AWS SDK for Rust](https://github.com/awslabs/aws-sdk-rust/) · [PutObject](https://docs.rs/aws-sdk-s3/latest/aws_sdk_s3/operation/put_object/builders/struct.PutObjectFluentBuilder.html#method.if_none_match) |
