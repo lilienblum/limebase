@@ -4,7 +4,7 @@ A database is identified by its bucket and prefix. A server, SDK or CLI upgrade 
 
 ## Compatibility contract
 
-Formats 1 and 2 are permanent read-compatibility targets. Once limebase has acknowledged a transaction, a replacement must be able to open its published history from an intact bucket with the original database key. An upgrade may append new objects. The names, bytes and interpretation of previously published objects are fixed. This is a limebase bucket protocol built from public components. S3 and R2 supply the object operations, SQLite specifies the WAL framing, and Turso supplies the encrypted page encoding.
+Formats 1, 2 and 3 are permanent read-compatibility targets. Once limebase has acknowledged a transaction, a replacement must be able to open its published history from an intact bucket with the original database key. An upgrade may append new objects. The names, bytes and interpretation of previously published objects are fixed. This is a limebase bucket protocol built from public components. S3 and R2 supply the object operations, SQLite specifies the WAL framing, and Turso supplies the encrypted page encoding.
 
 **Is a remote WAL required?** A full checkpoint and its publication record are sufficient to make a transaction durable. Format 1 uses exactly that approach. Format 2 also permits a full checkpoint at any revision. Its WAL payload is an efficient way to commit a small change and let another node recover it. Once a record selects a WAL segment, that segment is required to recover that revision. A later checkpoint starts an independent recovery base for subsequent reads. The current release retains the entire history.
 
@@ -15,7 +15,7 @@ Formats 1 and 2 are permanent read-compatibility targets. Once limebase has ackn
 | Publication | Within a database prefix, the first slot is `commits/00000000000000000001`. Slot names use unsigned decimal revisions, padded to 20 ASCII digits. Consecutive slots define one history. Upload the payload under a fresh UUID, then atomically create the next slot. A writer may acknowledge only after it can establish that its own receipt occupies the slot. |
 | Identity | A receipt combines a revision and a UUID. New writers emit lowercase hyphenated UUIDs. The record's revision must match its slot. Parse revisions and byte offsets as unsigned 64-bit integers without rounding. |
 | Integrity | Hash the exact stored binary payload with SHA-256. The record version determines its text encoding. S3 ETags are storage-provider metadata. |
-| Page encoding | The reference codec for both versions is Turso 0.8.4 native page encryption, `aes256gcm`, with the original 32 key bytes. Its encrypted database header starts with `Turso`, a version byte and a cipher ID. Restoring requires an engine that understands this encoding. A stock SQLite CLI cannot open these encrypted images directly. [Pinned Turso page codec](https://github.com/tursodatabase/turso/blob/72eafab83fee6ad5876657c5861b1fc9e5a39ec1/core/storage/encryption.rs) |
+| Page encoding | The reference codec for all three formats is Turso 0.8.4 native page encryption, `aes256gcm`, with the original 32 key bytes. Its encrypted database header starts with `Turso`, a version byte and a cipher ID. Restoring requires an engine that understands this encoding. A stock SQLite CLI cannot open these encrypted images directly. [Pinned Turso page codec](https://github.com/tursodatabase/turso/blob/72eafab83fee6ad5876657c5861b1fc9e5a39ec1/core/storage/encryption.rs) |
 | Evolution | JSON object member order and whitespace are immaterial. Additional fields must be safe for old readers to ignore. A required feature, new payload kind, incompatible page cipher, or changed commit semantics needs a new record format. Readers must stop on an unsupported format or payload kind encountered in the published history. |
 
 The store must provide strongly consistent reads and atomic create-if-absent writes. Two writers can upload different payloads for the same candidate revision, but at most one can publish that slot. Preserving each numbered slot matters. A cold scan treats the first missing slot as end-of-history, so deleting a slot can hide later commits. Keep the database key separately from the bucket. [S3 conditional writes](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html) · [R2 conditional operations](https://developers.cloudflare.com/r2/api/s3/api/#conditional-operations)
@@ -47,6 +47,18 @@ Turso encrypts the page contents. Native frame headers expose page numbers and c
 Recovery from an empty disk scans records from revision 1 to the first absent slot. It loads the latest checkpoint (format 1 or 2), verifies each required object's SHA-256, and concatenates the following WAL segments at their declared offsets. It checks the WAL header, frame boundaries, salts, rolling checksums and final commit marker before opening the files in Turso. An invalid tail fails the open. A client never receives an earlier snapshot as a successful recovery of that tail.
 
 The writer currently checkpoints after 15 consecutive WAL segments, or earlier when the new suffix is at least as large as the database image, the base image or WAL prefix changed, or the engine produced no appendable commit. Checkpoint frequency is a writer policy. Readers accept longer contiguous tails.
+
+## Format 3 and writer ownership
+
+A format-3 record uses the format-2 payload and digest encoding and adds an `epoch` receipt. A transfer publishes a full checkpoint whose receipt is its own epoch. Subsequent commits carry the same epoch until a new transfer occupies another numbered slot. A WAL segment always links to the preceding revision. Every format-3 checkpoint includes its epoch so an indexed restart can recover the current owner.
+
+A transfer uses the same create-only slot write as a SQL commit. A prepared writer and a transfer racing for that slot can have only one winner. If the transfer wins, an old transaction conflicts and the former owner is fenced on its next commit. If a SQL write wins, the transfer reports a conflict. Retry against the same expected epoch after reopening the published history. On an uncertain outcome, inspect the reported receipt at its slot before retrying. Older binaries stop when they encounter format 3. Upgrade each reader before the first transfer.
+
+To activate fencing, start the primary with `limebase serve --promote-from unowned` and the usual storage flags. Save the printed `REVISION:UUID` epoch with the identity of the active instance. After losing local state, run `limebase epoch` with the same database key and storage flags to read the current epoch from the bucket. Assign each epoch to exactly one running instance. Two processes given the same epoch can both race for commit slots because they present the same writer identity. The database key and bucket permissions remain the security boundary.
+
+- For a planned move, start the primary with `--handoff-on-shutdown`. SIGTERM or Ctrl-C closes admission to new transactions while existing HTTP transaction batons can finish or expire. The server publishes a new epoch before shutdown. Start the designated successor on the same bucket and prefix with `--primary-epoch REVISION:UUID` using the printed **successor** epoch.
+- After a crash, a replacement can run `--promote-from REVISION:UUID` with the **former** epoch. Promotion checks the expected epoch and publishes a fresh one. A delayed or partitioned former writer cannot publish past this slot with its old epoch.
+- The embedding host can use `Database::promote(expected)`, `Database::with_primary_epoch(epoch)` and `Database::handoff()`. Handoff waits for transactions on that handle and its clones to finish. Read replicas cannot publish ownership changes. The host chooses when and where to promote a replacement.
 
 ## Recovering the files without the limebase server
 
@@ -98,6 +110,14 @@ A store can accept a create-only PUT and lose the reply. If a payload PUT return
 If the slot PUT returns an error, the writer reads that revision. A matching receipt confirms the transaction, and a different receipt establishes a conflict. If the slot is absent or unreadable, the caller receives `Error::OutcomeUnknown` with the attempted receipt. Save the receipt and check it after connectivity returns before deciding whether to repeat a write.
 
 The S3 integration tests inject a slowdown before a PUT, discard successful PUT responses, and return HTTP 503 during upload, publication and receipt lookup. A fresh database handle then checks the slot and reads the SQL state. The tests use isolated prefixes and run against the configured bucket with either format.
+
+## Unreachable uploads
+
+With cleanup tracking enabled, the writer creates an immutable intent before starting the payload PUT. An intent under `upload-intents/{revision}-{uuid_simple}-{images|wal}` contains an HMAC-SHA256 under the database key over the bytes of `limebase/upload-intent/v1`, a zero byte, and the full object path. This binds the candidate to one slot, database prefix and payload path.
+
+The collector authenticates each intent and reads its numbered slot. A vacant slot leaves the attempt pending. A matching receipt protects the payload and permits deletion of the completed intent. A different winner permanently excludes the candidate, so its payload can be deleted. The losing intent remains eligible for later sweeps because a delayed or retried PUT may arrive after deletion. Concurrent and interrupted sweeps can resume from the same evidence.
+
+Published slots, checkpoints and WAL segments are retained for historical recovery, pinned snapshots and rebuilding empty replicas. Uploads created without tracking lack this reachability evidence and are retained. Cleanup reports counts by default and requires explicit apply mode for deletion.
 
 ## Local S3 measurements
 
@@ -152,7 +172,7 @@ The closest alternative to storing raw WAL frames is publishing changed pages pl
 
 **Decision for v0.** Preserve the two existing interpretations and keep incremental WAL opt-in. Defer a third format until segmented checkpoints or another codec demonstrate a concrete benefit on limebase workloads. Checkpoint interval, cache capacity and object upload batching are implementation choices as long as they preserve the record meanings and acknowledgement rule. Changes to these operational settings need no bucket migration.
 
-**Release evidence.** Run the frozen fixtures on every engine upgrade. For a writer that continues to emit an existing format, also check that its new output reopens with that format's reference reader. Production qualification requires cold restores and conditional-write races on each live object store. See the [live test status](../README.md#todo). Safe deletion additionally needs a reachability rule covering pinned readers, checkpoints and in-flight writers.
+**Release evidence.** Run the frozen fixtures on every engine upgrade. For a writer that continues to emit an existing format, also check that its new output reopens with that format's reference reader. Production qualification requires cold restores and conditional-write races on each live object store. See the [live test status](../README.md#todo). The [upload cleanup protocol](#unreachable-uploads) preserves published history and unresolved attempts.
 
 ### S3 client choices
 

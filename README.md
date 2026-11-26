@@ -34,11 +34,11 @@ async fn save_note(store: Arc<dyn ObjectStore>, key: [u8; 32]) -> Result<()> {
 }
 ```
 
-The first intended host is Tako. Its database host can call the Rust API in process while Tako handles bindings, authorization and request routing. The same crate supplies commit and recovery semantics to the standalone server. [Tako](https://github.com/tako-sh/tako)
+Platforms such as Tako can embed the Rust API in their database host and supply their own bindings, authorization and request routing. The same crate supplies commit and recovery semantics to the standalone server. [Tako](https://github.com/tako-sh/tako)
 
 ## Run a standalone server
 
-Install the CLI with `cargo install --locked --git https://github.com/lilienblum/limebase.git --branch v0 limebase-cli`. This installs the `limebase` executable. Use `limebase serve --help` for storage, listening address and recovery options. The source quickstart below runs one server. The multi-server design starts with one writable primary per database, adds read replicas as needed, and distributes independent databases across primaries. Replication and automatic failover are planned.
+Install the CLI with `cargo install --locked --git https://github.com/lilienblum/limebase.git --branch v0 limebase-cli`. This installs the `limebase` executable. Use `limebase serve --help` for storage, listening address and recovery options. The source quickstart below runs one server. Use one writable primary per database and add read replicas as needed. Assign separate prefixes to distribute independent databases across primaries. A replica serves its last applied revision while the primary is unavailable. A fresh replica starts empty and can accept reads before it catches up. The change feed buffers one full encrypted payload per in-flight revision. Operators promote a replacement against the authoritative bucket.
 
 ### Quickstart
 
@@ -95,15 +95,15 @@ In a separate Linux build, Turso 0.9.0-pre.6 with SIMD disabled built and tested
 - [x] Run a standalone, token-authenticated HTTP server from the unpublished CLI package. Test Turso and libSQL clients against a database created by the original v0 writer.
 - [x] Exercise lost upload replies, throttling and storage outages through the S3 client for both formats on a local emulator.
 - [x] Run the durability suite on live Cloudflare R2. Cover both formats with a conditional-write race, cold recovery and injected upload failures. Verify warm reads and checkpoint-index restarts against the same bucket.
-- [ ] Run the same durability suite on live AWS S3.
 - [x] Publish encrypted Turso WAL segments and periodic checkpoints. Test recovery across a format upgrade and measure commit latency, object requests and cold recovery on a local S3 emulator.
 - [x] Reuse verified commit records, encrypted checkpoints and WAL segments across transactions in the same process. Check the next slot on each open so external commits become visible.
 - [x] Resume the commit scan from a verified checkpoint using a disposable local index. Exercise restart with a missing, damaged or stale index.
 - [x] Fetch verified checkpoint ranges on demand through Turso’s I/O interface for cold reads. Enable this with `--paged-checkpoints` or `Database::with_paged_checkpoints()`. [Recovery behavior](docs/storage-format.md#on-demand-checkpoint-reads)
-- [ ] Exercise the embedded API through Tako’s database host, including binding-scoped reads and writes and recovery after replacing the host.
-- [ ] Expose primary and read-replica roles in the library and make them configurable through the CLI. Stream published changes between nodes and resume each replica from its last applied position.
-- [ ] Publish ownership transfers in the same ordered log as commits. Fence former owners, drain healthy nodes and promote replacements after crashes.
-- [ ] Add group commit and safe cleanup of unreachable objects. Exercise full-cluster loss and restore before enabling deletion.
+- [x] Expose primary and read-replica roles in the library and make them configurable through the CLI. Stream published changes between nodes and resume each replica from its last applied position.
+- [x] Publish ownership transfers in the same ordered log as commits. Fence former owners, drain healthy nodes and promote replacements after crashes.
+- [x] Coalesce writes into group commits. Reclaim tracked losing uploads after verifying recovery from full-cluster loss.
+
+Live AWS S3 qualification is deferred.
 
 ## How a commit becomes durable
 
@@ -119,6 +119,26 @@ The slot creation is the public commit point. A crash between payload upload and
 The first transaction on a new database handle scans numbered records from revision one or from a verified local checkpoint receipt. It fetches the latest checkpoint plus its WAL tail. Later transactions resume from the last verified revision and reuse cached encrypted bytes. A warm read that fits in the cache needs one GET to check for a new commit. Each open transaction keeps its own snapshot. Use a dedicated prefix on a strongly consistent store with atomic create-only writes. Keep its objects immutable and retain the encryption key outside the bucket. Commit metadata, including revision numbers and digests, is visible to bucket readers. SQL transaction boundaries are owned by `begin`, `commit` and `rollback`.
 
 To enable incremental writes, upgrade every process that opens the prefix, then use `serve --incremental` or `Database::with_incremental_writes()`. The next successful write publishes format 2. Compatible writers continue that format across restarts, and older binaries reject it. Existing objects keep their original names and bytes. A fresh prefix or a format-1 database uses format 1 by default. [Storage formats and measurements](docs/storage-format.md)
+
+## Primary and replicas
+
+Set `LIMEBASE_ENCRYPTION_KEY` and the database prefix identically on all nodes. Give each replica its own local data directory. Set `LIMEBASE_REPLICATION_TOKEN` on the primary and replicas to authorize the change feed. Each server uses `LIMEBASE_AUTH_TOKEN` for its SQL clients. Use HTTPS across hosts.
+
+```sh
+# Primary, with the bucket configured through AWS environment variables
+limebase serve --s3 --prefix databases/notes --promote-from unowned --handoff-on-shutdown
+
+# Replica, on a separate host
+limebase serve --replica-of https://primary.example.com --data-dir ./notes-replica --prefix databases/notes
+```
+
+Use `--promote-from unowned` once to activate ownership. On restart, attach the existing epoch. For planned handoff, stop the old primary gracefully and pass the successor epoch to its replacement. For crash recovery, read the current epoch from the bucket and promote explicitly. A replica may lag, so promotion always starts from the authoritative store. [Ownership protocol and commands](docs/storage-format.md#format-3-and-writer-ownership)
+
+## Group commit and cleanup
+
+An embedded host can share a `GroupWriter` among concurrent callers on a Tokio runtime. Set a maximum group size and a batching window. Submit single INSERT, UPDATE or DELETE statements. All statements in a group share one SQL transaction, one publication and one receipt. If any statement fails, the entire group rolls back. An interrupted publication returns the receipt for reconciliation with `Database::receipt_at`. Independent interactive transactions still use `Database::begin`.
+
+To track abandoned payloads, enable `Database::with_cleanup_tracking()` or start the primary with `--track-uploads`. Preview with `limebase cleanup --s3 --prefix databases/notes`, then repeat with `--apply` to delete proven losers. Cleanup preserves every published revision and all uploads that could still win their slots. [Cleanup protocol](docs/storage-format.md#unreachable-uploads)
 
 ## Server configuration and SDKs
 
