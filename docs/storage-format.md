@@ -55,7 +55,7 @@ The writer currently checkpoints after 15 consecutive WAL segments, or earlier w
 3. For each subsequent record up to the selected revision, verify the segment digest, parent receipt, byte offset, WAL header and frame checksums as described above. Concatenate the exact bytes in order as `recovered.db-wal`. Offset zero starts a new WAL stream. A suffix at a nonzero offset depends on the preceding segments. At a checkpoint revision the database file alone is sufficient.
 4. Open the files with a compatible Turso engine and the original key. Turso reconstructs its local WAL index (`-shm`). The bucket holds everything needed for the database apart from that key.
 
-The frozen format-2 example was written by limebase commit `312c1ff` with the public test key `0x42` repeated 32 times. The first WAL segment includes its header and the second continues at byte 4,152. The test reads the same history through limebase and reconstructs ordinary local Turso files separately for each revision. [Example bucket](../tests/fixtures/format-2/checkpoints-and-wal) · [Recovery test](../tests/storage_compat.rs)
+The frozen format-2 example was written by limebase commit `312c1ff` with the public test key `0x42` repeated 32 times. The first WAL segment includes its header and the second continues at byte 4,152. The test reads the same history through limebase and reconstructs ordinary local Turso files separately for each revision. [Example bucket](../limebase/tests/fixtures/format-2/checkpoints-and-wal) · [Recovery test](../limebase/tests/storage_compat.rs)
 
 | Revision | Published payload under the example prefix | Stored bytes | WAL offset |
 | ---: | --- | ---: | ---: |
@@ -63,7 +63,7 @@ The frozen format-2 example was written by limebase commit `312c1ff` with the pu
 | 2 | `wal/f6a6eee9-a932-4ac0-9287-c462dfd19fed` | 4,152 | 0 |
 | 3 | `wal/e24e970c-8162-485f-95e7-4c1be8f84e9e` | 4,120 | 4,152 |
 
-The second publication record identifies the WAL object by its own receipt UUID and the checkpoint by its parent receipt. Only that record makes the second revision visible. [Exact record bytes](../tests/fixtures/format-2/checkpoints-and-wal/commits/00000000000000000002)
+The second publication record identifies the WAL object by its own receipt UUID and the checkpoint by its parent receipt. Only that record makes the second revision visible. [Exact record bytes](../limebase/tests/fixtures/format-2/checkpoints-and-wal/commits/00000000000000000002)
 
 Run `cargo test --locked --test storage_compat` to exercise the frozen histories. A separate cross-version check opened this example with the first format-2 writer (`36caf08`), appended with `312c1ff`, appended again with `36caf08`, and cold-opened the result with `312c1ff`. All six original objects remained byte-for-byte identical. Both builds use Turso 0.8.4.
 
@@ -89,7 +89,7 @@ After successfully opening a checkpoint, a process configured with a local index
 
 On restart, the reader verifies the tag, fetches the numbered record from the bucket, and checks its UUID and checkpoint type. A missing file, damaged tag or mismatched record triggers the ordinary scan from revision one. From a matching checkpoint the reader scans through the first absent slot, downloads the required payloads, and verifies the checkpoint and WAL as usual. The file contains no database pages and is disposable.
 
-On a local S3 emulator, the test created 32 format-1 checkpoints, saved an index at revision 32, then appended one format-2 WAL commit through another handle. Reading the latest SQL value from a fresh handle took 36 GETs without an index and 5 with it. The five requests read the checkpoint record, WAL record, next empty slot and two payloads. Both paths downloaded the same payload bytes. [Request-count test](../src/tests/s3_faults.rs)
+On a local S3 emulator, the test created 32 format-1 checkpoints, saved an index at revision 32, then appended one format-2 WAL commit through another handle. Reading the latest SQL value from a fresh handle took 36 GETs without an index and 5 with it. The five requests read the checkpoint record, WAL record, next empty slot and two payloads. Both paths downloaded the same payload bytes. [Request-count test](../limebase/src/tests/s3_faults.rs)
 
 ## Lost replies and outages
 
@@ -131,7 +131,7 @@ A second server then published one WAL segment. The cached reader returned the n
 1. **Preserve existing bytes.** Keep the format-1 reader and the immutable publication slots. A newer reader may build disposable caches and indexes from them. Bucket lifecycle expiration on published records or reachable images breaks recovery.
 2. **Version changes to meaning.** Additive metadata in a format-1 record must be safe for the original reader to ignore. A different payload codec, key interpretation, log entry type or recovery algorithm needs an explicitly different format. Old v0 binaries ignore unknown JSON fields, so a required feature cannot be expressed by an extra field alone.
 3. **Upgrade readers before enabling new writes.** Ship readers that understand both formats first. Enable format 2 per database only after all of its readers and writers support it. A legacy writer encounters the new record during its scan and fails closed. Existing format-1 images stay readable. A mixed-version race for the next slot still has just one winner.
-4. **Preserve historical inputs.** The test fixture under `tests/fixtures/format-1` was written by commit `761053f` with a public test key consisting of 32 bytes of value `0x42`. The compatibility test reads it, appends a revision and compares the original objects byte-for-byte. The `format-2/notes` fixture adds one real encrypted WAL segment to that history. The mixed-format test extends it with a Base64 record and verifies the original four objects byte-for-byte.
+4. **Preserve historical inputs.** The test fixture under `limebase/tests/fixtures/format-1` was written by commit `761053f` with a public test key consisting of 32 bytes of value `0x42`. The compatibility test reads it, appends a revision and compares the original objects byte-for-byte. The `format-2/notes` fixture adds one real encrypted WAL segment to that history. The mixed-format test extends it with a Base64 record and verifies the original four objects byte-for-byte.
 
 ## Design references
 

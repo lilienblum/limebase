@@ -1,0 +1,30 @@
+[package]
+name = "limebase-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "limebase"
+path = "src/main.rs"
+
+[features]
+default = ["s3"]
+s3 = ["limebase/s3", "object_store/aws"]
+
+[dependencies]
+anyhow = "1"
+axum = "0.8"
+base64.workspace = true
+clap = { version = "4", features = ["derive"] }
+limebase = { path = "../limebase", default-features = false }
+hex.workspace = true
+libsql-hrana = "0.10"
+object_store.workspace = true
+serde_json.workspace = true
+subtle = "2"
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "time"] }
+turso.workspace = true
+turso_parser = "=0.8.4"
+uuid = { workspace = true, features = ["v4"] }

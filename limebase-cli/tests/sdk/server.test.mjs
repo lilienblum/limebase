@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { createClient } from '@libsql/client';
 import { connect } from '@tursodatabase/serverless';
 
-const fixture = fileURLToPath(new URL('../../../tests/fixtures/format-1', import.meta.url));
+const fixture = fileURLToPath(new URL('../../../limebase/tests/fixtures/format-1', import.meta.url));
 const binary = fileURLToPath(new URL('../../../target/debug/limebase', import.meta.url));
 const authToken = 'local-integration-test';
 
