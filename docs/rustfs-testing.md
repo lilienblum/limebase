@@ -2,7 +2,13 @@
 
 RustFS 1.0.7 passed all six Limebase S3 tests on an Apple silicon Mac, using a single server, a fresh bucket, and a loopback endpoint. The suite covers competing publications, lost replies, paged reads, recovery, and cleanup. Use the same suite against each live backend when qualifying it for deployment. [RustFS release](https://github.com/rustfs/rustfs/releases/tag/1.0.7)
 
-Start RustFS with a disposable data directory and bind it to `127.0.0.1`. Create a test bucket, then set `AWS_BUCKET`, `AWS_REGION=us-east-1`, `AWS_ENDPOINT`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, and `AWS_ALLOW_HTTP=true` for the loopback HTTP endpoint. The tests generate fresh object prefixes. [RustFS installation](https://docs.rustfs.com/en/installation)
+With RustFS and the AWS CLI installed, run this from the repository root. The runner starts a loopback server with temporary credentials, creates a bucket, runs the tests, and removes the server data. Set `RUSTFS_BIN` to use a binary outside `PATH`. [RustFS installation](https://docs.rustfs.com/en/installation)
+
+```sh
+bun e2e/rustfs.ts
+```
+
+For an existing test bucket, configure `AWS_BUCKET`, `AWS_REGION`, `AWS_ENDPOINT`, and the S3 credentials and run the same suite directly. Set `AWS_ALLOW_HTTP=true` for a loopback HTTP endpoint. Tests use fresh object prefixes.
 
 ```sh
 cargo test --locked -p limebase --lib tests::s3_ -- --ignored --test-threads=1
