@@ -27,6 +27,9 @@ pub struct Engine {
 
 impl Engine {
     fn reserve(&self) -> Result<OwnedSemaphorePermit> {
+        if self.db.is_read_only() {
+            return Err(limebase::Error::ReadOnly.into());
+        }
         self.writer
             .clone()
             .try_acquire_owned()

@@ -13,6 +13,7 @@ s3 = ["object_store/aws"]
 [dependencies]
 base64.workspace = true
 bytes = "1"
+futures-util = "0.3"
 hex.workspace = true
 hmac = "0.12"
 object_store.workspace = true
@@ -20,11 +21,13 @@ serde = { version = "1", features = ["derive"] }
 serde_json.workspace = true
 sha2 = "0.10"
 thiserror = "2"
+tokio = { workspace = true, features = ["sync"] }
 turso.workspace = true
 uuid = { workspace = true, features = ["serde", "v4"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-tokio = { workspace = true, features = ["rt-multi-thread"] }
+turso_parser = "=0.8.4"
+tokio = { workspace = true, features = ["rt-multi-thread", "time"] }
 
 [dev-dependencies]
 async-trait = "0.1"

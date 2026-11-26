@@ -1,10 +1,19 @@
 #![doc = include_str!("../../README.md")]
 
 mod checkpoint_index;
+mod cleanup;
+#[cfg(not(target_arch = "wasm32"))]
+mod group_commit;
+pub use cleanup::CleanupReport;
+#[cfg(not(target_arch = "wasm32"))]
+pub use group_commit::GroupWriter;
 mod image;
+mod ownership;
 #[cfg(not(target_arch = "wasm32"))]
 mod paged;
+mod replica;
 mod storage;
+pub use replica::{PublishedChange, ReadReplica};
 
 use checkpoint_index::CheckpointIndex;
 use storage::{Baseline, History, Payload, Record};
@@ -23,6 +32,10 @@ use uuid::Uuid;
 
 #[derive(Debug, Error)]
 pub enum Error {
+    #[error("group writer interrupted during publication of {0:?}")]
+    GroupInterrupted(Receipt),
+    #[error("database is a read replica")]
+    ReadOnly,
     #[error(transparent)]
     Sql(#[from] turso::Error),
     #[error(transparent)]
@@ -33,6 +46,11 @@ pub enum Error {
     Io(#[from] std::io::Error),
     #[error("invalid recovery data: {0}")]
     Invalid(String),
+    #[error("writer fenced: expected epoch {expected:?}, current epoch {current:?}")]
+    Fenced {
+        expected: Option<Receipt>,
+        current: Option<Receipt>,
+    },
     #[error("another transaction committed revision {0}")]
     Conflict(u64),
     #[error("publication outcome unknown for {receipt:?}: {source}")]
@@ -56,6 +74,10 @@ pub struct Database {
     store: Arc<dyn ObjectStore>,
     prefix: Path,
     key: [u8; 32],
+    writer_epoch: Option<Receipt>,
+    admission: Arc<tokio::sync::RwLock<()>>,
+    read_only: bool,
+    track_uploads: bool,
     paged: bool,
     incremental: bool,
     read_cache: Arc<Mutex<History>>,
@@ -71,6 +93,10 @@ impl Database {
             store,
             prefix,
             key,
+            writer_epoch: None,
+            admission: Arc::default(),
+            read_only: false,
+            track_uploads: false,
             paged: false,
             incremental: false,
             read_cache: Arc::default(),
@@ -134,6 +160,27 @@ impl Database {
 
     /// Rebuild the latest published state into a new private Turso I/O backend.
     pub async fn begin(&self) -> Result<Transaction> {
+        let permit = self.admission.clone().read_owned().await;
+        self.open_snapshot(Some(permit)).await
+    }
+
+    async fn open_snapshot(
+        &self,
+        permit: Option<tokio::sync::OwnedRwLockReadGuard<()>>,
+    ) -> Result<Transaction> {
+        let (starting_checkpoint, mut history) = self.scan_history().await?;
+        let tx = self.restore_transaction(&mut history, permit).await?;
+        let checkpoint = history.checkpoint_receipt();
+        self.read_cache.lock().unwrap().remember(history);
+        if let Some(index) = &self.checkpoint_index
+            && let Some(new) = checkpoint.filter(|receipt| Some(*receipt) != starting_checkpoint)
+        {
+            index.save(new).await;
+        }
+        Ok(tx)
+    }
+
+    async fn scan_history(&self) -> Result<(Option<Receipt>, History)> {
         let mut history = self.read_cache.lock().unwrap().clone();
         if history.last().is_none()
             && let Some(index) = &self.checkpoint_index
@@ -142,19 +189,29 @@ impl Database {
             history.push(record)?;
         }
         let starting_checkpoint = history.checkpoint_receipt();
-        let next = loop {
+        loop {
             let next = history
                 .revision()
                 .checked_add(1)
                 .ok_or_else(|| Error::Invalid("revision overflow".into()))?;
             let Some(record) = self.record(next).await? else {
-                break next;
+                break;
             };
             history.push(record)?;
-        };
+        }
+        Ok((starting_checkpoint, history))
+    }
 
+    async fn restore_transaction(
+        &self,
+        history: &mut History,
+        permit: Option<tokio::sync::OwnedRwLockReadGuard<()>>,
+    ) -> Result<Transaction> {
         let receipt = Receipt {
-            revision: next,
+            revision: history
+                .revision()
+                .checked_add(1)
+                .ok_or_else(|| Error::Invalid("revision overflow".into()))?,
             id: Uuid::new_v4(),
         };
         let name = receipt.id.to_string();
@@ -170,9 +227,11 @@ impl Database {
         };
         #[cfg(target_arch = "wasm32")]
         let image = image::WorkingImage::new(&name)?;
-        let incremental = self.incremental || history.last().is_some_and(|r| r.format == 2);
+        let observed_epoch = history.last().and_then(|r| r.epoch);
+        let incremental = self.incremental || history.last().is_some_and(|r| r.format >= 2);
         let baseline = history.restore(self, &image).await?;
         let db = turso::Builder::new_local(&name)
+            .read_only(self.read_only)
             .with_io_impl(image.io.clone())
             .experimental_encryption(true)
             .with_encryption(turso::EncryptionOpts {
@@ -183,15 +242,10 @@ impl Database {
             .await?;
         let connection = db.connect()?;
         connection.execute("BEGIN", ()).await?;
-        let checkpoint = history.checkpoint_receipt();
-        self.read_cache.lock().unwrap().remember(history);
-        if let Some(index) = &self.checkpoint_index
-            && let Some(new) = checkpoint.filter(|receipt| Some(*receipt) != starting_checkpoint)
-        {
-            index.save(new).await;
-        }
         Ok(Transaction {
             db: self.clone(),
+            permit,
+            observed_epoch,
             connection,
             image,
             incremental,
@@ -210,6 +264,8 @@ impl Database {
 
 /// SQL statements run against a private snapshot. Dropping it discards the work.
 pub struct Transaction {
+    permit: Option<tokio::sync::OwnedRwLockReadGuard<()>>,
+    observed_epoch: Option<Receipt>,
     db: Database,
     connection: Connection,
     image: image::WorkingImage,
@@ -260,21 +316,47 @@ impl Transaction {
     }
 
     async fn prepare(self) -> Result<PreparedCommit> {
+        if self.db.is_read_only() {
+            return Err(Error::ReadOnly);
+        }
+        self.check_epoch(self.db.writer_epoch)?;
+        let epoch = self.observed_epoch;
+        self.prepare_for(epoch, false).await
+    }
+
+    fn check_epoch(&self, expected: Option<Receipt>) -> Result<()> {
+        if self.observed_epoch != expected {
+            return Err(Error::Fenced {
+                expected,
+                current: self.observed_epoch,
+            });
+        }
+        Ok(())
+    }
+
+    async fn prepare_for(self, epoch: Option<Receipt>, transfer: bool) -> Result<PreparedCommit> {
         // Turso's COMMIT is private. The public commit point is the slot PUT below.
         self.connection.execute("COMMIT", ()).await?;
         let delta = match &self.baseline {
-            Some(base) if self.incremental => base.appended_wal(&self.image)?,
+            Some(base) if self.incremental && !transfer => base.appended_wal(&self.image)?,
             _ => None,
         };
         let (payload, bytes) = match delta {
             Some((wal, bytes)) => (Some(wal), bytes),
             None => (
-                self.incremental.then_some(Payload::Checkpoint),
+                (self.incremental || transfer).then_some(Payload::Checkpoint),
                 self.checkpoint().await?,
             ),
         };
         let record = Record {
-            format: if self.incremental { 2 } else { 1 },
+            format: if epoch.is_some() {
+                3
+            } else if self.incremental {
+                2
+            } else {
+                1
+            },
+            epoch,
             ranges: None,
             payload,
             receipt: self.receipt,
@@ -289,6 +371,9 @@ impl Transaction {
         } else {
             record
         };
+        if self.db.track_uploads {
+            self.db.track_upload(&record).await?;
+        }
         if let Err(upload_error) = self
             .db
             .store
@@ -309,6 +394,7 @@ impl Transaction {
         }
         Ok(PreparedCommit {
             db: self.db,
+            _permit: self.permit,
             record,
         })
     }
@@ -343,6 +429,7 @@ impl Rows<'_> {
 }
 
 struct PreparedCommit {
+    _permit: Option<tokio::sync::OwnedRwLockReadGuard<()>>,
     db: Database,
     record: Record,
 }

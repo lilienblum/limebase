@@ -10,7 +10,8 @@ name = "limebase"
 path = "src/main.rs"
 
 [features]
-default = ["s3"]
+default = ["s3", "replication-tls"]
+replication-tls = ["reqwest/rustls-tls-native-roots"]
 s3 = ["limebase/s3", "object_store/aws"]
 
 [dependencies]
@@ -19,12 +20,14 @@ axum = "0.8"
 base64.workspace = true
 clap = { version = "4", features = ["derive"] }
 limebase = { path = "../limebase", default-features = false }
+futures-util = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["json"] }
 hex.workspace = true
 libsql-hrana = "0.10"
 object_store.workspace = true
 serde_json.workspace = true
 subtle = "2"
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "time"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "time", "signal"] }
 turso.workspace = true
 turso_parser = "=0.8.4"
 uuid = { workspace = true, features = ["v4"] }

@@ -1,0 +1,71 @@
+use super::{balance, database, seed};
+use crate::Error;
+use object_store::memory::InMemory;
+use std::{sync::Arc, time::Duration};
+
+#[tokio::test]
+async fn crashed_owner_and_prepared_write_are_fenced_across_restarts() -> crate::Result<()> {
+    let store = Arc::new(InMemory::new());
+    let open = || database(store.clone());
+    let legacy = open();
+    seed(&legacy).await?;
+    let old_tx = legacy.begin().await?;
+    old_tx.execute("UPDATE accounts SET balance=99", ()).await?;
+    let prepared = old_tx.prepare().await?;
+    let first = open().promote(None).await?;
+    assert!(matches!(prepared.publish().await, Err(Error::Conflict(2))));
+    assert!(matches!(
+        legacy.execute("UPDATE accounts SET balance=99", ()).await,
+        Err(Error::Fenced { .. })
+    ));
+    let a = open().with_primary_epoch(first);
+    a.execute("UPDATE accounts SET balance=20", ()).await?;
+    let dir = tempfile::tempdir()?;
+    let indexed = open()
+        .with_checkpoint_index(dir.path())
+        .with_primary_epoch(first);
+    assert_eq!(balance(&indexed).await?, 20);
+    let next = open().promote(Some(first)).await?;
+    assert!(matches!(
+        open().promote(Some(first)).await,
+        Err(Error::Fenced { .. })
+    ));
+    assert!(matches!(
+        indexed.execute("UPDATE accounts SET balance=99", ()).await,
+        Err(Error::Fenced { .. })
+    ));
+    let b = open()
+        .with_checkpoint_index(dir.path())
+        .with_primary_epoch(next);
+    assert_eq!(balance(&b).await?, 20);
+    b.execute("UPDATE accounts SET balance=30", ()).await?;
+    assert_eq!(open().primary_epoch().await?, Some(next));
+    assert_eq!(balance(&open()).await?, 30);
+    Ok(())
+}
+
+#[tokio::test]
+async fn handoff_drains_admitted_writes_before_publishing_successor() -> crate::Result<()> {
+    let db = database(Arc::new(InMemory::new()));
+    let epoch = db.promote(None).await?;
+    let owner = db.clone().with_primary_epoch(epoch);
+    seed(&owner).await?;
+    let tx = owner.begin().await?;
+    tx.execute("UPDATE accounts SET balance=42", ()).await?;
+    let mut handoff = Box::pin(owner.handoff());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), &mut handoff)
+            .await
+            .is_err()
+    );
+    let last = tx.commit().await?;
+    let successor = handoff.await?;
+    assert_eq!(successor.revision, last.revision + 1);
+    assert!(matches!(
+        owner.execute("UPDATE accounts SET balance=0", ()).await,
+        Err(Error::Fenced { .. })
+    ));
+    let replacement = db.with_primary_epoch(successor);
+    assert_eq!(balance(&replacement).await?, 42);
+    Ok(())
+}

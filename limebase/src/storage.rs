@@ -19,6 +19,7 @@ const MAX_WAL_SEGMENTS: usize = 15;
 pub(crate) struct Record {
     pub ranges: Option<RangeMap>,
     pub format: u8,
+    pub epoch: Option<Receipt>,
     pub receipt: Receipt,
     pub sha256: [u8; 32],
     pub payload: Option<Payload>,
@@ -32,10 +33,12 @@ pub(crate) struct RangeMap {
 }
 
 #[derive(Serialize, Deserialize)]
-struct WireRecord<P> {
+struct WireRecord<P, E> {
     #[serde(skip_serializing_if = "Option::is_none")]
     ranges_v1: Option<RangeMap>,
     format: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    epoch: Option<E>,
     receipt: Receipt,
     sha256: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -58,6 +61,7 @@ impl Record {
         let wire = WireRecord {
             ranges_v1: self.ranges.clone(),
             format: self.format,
+            epoch: self.epoch,
             receipt: self.receipt,
             sha256: if self.format == 1 {
                 hex::encode(self.sha256)
@@ -70,7 +74,7 @@ impl Record {
     }
 
     pub fn decode(bytes: &[u8], revision: u64) -> Result<Self> {
-        let wire: WireRecord<serde_json::Value> = serde_json::from_slice(bytes)
+        let wire: WireRecord<serde_json::Value, serde_json::Value> = serde_json::from_slice(bytes)
             .map_err(|err| Error::Invalid(format!("commit {revision}: {err}")))?;
         if wire.receipt.revision != revision {
             return Err(Error::Invalid(format!("unexpected record at {revision}")));
@@ -78,7 +82,7 @@ impl Record {
         let payload = match wire.format {
             // Format 1 readers ignore all additional JSON fields.
             1 => None,
-            2 => Some(
+            2 | 3 => Some(
                 serde_json::from_value(wire.payload.unwrap_or_default())
                     .map_err(|err| Error::Invalid(format!("commit {revision}: {err}")))?,
             ),
@@ -87,6 +91,21 @@ impl Record {
                     "unsupported format {version} at revision {revision}"
                 )));
             }
+        };
+        let epoch: Option<Receipt> = if wire.format == 3 {
+            let epoch: Receipt = serde_json::from_value(wire.epoch.unwrap_or_default())
+                .map_err(|err| Error::Invalid(format!("commit {revision}: {err}")))?;
+            let valid = epoch.revision > 0
+                && (epoch.revision < revision
+                    || (epoch == wire.receipt && matches!(payload, Some(Payload::Checkpoint))));
+            if !valid {
+                return Err(Error::Invalid(format!(
+                    "invalid writer epoch at revision {revision}"
+                )));
+            }
+            Some(epoch)
+        } else {
+            None
         };
         let mut sha256 = [0; 32];
         // Early format-2 experiments also used a 64-digit hex digest.
@@ -103,6 +122,7 @@ impl Record {
         Ok(Self {
             ranges: wire.ranges_v1,
             format: wire.format,
+            epoch,
             receipt: wire.receipt,
             sha256,
             payload,
@@ -186,6 +206,17 @@ impl History {
     }
 
     pub fn push(&mut self, record: Record) -> Result<()> {
+        // An epoch can change only at its own full checkpoint. A verified local
+        // checkpoint index can start recovery in the middle of an existing epoch.
+        if let Some(previous) = self.last()
+            && record.epoch != previous.epoch
+            && record.epoch != Some(record.receipt)
+        {
+            return Err(Error::Invalid(format!(
+                "unexpected writer epoch at revision {}",
+                record.receipt.revision
+            )));
+        }
         let entry = HistoryEntry {
             record,
             payload: None,

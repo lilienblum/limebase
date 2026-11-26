@@ -1,3 +1,4 @@
+mod ownership;
 #[cfg(feature = "s3")]
 mod s3_faults;
 
@@ -570,4 +571,147 @@ async fn s3_paged_checkpoint() -> Result<()> {
         Path::from("limebase-tests").child(Uuid::new_v4().to_string()),
     )
     .await
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn group_commit_survives_loss_of_all_nodes_and_cleanup() -> Result<()> {
+    use std::{num::NonZeroUsize, time::Duration};
+
+    let bucket = tempfile::tempdir()?;
+    let open = || {
+        database(file_store(bucket.path()))
+            .with_cleanup_tracking()
+            .with_incremental_writes()
+    };
+    let primary = open();
+    seed(&primary).await?;
+    let pinned = open().begin().await?;
+    let loser = primary.begin().await?;
+    loser
+        .execute("UPDATE accounts SET balance = 999", ())
+        .await?;
+    let loser = loser.prepare().await?;
+    let orphan = loser.record.path(&primary.prefix);
+    let report = primary.cleanup_uploads(true).await?;
+    assert_eq!(
+        (report.published, report.unresolved, report.unreachable),
+        (1, 1, 0)
+    );
+    assert!(primary.store.head(&orphan).await.is_ok());
+
+    let groups = GroupWriter::new(
+        primary.clone(),
+        NonZeroUsize::new(2).unwrap(),
+        Duration::from_secs(5),
+    )?;
+    let (a, b) = tokio::join!(
+        groups.execute("UPDATE accounts SET balance = balance + ?", [2]),
+        groups.execute("UPDATE accounts SET balance = balance + ?", [3])
+    );
+    let winner = a.unwrap();
+    assert_eq!(b.unwrap(), winner);
+    assert_eq!(winner.revision, 2);
+    let (a, b) = tokio::join!(
+        groups.execute("UPDATE accounts SET balance = 0", ()),
+        groups.execute("UPDATE missing SET x = 1", ())
+    );
+    assert!(a.is_err() && b.is_err());
+    assert!(groups.execute("COMMIT; BEGIN", ()).await.is_err());
+    assert!(matches!(loser.publish().await, Err(Error::Conflict(2))));
+    let report = primary.cleanup_uploads(false).await?;
+    assert_eq!((report.unreachable, report.published), (1, 1));
+    assert!(primary.store.head(&orphan).await.is_ok());
+    let mut rows = pinned.query("SELECT balance FROM accounts", ()).await?;
+    assert_eq!(rows.next().await?.unwrap().get::<i64>(0)?, 10);
+    drop(rows);
+    drop((groups, primary, pinned, loser));
+
+    // All runtime state is gone. Verify bucket-only recovery before deleting anything.
+    let replacement = open();
+    assert_eq!(balance(&replacement).await?, 15);
+    assert_eq!(replacement.receipt_at(2).await?, Some(winner));
+    assert_eq!(replacement.receipt_at(3).await?, None);
+    assert_eq!(replacement.cleanup_uploads(true).await?.unreachable, 1);
+    assert!(matches!(
+        replacement.store.head(&orphan).await,
+        Err(object_store::Error::NotFound { .. })
+    ));
+    assert_eq!(replacement.cleanup_uploads(true).await?.unreachable, 0);
+    // A delayed PUT can arrive even after a successful delete.
+    replacement
+        .store
+        .put(&orphan, b"late upload".as_slice().into())
+        .await?;
+    assert_eq!(replacement.cleanup_uploads(true).await?.unreachable, 1);
+    assert_eq!(balance(&open()).await?, 15);
+    Ok(())
+}
+
+#[cfg(all(feature = "s3", not(target_arch = "wasm32")))]
+#[tokio::test]
+#[ignore = "writes and deletes synthetic losing uploads in a fresh test prefix"]
+async fn s3_cluster_loss_and_cleanup() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let prefix = Path::from("limebase-tests").child(Uuid::new_v4().to_string());
+    let open = || -> Result<Database> {
+        Ok(Database::new(
+            Arc::new(AmazonS3Builder::from_env().build()?),
+            prefix.clone(),
+            KEY,
+        )
+        .with_incremental_writes()
+        .with_cleanup_tracking())
+    };
+    let fresh_replica = || {
+        ReadReplica::open(Database::new(
+            Arc::new(InMemory::new()),
+            prefix.clone(),
+            KEY,
+        ))
+    };
+    let owner = open()?;
+    seed(&owner).await?;
+    let epoch = owner.promote(None).await?;
+    let owner = owner.with_primary_epoch(epoch);
+    let tx = owner.begin().await?;
+    tx.execute("UPDATE accounts SET balance = 0", ()).await?;
+    let losing = tx.prepare().await?;
+    let groups = GroupWriter::new(
+        owner.clone(),
+        2.try_into()?,
+        std::time::Duration::from_secs(2),
+    )?;
+    let (a, b) = tokio::join!(
+        groups.execute("UPDATE accounts SET balance = balance + 1", ()),
+        groups.execute("UPDATE accounts SET balance = balance + 2", ())
+    );
+    let receipt = a?;
+    assert_eq!(receipt, b?);
+    assert!(matches!(losing.publish().await, Err(Error::Conflict(_))));
+    let mut replica = fresh_replica().await?;
+    while let Some(change) = owner.change_after(replica.position()).await? {
+        replica.apply(change.into_chunks().concat().into()).await?;
+    }
+    assert_eq!(replica.position(), Some(receipt));
+    assert_eq!(balance(replica.database()).await?, 13);
+    drop((replica, losing, groups, owner));
+
+    // The only surviving state is in the remote prefix. Start both nodes from scratch.
+    let recovered = open()?;
+    assert_eq!(balance(&recovered).await?, 13);
+    let successor = recovered.promote(Some(epoch)).await?;
+    let recovered = recovered.with_primary_epoch(successor);
+    assert_eq!(recovered.cleanup_uploads(false).await?.unreachable, 1);
+    assert_eq!(recovered.cleanup_uploads(true).await?.unreachable, 1);
+    let mut rebuilt = fresh_replica().await?;
+    while let Some(change) = recovered.change_after(rebuilt.position()).await? {
+        rebuilt.apply(change.into_chunks().concat().into()).await?;
+    }
+    assert_eq!(rebuilt.position(), Some(successor));
+    assert_eq!(balance(rebuilt.database()).await?, 13);
+    assert_eq!(
+        rebuilt.database().receipt_at(receipt.revision).await?,
+        Some(receipt)
+    );
+    Ok(())
 }

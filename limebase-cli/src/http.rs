@@ -30,7 +30,7 @@ struct Server {
 type App = Arc<Server>;
 type Failure = (StatusCode, String);
 
-pub fn router(db: limebase::Database, token: String) -> Router {
+pub fn router(db: limebase::Database, token: String, replication_token: Option<String>) -> Router {
     let app = Arc::new(Server {
         engine: Engine {
             db,
@@ -49,12 +49,36 @@ pub fn router(db: limebase::Database, token: String) -> Router {
                 .retain(|_, (expiry, _)| *expiry > Instant::now());
         }
     });
-    Router::new()
+    let mut routes = Router::new()
         .route("/v2/pipeline", post(pipeline))
         .route("/v3/pipeline", post(pipeline))
         .route("/v3/cursor", post(cursor))
-        .route_layer(middleware::from_fn_with_state(Arc::new(token), authorize))
-        .with_state(app)
+        .route_layer(middleware::from_fn_with_state(Arc::new(token), authorize));
+    if !app.engine.db.is_read_only()
+        && let Some(token) = replication_token
+    {
+        routes = routes.merge(
+            Router::new()
+                .route("/replication/v1/next", post(next_change))
+                .route_layer(middleware::from_fn_with_state(Arc::new(token), authorize)),
+        );
+    }
+    routes.with_state(app)
+}
+
+async fn next_change(
+    State(app): State<App>,
+    Json(position): Json<Option<limebase::Receipt>>,
+) -> Result<Response, Failure> {
+    match app.engine.db.change_after(position).await {
+        Ok(Some(change)) => {
+            let chunks = change.into_chunks().map(Ok::<_, std::convert::Infallible>);
+            Ok(Body::from_stream(futures_util::stream::iter(chunks)).into_response())
+        }
+        Ok(None) => Ok(StatusCode::NO_CONTENT.into_response()),
+        Err(err @ limebase::Error::Conflict(_)) => Err((StatusCode::CONFLICT, err.to_string())),
+        Err(err) => Err((StatusCode::INTERNAL_SERVER_ERROR, err.to_string())),
+    }
 }
 
 async fn authorize(
@@ -108,7 +132,9 @@ impl Server {
 
 fn sql_error(err: anyhow::Error) -> p::Error {
     let code = match err.downcast_ref::<limebase::Error>() {
+        Some(limebase::Error::ReadOnly) => "SQLITE_READONLY",
         Some(limebase::Error::Conflict(_)) => "SQLITE_BUSY",
+        Some(limebase::Error::Fenced { .. }) => "WRITER_FENCED",
         Some(limebase::Error::OutcomeUnknown { .. }) => "COMMIT_OUTCOME_UNKNOWN",
         _ if err.to_string() == "database is busy" => "SQLITE_BUSY",
         _ => "SQL_ERROR",
