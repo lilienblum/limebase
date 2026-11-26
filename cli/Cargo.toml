@@ -9,18 +9,22 @@ publish = false
 name = "limebase"
 path = "src/main.rs"
 
+[features]
+default = ["s3"]
+s3 = ["limebase/s3", "object_store/aws"]
+
 [dependencies]
 anyhow = "1"
 axum = "0.8"
 base64 = "0.22"
 clap = { version = "4", features = ["derive"] }
-limebase = { path = ".." }
+limebase = { path = "..", default-features = false }
 hex = "0.4"
 libsql-hrana = "0.10"
-object_store = { version = "0.12.5", features = ["aws"] }
+object_store = "0.12.5"
 serde_json = "1"
 subtle = "2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "time"] }
-turso = { version = "=0.8.4", default-features = false }
+turso = { version = "=0.8.4", default-features = false, features = ["pure-rust-crypto"] }
 turso_parser = "=0.8.4"
 uuid = { version = "1", features = ["v4"] }

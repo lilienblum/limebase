@@ -26,7 +26,7 @@ cd limebase
   test -s .limebase-demo/key || openssl rand -base64 32 > .limebase-demo/key
   export LIMEBASE_AUTH_TOKEN="$(cat .limebase-demo/token)"
   export LIMEBASE_ENCRYPTION_KEY="$(cat .limebase-demo/key)"
-  exec cargo run --locked -p limebase-cli -- serve --incremental --data-dir .limebase-demo/objects
+  exec cargo run --locked -p limebase-cli --no-default-features -- serve --incremental --data-dir .limebase-demo/objects
 )
 ```
 
@@ -47,12 +47,19 @@ JSON
 
 The SELECT result contains `{"type":"text","value":"hello from limebase"}`. Press Ctrl-C in Terminal 1 to stop the server. Paste its startup block again to reopen the same database. Keep both the objects directory and the key to recover the data.
 
+## Rust dependencies
+
+The SQL engine, database-page encryption and Hrana server use Rust. On Linux, the pinned Turso 0.8.4 bindings also compile SimSIMD's C vector routines. The default `s3` Cargo feature adds `ring`, which compiles C and assembly for S3/R2 signing and TLS. The local quickstart omits that feature. An embedding application supplying its own object store can likewise set `default-features = false` on its `limebase` dependency.
+
+In a separate Linux build, Turso 0.9.0-pre.6 with SIMD disabled built and tested the local CLI with both C and C++ compilers disabled. That engine read the frozen format-1 and format-2 histories. Turso 0.8.4 also recovered and extended fresh checkpoints and a WAL segment written by the prerelease. The repository pins 0.8.4 pending a stable release with the SIMD switch. [Turso crate features](https://docs.rs/crate/turso/0.9.0-pre.6/features)
+
 ## TODO
 
 - [x] **Milestone 1 — durable SQL prototype.** Commit encrypted Turso data to an object store, then recover on empty local storage. Exercise explicit transactions, single-statement writes, rollback, competing commits and writer loss on both sides of publication.
 - [x] Run a standalone, token-authenticated HTTP server from the unpublished CLI package. Test Turso and libSQL clients against a database created by the original v0 writer.
 - [x] Exercise lost upload replies, throttling and storage outages through the S3 client for both formats on a local emulator.
 - [ ] Run the same durability suite on live AWS S3 and Cloudflare R2.
+- [ ] Build the local server and the S3/R2 server without compiling C dependencies. Qualify the stable Turso SIMD switch and a Rust-only S3 signing and TLS path against the recovery and storage fault tests.
 - [x] Publish encrypted Turso WAL segments and periodic checkpoints. Test recovery across a format upgrade and measure commit latency, object requests and cold recovery on a local S3 emulator.
 - [x] Reuse verified commit records, encrypted checkpoints and WAL segments across transactions in the same process. Check the next slot on each open so external commits become visible.
 - [ ] Reduce cold-restart costs with a disposable on-disk index and on-demand page reads through Turso's I/O interface.

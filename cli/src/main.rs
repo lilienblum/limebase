@@ -4,7 +4,7 @@ mod sql;
 use anyhow::{Context, Result, ensure};
 use base64::prelude::{BASE64_STANDARD, Engine as _};
 use clap::{Parser, Subcommand};
-use object_store::{ObjectStore, aws::AmazonS3Builder, local::LocalFileSystem, path::Path};
+use object_store::{ObjectStore, local::LocalFileSystem, path::Path};
 use std::{env, net::SocketAddr, path::PathBuf, sync::Arc};
 
 #[derive(Parser)]
@@ -25,10 +25,11 @@ enum Command {
         #[arg(long, default_value = "127.0.0.1:8080")]
         listen: SocketAddr,
         /// Local object directory (default: ./limebase-data).
-        #[arg(long, conflicts_with = "s3")]
+        #[arg(long)]
         data_dir: Option<PathBuf>,
         /// Use the S3-compatible bucket configured through AWS environment variables.
-        #[arg(long)]
+        #[cfg(feature = "s3")]
+        #[arg(long, conflicts_with = "data_dir")]
         s3: bool,
         /// Enable incremental WAL publication on the next commit (requires format-2 readers).
         #[arg(long)]
@@ -55,6 +56,7 @@ async fn main() -> Result<()> {
     let Command::Serve {
         listen,
         data_dir,
+        #[cfg(feature = "s3")]
         s3,
         incremental,
         read_cache_bytes,
@@ -77,18 +79,20 @@ async fn main() -> Result<()> {
         "LIMEBASE_ENCRYPTION_KEY must encode 32 bytes in standard padded Base64 or 64-digit hex"
     );
     let prefix = Path::parse(prefix)?;
-    let store: Arc<dyn ObjectStore> = if s3 {
-        Arc::new(AmazonS3Builder::from_env().build()?)
-    } else {
-        let default = PathBuf::from("limebase-data");
-        let previous = PathBuf::from("clionedb-data");
-        let dir = match data_dir {
-            Some(dir) => dir,
-            None if !default.try_exists()? && previous.try_exists()? => previous,
-            None => default,
-        };
-        std::fs::create_dir_all(&dir)?;
-        Arc::new(LocalFileSystem::new_with_prefix(dir)?)
+    let store: Arc<dyn ObjectStore> = match data_dir {
+        #[cfg(feature = "s3")]
+        None if s3 => Arc::new(object_store::aws::AmazonS3Builder::from_env().build()?),
+        data_dir => {
+            let default = PathBuf::from("limebase-data");
+            let previous = PathBuf::from("clionedb-data");
+            let dir = match data_dir {
+                Some(dir) => dir,
+                None if !default.try_exists()? && previous.try_exists()? => previous,
+                None => default,
+            };
+            std::fs::create_dir_all(&dir)?;
+            Arc::new(LocalFileSystem::new_with_prefix(dir)?)
+        }
     };
     let mut db = limebase::Database::new(store, prefix, key);
     if incremental {

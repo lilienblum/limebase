@@ -1,7 +1,10 @@
+#[cfg(feature = "s3")]
 mod s3_faults;
 
 use super::*;
-use object_store::{aws::AmazonS3Builder, local::LocalFileSystem, memory::InMemory};
+#[cfg(feature = "s3")]
+use object_store::aws::AmazonS3Builder;
+use object_store::{local::LocalFileSystem, memory::InMemory};
 use std::process::Command;
 
 const KEY: [u8; 32] = [0x5a; 32];
@@ -258,6 +261,7 @@ async fn crashing_writer() -> Result<()> {
     std::process::exit(86);
 }
 
+#[cfg(feature = "s3")]
 #[tokio::test]
 #[ignore = "writes to the configured S3-compatible test bucket"]
 async fn s3_round_trip() -> Result<()> {

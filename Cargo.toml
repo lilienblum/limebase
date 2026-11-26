@@ -6,16 +6,20 @@ license = "MIT"
 publish = false
 description = "Embedded Turso databases with object-store durability"
 
+[features]
+default = ["s3"]
+s3 = ["object_store/aws"]
+
 [dependencies]
 base64 = "0.22"
 bytes = "1"
 hex = "0.4"
-object_store = { version = "0.12.5", features = ["aws"] }
+object_store = "0.12.5"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 thiserror = "2"
-turso = { version = "=0.8.4", default-features = false }
+turso = { version = "=0.8.4", default-features = false, features = ["pure-rust-crypto"] }
 uuid = { version = "1", features = ["serde", "v4"] }
 
 [dev-dependencies]
