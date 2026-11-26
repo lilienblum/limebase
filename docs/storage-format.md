@@ -1,0 +1,31 @@
+# Object storage compatibility
+
+A database is identified by its bucket and prefix. A server, SDK or CLI upgrade must be able to open previously published databases using their original keys and object names. Opening a database is read-only. Appending a transaction creates new objects. These properties apply equally to the embedded library and the HTTP server.
+
+## Format 1
+
+| Object relative to the prefix | Meaning |
+| --- | --- |
+| `commits/{revision:020}` | UTF-8 JSON publication record. Revisions start at 1 and are contiguous. The first absent slot is the candidate for the next commit. |
+| `images/{uuid}` | Complete Turso database file after a successful WAL checkpoint. The UUID is the record's receipt ID in lowercase hyphenated form. |
+
+The JSON object contains `format` (the integer 1), `receipt.revision` (matching the slot), `receipt.id` (UUID), and `sha256` (lowercase hex of the stored image bytes). JSON field order and whitespace are insignificant. Turso owns the encrypted database page encoding. The existing format uses Turso's `aes256gcm` cipher with a caller-supplied 32-byte key. The record contains neither a key nor user rows. Object names, record fields and object sizes are visible in the bucket.
+
+A writer uploads the image with create-only semantics, then uses another create-only PUT for its numbered record. Only the record publishes the transaction. Readers follow its exact image ID and check the digest before opening Turso. An upload that loses a publication race is unreachable. A record with an unsupported format, an unreadable referenced image, or a checksum mismatch must fail recovery. The contract assumes a strongly consistent bucket and that published slots are never deleted or replaced. A checksum detects accidental corruption. Bucket write authorization is a separate trust boundary.
+
+## Evolving the format
+
+1. **Preserve existing bytes.** Keep the format-1 reader and the immutable publication slots. A newer reader may build disposable caches and indexes from them. Bucket lifecycle expiration on published records or reachable images breaks recovery.
+2. **Version changes to meaning.** Additive metadata in a format-1 record must be safe for the original reader to ignore. A different payload codec, key interpretation, log entry type or recovery algorithm needs an explicitly different format. Old v0 binaries ignore unknown JSON fields, so a required feature cannot be expressed by an extra field alone.
+3. **Upgrade readers before enabling new writes.** Ship readers that understand both formats first. Enable a future format per database only after all of its readers and writers support it. A legacy writer encounters the new record during its scan and fails closed. Existing format-1 images stay readable. A mixed-version race for the next slot still has just one winner.
+4. **Preserve historical inputs.** The test fixture under `tests/fixtures/format-1` was written by commit `761053f` with a public test key consisting of 32 bytes of value `0x42`. The compatibility test reads it, appends a revision and compares the original objects byte-for-byte. Preserve this fixture when creating fixtures for later formats.
+
+## Decisions for the next storage milestone
+
+| Reference | Lesson for clionedb |
+| --- | --- |
+| Graft pins reads to immutable snapshots and maps logical pages to immutable remote segments. | Prototype a page-to-segment index under Turso's I/O interface. Pin one snapshot per reader so a query cannot mix pages from different commits. [Graft architecture](https://graft.rs/docs/internals/) |
+| Turso Cloud separates a durably acknowledged WAL from segmented generations that can be read lazily. | Measure a small remote WAL publication independently from checkpoint creation. A new server should be able to fetch the pages needed for its first query. [Turso Cloud durability](https://turso.tech/blog/how-does-the-turso-cloud-keep-your-data-durable-and-safe) |
+| SlateDB can encounter multiple persistent format versions in one database. Its readers and compactors must understand the files they consume. | Version recovery records and payload encodings explicitly. Exercise mixed-format reads, append and interrupted upgrades before enabling any new writer. [SlateDB compatibility](https://slatedb.io/docs/operations/compatibility/) |
+
+Keep format 1 as the baseline while experimenting in separate prefixes. Compare remote requests per commit, bytes uploaded per changed page, first-read latency after an empty-cache restart and recovery across interrupted publication. Choose segment sizes, compression, and checkpoint intervals from those measurements. Garbage collection requires a proven reachability rule covering pinned readers, published checkpoints and in-flight writers.
