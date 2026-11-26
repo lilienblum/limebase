@@ -132,3 +132,84 @@ async fn frozen_mixed_history_reopens_and_extends() -> Result<(), Box<dyn std::e
     assert!(result.is_err());
     Ok(())
 }
+
+// Interpret the public object layout without clionedb's Record, History or
+// MemoryIO. Native Turso opens the reconstructed files on a fresh filesystem.
+#[tokio::test]
+async fn canonical_format_2_restores_at_every_revision() -> Result<(), Box<dyn std::error::Error>> {
+    use object_store::local::LocalFileSystem;
+    use sha2::{Digest, Sha256};
+    use std::{fs, path::PathBuf};
+
+    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/format-2/checkpoints-and-wal");
+    let store = LocalFileSystem::new_with_prefix(&fixture)?;
+    let clione = Database::new(Arc::new(store), Path::default(), [0x42; 32]);
+    let tx = clione.begin().await?;
+    let mut rows = tx.query("SELECT body FROM notes ORDER BY id", ()).await?;
+    for body in ["second WAL segment", "first WAL segment"] {
+        assert_eq!(rows.next().await?.unwrap().get::<String>(0)?, body);
+    }
+    assert!(rows.next().await?.is_none());
+
+    let mut checkpoint = Vec::new();
+    let mut wal = Vec::new();
+    let mut parent = serde_json::Value::Null;
+    for (i, expected) in [
+        vec!["checkpoint"],
+        vec!["checkpoint", "first WAL segment"],
+        vec!["second WAL segment", "first WAL segment"],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let revision = i + 1;
+        let record: serde_json::Value = serde_json::from_slice(&fs::read(
+            fixture.join("commits").join(format!("{revision:020}")),
+        )?)?;
+        assert_eq!(record["format"], 2);
+        assert_eq!(record["receipt"]["revision"], revision);
+        let id = record["receipt"]["id"].as_str().unwrap();
+        let payload = &record["payload"];
+        let directory = match payload["kind"].as_str() {
+            Some("checkpoint") if revision == 1 => "images",
+            Some("wal") if revision > 1 => "wal",
+            kind => panic!("unexpected fixture payload {kind:?}"),
+        };
+        let bytes = fs::read(fixture.join(directory).join(id))?;
+        assert_eq!(
+            record["sha256"],
+            BASE64_STANDARD.encode(Sha256::digest(&bytes))
+        );
+        if revision == 1 {
+            checkpoint = bytes;
+        } else {
+            assert_eq!(payload["parent"], parent);
+            assert_eq!(payload["offset"], wal.len());
+            wal.extend_from_slice(&bytes);
+        }
+        parent = record["receipt"].clone();
+
+        let dir = tempfile::tempdir()?;
+        let main = dir.path().join("recovered.db");
+        fs::write(&main, &checkpoint)?;
+        if !wal.is_empty() {
+            fs::write(dir.path().join("recovered.db-wal"), &wal)?;
+        }
+        let db = turso::Builder::new_local(main.to_str().unwrap())
+            .experimental_encryption(true)
+            .with_encryption(turso::EncryptionOpts {
+                cipher: "aes256gcm".into(),
+                hexkey: "42".repeat(32),
+            })
+            .build()
+            .await?;
+        let conn = db.connect()?;
+        let mut rows = conn.query("SELECT body FROM notes ORDER BY id", ()).await?;
+        for body in expected {
+            assert_eq!(rows.next().await?.unwrap().get::<String>(0)?, body);
+        }
+        assert!(rows.next().await?.is_none());
+    }
+    Ok(())
+}

@@ -2,6 +2,24 @@
 
 A database is identified by its bucket and prefix. A server, SDK or CLI upgrade must be able to open previously published databases using their original keys and object names. Opening a database is read-only. Appending a transaction creates new objects. These properties apply equally to the embedded library and the HTTP server.
 
+## Compatibility contract
+
+Formats 1 and 2 are permanent read-compatibility targets. Once clionedb has acknowledged a transaction, a replacement must be able to open its published history from an intact bucket with the original database key. An upgrade may append new objects. The names, bytes and interpretation of previously published objects are fixed. This is a clionedb bucket protocol built from public components. S3 and R2 supply the object operations, SQLite specifies the WAL framing, and Turso supplies the encrypted page encoding.
+
+**Is a remote WAL required?** A full checkpoint and its publication record are sufficient to make a transaction durable. Format 1 uses exactly that approach. Format 2 also permits a full checkpoint at any revision. Its WAL payload is an efficient way to commit a small change and let another node recover it. Once a record selects a WAL segment, that segment is required to recover that revision. A later checkpoint starts an independent recovery base for subsequent reads. The current release retains the entire history.
+
+**What an implementation must preserve**
+
+| Item | Contract |
+| --- | --- |
+| Publication | Within a database prefix, the first slot is `commits/00000000000000000001`. Slot names use unsigned decimal revisions, padded to 20 ASCII digits. Consecutive slots define one history. Upload the payload under a fresh UUID, then atomically create the next slot. A writer may acknowledge only after it can establish that its own receipt occupies the slot. |
+| Identity | A receipt combines a revision and a UUID. New writers emit lowercase hyphenated UUIDs. The record's revision must match its slot. Parse revisions and byte offsets as unsigned 64-bit integers without rounding. |
+| Integrity | Hash the exact stored binary payload with SHA-256. The record version determines its text encoding. S3 ETags are storage-provider metadata. |
+| Page encoding | The reference codec for both versions is Turso 0.8.4 native page encryption, `aes256gcm`, with the original 32 key bytes. Its encrypted database header starts with `Turso`, a version byte and a cipher ID. Restoring requires an engine that understands this encoding. A stock SQLite CLI cannot open these encrypted images directly. [Pinned Turso page codec](https://github.com/tursodatabase/turso/blob/72eafab83fee6ad5876657c5861b1fc9e5a39ec1/core/storage/encryption.rs) |
+| Evolution | JSON object member order and whitespace are immaterial. Additional fields must be safe for old readers to ignore. A required feature, new payload kind, incompatible page cipher, or changed commit semantics needs a new record format. Readers must stop on an unsupported format or payload kind encountered in the published history. |
+
+The store must provide strongly consistent reads and atomic create-if-absent writes. Two writers can upload different payloads for the same candidate revision, but at most one can publish that slot. Preserving each numbered slot matters. A cold scan treats the first missing slot as end-of-history, so deleting a slot can hide later commits. Keep the database key separately from the bucket. [S3 conditional writes](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html) · [R2 conditional operations](https://developers.cloudflare.com/r2/api/s3/api/#conditional-operations)
+
 ## Format 1
 
 | Object relative to the prefix | Meaning |
@@ -22,11 +40,32 @@ Format 2 keeps the same numbered publication slots, receipt IDs and create-only 
 | `{"kind":"checkpoint"}` | `images/{uuid}` | Complete encrypted Turso database after a verified WAL checkpoint. Reading this revision starts a new WAL stream at byte zero. |
 | `{"kind":"wal","parent":{"revision":N,"id":"…"},"offset":B}` | `wal/{uuid}` | A suffix of the native Turso WAL for the current checkpoint. The parent must exactly match the immediately preceding receipt. The offset is the cumulative number of WAL bytes since that checkpoint. |
 
-The first segment includes the 32-byte WAL header. Subsequent segments contain only new frames. Every segment ends on a committed frame. Turso encrypts the page contents. Native frame headers expose page numbers and commit sizes, and the JSON records expose the chain and payload digests.
+The first segment includes the 32-byte SQLite WAL header (WAL format number 3007000). Subsequent segments contain only new frames. Each frame has a 24-byte header followed by one database page. Every segment ends on a frame with a nonzero database-size field, the native commit marker. [SQLite WAL file format and checksums](https://sqlite.org/fileformat2.html#walformat)
+
+Turso encrypts the page contents. Native frame headers expose page numbers and commit sizes, and the JSON records expose the chain and payload digests.
 
 Cold recovery scans records from revision 1 to the first absent slot. It loads the latest checkpoint (format 1 or 2), verifies each required object's SHA-256, and concatenates the following WAL segments at their declared offsets. It checks the WAL header, frame boundaries, salts, rolling checksums and final commit marker before opening the files in Turso. An invalid tail fails the open. A client never receives an earlier snapshot as a successful recovery of that tail.
 
 The writer currently checkpoints after 15 consecutive WAL segments, or earlier when the new suffix is at least as large as the database image, the base image or WAL prefix changed, or the engine produced no appendable commit. Checkpoint frequency is a writer policy. Readers accept longer contiguous tails.
+
+## Recovering the files without the clionedb server
+
+1. Select a published revision. Walk the numbered records from 1 through that revision, checking versions, slot numbers and WAL parents. For the latest state, stop at the first absent slot. An unrelated object in `images/` or `wal/` cannot publish a change.
+2. Find the last checkpoint at or before the selected revision. In an empty local directory, copy its verified binary payload to `recovered.db`.
+3. For each subsequent record up to the selected revision, verify the segment digest, parent receipt, byte offset, WAL header and frame checksums as described above. Concatenate the exact bytes in order as `recovered.db-wal`. Offset zero starts a new WAL stream. A suffix at a nonzero offset depends on the preceding segments. At a checkpoint revision the database file alone is sufficient.
+4. Open the files with a compatible Turso engine and the original key. Turso reconstructs its local WAL index (`-shm`). The bucket holds everything needed for the database apart from that key.
+
+The frozen format-2 example was written by clionedb commit `312c1ff` with the public test key `0x42` repeated 32 times. The first WAL segment includes its header and the second continues at byte 4,152. The test reads the same history through clionedb and reconstructs ordinary local Turso files separately for each revision. [Example bucket](../tests/fixtures/format-2/checkpoints-and-wal) · [Recovery test](../tests/storage_compat.rs)
+
+| Revision | Published payload under the example prefix | Stored bytes | WAL offset |
+| ---: | --- | ---: | ---: |
+| 1 | `images/872f67bd-a6b7-45d4-9280-b80140394b00` | 8,192 | — |
+| 2 | `wal/f6a6eee9-a932-4ac0-9287-c462dfd19fed` | 4,152 | 0 |
+| 3 | `wal/e24e970c-8162-485f-95e7-4c1be8f84e9e` | 4,120 | 4,152 |
+
+The second publication record identifies the WAL object by its own receipt UUID and the checkpoint by its parent receipt. Only that record makes the second revision visible. [Exact record bytes](../tests/fixtures/format-2/checkpoints-and-wal/commits/00000000000000000002)
+
+Run `cargo test --locked --test storage_compat` to exercise the frozen histories. A separate cross-version check opened this example with the first format-2 writer (`36caf08`), appended with `312c1ff`, appended again with `36caf08`, and cold-opened the result with `312c1ff`. All six original objects remained byte-for-byte identical. Both builds use Turso 0.8.4.
 
 ## Transaction snapshots and the read cache
 
@@ -76,14 +115,25 @@ A second server then published one WAL segment. The cached reader returned the n
 1. **Preserve existing bytes.** Keep the format-1 reader and the immutable publication slots. A newer reader may build disposable caches and indexes from them. Bucket lifecycle expiration on published records or reachable images breaks recovery.
 2. **Version changes to meaning.** Additive metadata in a format-1 record must be safe for the original reader to ignore. A different payload codec, key interpretation, log entry type or recovery algorithm needs an explicitly different format. Old v0 binaries ignore unknown JSON fields, so a required feature cannot be expressed by an extra field alone.
 3. **Upgrade readers before enabling new writes.** Ship readers that understand both formats first. Enable format 2 per database only after all of its readers and writers support it. A legacy writer encounters the new record during its scan and fails closed. Existing format-1 images stay readable. A mixed-version race for the next slot still has just one winner.
-4. **Preserve historical inputs.** The test fixture under `tests/fixtures/format-1` was written by commit `761053f` with a public test key consisting of 32 bytes of value `0x42`. The compatibility test reads it, appends a revision and compares the original objects byte-for-byte. The format-2 fixture adds one real encrypted WAL segment to that history. The mixed-format test extends it with a Base64 record and verifies the original four objects byte-for-byte.
+4. **Preserve historical inputs.** The test fixture under `tests/fixtures/format-1` was written by commit `761053f` with a public test key consisting of 32 bytes of value `0x42`. The compatibility test reads it, appends a revision and compares the original objects byte-for-byte. The `format-2/notes` fixture adds one real encrypted WAL segment to that history. The mixed-format test extends it with a Base64 record and verifies the original four objects byte-for-byte.
 
 ## Design references
 
-| Reference | Lesson for clionedb |
-| --- | --- |
-| Graft pins reads to immutable snapshots and maps logical pages to immutable remote segments. | Prototype a page-to-segment index under Turso's I/O interface. Pin one snapshot per reader so a query cannot mix pages from different commits. [Graft architecture](https://graft.rs/docs/internals/) |
-| Turso Cloud separates a durably acknowledged WAL from segmented generations that can be read lazily. | Separate small WAL publications from checkpoints. A future page index should let a new server fetch just the pages its first query needs. [Turso Cloud durability](https://turso.tech/blog/how-does-the-turso-cloud-keep-your-data-durable-and-safe) |
-| SlateDB can encounter multiple persistent format versions in one database. Its readers and compactors must understand the files they consume. | Version recovery records and payload encodings explicitly. Exercise mixed-format reads, append and interrupted upgrades before enabling any new writer. [SlateDB compatibility](https://slatedb.io/docs/operations/compatibility/) |
+The closest alternative to storing raw WAL frames is publishing changed pages plus a versioned page map. That would let a cold reader fetch just the pages it needs. It also requires an index that can be published atomically, verified and recovered after a crash. The current whole-image SHA-256 lets a reader verify a complete checkpoint. A future range reader needs a way to verify a fetched range against the chosen snapshot.
 
-Use the two formats as baselines for live measurements. Evaluate segment sizes and checkpoint intervals against write bandwidth, object request counts, and the time to the first successful read from an empty cache. Garbage collection requires a proven reachability rule covering pinned readers, published checkpoints and in-flight writers.
+| Project | Published design and consequence for clionedb |
+| --- | --- |
+| Turso Cloud | Its 2025 AWS design acknowledges recent WAL after storing it on S3 Express and stores checkpoint generations as reusable 128 kB segments. This supports our remote-before-ack rule and gives us a concrete alternative to full-image checkpoints. [Turso Cloud durability](https://turso.tech/blog/how-does-the-turso-cloud-keep-your-data-durable-and-safe) |
+| Graft | A remote push collects the latest version of each changed page in an immutable segment, then conditionally creates a commit record. This demonstrates how we could keep the same publication rule with a future page-oriented payload. Graft's local commit and remote push are distinct events. [Graft internals](https://graft.rs/docs/internals/) |
+| turbolite | Its VFS locates versioned page groups through a manifest. Frame offsets allow range GETs for cold reads. That optimizes a different cost from clionedb's incremental upload. [turbolite design](https://github.com/russellromney/turbolite#readme) |
+| walrust | Its watcher extracts committed pages from SQLite WAL and packages them as changesets with periodic snapshots. Its documented replication window illustrates why clionedb includes remote publication in the acknowledgement path. [walrust safety and recovery](https://github.com/russellromney/walrust#readme) |
+| SlateDB | Its WAL allows frequent durable flushes independently of the L0 SSTs used for reads. Its versioned manifests describe the files that make up a database. Keep checkpoint and batching thresholds tunable. [SlateDB WAL rationale](https://slatedb.io/docs/get-started/faq/) · [File layout](https://slatedb.io/docs/design/files/) |
+| Neon | Compute waits for a quorum of WAL safekeepers. Pageservers materialize page versions and object storage holds long-term history. Copying its WAL design would also entail a different durability service and acknowledgement rule. [Neon architecture](https://neon.com/docs/introduction/architecture-overview) |
+| turbopuffer | Concurrent writes can share a per-namespace WAL object and indexing proceeds after commitment. For clionedb, any future group commit must preserve the ability to resolve each acknowledged transaction's receipt. [turbopuffer architecture](https://turbopuffer.com/docs/architecture) |
+| Apache Iceberg | It writes immutable data and metadata files, then atomically switches the current metadata reference. The same design principle gives readers a consistent snapshot, even though Iceberg serves analytical tables. [Iceberg reliability](https://iceberg.apache.org/docs/latest/reliability/) |
+| LTX | This published SQLite changeset format describes transaction ranges, page images and compaction. It is a candidate for a future payload. Adoption would require verifying the exact LTX version against Turso's encrypted pages, including database growth and truncation, and testing independent restore. [LTX file specification](https://github.com/superfly/ltx/blob/main/README.md) |
+| Rust `object_store` | `PutMode::Create` supplies the portable operation for publishing a numbered slot. The prefix layout and recovery semantics belong to clionedb. [PutMode](https://docs.rs/object_store/0.12.5/object_store/enum.PutMode.html) |
+
+**Decision for v0.** Preserve the two existing interpretations and keep incremental WAL opt-in. Defer a third format until segmented checkpoints or another codec demonstrate a concrete benefit on clionedb workloads. Checkpoint interval, cache capacity and object upload batching are implementation choices as long as they preserve the record meanings and acknowledgement rule. Changes to these operational settings need no bucket migration.
+
+**Release evidence.** Run the frozen fixtures on every engine upgrade. For a writer that continues to emit an existing format, also check that its new output reopens with that format's reference reader. Production qualification still needs cold restores and conditional-write races on live S3 and R2. Safe deletion additionally needs a reachability rule covering pinned readers, checkpoints and in-flight writers.

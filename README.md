@@ -2,6 +2,8 @@
 
 clionedb is an embeddable Rust library for self-hosted Turso SQL databases. The goal is to replace any server and recover every acknowledged transaction using the organization's S3 or R2 bucket and database key. On `v0`, applications can embed the database directly or connect to the standalone server using Hrana over HTTP.
 
+The bucket compatibility contract covers immutable publication records, encrypted checkpoint images and optional WAL segments. It includes a worked example that can be recovered with Turso and the original key. [Storage format and recovery](docs/storage-format.md#compatibility-contract)
+
 ## Quickstart
 
 Use a macOS or Linux shell with Git, current stable Rust and Cargo, a C toolchain, OpenSSL, and curl. Clone the repository once using a GitHub account with access.
