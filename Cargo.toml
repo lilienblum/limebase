@@ -1,0 +1,20 @@
+[package]
+name = "clionedb"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Embedded Turso databases with object-store durability"
+
+[dependencies]
+hex = "0.4"
+object_store = { version = "0.12.5", features = ["aws"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+turso = { version = "=0.8.4", default-features = false }
+uuid = { version = "1", features = ["serde", "v4"] }
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
