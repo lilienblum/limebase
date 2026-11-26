@@ -28,6 +28,14 @@ Recovery scans records from revision 1 to the first absent slot. It loads the la
 
 The writer currently checkpoints after 15 consecutive WAL segments, or earlier when the new suffix is at least as large as the database image, the base image or WAL prefix changed, or the engine produced no appendable commit. Checkpoint frequency is a writer policy. Readers accept longer contiguous tails.
 
+## Lost replies and outages
+
+A store can accept a create-only PUT and lose the reply. If a payload PUT returns an error, the writer reads the exact object key and verifies the SHA-256 of its contents before publishing. If the object is missing, unreadable, or different, the writer stops before attempting the publication slot. A successful upload follows the usual two-PUT path.
+
+If the slot PUT returns an error, the writer reads that revision. A matching receipt confirms the transaction, and a different receipt establishes a conflict. If the slot is absent or unreadable, the caller receives `Error::OutcomeUnknown` with the attempted receipt. Save the receipt and check it after connectivity returns before deciding whether to repeat a write.
+
+The S3 integration tests inject a slowdown before a PUT, discard successful PUT responses, and return HTTP 503 during upload, publication and receipt lookup. A fresh database handle then checks the slot and reads the SQL state. The tests use isolated prefixes and run against the configured bucket with either format.
+
 ## Local S3 measurements
 
 One debug CLI process created an encrypted database with 1 MiB of padding and a counter in one transaction. Seven HTTP autocommits each incremented the counter by one. A fresh CLI process then read the final value of 7. The table shows one run against Moto on loopback, including GETs for the first absent publication slot.

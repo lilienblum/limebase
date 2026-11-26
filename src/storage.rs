@@ -99,7 +99,7 @@ impl Record {
         prefix.child(dir).child(self.receipt.id.to_string())
     }
 
-    async fn read_verified(&self, db: &Database) -> Result<bytes::Bytes> {
+    pub async fn read_verified(&self, db: &Database) -> Result<bytes::Bytes> {
         let bytes = db.store.get(&self.path(&db.prefix)).await?.bytes().await?;
         if Sha256::digest(&bytes)[..] != self.sha256 {
             return Err(Error::Invalid(format!(

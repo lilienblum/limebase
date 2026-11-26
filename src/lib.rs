@@ -211,14 +211,24 @@ impl Transaction {
             receipt: self.receipt,
             sha256: Sha256::digest(&bytes).into(),
         };
-        self.db
+        if let Err(upload_error) = self
+            .db
             .store
             .put_opts(
                 &record.path(&self.db.prefix),
                 bytes.into(),
                 PutMode::Create.into(),
             )
-            .await?;
+            .await
+        {
+            // The store may have persisted the payload before the reply was lost.
+            // Publish only if the immutable object contains the intended bytes.
+            match record.read_verified(&self.db).await {
+                Ok(_) => {}
+                Err(error @ Error::Invalid(_)) => return Err(error),
+                Err(_) => return Err(upload_error.into()),
+            }
+        }
         Ok(PreparedCommit {
             db: self.db,
             record,

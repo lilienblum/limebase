@@ -1,3 +1,5 @@
+mod s3_faults;
+
 use super::*;
 use object_store::{aws::AmazonS3Builder, local::LocalFileSystem, memory::InMemory};
 use std::process::Command;
@@ -81,6 +83,32 @@ async fn repeating_publication_recovers_the_same_receipt() -> Result<()> {
     let tx = db.begin().await?;
     let mut rows = tx.query("SELECT body FROM docs", ()).await?;
     assert_eq!(rows.next().await?.unwrap().get::<Vec<u8>>(0)?, blob);
+    Ok(())
+}
+
+#[tokio::test]
+async fn different_payload_at_receipt_key_prevents_publication() -> Result<()> {
+    for incremental in [false, true] {
+        let store = Arc::new(InMemory::new());
+        let db = database(store.clone());
+        let db = if incremental {
+            db.with_incremental_writes()
+        } else {
+            db
+        };
+        seed(&db).await?;
+        let tx = db.begin().await?;
+        tx.execute("UPDATE accounts SET balance = 42", ()).await?;
+        let receipt = tx.receipt();
+        let dir = if incremental { "wal" } else { "images" };
+        let path = db.prefix.child(dir).child(receipt.id.to_string());
+        store
+            .put(&path, b"different bytes".as_slice().into())
+            .await?;
+        assert!(matches!(tx.commit().await, Err(Error::Invalid(_))));
+        assert_eq!(db.receipt_at(receipt.revision).await?, None);
+        assert_eq!(balance(&db).await?, 10);
+    }
     Ok(())
 }
 

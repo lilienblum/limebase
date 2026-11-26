@@ -2,11 +2,53 @@
 
 clionedb is an embeddable Rust library for self-hosted Turso SQL databases. The goal is to replace any server and recover every acknowledged transaction using the organization's S3 or R2 bucket and database key. The v0 branch starts with the single-node commit and recovery prototype.
 
+## Quickstart
+
+Use a macOS or Linux shell with Git, current stable Rust and Cargo, a C toolchain, OpenSSL, and curl. Clone the repository once using a GitHub account with access.
+
+```sh
+git clone --branch v0 https://github.com/lilienblum/clionedb.git
+cd clionedb
+```
+
+**Terminal 1** — paste this from the repository root to start the server. The first run builds the CLI and creates a bearer token and encryption key. Subsequent runs reuse them.
+
+```sh
+(
+  set -eu
+  umask 077
+  mkdir -p .clionedb-demo
+  test -s .clionedb-demo/token || openssl rand -base64 32 > .clionedb-demo/token
+  test -s .clionedb-demo/key || openssl rand -base64 32 > .clionedb-demo/key
+  export CLIONEDB_AUTH_TOKEN="$(cat .clionedb-demo/token)"
+  export CLIONEDB_ENCRYPTION_KEY="$(cat .clionedb-demo/key)"
+  exec cargo run --locked -p clionedb-cli -- serve --incremental --data-dir .clionedb-demo/objects
+)
+```
+
+**Terminal 2** — open a shell in the same repository directory. Once Terminal 1 prints `Serving clionedb on http://127.0.0.1:8080`, paste this to create a table, insert one row, and read it back.
+
+```sh
+curl --fail --silent --show-error http://127.0.0.1:8080/v2/pipeline \
+  -H "Authorization: Bearer $(cat .clionedb-demo/token)" \
+  -H 'Content-Type: application/json' --data-binary @- <<'JSON'
+{"requests":[
+  {"type":"execute","stmt":{"sql":"CREATE TABLE IF NOT EXISTS notes (id INTEGER PRIMARY KEY, body TEXT)"}},
+  {"type":"execute","stmt":{"sql":"INSERT OR IGNORE INTO notes (id, body) VALUES (1, 'hello from clionedb')"}},
+  {"type":"execute","stmt":{"sql":"SELECT body FROM notes WHERE id = 1"}},
+  {"type":"close"}
+]}
+JSON
+```
+
+The SELECT result contains `{"type":"text","value":"hello from clionedb"}`. Press Ctrl-C in Terminal 1 to stop the server. Paste its startup block again to reopen the same database. Keep both the objects directory and the key to recover the data.
+
 ## TODO
 
 - [x] **Milestone 1 — durable SQL prototype.** Commit encrypted Turso data to an object store, then recover on empty local storage. Exercise explicit transactions, single-statement writes, rollback, competing commits and writer loss on both sides of publication.
 - [x] Run a standalone, token-authenticated HTTP server from the unpublished CLI package. Test Turso and libSQL clients against a database created by the original v0 writer.
-- [ ] Run the durability suite on real AWS S3 and Cloudflare R2, including lost responses, throttling and service outages.
+- [x] Exercise lost upload replies, throttling and storage outages through the S3 client for both formats on a local emulator.
+- [ ] Run the same durability suite on live AWS S3 and Cloudflare R2.
 - [x] Publish encrypted Turso WAL segments and periodic checkpoints. Test recovery across a format upgrade and measure commit latency, object requests and cold recovery on a local S3 emulator.
 - [ ] Reduce restart and transaction-open costs with a disposable index of commit records, a local cache and on-demand page reads through Turso's I/O interface.
 - [ ] Serve one primary and local read replicas per database. Stream published changes between nodes and resume each replica from its last applied position.
@@ -28,17 +70,23 @@ Each transaction currently scans the numbered records and fetches the latest ful
 
 To enable incremental writes, upgrade every process that opens the prefix, then use `serve --incremental` or `Database::with_incremental_writes()`. The next successful write publishes format 2. Compatible writers continue that format across restarts, and older binaries reject it. Existing objects keep their original names and bytes. A fresh prefix or a format-1 database uses format 1 by default. [Storage formats and measurements](docs/storage-format.md)
 
-## Run the standalone server
+## Server configuration and SDKs
 
-Build from this checkout. Generate a token and database key once, keep them in your secret store, and export the same database key when restarting. The CLI accepts a 32-byte encryption key in standard padded Base64 or the original 64-digit hex encoding. Rotating the bearer token only changes client access.
+The CLI accepts a 32-byte encryption key in standard padded Base64 or 64-digit hex. Rotating the bearer token only changes client access.
+
+The server listens on `http://127.0.0.1:8080` and serves the prefix `databases/main` by default. Use `--listen` and `--prefix` to select another address or database. Terminate TLS at your reverse proxy when serving remote clients.
+
+**Run the demo on S3 or R2.** Export `AWS_BUCKET`, `AWS_REGION`, `AWS_ACCESS_KEY_ID`, and `AWS_SECRET_ACCESS_KEY` for a test bucket. For R2, set `AWS_REGION=auto` and `AWS_ENDPOINT` to the S3 API endpoint shown for your bucket. Stop the local server and run the following from the repository root. It starts a separate demo at the `databases/quickstart` prefix using the keys from Terminal 1. The same curl example works against it.
 
 ```sh
-export CLIONEDB_AUTH_TOKEN="$(openssl rand -base64 32)"
-export CLIONEDB_ENCRYPTION_KEY="$(openssl rand -base64 32)"
-cargo run --locked -p clionedb-cli -- serve --data-dir ./clionedb-data
+CLIONEDB_AUTH_TOKEN="$(cat .clionedb-demo/token)" \
+CLIONEDB_ENCRYPTION_KEY="$(cat .clionedb-demo/key)" \
+cargo run --locked -p clionedb-cli -- serve --s3 --incremental --prefix databases/quickstart
 ```
 
-The server listens on `http://127.0.0.1:8080` and serves the prefix `databases/main`. Use `--listen` and `--prefix` to select another address or database. The local directory is a quickstart object store. For S3/R2, pass `--s3` in place of `--data-dir` and configure `AWS_BUCKET`, `AWS_REGION`, and credentials. For R2, set `AWS_REGION=auto` and `AWS_ENDPOINT` to the account's S3 endpoint. To open an existing database, use its exact prefix and original key. Terminate TLS at your reverse proxy when serving remote clients.
+To reopen an existing database, supply its exact bucket, prefix, and original encryption key.
+
+To use the Node.js SDK, install `@libsql/client` in your application and export its bearer token. For the local quickstart, run `export CLIONEDB_AUTH_TOKEN="$(cat .clionedb-demo/token)"` from the repository root before starting the client.
 
 ```js
 import { createClient } from "@libsql/client";
@@ -48,7 +96,7 @@ const db = createClient({
   authToken: process.env.CLIONEDB_AUTH_TOKEN,
 });
 await db.execute("CREATE TABLE IF NOT EXISTS notes(body TEXT)");
-await db.execute({ sql: "INSERT INTO notes VALUES (?)", args: ["first note"] });
+await db.execute({ sql: "INSERT INTO notes(body) VALUES (?)", args: ["first note"] });
 console.log((await db.execute("SELECT body FROM notes")).rows);
 db.close();
 ```
@@ -70,7 +118,7 @@ async fn save_note(store: Arc<dyn ObjectStore>, key: [u8; 32]) -> Result<()> {
     let db = Database::new(store, Path::from("databases/notes"), key);
     let tx = db.begin().await?;
     tx.execute("CREATE TABLE IF NOT EXISTS notes(body TEXT)", ()).await?;
-    tx.execute("INSERT INTO notes VALUES (?)", ["first note"]).await?;
+    tx.execute("INSERT INTO notes(body) VALUES (?)", ["first note"]).await?;
     tx.commit().await?;
     Ok(())
 }
@@ -78,10 +126,10 @@ async fn save_note(store: Arc<dyn ObjectStore>, key: [u8; 32]) -> Result<()> {
 
 Run `cargo test --locked --workspace` for the in-memory, compatibility and filesystem-backed tests. The crash test exits a writer subprocess, removes its scratch directory and opens the same object prefix on a fresh connection.
 
-For the S3 integration test, configure `AWS_BUCKET`, `AWS_REGION` and credentials for a test bucket. Set `AWS_ENDPOINT` for R2 or an emulator and `AWS_ALLOW_HTTP=true` for a local HTTP emulator. The test writes each format to a fresh prefix under `clionedb-tests/` and retains those objects for inspection.
+For the S3 round-trip and failure tests, configure `AWS_BUCKET`, `AWS_REGION` and credentials for a test bucket. Set `AWS_ENDPOINT` for R2 or an emulator and `AWS_ALLOW_HTTP=true` for a local HTTP emulator. The tests write each format to a fresh prefix under `clionedb-tests/` and retains those objects for inspection.
 
 ```sh
-cargo test --locked tests::s3_round_trip -- --exact --ignored
+cargo test --locked -p clionedb --lib tests::s3_ -- --ignored
 ```
 
 ## License
