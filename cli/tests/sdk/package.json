@@ -1,0 +1,10 @@
+{
+  "name": "clionedb-sdk-tests",
+  "private": true,
+  "type": "module",
+  "scripts": { "test": "node --test server.test.mjs" },
+  "devDependencies": {
+    "@libsql/client": "0.18.0",
+    "@tursodatabase/serverless": "1.4.1"
+  }
+}

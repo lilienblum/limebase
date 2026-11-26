@@ -1,0 +1,24 @@
+[package]
+name = "clionedb-cli"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "clionedb"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+axum = "0.8"
+clap = { version = "4", features = ["derive"] }
+clionedb = { path = ".." }
+hex = "0.4"
+libsql-hrana = "0.10"
+object_store = { version = "0.12.5", features = ["aws"] }
+serde_json = "1"
+subtle = "2"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "time"] }
+turso = { version = "=0.8.4", default-features = false }
+turso_parser = "=0.8.4"
+uuid = { version = "1", features = ["v4"] }

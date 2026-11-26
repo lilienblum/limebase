@@ -160,6 +160,22 @@ pub struct Transaction {
 }
 
 impl Transaction {
+    /// Execute one statement and collect its column metadata, rows and change count.
+    pub async fn run(&self, sql: &str, params: impl IntoParams) -> Result<turso::BatchResult> {
+        let mut results = self.connection.batch([(sql, params)]).await?;
+        results
+            .pop()
+            .ok_or_else(|| Error::Invalid("missing statement result".into()))
+    }
+
+    pub fn is_active(&self) -> Result<bool> {
+        Ok(!self.connection.is_autocommit()?)
+    }
+
+    pub async fn columns(&self, sql: &str) -> Result<Vec<turso::Column>> {
+        Ok(self.connection.prepare(sql).await?.columns())
+    }
+
     pub fn receipt(&self) -> Receipt {
         self.receipt
     }

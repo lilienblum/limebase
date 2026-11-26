@@ -1,0 +1,295 @@
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+use anyhow::{Result, bail, ensure};
+use axum::{
+    Json, Router,
+    body::Body,
+    extract::{Request, State},
+    http::{HeaderMap, StatusCode, header},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    routing::post,
+};
+use libsql_hrana::proto as p;
+use subtle::ConstantTimeEq;
+use tokio::sync::Semaphore;
+use turso_parser::parser::Parser;
+use uuid::Uuid;
+
+use crate::sql::{Engine, Session};
+
+type Sessions = Mutex<HashMap<String, (Instant, Session)>>;
+struct Server {
+    engine: Engine,
+    sessions: Sessions,
+}
+type App = Arc<Server>;
+type Failure = (StatusCode, String);
+
+pub fn router(db: clionedb::Database, token: String) -> Router {
+    let app = Arc::new(Server {
+        engine: Engine {
+            db,
+            writer: Arc::new(Semaphore::new(1)),
+        },
+        sessions: Mutex::default(),
+    });
+    let weak = Arc::downgrade(&app);
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            let Some(app) = weak.upgrade() else { break };
+            app.sessions
+                .lock()
+                .unwrap()
+                .retain(|_, (expiry, _)| *expiry > Instant::now());
+        }
+    });
+    Router::new()
+        .route("/v2/pipeline", post(pipeline))
+        .route("/v3/pipeline", post(pipeline))
+        .route("/v3/cursor", post(cursor))
+        .route_layer(middleware::from_fn_with_state(Arc::new(token), authorize))
+        .with_state(app)
+}
+
+async fn authorize(
+    State(token): State<Arc<String>>,
+    headers: HeaderMap,
+    req: Request,
+    next: Next,
+) -> Response {
+    let supplied = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|h| h.to_str().ok())
+        .and_then(|s| s.split_once(' '))
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"));
+    if supplied.is_some_and(|(_, value)| bool::from(token.as_bytes().ct_eq(value.as_bytes()))) {
+        next.run(req).await
+    } else {
+        (
+            StatusCode::UNAUTHORIZED,
+            [(header::WWW_AUTHENTICATE, "Bearer")],
+        )
+            .into_response()
+    }
+}
+
+impl Server {
+    fn take(&self, baton: Option<String>) -> Result<Session, Failure> {
+        let Some(baton) = baton else {
+            return Ok(Session::default());
+        };
+        self.sessions
+            .lock()
+            .unwrap()
+            .remove(&baton)
+            .filter(|(expiry, _)| *expiry > Instant::now())
+            .map(|(_, s)| s)
+            .ok_or((StatusCode::BAD_REQUEST, "invalid or expired baton".into()))
+    }
+
+    fn retain(&self, session: Session) -> Option<String> {
+        if session.autocommit() && session.stored.is_empty() {
+            return None;
+        }
+        let baton = Uuid::new_v4().to_string();
+        self.sessions.lock().unwrap().insert(
+            baton.clone(),
+            (Instant::now() + Duration::from_secs(30), session),
+        );
+        Some(baton)
+    }
+}
+
+fn sql_error(err: anyhow::Error) -> p::Error {
+    let code = match err.downcast_ref::<clionedb::Error>() {
+        Some(clionedb::Error::Conflict(_)) => "SQLITE_BUSY",
+        Some(clionedb::Error::OutcomeUnknown { .. }) => "COMMIT_OUTCOME_UNKNOWN",
+        _ if err.to_string() == "database is busy" => "SQLITE_BUSY",
+        _ => "SQL_ERROR",
+    };
+    p::Error {
+        code: code.into(),
+        message: err.to_string(),
+    }
+}
+
+async fn pipeline(
+    State(app): State<App>,
+    Json(body): Json<p::PipelineReqBody>,
+) -> Result<Json<p::PipelineRespBody>, Failure> {
+    let mut session = app.take(body.baton)?;
+    let mut results = Vec::new();
+    let close = matches!(body.requests.last(), Some(p::StreamRequest::Close(_)));
+    if body
+        .requests
+        .iter()
+        .rev()
+        .skip(1)
+        .any(|r| matches!(r, p::StreamRequest::Close(_)))
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "close must end the pipeline".into(),
+        ));
+    }
+    for request in body.requests {
+        results.push(match dispatch(&app.engine, &mut session, request).await {
+            Ok(response) => p::StreamResult::Ok { response },
+            Err(err) => p::StreamResult::Error {
+                error: sql_error(err),
+            },
+        });
+    }
+    let baton = if close { None } else { app.retain(session) };
+    Ok(Json(p::PipelineRespBody {
+        baton,
+        base_url: None,
+        results,
+    }))
+}
+
+async fn dispatch(
+    engine: &Engine,
+    s: &mut Session,
+    request: p::StreamRequest,
+) -> Result<p::StreamResponse> {
+    use p::{StreamRequest as Q, StreamResponse as R};
+    Ok(match request {
+        Q::Close(_) => R::Close(Default::default()),
+        Q::GetAutocommit(_) => R::GetAutocommit(p::GetAutocommitStreamResp {
+            is_autocommit: s.autocommit(),
+        }),
+        Q::Execute(q) => R::Execute(p::ExecuteStreamResp {
+            result: s.execute(engine, q.stmt).await?,
+        }),
+        Q::Batch(q) => R::Batch(p::BatchStreamResp {
+            result: batch(engine, s, q.batch).await?,
+        }),
+        Q::StoreSql(q) => {
+            ensure!(!s.stored.contains_key(&q.sql_id), "duplicate SQL ID");
+            s.stored.insert(q.sql_id, q.sql);
+            R::StoreSql(Default::default())
+        }
+        Q::CloseSql(q) => {
+            s.stored.remove(&q.sql_id);
+            R::CloseSql(Default::default())
+        }
+        Q::Describe(q) => {
+            let sql = s.sql(q.sql, q.sql_id)?;
+            R::Describe(p::DescribeStreamResp {
+                result: s.describe(engine, sql).await?,
+            })
+        }
+        Q::Sequence(q) => {
+            let sql = s.sql(q.sql, q.sql_id)?;
+            let mut parser = Parser::new(sql.as_bytes());
+            let mut start = 0;
+            while parser.next_cmd()?.is_some() {
+                let end = parser.offset();
+                s.execute(engine, p::Stmt::new(&sql[start..end], false))
+                    .await?;
+                start = end;
+            }
+            R::Sequence(Default::default())
+        }
+        Q::None => bail!("unknown request type"),
+    })
+}
+
+fn condition(c: &p::BatchCond, result: &p::BatchResult, autocommit: bool) -> Result<bool> {
+    use p::BatchCond as C;
+    Ok(match c {
+        C::Ok { step } => result
+            .step_results
+            .get(*step as usize)
+            .ok_or_else(|| anyhow::anyhow!("invalid batch step"))?
+            .is_some(),
+        C::Error { step } => result
+            .step_errors
+            .get(*step as usize)
+            .ok_or_else(|| anyhow::anyhow!("invalid batch step"))?
+            .is_some(),
+        C::Not { cond } => !condition(cond, result, autocommit)?,
+        C::And(list) | C::Or(list) => {
+            let all = matches!(c, C::And(_));
+            let mut value = all;
+            for cond in &list.conds {
+                let v = condition(cond, result, autocommit)?;
+                if all {
+                    value &= v;
+                } else {
+                    value |= v;
+                }
+            }
+            value
+        }
+        C::IsAutocommit {} => autocommit,
+        C::None => bail!("missing condition"),
+    })
+}
+
+async fn batch(engine: &Engine, session: &mut Session, batch: p::Batch) -> Result<p::BatchResult> {
+    let mut result = p::BatchResult::default();
+    for step in batch.steps {
+        let run = match step.condition {
+            Some(c) => condition(&c, &result, session.autocommit())?,
+            None => true,
+        };
+        let (value, error) = if run {
+            match session.execute(engine, step.stmt).await {
+                Ok(value) => (Some(value), None),
+                Err(e) => (None, Some(sql_error(e))),
+            }
+        } else {
+            (None, None)
+        };
+        result.step_results.push(value);
+        result.step_errors.push(error);
+    }
+    Ok(result)
+}
+
+async fn cursor(
+    State(app): State<App>,
+    Json(body): Json<p::CursorReqBody>,
+) -> Result<Response, Failure> {
+    let mut session = app.take(body.baton)?;
+    let batch = batch(&app.engine, &mut session, body.batch)
+        .await
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let mut body = Vec::new();
+    let mut line = |value: serde_json::Value| {
+        serde_json::to_writer(&mut body, &value).expect("writing JSON to Vec");
+        body.push(b'\n');
+    };
+    line(serde_json::json!({"baton":app.retain(session), "base_url":null}));
+    for (step, (result, err)) in batch
+        .step_results
+        .into_iter()
+        .zip(batch.step_errors)
+        .enumerate()
+    {
+        if let Some(result) = result {
+            line(serde_json::json!({"type":"step_begin","step":step,"cols":result.cols}));
+            for row in result.rows {
+                line(serde_json::json!({"type":"row","row":row}));
+            }
+            line(
+                serde_json::json!({"type":"step_end","affected_row_count":result.affected_row_count,"last_insert_rowid":result.last_insert_rowid.map(|n| n.to_string())}),
+            );
+        } else if let Some(error) = err {
+            line(serde_json::json!({"type":"step_error","step":step,"error":error}));
+        }
+    }
+    Ok((
+        [(header::CONTENT_TYPE, "application/x-ndjson")],
+        Body::from(body),
+    )
+        .into_response())
+}
