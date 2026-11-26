@@ -25,8 +25,9 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.4.4
-      - name: Run SDK tests
+      - name: Type-check and run SDK tests
         working-directory: e2e
         run: |
           bun install --frozen-lockfile
+          bun check
           bun test
