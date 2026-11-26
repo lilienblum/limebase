@@ -5,7 +5,7 @@ mod storage;
 
 use storage::{Baseline, History, Payload, Record};
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use object_store::{ObjectStore, PutMode, path::Path};
 use serde::{Deserialize, Serialize};
@@ -50,6 +50,8 @@ pub struct Database {
     prefix: Path,
     key: [u8; 32],
     incremental: bool,
+    read_cache: Arc<Mutex<History>>,
+    read_cache_bytes: usize,
 }
 
 impl Database {
@@ -61,7 +63,18 @@ impl Database {
             prefix,
             key,
             incremental: false,
+            read_cache: Arc::default(),
+            read_cache_bytes: 16 * 1024 * 1024,
         }
+    }
+
+    /// Set the maximum encrypted payload bytes retained between transactions
+    /// (default 16 MiB). Zero keeps only commit metadata. This handle starts
+    /// with an empty cache and subsequent clones share it.
+    pub fn with_read_cache_bytes(mut self, bytes: usize) -> Self {
+        self.read_cache = Arc::default();
+        self.read_cache_bytes = bytes;
+        self
     }
 
     fn record_path(&self, revision: u64) -> Path {
@@ -94,14 +107,17 @@ impl Database {
 
     /// Rebuild the latest published state into a new private Turso I/O backend.
     pub async fn begin(&self) -> Result<Transaction> {
-        let mut next = 1;
-        let mut history = History::default();
-        while let Some(record) = self.record(next).await? {
-            history.push(record)?;
-            next = next
+        let mut history = self.read_cache.lock().unwrap().clone();
+        let next = loop {
+            let next = history
+                .revision()
                 .checked_add(1)
                 .ok_or_else(|| Error::Invalid("revision overflow".into()))?;
-        }
+            let Some(record) = self.record(next).await? else {
+                break next;
+            };
+            history.push(record)?;
+        };
 
         let receipt = Receipt {
             revision: next,
@@ -122,6 +138,7 @@ impl Database {
             .await?;
         let connection = db.connect()?;
         connection.execute("BEGIN", ()).await?;
+        self.read_cache.lock().unwrap().remember(history);
         Ok(Transaction {
             db: self.clone(),
             connection,

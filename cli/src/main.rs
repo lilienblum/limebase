@@ -32,6 +32,9 @@ enum Command {
         /// Enable incremental WAL publication on the next commit (requires format-2 readers).
         #[arg(long)]
         incremental: bool,
+        /// Maximum encrypted payload bytes retained between transactions (default: 16 MiB).
+        #[arg(long)]
+        read_cache_bytes: Option<usize>,
         /// Existing or new database prefix inside the object store.
         #[arg(long, default_value = "databases/main")]
         prefix: String,
@@ -45,6 +48,7 @@ async fn main() -> Result<()> {
         data_dir,
         s3,
         incremental,
+        read_cache_bytes,
         prefix,
     } = Cli::parse().command;
     let token = env::var("CLIONEDB_AUTH_TOKEN").context("set CLIONEDB_AUTH_TOKEN")?;
@@ -75,6 +79,9 @@ async fn main() -> Result<()> {
     let mut db = clionedb::Database::new(store, prefix, key);
     if incremental {
         db = db.with_incremental_writes();
+    }
+    if let Some(bytes) = read_cache_bytes {
+        db = db.with_read_cache_bytes(bytes);
     }
     let listener = tokio::net::TcpListener::bind(listen).await?;
     eprintln!("Serving clionedb on http://{}", listener.local_addr()?);

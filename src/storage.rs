@@ -1,6 +1,7 @@
 //! Immutable commit records and recovery of the checkpoint and its WAL tail.
 
 use base64::prelude::{BASE64_STANDARD, Engine as _};
+use bytes::Bytes;
 use object_store::path::Path;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -14,6 +15,7 @@ use crate::{Database, Error, Receipt, Result, image::WorkingImage};
 // Writer policy. Readers also accept longer, contiguous histories.
 const MAX_WAL_SEGMENTS: usize = 15;
 
+#[derive(Clone)]
 pub(crate) struct Record {
     pub format: u8,
     pub receipt: Receipt,
@@ -30,7 +32,7 @@ struct WireRecord<P> {
     payload: Option<P>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum Payload {
     Checkpoint,
@@ -99,7 +101,7 @@ impl Record {
         prefix.child(dir).child(self.receipt.id.to_string())
     }
 
-    pub async fn read_verified(&self, db: &Database) -> Result<bytes::Bytes> {
+    pub async fn read_verified(&self, db: &Database) -> Result<Bytes> {
         let bytes = db.store.get(&self.path(&db.prefix)).await?.bytes().await?;
         if Sha256::digest(&bytes)[..] != self.sha256 {
             return Err(Error::Invalid(format!(
@@ -111,56 +113,101 @@ impl Record {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone)]
+struct HistoryEntry {
+    record: Record,
+    payload: Option<Bytes>,
+}
+
+impl HistoryEntry {
+    async fn load(&mut self, db: &Database, remaining: &mut usize) -> Result<Bytes> {
+        if let Some(bytes) = &self.payload {
+            *remaining -= bytes.len();
+            return Ok(bytes.clone());
+        }
+        let bytes = self.record.read_verified(db).await?;
+        if bytes.len() <= *remaining {
+            *remaining -= bytes.len();
+            self.payload = Some(bytes.clone());
+        }
+        Ok(bytes)
+    }
+}
+
+#[derive(Clone, Default)]
 pub(crate) struct History {
-    checkpoint: Option<Record>,
-    tail: Vec<Record>,
+    checkpoint: Option<HistoryEntry>,
+    tail: Vec<HistoryEntry>,
 }
 
 impl History {
     pub fn last(&self) -> Option<&Record> {
-        self.tail.last().or(self.checkpoint.as_ref())
+        self.tail
+            .last()
+            .or(self.checkpoint.as_ref())
+            .map(|entry| &entry.record)
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.last().map_or(0, |r| r.receipt.revision)
+    }
+
+    /// Concurrent opens may finish in any order. Keep only the latest verified
+    /// history and bound retained metadata even for other writers' longer tails.
+    pub fn remember(&mut self, newer: Self) {
+        if newer.revision() > self.revision() && newer.tail.len() <= MAX_WAL_SEGMENTS {
+            *self = newer;
+        }
     }
 
     pub fn push(&mut self, record: Record) -> Result<()> {
-        if let Some(Payload::Wal { parent, .. }) = &record.payload {
+        let entry = HistoryEntry {
+            record,
+            payload: None,
+        };
+        if let Some(Payload::Wal { parent, .. }) = &entry.record.payload {
             if self.last().map(|r| r.receipt) != Some(*parent) {
                 return Err(Error::Invalid(format!(
                     "wrong WAL parent at revision {}",
-                    record.receipt.revision
+                    entry.record.receipt.revision
                 )));
             }
-            self.tail.push(record);
+            self.tail.push(entry);
         } else {
-            self.checkpoint = Some(record);
+            self.checkpoint = Some(entry);
             self.tail.clear();
         }
         Ok(())
     }
 
-    pub async fn restore(&self, db: &Database, image: &WorkingImage) -> Result<Option<Baseline>> {
-        let Some(checkpoint) = &self.checkpoint else {
+    pub async fn restore(
+        &mut self,
+        db: &Database,
+        image: &WorkingImage,
+    ) -> Result<Option<Baseline>> {
+        let Some(checkpoint) = &mut self.checkpoint else {
             return Ok(None);
         };
-        image.load(&checkpoint.read_verified(db).await?)?;
+        let mut remaining = db.read_cache_bytes;
+        image.load(&checkpoint.load(db, &mut remaining).await?)?;
 
         let mut wal = Vec::new();
         let mut verifier = WalVerifier::default();
-        for segment in &self.tail {
-            let Some(Payload::Wal { offset, .. }) = segment.payload else {
+        for segment in &mut self.tail {
+            let Some(Payload::Wal { offset, .. }) = segment.record.payload else {
                 unreachable!()
             };
             if offset != wal.len() as u64 {
                 return Err(Error::Invalid(format!(
                     "wrong WAL offset at revision {}",
-                    segment.receipt.revision
+                    segment.record.receipt.revision
                 )));
             }
-            let bytes = segment.read_verified(db).await?;
+            let bytes = segment.load(db, &mut remaining).await?;
             if !verifier.append(&bytes) {
                 return Err(Error::Invalid(format!(
                     "invalid committed WAL at revision {}",
-                    segment.receipt.revision
+                    segment.record.receipt.revision
                 )));
             }
             wal.try_reserve(bytes.len())
@@ -171,8 +218,8 @@ impl History {
             image.load_wal(&wal)?;
         }
         Ok(Some(Baseline {
-            receipt: self.last().unwrap().receipt,
-            image_sha256: checkpoint.sha256,
+            receipt: self.tail.last().unwrap_or(checkpoint).record.receipt,
+            image_sha256: checkpoint.record.sha256,
             wal_sha256: Sha256::digest(&wal).into(),
             wal_len: wal.len(),
             verifier,

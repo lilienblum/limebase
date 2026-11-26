@@ -24,9 +24,17 @@ Format 2 keeps the same numbered publication slots, receipt IDs and create-only 
 
 The first segment includes the 32-byte WAL header. Subsequent segments contain only new frames. Every segment ends on a committed frame. Turso encrypts the page contents. Native frame headers expose page numbers and commit sizes, and the JSON records expose the chain and payload digests.
 
-Recovery scans records from revision 1 to the first absent slot. It loads the latest checkpoint (format 1 or 2), verifies each required object's SHA-256, and concatenates the following WAL segments at their declared offsets. It checks the WAL header, frame boundaries, salts, rolling checksums and final commit marker before opening the files in Turso. An invalid tail fails the open. A client never receives an earlier snapshot as a successful recovery of that tail.
+Cold recovery scans records from revision 1 to the first absent slot. It loads the latest checkpoint (format 1 or 2), verifies each required object's SHA-256, and concatenates the following WAL segments at their declared offsets. It checks the WAL header, frame boundaries, salts, rolling checksums and final commit marker before opening the files in Turso. An invalid tail fails the open. A client never receives an earlier snapshot as a successful recovery of that tail.
 
 The writer currently checkpoints after 15 consecutive WAL segments, or earlier when the new suffix is at least as large as the database image, the base image or WAL prefix changed, or the engine produced no appendable commit. Checkpoint frequency is a writer policy. Readers accept longer contiguous tails.
+
+## Transaction snapshots and the read cache
+
+A database handle and its clones share an in-memory index of the last successfully opened checkpoint and its subsequent WAL records. A new transaction starts at that revision and reads successive slots until the first absent one. Failure to read the next slot fails the open. A missing slot is checked again on the next open. Each transaction restores its own Turso files so that a later commit cannot change an active reader's snapshot.
+
+The cache retains verified encrypted bytes from the active checkpoint and WAL tail, up to 16 MiB by default. It considers the checkpoint first, then WAL segments in order, skipping objects that exceed the remaining budget. A new checkpoint replaces the previous checkpoint and tail. Only a successful open can advance the shared index, and a concurrent open finishing at an older revision cannot rewind it. The index retains at most one checkpoint and 15 WAL records between transactions. Readers can still recover longer chains.
+
+The byte budget applies to payloads kept between transactions. Active transactions and concurrent restores allocate their own working memory. A fresh handle or restarted process performs cold recovery from the bucket. Receipt lookups and verification after ambiguous uploads always read the bucket directly.
 
 ## Lost replies and outages
 
@@ -38,7 +46,7 @@ The S3 integration tests inject a slowdown before a PUT, discard successful PUT 
 
 ## Local S3 measurements
 
-One debug CLI process created an encrypted database with 1 MiB of padding and a counter in one transaction. Seven HTTP autocommits each incremented the counter by one. A fresh CLI process then read the final value of 7. The table shows one run against Moto on loopback, including GETs for the first absent publication slot.
+Before the read cache was added (commit `36caf08`), one debug CLI process created an encrypted database with 1 MiB of padding and a counter in one transaction. Seven HTTP autocommits each incremented the counter by one. A fresh CLI process then read the final value of 7. The table shows one run against Moto on loopback, including GETs for the first absent publication slot.
 
 | Measurement | Format 1 | Format 2 |
 | --- | ---: | ---: |
@@ -49,7 +57,19 @@ One debug CLI process created an encrypted database with 1 MiB of padding and a 
 | Median update latency (7 writes) | 62.5 ms | 63.2 ms |
 | First SELECT after restart at revision 8 | 10 GETs, 61.3 ms | 17 GETs, 61.2 ms |
 
-Incremental publication saved about 99.6% of payload upload bytes for this workload. Every transaction still scans the history and loads its checkpoint and tail. Each additional WAL segment costs one GET until the next checkpoint. Provider latency, throttling and lost-response behavior need separate live tests.
+Incremental publication saved about 99.6% of payload upload bytes for this workload. During cold recovery, each additional WAL segment costs one payload GET until the next checkpoint. Provider latency, throttling and lost-response behavior need separate live tests.
+
+### Repeated Hrana reads with the cache
+
+Two debug CLI builds read the same format-2 database at revision 8 through `/v2/pipeline` on the local Moto endpoint. Each process opened cold, then issued seven separate SELECTs while the database fit within the 16 MiB cache. The counts include the probe for the next publication slot.
+
+| SELECT workload | Before cache (`760c209`) | With cache |
+| --- | ---: | ---: |
+| First read after process restart | 17 GETs | 17 GETs |
+| Subsequent read at the same revision | 17 GETs | 1 GET |
+| Median elapsed time across seven subsequent reads | 61.8 ms | 8.9 ms |
+
+A second server then published one WAL segment. The cached reader returned the new SQL value on its next SELECT using three GETs to fetch the new record, check the next slot, and fetch the segment. These timings describe one loopback run.
 
 ## Evolving the format
 

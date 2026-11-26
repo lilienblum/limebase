@@ -1,6 +1,6 @@
 # clionedb
 
-clionedb is an embeddable Rust library for self-hosted Turso SQL databases. The goal is to replace any server and recover every acknowledged transaction using the organization's S3 or R2 bucket and database key. The v0 branch starts with the single-node commit and recovery prototype.
+clionedb is an embeddable Rust library for self-hosted Turso SQL databases. The goal is to replace any server and recover every acknowledged transaction using the organization's S3 or R2 bucket and database key. On `v0`, applications can embed the database directly or connect to the standalone server using Hrana over HTTP.
 
 ## Quickstart
 
@@ -50,10 +50,11 @@ The SELECT result contains `{"type":"text","value":"hello from clionedb"}`. Pres
 - [x] Exercise lost upload replies, throttling and storage outages through the S3 client for both formats on a local emulator.
 - [ ] Run the same durability suite on live AWS S3 and Cloudflare R2.
 - [x] Publish encrypted Turso WAL segments and periodic checkpoints. Test recovery across a format upgrade and measure commit latency, object requests and cold recovery on a local S3 emulator.
-- [ ] Reduce restart and transaction-open costs with a disposable index of commit records, a local cache and on-demand page reads through Turso's I/O interface.
+- [x] Reuse verified commit records, encrypted checkpoints and WAL segments across transactions in the same process. Check the next slot on each open so external commits become visible.
+- [ ] Reduce cold-restart costs with a disposable on-disk index and on-demand page reads through Turso's I/O interface.
 - [ ] Serve one primary and local read replicas per database. Stream published changes between nodes and resume each replica from its last applied position.
 - [ ] Publish ownership transfers in the same ordered log as commits. Fence former owners, drain healthy nodes and promote replacements after crashes.
-- [ ] Add group commit, bounded caches and safe cleanup of unreachable objects. Exercise full-cluster loss and restore before enabling deletion.
+- [ ] Add group commit and safe cleanup of unreachable objects. Exercise full-cluster loss and restore before enabling deletion.
 
 ## How a commit becomes durable
 
@@ -66,7 +67,7 @@ Each transaction opens a private Turso database from its latest checkpoint and a
 
 The slot creation is the public commit point. A crash between payload upload and slot creation leaves an unreachable object. A crash after slot creation leaves a recoverable transaction, even if the client missed its reply. Save `tx.receipt()` before committing when this distinction matters. Compare it with `db.receipt_at(revision)` after reconnecting. A matching receipt confirms success, a different receipt means another transaction won, and an empty slot can still have a request in flight.
 
-Each transaction currently scans the numbered records and fetches the latest full checkpoint plus its WAL tail. Use a dedicated prefix on a strongly consistent store with atomic create-only writes. Keep its objects immutable and retain the encryption key outside the bucket. Commit metadata, including revision numbers and digests, is visible to bucket readers. SQL transaction boundaries are owned by `begin`, `commit` and `rollback`.
+The first transaction on a new database handle scans the numbered records and fetches the latest checkpoint plus its WAL tail. Later transactions resume from the last verified revision and reuse cached encrypted bytes. A warm read that fits in the cache needs one GET to check for a new commit. Each open transaction keeps its own snapshot. Use a dedicated prefix on a strongly consistent store with atomic create-only writes. Keep its objects immutable and retain the encryption key outside the bucket. Commit metadata, including revision numbers and digests, is visible to bucket readers. SQL transaction boundaries are owned by `begin`, `commit` and `rollback`.
 
 To enable incremental writes, upgrade every process that opens the prefix, then use `serve --incremental` or `Database::with_incremental_writes()`. The next successful write publishes format 2. Compatible writers continue that format across restarts, and older binaries reject it. Existing objects keep their original names and bytes. A fresh prefix or a format-1 database uses format 1 by default. [Storage formats and measurements](docs/storage-format.md)
 
@@ -84,7 +85,7 @@ CLIONEDB_ENCRYPTION_KEY="$(cat .clionedb-demo/key)" \
 cargo run --locked -p clionedb-cli -- serve --s3 --incremental --prefix databases/quickstart
 ```
 
-To reopen an existing database, supply its exact bucket, prefix, and original encryption key.
+To reopen an existing database, supply its exact bucket, prefix, and original encryption key. The server retains up to 16 MiB of verified payloads in memory by default. Set `--read-cache-bytes` to change the budget. Embedded applications can call `Database::with_read_cache_bytes()`. A budget of zero keeps just the commit metadata.
 
 To use the Node.js SDK, install `@libsql/client` in your application and export its bearer token. For the local quickstart, run `export CLIONEDB_AUTH_TOKEN="$(cat .clionedb-demo/token)"` from the repository root before starting the client.
 
@@ -126,7 +127,7 @@ async fn save_note(store: Arc<dyn ObjectStore>, key: [u8; 32]) -> Result<()> {
 
 Run `cargo test --locked --workspace` for the in-memory, compatibility and filesystem-backed tests. The crash test exits a writer subprocess, removes its scratch directory and opens the same object prefix on a fresh connection.
 
-For the S3 round-trip and failure tests, configure `AWS_BUCKET`, `AWS_REGION` and credentials for a test bucket. Set `AWS_ENDPOINT` for R2 or an emulator and `AWS_ALLOW_HTTP=true` for a local HTTP emulator. The tests write each format to a fresh prefix under `clionedb-tests/` and retains those objects for inspection.
+For the S3 round-trip and failure tests, configure `AWS_BUCKET`, `AWS_REGION` and credentials for a test bucket. Set `AWS_ENDPOINT` for R2 or an emulator and `AWS_ALLOW_HTTP=true` for a local HTTP emulator. The tests write to fresh prefixes under `clionedb-tests/` and retain those objects for inspection.
 
 ```sh
 cargo test --locked -p clionedb --lib tests::s3_ -- --ignored

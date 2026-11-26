@@ -138,6 +138,53 @@ async fn concurrent_updates_from_one_revision_have_one_winner() -> Result<()> {
 }
 
 #[tokio::test]
+async fn warm_readers_follow_upgrades_and_keep_open_transactions_pinned() -> Result<()> {
+    let store = Arc::new(InMemory::new());
+    let writer = database(store.clone());
+    seed(&writer).await?;
+    let reader = database(store);
+    let pinned = reader.begin().await?;
+    let old_history = reader.read_cache.lock().unwrap().clone();
+    writer
+        .with_incremental_writes()
+        .execute("UPDATE accounts SET balance = 20", ())
+        .await?;
+    assert_eq!(balance(&reader.clone()).await?, 20);
+    // A slower open of revision 1 finishing after revision 2 cannot rewind the cache.
+    reader.read_cache.lock().unwrap().remember(old_history);
+    assert_eq!(reader.read_cache.lock().unwrap().revision(), 2);
+    let mut rows = pinned.query("SELECT balance FROM accounts", ()).await?;
+    assert_eq!(rows.next().await?.unwrap().get::<i64>(0)?, 10);
+    drop(rows);
+    pinned
+        .execute("UPDATE accounts SET balance = 0", ())
+        .await?;
+    assert!(matches!(pinned.commit().await, Err(Error::Conflict(2))));
+    assert_eq!(balance(&reader).await?, 20);
+    Ok(())
+}
+
+#[tokio::test]
+async fn invalid_new_wal_never_advances_a_warm_cache() -> Result<()> {
+    let store = Arc::new(InMemory::new());
+    let writer = database(store.clone()).with_incremental_writes();
+    seed(&writer).await?;
+    let reader = database(store.clone());
+    assert_eq!(balance(&reader).await?, 10);
+    let receipt = writer
+        .execute("UPDATE accounts SET balance = 12", ())
+        .await?;
+    let path = writer.prefix.child("wal").child(receipt.id.to_string());
+    let bytes = store.get(&path).await?.bytes().await?;
+    store.put(&path, b"corrupt".as_slice().into()).await?;
+    assert!(matches!(reader.begin().await, Err(Error::Invalid(_))));
+    assert_eq!(reader.read_cache.lock().unwrap().revision(), 1);
+    store.put(&path, bytes.into()).await?;
+    assert_eq!(balance(&reader).await?, 12);
+    Ok(())
+}
+
+#[tokio::test]
 async fn damaged_or_missing_published_image_fails_recovery() -> Result<()> {
     let store = Arc::new(InMemory::new());
     let db = database(store.clone());

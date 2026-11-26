@@ -8,7 +8,14 @@ use object_store::{
         HttpService, ReqwestConnector,
     },
 };
-use std::{collections::VecDeque, io, sync::Mutex};
+use std::{
+    collections::VecDeque,
+    io,
+    sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
 
 #[derive(Debug, Clone, Copy)]
 enum Fault {
@@ -25,11 +32,14 @@ struct Step {
 }
 
 #[derive(Debug, Default, Clone)]
-struct Faults(Arc<Mutex<VecDeque<Step>>>);
+struct Faults {
+    steps: Arc<Mutex<VecDeque<Step>>>,
+    gets: Arc<AtomicUsize>,
+}
 
 impl Faults {
     fn inject(&self, method: &'static str, suffix: &str, fault: Fault) {
-        self.0.lock().unwrap().push_back(Step {
+        self.steps.lock().unwrap().push_back(Step {
             method,
             suffix: suffix.into(),
             fault,
@@ -37,7 +47,7 @@ impl Faults {
     }
 
     fn take(&self, req: &HttpRequest) -> Option<Fault> {
-        let mut steps = self.0.lock().unwrap();
+        let mut steps = self.steps.lock().unwrap();
         let step = steps.front()?;
         if req.method().as_str() == step.method && req.uri().path().ends_with(&step.suffix) {
             steps.pop_front().map(|step| step.fault)
@@ -47,7 +57,7 @@ impl Faults {
     }
 
     fn assert_consumed(&self) {
-        let steps = self.0.lock().unwrap();
+        let steps = self.steps.lock().unwrap();
         assert!(
             steps.is_empty(),
             "expected HTTP requests still pending: {steps:?}"
@@ -73,6 +83,9 @@ struct FaultyClient {
 #[async_trait::async_trait]
 impl HttpService for FaultyClient {
     async fn call(&self, req: HttpRequest) -> std::result::Result<HttpResponse, HttpError> {
+        if req.method() == "GET" && req.uri().path().contains("/clionedb-tests/") {
+            self.faults.gets.fetch_add(1, Ordering::Relaxed);
+        }
         match self.faults.take(&req) {
             None => self.upstream.execute(req).await,
             Some(Fault::LosePutReply) => {
@@ -188,5 +201,67 @@ async fn s3_commit_faults() -> Result<()> {
             );
         }
     }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "writes to the configured S3-compatible test bucket"]
+async fn warm_read_request_counts() -> Result<()> {
+    let prefix = Path::from("clionedb-tests").child(Uuid::new_v4().to_string());
+    let faults = Faults::default();
+    let store = Arc::new(
+        AmazonS3Builder::from_env()
+            .with_http_connector(faults.clone())
+            .with_retry(RetryConfig {
+                max_retries: 0,
+                ..Default::default()
+            })
+            .build()?,
+    );
+    let open = || Database::new(store.clone(), prefix.clone(), KEY);
+    let writer = open().with_incremental_writes();
+    let first = seed(&writer).await?;
+    let second = writer
+        .execute("UPDATE accounts SET balance = 11", ())
+        .await?;
+    let image = store
+        .head(&prefix.child("images").child(first.id.to_string()))
+        .await?
+        .size as usize;
+    let wal = store
+        .head(&prefix.child("wal").child(second.id.to_string()))
+        .await?
+        .size as usize;
+    assert!(wal < image);
+
+    for (budget, warm_gets) in [
+        (0, 3),
+        (wal, 2),
+        (image, 2),
+        (image + wal - 1, 2),
+        (image + wal, 1),
+    ] {
+        let reader = open().with_read_cache_bytes(budget);
+        let before = faults.gets.load(Ordering::Relaxed);
+        assert_eq!(balance(&reader).await?, 11);
+        let after = faults.gets.load(Ordering::Relaxed);
+        assert_eq!(after - before, 5); // Two records, one absent slot and two payloads.
+        assert_eq!(balance(&reader.clone()).await?, 11);
+        assert_eq!(faults.gets.load(Ordering::Relaxed) - after, warm_gets);
+    }
+
+    let reader = open();
+    assert_eq!(balance(&reader).await?, 11);
+    writer
+        .execute("UPDATE accounts SET balance = 12", ())
+        .await?;
+    let before = faults.gets.load(Ordering::Relaxed);
+    assert_eq!(balance(&reader).await?, 12);
+    assert_eq!(faults.gets.load(Ordering::Relaxed) - before, 3);
+    // A warm cache still has to establish freshness.
+    faults.inject("GET", "/commits/00000000000000000004", Fault::Unavailable);
+    assert!(matches!(reader.begin().await, Err(Error::Storage(_))));
+    faults.assert_consumed();
+    assert_eq!(balance(&reader).await?, 12);
     Ok(())
 }
