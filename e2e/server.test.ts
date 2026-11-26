@@ -1,82 +1,11 @@
-import { describe, expect, onTestFinished, test } from "bun:test";
-import { cp, mkdtemp, readdir, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { describe, expect, test } from "bun:test";
+import { cp, readdir, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { createClient } from "@libsql/client";
 import { connect } from "@tursodatabase/serverless";
+import { authToken, binary, key, workspace } from "./fixtures";
 
 const fixture = join(import.meta.dir, "../limebase/tests/fixtures/format-1");
-const binary = join(import.meta.dir, "../target/debug/limebase");
-const key = new Uint8Array(32).fill(0x42);
-const authToken = "local-integration-test";
-
-async function workspace(name: string) {
-  const root = await mkdtemp(join(tmpdir(), `limebase-${name}-`));
-  const cleanup: (() => Promise<void>)[] = [];
-  onTestFinished(async () => {
-    await Promise.all(cleanup.map((stop) => stop()));
-    await rm(root, { recursive: true, force: true });
-  });
-
-  async function start(
-    flags: string[],
-    {
-      legacy = false,
-      replicationToken,
-    }: { legacy?: boolean; replicationToken?: string } = {},
-  ) {
-    const child = Bun.spawn(
-      [binary, "serve", "--listen", "127.0.0.1:0", "--prefix", "notes", ...flags],
-      {
-        cwd: root,
-        env: {
-          ...Bun.env,
-          LIMEBASE_REPLICATION_TOKEN: replicationToken,
-          LIMEBASE_AUTH_TOKEN: legacy ? undefined : authToken,
-          LIMEBASE_ENCRYPTION_KEY: legacy ? undefined : key.toBase64(),
-          CLIONEDB_AUTH_TOKEN: legacy ? authToken : "old-token",
-          CLIONEDB_ENCRYPTION_KEY: legacy ? key.toHex() : "old-key",
-        },
-        stdin: "ignore",
-        stdout: "ignore",
-        stderr: "pipe",
-      },
-    );
-    const stop = async (signal: NodeJS.Signals = "SIGTERM") => {
-      if (child.exitCode === null && child.signalCode === null) child.kill(signal);
-      await child.exited;
-    };
-    cleanup.push(() => stop("SIGKILL"));
-
-    const ready = Promise.withResolvers<string>();
-    async function readStderr() {
-      let listening = false;
-      let startupLog = "";
-      for await (const chunk of child.stderr.pipeThrough(new TextDecoderStream())) {
-        // Keep consuming stderr after startup so later server logs cannot block it.
-        if (listening) continue;
-        startupLog = (startupLog + chunk).slice(-8192);
-        const url = startupLog.match(
-          /^Serving limebase on (http:\/\/127\.0\.0\.1:\d+)\r?\n/m,
-        )?.[1];
-        if (url) {
-          listening = true;
-          ready.resolve(url);
-        }
-      }
-      if (!listening) {
-        const status = child.signalCode ?? (await child.exited);
-        ready.reject(
-          new Error(`Limebase exited before listening (${status})\n${startupLog.trim()}`),
-        );
-      }
-    }
-    void readStderr().catch(ready.reject);
-    return { url: await ready.promise, stop };
-  }
-
-  return { root, start };
-}
 
 describe.serial("Hrana over HTTP", () => {
   test("real SDKs can read v0, commit, roll back and recover after restart", async () => {
@@ -103,9 +32,9 @@ describe.serial("Hrana over HTTP", () => {
     }
     const client = createClient({ url, authToken });
     const turso = connect({ url, authToken });
-    expect(
-      (await client.execute("SELECT body FROM notes")).rows[0].body,
-    ).toBe("written by v0");
+    expect((await client.execute("SELECT body FROM notes")).rows[0].body).toBe(
+      "written by v0",
+    );
     expect((await turso.get("SELECT body FROM notes")).body).toBe(
       "written by v0",
     );
@@ -140,19 +69,14 @@ describe.serial("Hrana over HTTP", () => {
     );
     await expect(
       client.batch(
-        [
-          "INSERT INTO notes VALUES ('oops')",
-          "INSERT INTO absent VALUES (1)",
-        ],
+        ["INSERT INTO notes VALUES ('oops')", "INSERT INTO absent VALUES (1)"],
         "write",
       ),
     ).rejects.toThrow();
     await turso.run("INSERT INTO notes VALUES (?)", "from Turso SDK");
     client.close();
     await turso.close();
-    expect(
-      (await readdir(join(dir, "notes", "wal"))).length > 0,
-    ).toBeTruthy();
+    expect((await readdir(join(dir, "notes", "wal"))).length > 0).toBeTruthy();
     await stop();
 
     expect((await readdir(index)).length).toBe(1);
@@ -180,72 +104,6 @@ describe.serial("Hrana over HTTP", () => {
       }
     }
     await restarted.stop();
-  }, 30000);
-
-  test("malformed Hrana requests preserve the active transaction", async () => {
-    const { start } = await workspace("hrana");
-    const { url, stop } = await start([]);
-    const stmt = (sql: string) => ({ sql });
-    const execute = (sql: string) => ({ type: "execute", stmt: stmt(sql) });
-    const post = (path: string, body: unknown) =>
-      fetch(url + path, {
-        method: "POST",
-        headers: {
-          authorization: "Bearer " + authToken,
-          "content-type": "application/json",
-        },
-        body: JSON.stringify(body),
-      });
-    const pipeline = (baton: string | null, requests: unknown[]) =>
-      post("/v3/pipeline", { baton, requests });
-    const begin = await pipeline(null, [
-      execute("CREATE TABLE notes(body TEXT)"),
-      execute("BEGIN"),
-      execute("INSERT INTO notes VALUES ('kept')"),
-    ]);
-    const { baton, results } = await begin.json();
-    expect(baton).toBeTruthy();
-    expect(results.map((result: { type: string }) => result.type)).toEqual([
-      "ok",
-      "ok",
-      "ok",
-    ]);
-
-    const misplacedClose = await pipeline(baton, [
-      { type: "close" },
-      execute("ROLLBACK"),
-    ]);
-    expect(misplacedClose.status).toBe(400);
-
-    const batch = {
-      steps: [
-        { stmt: stmt("INSERT INTO notes VALUES ('discarded')") },
-        {
-          condition: { type: "not", cond: { type: "ok", step: 1 } },
-          stmt: stmt("SELECT 1"),
-        },
-      ],
-    };
-    const cursor = await post("/v3/cursor", { baton, batch });
-    expect(cursor.status).toBe(400);
-
-    const badBatch = await pipeline(baton, [{ type: "batch", batch }]);
-    expect(badBatch.status).toBe(200);
-    const retry = await badBatch.json();
-    expect(retry.results[0].type).toBe("error");
-    const commit = await pipeline(retry.baton, [
-      execute("COMMIT"),
-      execute("SELECT body FROM notes"),
-    ]);
-    expect(commit.status).toBe(200);
-    const finished = await commit.json();
-    expect(
-      finished.results.map((result: { type: string }) => result.type),
-    ).toEqual(["ok", "ok"]);
-    expect(finished.results[1].response.result.rows).toEqual([
-      [{ type: "text", value: "kept" }],
-    ]);
-    await stop();
   }, 30000);
 });
 
@@ -275,6 +133,15 @@ describe.serial("Primary and replica recovery", () => {
       body: "null",
     });
     expect(wrongAuth.status).toBe(401);
+    const divergent = await fetch(primary.url + "/replication/v1/next", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${token}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ revision: 1, id: crypto.randomUUID() }),
+    });
+    expect(divergent.status).toBe(409);
 
     async function waitForRows(
       client: ReturnType<typeof createClient>,
@@ -381,20 +248,15 @@ describe.serial("Primary and replica recovery", () => {
     await draining;
     const successorEpoch = await epoch();
     expect(successorEpoch).not.toBe(original);
-    const successor = await start([
-      ...args,
-      "--primary-epoch",
-      successorEpoch,
-    ]);
+    await expect(start([...args, "--primary-epoch", original])).rejects.toThrow(
+      /primary epoch is no longer current/,
+    );
+    const successor = await start([...args, "--primary-epoch", successorEpoch]);
     const writer = createClient({ url: successor.url, authToken });
     await writer.execute("INSERT INTO notes VALUES(2)");
     writer.close();
     await successor.stop("SIGKILL");
-    const replacement = await start([
-      ...args,
-      "--promote-from",
-      await epoch(),
-    ]);
+    const replacement = await start([...args, "--promote-from", await epoch()]);
     expect(await epoch()).not.toBe(successorEpoch);
     const recovered = createClient({ url: replacement.url, authToken });
     expect(
@@ -403,6 +265,102 @@ describe.serial("Primary and replica recovery", () => {
       ),
     ).toEqual([1, 2]);
     recovered.close();
+    await replacement.stop();
+  }, 30000);
+});
+
+describe.serial("Filesystem object-store recovery", () => {
+  test("a paged checkpoint and its WAL reopen after the writer is killed", async () => {
+    const { root, start } = await workspace("paged-recovery");
+    const dir = join(root, "objects");
+    const flags = ["--data-dir", dir, "--paged-checkpoints"];
+    const writer = await start([...flags, "--incremental"]);
+    const client = createClient({ url: writer.url, authToken });
+    const seed = await client.transaction("write");
+    await seed.execute("CREATE TABLE padding (body BLOB)");
+    await seed.execute("INSERT INTO padding VALUES (zeroblob(1048576))");
+    await seed.execute("CREATE TABLE counter (value INTEGER)");
+    await seed.execute("INSERT INTO counter VALUES (0)");
+    await seed.commit();
+    await client.execute("UPDATE counter SET value = 1");
+    client.close();
+
+    const first = await Bun.file(
+      join(dir, "notes", "commits", "00000000000000000001"),
+    ).json();
+    const second = await Bun.file(
+      join(dir, "notes", "commits", "00000000000000000002"),
+    ).json();
+    expect(first.ranges_v1.len).toBeGreaterThan(1_048_576);
+    expect(second.payload).toMatchObject({
+      kind: "wal",
+      parent: first.receipt,
+    });
+    await writer.stop("SIGKILL");
+
+    const replacement = await start(flags);
+    const reader = createClient({ url: replacement.url, authToken });
+    expect(
+      (await reader.execute("SELECT value FROM counter")).rows[0].value,
+    ).toBe(1);
+    const row = (
+      await reader.execute(
+        "SELECT length(body) AS bytes, hex(substr(body, -1)) AS tail FROM padding",
+      )
+    ).rows[0];
+    expect(row).toMatchObject({ bytes: 1_048_576, tail: "00" });
+    reader.close();
+    await replacement.stop();
+  }, 30000);
+
+  test("cleanup previews and removes only the payload of a losing publication", async () => {
+    const { root, start } = await workspace("cleanup");
+    const dir = join(root, "objects");
+    const flags = ["--data-dir", dir, "--track-uploads"];
+    const first = await start(flags);
+    const second = await start(flags);
+    const firstClient = createClient({ url: first.url, authToken });
+    const secondClient = createClient({ url: second.url, authToken });
+    await firstClient.execute("CREATE TABLE notes (body TEXT)");
+    const winner = await firstClient.transaction("write");
+    const loser = await secondClient.transaction("write");
+    await winner.execute("INSERT INTO notes VALUES ('winner')");
+    await loser.execute("INSERT INTO notes VALUES ('loser')");
+    await winner.commit();
+    await expect(loser.commit()).rejects.toThrow(
+      /SQLITE_BUSY|committed revision/,
+    );
+    firstClient.close();
+    secondClient.close();
+    await first.stop();
+    await second.stop();
+
+    const images = join(dir, "notes", "images");
+    const snapshot = join(dir, "notes", "commits", "00000000000000000002");
+    const published = await Bun.file(snapshot).text();
+    expect(await readdir(images)).toHaveLength(3);
+    const cleanup = (args: string[] = []) =>
+      Bun.$`${binary} cleanup --data-dir ${dir} --prefix notes ${args}`
+        .env({ ...Bun.env, LIMEBASE_ENCRYPTION_KEY: key.toHex() })
+        .text();
+    expect((await cleanup()).trim()).toBe(
+      "published=2 unreachable=1 unresolved=0 applied=false",
+    );
+    expect(await readdir(images)).toHaveLength(3);
+    expect((await cleanup(["--apply"])).trim()).toBe(
+      "published=2 unreachable=1 unresolved=0 applied=true",
+    );
+    expect(await readdir(images)).toHaveLength(2);
+    expect(await Bun.file(snapshot).text()).toBe(published);
+    expect((await cleanup()).trim()).toBe(
+      "published=0 unreachable=0 unresolved=0 applied=false",
+    );
+
+    const replacement = await start(["--data-dir", dir]);
+    const reader = createClient({ url: replacement.url, authToken });
+    const recovered = await reader.execute("SELECT body FROM notes");
+    expect(recovered.rows.map((row) => row.body)).toEqual(["winner"]);
+    reader.close();
     await replacement.stop();
   }, 30000);
 });

@@ -189,6 +189,8 @@ Run `cargo test --locked --workspace` for the in-memory, compatibility and files
 
 For the S3 round-trip and failure tests, configure `AWS_BUCKET`, `AWS_REGION` and credentials for a test bucket. Set `AWS_ENDPOINT` for R2 or an emulator and `AWS_ALLOW_HTTP=true` for a local HTTP emulator. The tests write to fresh prefixes under `limebase-tests/` and retain those objects for inspection.
 
+RustFS can run the S3 suite locally. [Setup and loopback measurements](docs/rustfs-testing.md)
+
 ```sh
 cargo test --locked -p limebase --lib tests::s3_ -- --ignored
 ```

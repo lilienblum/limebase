@@ -562,6 +562,21 @@ async fn paged_reads_verify_only_requested_ranges() -> Result<()> {
     paged_checkpoint_round_trip(Arc::new(InMemory::new()), Path::from("paged")).await
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn local_set_can_delegate_paged_io_to_a_runtime_worker() -> Result<()> {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            tokio::spawn(paged_checkpoint_round_trip(
+                Arc::new(InMemory::new()),
+                Path::from("paged-local-set"),
+            ))
+            .await
+            .expect("paged transaction task failed")
+        })
+        .await
+}
+
 #[cfg(all(feature = "s3", not(target_arch = "wasm32")))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "writes to the configured S3-compatible test bucket"]
