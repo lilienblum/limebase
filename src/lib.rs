@@ -2,6 +2,8 @@
 
 mod checkpoint_index;
 mod image;
+#[cfg(not(target_arch = "wasm32"))]
+mod paged;
 mod storage;
 
 use checkpoint_index::CheckpointIndex;
@@ -51,6 +53,7 @@ pub struct Database {
     store: Arc<dyn ObjectStore>,
     prefix: Path,
     key: [u8; 32],
+    paged: bool,
     incremental: bool,
     read_cache: Arc<Mutex<History>>,
     read_cache_bytes: usize,
@@ -65,6 +68,7 @@ impl Database {
             store,
             prefix,
             key,
+            paged: false,
             incremental: false,
             read_cache: Arc::default(),
             read_cache_bytes: 16 * 1024 * 1024,
@@ -87,6 +91,13 @@ impl Database {
     pub fn with_checkpoint_index(mut self, directory: impl AsRef<std::path::Path>) -> Self {
         self.checkpoint_index = CheckpointIndex::new(directory.as_ref(), &self).map(Arc::new);
         self.read_cache = Arc::default();
+        self
+    }
+
+    /// Publish range checksums on large checkpoints and fetch verified ranges on first read.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn with_paged_checkpoints(mut self) -> Self {
+        self.paged = true;
         self
     }
 
@@ -144,6 +155,17 @@ impl Database {
             id: Uuid::new_v4(),
         };
         let name = receipt.id.to_string();
+        #[cfg(not(target_arch = "wasm32"))]
+        let image = if self.paged
+            && paged::supported()
+            && let Some(record) = history.checkpoint_record()
+            && let Some(map) = &record.ranges
+        {
+            paged::open(&name, self, record, map)?
+        } else {
+            image::WorkingImage::new(&name)?
+        };
+        #[cfg(target_arch = "wasm32")]
         let image = image::WorkingImage::new(&name)?;
         let incremental = self.incremental || history.last().is_some_and(|r| r.format == 2);
         let baseline = history.restore(self, &image).await?;
@@ -250,9 +272,19 @@ impl Transaction {
         };
         let record = Record {
             format: if self.incremental { 2 } else { 1 },
+            ranges: None,
             payload,
             receipt: self.receipt,
             sha256: Sha256::digest(&bytes).into(),
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        let record = if self.db.paged && record.is_checkpoint() {
+            Record {
+                ranges: paged::manifest(&self.db, &record, &bytes),
+                ..record
+            }
+        } else {
+            record
         };
         if let Err(upload_error) = self
             .db

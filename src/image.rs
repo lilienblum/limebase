@@ -11,9 +11,10 @@ use crate::{Error, Result};
 const CHUNK: usize = 1024 * 1024;
 
 pub(crate) struct WorkingImage {
-    pub io: Arc<MemoryIO>,
-    file: Arc<dyn File>,
-    wal_name: String,
+    pub io: Arc<dyn IO>,
+    pub paged: bool,
+    pub(crate) file: Arc<dyn File>,
+    pub(crate) wal_name: String,
 }
 
 impl WorkingImage {
@@ -21,6 +22,7 @@ impl WorkingImage {
         let io = Arc::new(MemoryIO::new());
         let file = io.open_file(name, OpenFlags::Create, false)?;
         Ok(Self {
+            paged: false,
             io,
             file,
             wal_name: format!("{name}-wal"),

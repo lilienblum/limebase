@@ -17,14 +17,24 @@ const MAX_WAL_SEGMENTS: usize = 15;
 
 #[derive(Clone)]
 pub(crate) struct Record {
+    pub ranges: Option<RangeMap>,
     pub format: u8,
     pub receipt: Receipt,
     pub sha256: [u8; 32],
     pub payload: Option<Payload>,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct RangeMap {
+    pub len: u64,
+    pub hashes: String,
+    pub mac: String,
+}
+
 #[derive(Serialize, Deserialize)]
 struct WireRecord<P> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ranges_v1: Option<RangeMap>,
     format: u8,
     receipt: Receipt,
     sha256: String,
@@ -46,6 +56,7 @@ impl Record {
 
     pub fn encode(&self) -> Result<Vec<u8>> {
         let wire = WireRecord {
+            ranges_v1: self.ranges.clone(),
             format: self.format,
             receipt: self.receipt,
             sha256: if self.format == 1 {
@@ -90,6 +101,7 @@ impl Record {
             )));
         }
         Ok(Self {
+            ranges: wire.ranges_v1,
             format: wire.format,
             receipt: wire.receipt,
             sha256,
@@ -126,11 +138,10 @@ struct HistoryEntry {
 
 impl HistoryEntry {
     async fn load(&mut self, db: &Database, remaining: &mut usize) -> Result<Bytes> {
-        if let Some(bytes) = &self.payload {
-            *remaining -= bytes.len();
-            return Ok(bytes.clone());
-        }
-        let bytes = self.record.read_verified(db).await?;
+        let bytes = match self.payload.take() {
+            Some(verified) => verified,
+            None => self.record.read_verified(db).await?,
+        };
         if bytes.len() <= *remaining {
             *remaining -= bytes.len();
             self.payload = Some(bytes.clone());
@@ -146,6 +157,11 @@ pub(crate) struct History {
 }
 
 impl History {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn checkpoint_record(&self) -> Option<&Record> {
+        self.checkpoint.as_ref().map(|entry| &entry.record)
+    }
+
     pub fn checkpoint_receipt(&self) -> Option<Receipt> {
         self.checkpoint.as_ref().map(|entry| entry.record.receipt)
     }
@@ -198,7 +214,9 @@ impl History {
             return Ok(None);
         };
         let mut remaining = db.read_cache_bytes;
-        image.load(&checkpoint.load(db, &mut remaining).await?)?;
+        if !image.paged {
+            image.load(&checkpoint.load(db, &mut remaining).await?)?;
+        }
 
         let mut wal = Vec::new();
         let mut verifier = WalVerifier::default();

@@ -75,6 +75,14 @@ The cache retains verified encrypted bytes from the active checkpoint and WAL ta
 
 The byte budget applies to payloads kept between transactions. Active transactions and concurrent restores allocate their own working memory. A fresh handle or restarted process performs cold recovery from the bucket. Receipt lookups and verification after ambiguous uploads always read the bucket directly.
 
+### On-demand checkpoint reads
+
+Native writers with paged checkpoints enabled add an optional `ranges_v1` field to checkpoint records larger than 64 KiB. The encrypted image and its whole-object SHA-256 keep their existing encoding. Older readers ignore the extra field. Readers use ordinary full-image verification for checkpoints without a range map.
+
+The map stores the byte length and two standard padded Base64 strings, `hashes` and `mac`. The first encodes consecutive SHA-256 digests of 64 KiB ciphertext ranges, including the final short range. The second authenticates the map with HMAC-SHA256 under the database key. Its input concatenates the ASCII domain `limebase/checkpoint-ranges/v1`, one zero byte, the raw whole-image digest, the unsigned 64-bit big-endian length and the raw range digests.
+
+On a multithreaded Tokio runtime, a paged reader verifies the map and fetches each range when Turso first touches it. Each transaction keeps its own fetched ranges. A point lookup can succeed with damage elsewhere in the image. Reading a damaged range fails before Turso receives its bytes. Cold scans can fetch the entire image in multiple requests. WAL recovery still verifies complete segments and committing a write can materialize the entire checkpoint. Other runtimes use full-image recovery.
+
 ### Local checkpoint index
 
 After successfully opening a checkpoint, a process configured with a local index saves the checkpoint revision and UUID. An HMAC under the database key binds the receipt to the database prefix and the reader's supported formats. The local filesystem atomically replaces the file. Concurrent processes can leave an older valid receipt, which only lengthens the next scan.
@@ -144,7 +152,7 @@ The closest alternative to storing raw WAL frames is publishing changed pages pl
 
 **Decision for v0.** Preserve the two existing interpretations and keep incremental WAL opt-in. Defer a third format until segmented checkpoints or another codec demonstrate a concrete benefit on limebase workloads. Checkpoint interval, cache capacity and object upload batching are implementation choices as long as they preserve the record meanings and acknowledgement rule. Changes to these operational settings need no bucket migration.
 
-**Release evidence.** Run the frozen fixtures on every engine upgrade. For a writer that continues to emit an existing format, also check that its new output reopens with that format's reference reader. Production qualification still needs cold restores and conditional-write races on live S3 and R2. Safe deletion additionally needs a reachability rule covering pinned readers, checkpoints and in-flight writers.
+**Release evidence.** Run the frozen fixtures on every engine upgrade. For a writer that continues to emit an existing format, also check that its new output reopens with that format's reference reader. Production qualification requires cold restores and conditional-write races on each live object store. See the [live test status](../README.md#todo). Safe deletion additionally needs a reachability rule covering pinned readers, checkpoints and in-flight writers.
 
 ### S3 client choices
 

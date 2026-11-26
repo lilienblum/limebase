@@ -34,6 +34,9 @@ enum Command {
         /// Enable incremental WAL publication on the next commit (requires format-2 readers).
         #[arg(long)]
         incremental: bool,
+        /// Fetch verified checkpoint ranges on demand.
+        #[arg(long)]
+        paged_checkpoints: bool,
         /// Maximum encrypted payload bytes retained between transactions (default: 16 MiB).
         #[arg(long)]
         read_cache_bytes: Option<usize>,
@@ -62,6 +65,7 @@ async fn main() -> Result<()> {
         #[cfg(feature = "s3")]
         s3,
         incremental,
+        paged_checkpoints,
         read_cache_bytes,
         checkpoint_index,
         prefix,
@@ -99,6 +103,9 @@ async fn main() -> Result<()> {
         }
     };
     let mut db = limebase::Database::new(store, prefix, key);
+    if paged_checkpoints {
+        db = db.with_paged_checkpoints();
+    }
     if incremental {
         db = db.with_incremental_writes();
     }

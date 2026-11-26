@@ -350,22 +350,26 @@ async fn s3_round_trip() -> Result<()> {
         let prefix = Path::from("limebase-tests").child(Uuid::new_v4().to_string());
         let open = || -> Result<Database> {
             let store = AmazonS3Builder::from_env().build()?;
-            Ok(Database::new(Arc::new(store), prefix.clone(), KEY))
+            let db = Database::new(Arc::new(store), prefix.clone(), KEY);
+            Ok(if incremental {
+                db.with_incremental_writes()
+            } else {
+                db
+            })
         };
-        let db = open()?;
-        let db = if incremental {
-            db.with_incremental_writes()
-        } else {
-            db
-        };
-        let receipt = seed(&db).await?;
-        let a = db.begin().await?;
-        let b = db.begin().await?;
+        let receipt = seed(&open()?).await?;
+        let a = open()?.begin().await?;
+        let b = open()?.begin().await?;
         a.execute("UPDATE accounts SET balance = 20", ()).await?;
         b.execute("UPDATE accounts SET balance = 30", ()).await?;
-        a.commit().await?;
-        assert!(matches!(b.commit().await, Err(Error::Conflict(2))));
-        drop(db);
+        let a = a.prepare().await?;
+        let b = b.prepare().await?;
+        let (a, b) = tokio::join!(a.publish(), b.publish());
+        let (winner, expected) = match (a, b) {
+            (Ok(winner), Err(Error::Conflict(2))) => (winner, 20),
+            (Err(Error::Conflict(2)), Ok(winner)) => (winner, 30),
+            other => panic!("unexpected outcomes: {other:?}"),
+        };
         let replacement = open()?;
         let record = replacement.record(2).await?.unwrap();
         assert_eq!(
@@ -373,7 +377,8 @@ async fn s3_round_trip() -> Result<()> {
             incremental
         );
         assert_eq!(replacement.receipt_at(1).await?, Some(receipt));
-        assert_eq!(balance(&replacement).await?, 20);
+        assert_eq!(record.receipt, winner);
+        assert_eq!(balance(&replacement).await?, expected);
     }
     Ok(())
 }
@@ -502,4 +507,67 @@ async fn recovery_rejects_torn_wal_and_incorrect_linkage() -> Result<()> {
         .await?;
     assert!(matches!(db.begin().await, Err(Error::Invalid(_))));
     Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn paged_checkpoint_round_trip(store: Arc<dyn ObjectStore>, prefix: Path) -> Result<()> {
+    let open = || Database::new(store.clone(), prefix.clone(), KEY).with_paged_checkpoints();
+    let writer = open().with_incremental_writes();
+    let tx = writer.begin().await?;
+    tx.execute("CREATE TABLE blobs(id INTEGER PRIMARY KEY, body BLOB)", ())
+        .await?;
+    tx.execute("INSERT INTO blobs VALUES (1, zeroblob(1048576))", ())
+        .await?;
+    tx.commit().await?;
+    let record = writer.record(1).await?.unwrap();
+    let path = record.path(&prefix);
+    use base64::Engine as _;
+    let mut forged = record
+        .ranges
+        .clone()
+        .expect("large checkpoint has a range map");
+    forged.mac = base64::prelude::BASE64_STANDARD.encode([0; 32]);
+    assert!(matches!(
+        crate::paged::open("tampered", &writer, &record, &forged),
+        Err(Error::Invalid(_))
+    ));
+    let original = store.get(&path).await?.bytes().await?;
+    let mut damaged = original.to_vec();
+    *damaged.last_mut().unwrap() ^= 1;
+    store.put(&path, damaged.into()).await?;
+    let read = open().begin().await?;
+    let mut rows = read.query("SELECT id FROM blobs WHERE id=1", ()).await?;
+    assert_eq!(rows.next().await?.unwrap().get::<i64>(0)?, 1);
+    drop(rows);
+    assert!(read.run("SELECT body FROM blobs", ()).await.is_err());
+    drop(read);
+    store.put(&path, original.into()).await?;
+    open()
+        .with_incremental_writes()
+        .execute("UPDATE blobs SET id=2", ())
+        .await?;
+    let eager = Database::new(store, prefix, KEY).begin().await?;
+    let mut rows = eager
+        .query("SELECT id, length(body) FROM blobs", ())
+        .await?;
+    let row = rows.next().await?.unwrap();
+    assert_eq!((row.get::<i64>(0)?, row.get::<i64>(1)?), (2, 1048576));
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn paged_reads_verify_only_requested_ranges() -> Result<()> {
+    paged_checkpoint_round_trip(Arc::new(InMemory::new()), Path::from("paged")).await
+}
+
+#[cfg(all(feature = "s3", not(target_arch = "wasm32")))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "writes to the configured S3-compatible test bucket"]
+async fn s3_paged_checkpoint() -> Result<()> {
+    paged_checkpoint_round_trip(
+        Arc::new(AmazonS3Builder::from_env().build()?),
+        Path::from("limebase-tests").child(Uuid::new_v4().to_string()),
+    )
+    .await
 }

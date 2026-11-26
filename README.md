@@ -62,11 +62,12 @@ In a separate Linux build, Turso 0.9.0-pre.6 with SIMD disabled built and tested
 - [x] **Milestone 1 — durable SQL prototype.** Commit encrypted Turso data to an object store, then recover on empty local storage. Exercise explicit transactions, single-statement writes, rollback, competing commits and writer loss on both sides of publication.
 - [x] Run a standalone, token-authenticated HTTP server from the unpublished CLI package. Test Turso and libSQL clients against a database created by the original v0 writer.
 - [x] Exercise lost upload replies, throttling and storage outages through the S3 client for both formats on a local emulator.
-- [ ] Run the same durability suite on live AWS S3 and Cloudflare R2.
+- [x] Run the durability suite on live Cloudflare R2. Cover both formats with a conditional-write race, cold recovery and injected upload failures. Verify warm reads and checkpoint-index restarts against the same bucket.
+- [ ] Run the same durability suite on live AWS S3.
 - [x] Publish encrypted Turso WAL segments and periodic checkpoints. Test recovery across a format upgrade and measure commit latency, object requests and cold recovery on a local S3 emulator.
 - [x] Reuse verified commit records, encrypted checkpoints and WAL segments across transactions in the same process. Check the next slot on each open so external commits become visible.
 - [x] Resume the commit scan from a verified checkpoint using a disposable local index. Exercise restart with a missing, damaged or stale index.
-- [ ] Fetch database pages on demand through Turso's I/O interface to reduce checkpoint downloads on cold reads.
+- [x] Fetch verified checkpoint ranges on demand through Turso’s I/O interface for cold reads. Enable this with `--paged-checkpoints` or `Database::with_paged_checkpoints()`. [Recovery behavior](docs/storage-format.md#on-demand-checkpoint-reads)
 - [ ] Serve one primary and local read replicas per database. Stream published changes between nodes and resume each replica from its last applied position.
 - [ ] Publish ownership transfers in the same ordered log as commits. Fence former owners, drain healthy nodes and promote replacements after crashes.
 - [ ] Add group commit and safe cleanup of unreachable objects. Exercise full-cluster loss and restore before enabling deletion.
