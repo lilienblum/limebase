@@ -31,7 +31,11 @@ async fn round_trip_rollback_and_key() -> Result<()> {
     let store = Arc::new(InMemory::new());
     let db = database(store.clone());
     let first = seed(&db).await?;
-    let image = store.get(&db.image_path(first.id)).await?.bytes().await?;
+    let image = store
+        .get(&db.prefix.child("images").child(first.id.to_string()))
+        .await?
+        .bytes()
+        .await?;
     assert!(
         !image
             .windows(b"private-account-name".len())
@@ -82,19 +86,26 @@ async fn repeating_publication_recovers_the_same_receipt() -> Result<()> {
 
 #[tokio::test]
 async fn concurrent_updates_from_one_revision_have_one_winner() -> Result<()> {
-    let db = database(Arc::new(InMemory::new()));
-    seed(&db).await?;
-    let a = db.begin().await?;
-    let b = db.begin().await?;
-    a.execute("UPDATE accounts SET balance = 20", ()).await?;
-    b.execute("UPDATE accounts SET balance = 30", ()).await?;
-    let (a, b) = tokio::join!(a.commit(), b.commit());
-    let expected = match (a, b) {
-        (Ok(_), Err(Error::Conflict(2))) => 20,
-        (Err(Error::Conflict(2)), Ok(_)) => 30,
-        other => panic!("unexpected outcomes: {other:?}"),
-    };
-    assert_eq!(balance(&db).await?, expected);
+    for incremental in [false, true] {
+        let db = database(Arc::new(InMemory::new()));
+        let db = if incremental {
+            db.with_incremental_writes()
+        } else {
+            db
+        };
+        seed(&db).await?;
+        let a = db.begin().await?;
+        let b = db.begin().await?;
+        a.execute("UPDATE accounts SET balance = 20", ()).await?;
+        b.execute("UPDATE accounts SET balance = 30", ()).await?;
+        let (a, b) = tokio::join!(a.commit(), b.commit());
+        let expected = match (a, b) {
+            (Ok(_), Err(Error::Conflict(2))) => 20,
+            (Err(Error::Conflict(2)), Ok(_)) => 30,
+            other => panic!("unexpected outcomes: {other:?}"),
+        };
+        assert_eq!(balance(&db).await?, expected);
+    }
     Ok(())
 }
 
@@ -103,7 +114,7 @@ async fn damaged_or_missing_published_image_fails_recovery() -> Result<()> {
     let store = Arc::new(InMemory::new());
     let db = database(store.clone());
     let receipt = seed(&db).await?;
-    let path = db.image_path(receipt.id);
+    let path = db.prefix.child("images").child(receipt.id.to_string());
     store.put(&path, vec![0; 512].into()).await?;
     assert!(matches!(db.begin().await, Err(Error::Invalid(_))));
     store.delete(&path).await?;
@@ -117,26 +128,29 @@ fn file_store(root: &std::path::Path) -> Arc<dyn ObjectStore> {
 
 #[tokio::test]
 async fn recovery_after_writer_process_loss() -> Result<()> {
-    for (point, expected, published) in [("before", 10, false), ("after", 42, true)] {
-        let bucket = tempfile::tempdir()?;
-        seed(&database(file_store(bucket.path()))).await?;
-        let cache = tempfile::tempdir()?;
-        let status = Command::new(std::env::current_exe()?)
-            .args([
-                "--exact",
-                "tests::crashing_writer",
-                "--ignored",
-                "--nocapture",
-            ])
-            .env("CLIONE_TEST_BUCKET", bucket.path())
-            .env("CLIONE_TEST_CRASH", point)
-            .env("TMPDIR", cache.path())
-            .status()?;
-        assert_eq!(status.code(), Some(86));
-        cache.close()?;
-        let replacement = database(file_store(bucket.path()));
-        assert_eq!(balance(&replacement).await?, expected);
-        assert_eq!(replacement.receipt_at(2).await?.is_some(), published);
+    for mode in ["image", "wal"] {
+        for (point, expected, published) in [("before", 10, false), ("after", 42, true)] {
+            let bucket = tempfile::tempdir()?;
+            seed(&database(file_store(bucket.path()))).await?;
+            let cache = tempfile::tempdir()?;
+            let status = Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "tests::crashing_writer",
+                    "--ignored",
+                    "--nocapture",
+                ])
+                .env("CLIONE_TEST_BUCKET", bucket.path())
+                .env("CLIONE_TEST_CRASH", point)
+                .env("CLIONE_TEST_FORMAT", mode)
+                .env("TMPDIR", cache.path())
+                .status()?;
+            assert_eq!(status.code(), Some(86));
+            cache.close()?;
+            let replacement = database(file_store(bucket.path()));
+            assert_eq!(balance(&replacement).await?, expected);
+            assert_eq!(replacement.receipt_at(2).await?.is_some(), published);
+        }
     }
     Ok(())
 }
@@ -146,9 +160,19 @@ async fn recovery_after_writer_process_loss() -> Result<()> {
 async fn crashing_writer() -> Result<()> {
     let root = std::env::var_os("CLIONE_TEST_BUCKET").expect("test bucket");
     let db = database(file_store(std::path::Path::new(&root)));
+    let incremental = std::env::var("CLIONE_TEST_FORMAT").as_deref() == Ok("wal");
+    let db = if incremental {
+        db.with_incremental_writes()
+    } else {
+        db
+    };
     let tx = db.begin().await?;
     tx.execute("UPDATE accounts SET balance = 42", ()).await?;
     let prepared = tx.prepare().await?;
+    assert_eq!(
+        matches!(prepared.record.payload, Some(Payload::Wal { .. })),
+        incremental
+    );
     match std::env::var("CLIONE_TEST_CRASH").as_deref() {
         Ok("before") => {}
         Ok("after") => {
@@ -162,22 +186,160 @@ async fn crashing_writer() -> Result<()> {
 #[tokio::test]
 #[ignore = "writes to the configured S3-compatible test bucket"]
 async fn s3_round_trip() -> Result<()> {
-    let prefix = Path::from("clionedb-tests").child(Uuid::new_v4().to_string());
-    let open = || -> Result<Database> {
-        let store = AmazonS3Builder::from_env().build()?;
-        Ok(Database::new(Arc::new(store), prefix.clone(), KEY))
-    };
-    let db = open()?;
-    let receipt = seed(&db).await?;
-    let a = db.begin().await?;
-    let b = db.begin().await?;
-    a.execute("UPDATE accounts SET balance = 20", ()).await?;
-    b.execute("UPDATE accounts SET balance = 30", ()).await?;
-    a.commit().await?;
-    assert!(matches!(b.commit().await, Err(Error::Conflict(2))));
-    drop(db);
-    let replacement = open()?;
-    assert_eq!(replacement.receipt_at(1).await?, Some(receipt));
-    assert_eq!(balance(&replacement).await?, 20);
+    for incremental in [false, true] {
+        let prefix = Path::from("clionedb-tests").child(Uuid::new_v4().to_string());
+        let open = || -> Result<Database> {
+            let store = AmazonS3Builder::from_env().build()?;
+            Ok(Database::new(Arc::new(store), prefix.clone(), KEY))
+        };
+        let db = open()?;
+        let db = if incremental {
+            db.with_incremental_writes()
+        } else {
+            db
+        };
+        let receipt = seed(&db).await?;
+        let a = db.begin().await?;
+        let b = db.begin().await?;
+        a.execute("UPDATE accounts SET balance = 20", ()).await?;
+        b.execute("UPDATE accounts SET balance = 30", ()).await?;
+        a.commit().await?;
+        assert!(matches!(b.commit().await, Err(Error::Conflict(2))));
+        drop(db);
+        let replacement = open()?;
+        let record = replacement.record(2).await?.unwrap();
+        assert_eq!(
+            matches!(record.payload, Some(Payload::Wal { .. })),
+            incremental
+        );
+        assert_eq!(replacement.receipt_at(1).await?, Some(receipt));
+        assert_eq!(balance(&replacement).await?, 20);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn incremental_writes_recover_and_checkpoint() -> Result<()> {
+    let store = Arc::new(InMemory::new());
+    let db = database(store.clone()).with_incremental_writes();
+    let tx = db.begin().await?;
+    tx.execute("CREATE TABLE accounts(balance INTEGER, name TEXT)", ())
+        .await?;
+    tx.execute("INSERT INTO accounts VALUES (10, 'secret-note')", ())
+        .await?;
+    tx.execute("CREATE TABLE padding(body BLOB)", ()).await?;
+    tx.execute("INSERT INTO padding VALUES (zeroblob(1048576))", ())
+        .await?;
+    tx.commit().await?;
+    let first = db.record(1).await?.unwrap();
+    let base_len = store.head(&first.path(&db.prefix)).await?.size;
+    let mut last_wal_bytes = 0;
+    for revision in 2..=18 {
+        // A new handle reads format 2 automatically even without the opt-in.
+        let replacement = database(store.clone());
+        replacement
+            .execute("UPDATE accounts SET balance = balance + 1", ())
+            .await?;
+        assert_eq!(balance(&replacement).await?, 9 + revision as i64);
+        let record = replacement.record(revision).await?.unwrap();
+        let data = store.get(&record.path(&db.prefix)).await?.bytes().await?;
+        if revision == 17 {
+            assert!(matches!(record.payload, Some(Payload::Checkpoint)));
+            last_wal_bytes = 0;
+        } else {
+            let Some(Payload::Wal { offset, .. }) = record.payload else {
+                panic!(
+                    "expected a WAL segment at revision {revision}, payload bytes {}",
+                    data.len()
+                );
+            };
+            assert!(data.len() as u64 * 20 < base_len);
+            assert_eq!(offset, last_wal_bytes);
+            last_wal_bytes += data.len() as u64;
+            assert!(!data.windows(11).any(|w| w == b"secret-note"));
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn large_write_checkpoints_and_starts_a_fresh_wal() -> Result<()> {
+    let store = Arc::new(InMemory::new());
+    let db = database(store.clone()).with_incremental_writes();
+    seed(&db).await?;
+    db.execute("UPDATE accounts SET balance = 42", ()).await?;
+    let tx = db.begin().await?;
+    tx.execute("CREATE TABLE docs(body BLOB)", ()).await?;
+    tx.execute("INSERT INTO docs VALUES (zeroblob(1048576))", ())
+        .await?;
+    tx.commit().await?;
+    assert!(matches!(
+        db.record(3).await?.unwrap().payload,
+        Some(Payload::Checkpoint)
+    ));
+    let reopened = database(store);
+    let tx = reopened.begin().await?;
+    let mut rows = tx
+        .query("SELECT balance, length(body) FROM accounts, docs", ())
+        .await?;
+    let row = rows.next().await?.unwrap();
+    assert_eq!((row.get::<i64>(0)?, row.get::<i64>(1)?), (42, 1048576));
+    drop(rows);
+    tx.execute("UPDATE accounts SET balance = 43", ()).await?;
+    tx.commit().await?;
+    assert!(matches!(
+        reopened.record(4).await?.unwrap().payload,
+        Some(Payload::Wal { offset: 0, .. })
+    ));
+    assert_eq!(balance(&reopened).await?, 43);
+    Ok(())
+}
+
+// Publish a syntactically intact SHA-verified object with deliberately broken
+// WAL bytes. Recovery must reject it instead of accepting Turso's last good frame.
+#[tokio::test]
+async fn recovery_rejects_torn_wal_and_incorrect_linkage() -> Result<()> {
+    let store = Arc::new(InMemory::new());
+    let db = database(store.clone()).with_incremental_writes();
+    seed(&db).await?;
+    db.execute("UPDATE accounts SET balance = 20", ()).await?;
+    let mut record = db.record(2).await?.unwrap();
+    assert!(matches!(record.payload, Some(Payload::Wal { .. })));
+    let path = record.path(&db.prefix);
+    let original = store.get(&path).await?.bytes().await?;
+    let mut corrupt = original.to_vec();
+    *corrupt.last_mut().unwrap() ^= 1;
+    store.put(&path, corrupt.clone().into()).await?;
+    record.sha256 = Sha256::digest(&corrupt).into();
+    store
+        .put(&db.record_path(2), record.encode()?.into())
+        .await?;
+    assert!(matches!(db.begin().await, Err(Error::Invalid(_))));
+    let mut bad = original.to_vec();
+    bad.pop();
+    store.put(&path, bad.clone().into()).await?;
+    assert!(matches!(db.begin().await, Err(Error::Invalid(_))));
+    record.sha256 = Sha256::digest(&bad).into();
+    store
+        .put(&db.record_path(2), record.encode()?.into())
+        .await?;
+    assert!(matches!(db.begin().await, Err(Error::Invalid(_))));
+    store.put(&path, original.clone().into()).await?;
+    record.sha256 = Sha256::digest(&original).into();
+    if let Some(Payload::Wal { offset, .. }) = &mut record.payload {
+        *offset = 1;
+    }
+    store
+        .put(&db.record_path(2), record.encode()?.into())
+        .await?;
+    assert!(matches!(db.begin().await, Err(Error::Invalid(_))));
+    if let Some(Payload::Wal { offset, parent }) = &mut record.payload {
+        *offset = 0;
+        parent.id = Uuid::new_v4();
+    }
+    store
+        .put(&db.record_path(2), record.encode()?.into())
+        .await?;
+    assert!(matches!(db.begin().await, Err(Error::Invalid(_))));
     Ok(())
 }

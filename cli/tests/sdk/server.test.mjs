@@ -14,9 +14,9 @@ const fixture = fileURLToPath(new URL('../../../tests/fixtures/format-1', import
 const binary = fileURLToPath(new URL('../../../target/debug/clionedb', import.meta.url));
 const authToken = 'local-integration-test';
 
-async function start(dir, t) {
-  const child = spawn(binary, ['serve', '--listen', '127.0.0.1:0', '--data-dir', dir, '--prefix', 'notes'], {
-    env: { ...process.env, CLIONEDB_AUTH_TOKEN: authToken, CLIONEDB_ENCRYPTION_KEY: '42'.repeat(32) },
+async function start(dir, t, flags = [], keyEncoding = 'base64') {
+  const child = spawn(binary, ['serve', '--listen', '127.0.0.1:0', '--data-dir', dir, '--prefix', 'notes', ...flags], {
+    env: { ...process.env, CLIONEDB_AUTH_TOKEN: authToken, CLIONEDB_ENCRYPTION_KEY: Buffer.alloc(32, 0x42).toString(keyEncoding) },
     stdio: ['ignore', 'ignore', 'pipe'],
   });
   const exited = once(child, 'exit');
@@ -35,7 +35,7 @@ test('real SDKs can read v0, commit, roll back and recover after restart', { tim
   const dir = await mkdtemp(join(tmpdir(), 'clionedb-sdk-'));
   try {
     await cp(fixture, dir, { recursive: true });
-    const { url, stop } = await start(dir, t);
+    const { url, stop } = await start(dir, t, ['--incremental']);
     for (const path of ['/v2/pipeline', '/v3/pipeline', '/v3/cursor']) {
       for (const authorization of ['', 'Bearer incorrect']) {
         const response = await fetch(url + path, { method: 'POST', headers: { authorization }, body: 'invalid' });
@@ -65,9 +65,10 @@ test('real SDKs can read v0, commit, roll back and recover after restart', { tim
     await turso.run('INSERT INTO notes VALUES (?)', 'from Turso SDK');
     client.close();
     await turso.close();
+    assert.ok((await readdir(join(dir, 'notes', 'wal'))).length > 0);
     await stop();
 
-    const restarted = await start(dir, t);
+    const restarted = await start(dir, t, [], 'hex');
     const reader = createClient({ url: restarted.url, authToken });
     const result = await reader.execute('SELECT body FROM notes ORDER BY rowid');
     assert.deepEqual(result.rows.map(r => r.body), ['written by v0', 'first', 'second', 'from Turso SDK']);

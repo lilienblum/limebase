@@ -1,0 +1,284 @@
+//! Immutable commit records and recovery of the checkpoint and its WAL tail.
+
+use base64::prelude::{BASE64_STANDARD, Engine as _};
+use object_store::path::Path;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use turso::core::storage::sqlite3_ondisk::{
+    WAL_FRAME_HEADER_SIZE, WAL_HEADER_SIZE, WAL_MAGIC_BE, WAL_MAGIC_LE, WalHeader, checksum_wal,
+    read_u32,
+};
+
+use crate::{Database, Error, Receipt, Result, image::WorkingImage};
+
+// Writer policy. Readers also accept longer, contiguous histories.
+const MAX_WAL_SEGMENTS: usize = 15;
+
+pub(crate) struct Record {
+    pub format: u8,
+    pub receipt: Receipt,
+    pub sha256: [u8; 32],
+    pub payload: Option<Payload>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct WireRecord<P> {
+    format: u8,
+    receipt: Receipt,
+    sha256: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    payload: Option<P>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum Payload {
+    Checkpoint,
+    Wal { parent: Receipt, offset: u64 },
+}
+
+impl Record {
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        let wire = WireRecord {
+            format: self.format,
+            receipt: self.receipt,
+            sha256: if self.format == 1 {
+                hex::encode(self.sha256)
+            } else {
+                BASE64_STANDARD.encode(self.sha256)
+            },
+            payload: self.payload.as_ref(),
+        };
+        serde_json::to_vec(&wire).map_err(|err| Error::Invalid(err.to_string()))
+    }
+
+    pub fn decode(bytes: &[u8], revision: u64) -> Result<Self> {
+        let wire: WireRecord<serde_json::Value> = serde_json::from_slice(bytes)
+            .map_err(|err| Error::Invalid(format!("commit {revision}: {err}")))?;
+        if wire.receipt.revision != revision {
+            return Err(Error::Invalid(format!("unexpected record at {revision}")));
+        }
+        let payload = match wire.format {
+            // Format 1 readers ignore all additional JSON fields.
+            1 => None,
+            2 => Some(
+                serde_json::from_value(wire.payload.unwrap_or_default())
+                    .map_err(|err| Error::Invalid(format!("commit {revision}: {err}")))?,
+            ),
+            version => {
+                return Err(Error::Invalid(format!(
+                    "unsupported format {version} at revision {revision}"
+                )));
+            }
+        };
+        let mut sha256 = [0; 32];
+        // Early format-2 experiments also used a 64-digit hex digest.
+        let valid = if wire.format == 1 || wire.sha256.len() == 64 {
+            hex::decode_to_slice(wire.sha256, &mut sha256).is_ok()
+        } else {
+            BASE64_STANDARD.decode_slice(wire.sha256, &mut sha256) == Ok(32)
+        };
+        if !valid {
+            return Err(Error::Invalid(format!(
+                "invalid SHA-256 at revision {revision}"
+            )));
+        }
+        Ok(Self {
+            format: wire.format,
+            receipt: wire.receipt,
+            sha256,
+            payload,
+        })
+    }
+
+    pub fn path(&self, prefix: &Path) -> Path {
+        let dir = match self.payload {
+            Some(Payload::Wal { .. }) => "wal",
+            _ => "images",
+        };
+        prefix.child(dir).child(self.receipt.id.to_string())
+    }
+
+    async fn read_verified(&self, db: &Database) -> Result<bytes::Bytes> {
+        let bytes = db.store.get(&self.path(&db.prefix)).await?.bytes().await?;
+        if Sha256::digest(&bytes)[..] != self.sha256 {
+            return Err(Error::Invalid(format!(
+                "payload checksum at revision {}",
+                self.receipt.revision
+            )));
+        }
+        Ok(bytes)
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct History {
+    checkpoint: Option<Record>,
+    tail: Vec<Record>,
+}
+
+impl History {
+    pub fn last(&self) -> Option<&Record> {
+        self.tail.last().or(self.checkpoint.as_ref())
+    }
+
+    pub fn push(&mut self, record: Record) -> Result<()> {
+        if let Some(Payload::Wal { parent, .. }) = &record.payload {
+            if self.last().map(|r| r.receipt) != Some(*parent) {
+                return Err(Error::Invalid(format!(
+                    "wrong WAL parent at revision {}",
+                    record.receipt.revision
+                )));
+            }
+            self.tail.push(record);
+        } else {
+            self.checkpoint = Some(record);
+            self.tail.clear();
+        }
+        Ok(())
+    }
+
+    pub async fn restore(&self, db: &Database, image: &WorkingImage) -> Result<Option<Baseline>> {
+        let Some(checkpoint) = &self.checkpoint else {
+            return Ok(None);
+        };
+        image.load(&checkpoint.read_verified(db).await?)?;
+
+        let mut wal = Vec::new();
+        let mut verifier = WalVerifier::default();
+        for segment in &self.tail {
+            let Some(Payload::Wal { offset, .. }) = segment.payload else {
+                unreachable!()
+            };
+            if offset != wal.len() as u64 {
+                return Err(Error::Invalid(format!(
+                    "wrong WAL offset at revision {}",
+                    segment.receipt.revision
+                )));
+            }
+            let bytes = segment.read_verified(db).await?;
+            if !verifier.append(&bytes) {
+                return Err(Error::Invalid(format!(
+                    "invalid committed WAL at revision {}",
+                    segment.receipt.revision
+                )));
+            }
+            wal.try_reserve(bytes.len())
+                .map_err(std::io::Error::other)?;
+            wal.extend_from_slice(&bytes);
+        }
+        if !self.tail.is_empty() {
+            image.load_wal(&wal)?;
+        }
+        Ok(Some(Baseline {
+            receipt: self.last().unwrap().receipt,
+            image_sha256: checkpoint.sha256,
+            wal_sha256: Sha256::digest(&wal).into(),
+            wal_len: wal.len(),
+            verifier,
+            depth: self.tail.len(),
+        }))
+    }
+}
+
+pub(crate) struct Baseline {
+    receipt: Receipt,
+    image_sha256: [u8; 32],
+    wal_sha256: [u8; 32],
+    wal_len: usize,
+    verifier: WalVerifier,
+    depth: usize,
+}
+
+impl Baseline {
+    pub fn appended_wal(&self, image: &WorkingImage) -> Result<Option<(Payload, Vec<u8>)>> {
+        if self.depth >= MAX_WAL_SEGMENTS {
+            return Ok(None);
+        }
+        let mut wal = image.wal_bytes()?;
+        // A checkpoint, WAL reset or truncation can change either file. In
+        // those cases only a fresh full checkpoint represents the new state.
+        if wal.len() <= self.wal_len
+            || Sha256::digest(&wal[..self.wal_len])[..] != self.wal_sha256
+            || !self.verifier.clone().append(&wal[self.wal_len..])
+        {
+            return Ok(None);
+        }
+        let main = image.bytes()?;
+        if wal.len() - self.wal_len >= main.len() || Sha256::digest(&main)[..] != self.image_sha256
+        {
+            return Ok(None);
+        }
+        Ok(Some((
+            Payload::Wal {
+                parent: self.receipt,
+                offset: self.wal_len as u64,
+            },
+            wal.split_off(self.wal_len),
+        )))
+    }
+}
+
+// Turso's recovery stops at the last valid commit if a WAL is torn. A remote
+// publication must cover the complete advertised tail, including its last frame.
+#[derive(Default, Clone)]
+struct WalVerifier {
+    state: Option<(WalHeader, (u32, u32))>,
+}
+
+impl WalVerifier {
+    /// Each object must end on a valid commit frame. The first object also
+    /// contains the native WAL header. Carry the rolling checksum across PUTs.
+    fn append(&mut self, mut bytes: &[u8]) -> bool {
+        if self.state.is_none() {
+            if bytes.len() < WAL_HEADER_SIZE {
+                return false;
+            }
+            let header = WalHeader {
+                magic: read_u32(bytes, 0),
+                file_format: read_u32(bytes, 4),
+                page_size: read_u32(bytes, 8),
+                checkpoint_seq: read_u32(bytes, 12),
+                salt_1: read_u32(bytes, 16),
+                salt_2: read_u32(bytes, 20),
+                checksum_1: read_u32(bytes, 24),
+                checksum_2: read_u32(bytes, 28),
+            };
+            if !matches!(header.magic, WAL_MAGIC_BE | WAL_MAGIC_LE)
+                || header.file_format != 3007000
+                || !(512..=65536).contains(&header.page_size)
+                || !header.page_size.is_power_of_two()
+            {
+                return false;
+            }
+            let native = (header.magic == WAL_MAGIC_BE) == cfg!(target_endian = "big");
+            let sum = checksum_wal(&bytes[..24], &header, (0, 0), native);
+            if sum != (header.checksum_1, header.checksum_2) {
+                return false;
+            }
+            self.state = Some((header, sum));
+            bytes = &bytes[WAL_HEADER_SIZE..];
+        }
+        let (header, sum) = self.state.as_mut().unwrap();
+        let native = (header.magic == WAL_MAGIC_BE) == cfg!(target_endian = "big");
+        let frames = bytes.chunks_exact(WAL_FRAME_HEADER_SIZE + header.page_size as usize);
+        if !frames.remainder().is_empty() {
+            return false;
+        }
+        let mut committed = false;
+        for frame in frames {
+            if read_u32(frame, 0) == 0
+                || (read_u32(frame, 8), read_u32(frame, 12)) != (header.salt_1, header.salt_2)
+            {
+                return false;
+            }
+            *sum = checksum_wal(&frame[..8], header, *sum, native);
+            *sum = checksum_wal(&frame[WAL_FRAME_HEADER_SIZE..], header, *sum, native);
+            if *sum != (read_u32(frame, 16), read_u32(frame, 20)) {
+                return false;
+            }
+            committed = read_u32(frame, 4) != 0;
+        }
+        committed
+    }
+}

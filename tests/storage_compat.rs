@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use base64::prelude::{BASE64_STANDARD, Engine as _};
 use clionedb::{Database, Error};
 use object_store::{ObjectStore, memory::InMemory, path::Path};
 
@@ -48,7 +49,7 @@ async fn append_preserves_objects_from_761053f() -> Result<(), Box<dyn std::erro
 async fn future_format_stops_existing_writers() -> Result<(), Box<dyn std::error::Error>> {
     let store = Arc::new(InMemory::new());
     let mut record = serde_json::from_slice::<serde_json::Value>(RECORD)?;
-    record["format"] = 2.into();
+    record["format"] = 99.into();
     store
         .put(
             &Path::from(RECORD_PATH),
@@ -61,5 +62,73 @@ async fn future_format_stops_existing_writers() -> Result<(), Box<dyn std::error
         Err(Error::Invalid(_))
     ));
     assert_eq!(db.receipt_at(2).await?, None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn frozen_mixed_history_reopens_and_extends() -> Result<(), Box<dyn std::error::Error>> {
+    const WAL_RECORD: &[u8] =
+        include_bytes!("fixtures/format-2/notes/commits/00000000000000000002");
+    const WAL_PATH: &str = "notes/wal/ff0f960c-334c-472d-8572-7121b9af4716";
+    const WAL: &[u8] =
+        include_bytes!("fixtures/format-2/notes/wal/ff0f960c-334c-472d-8572-7121b9af4716");
+    let objects = [
+        (RECORD_PATH, RECORD),
+        (IMAGE_PATH, IMAGE),
+        ("notes/commits/00000000000000000002", WAL_RECORD),
+        (WAL_PATH, WAL),
+    ];
+    let store = Arc::new(InMemory::new());
+    for (path, bytes) in objects {
+        store.put(&Path::from(path), bytes.into()).await?;
+    }
+    let open = |key| Database::new(store.clone(), Path::from("notes"), key);
+    let db = open([0x42; 32]);
+    let tx = db.begin().await?;
+    let mut rows = tx
+        .query("SELECT body FROM notes ORDER BY rowid", ())
+        .await?;
+    assert_eq!(
+        rows.next().await?.unwrap().get::<String>(0)?,
+        "written by v0"
+    );
+    assert_eq!(
+        rows.next().await?.unwrap().get::<String>(0)?,
+        "written by WAL"
+    );
+    drop(rows);
+    tx.execute("INSERT INTO notes VALUES ('still readable')", ())
+        .await?;
+    tx.commit().await?;
+    let third: serde_json::Value = serde_json::from_slice(
+        &store
+            .get(&Path::from("notes/commits/00000000000000000003"))
+            .await?
+            .bytes()
+            .await?,
+    )?;
+    assert_eq!(third["format"], 2);
+    assert_eq!(
+        BASE64_STANDARD
+            .decode(third["sha256"].as_str().unwrap())?
+            .len(),
+        32
+    );
+    assert_eq!(third["payload"]["kind"], "wal");
+    assert_eq!(third["payload"]["offset"].as_u64(), Some(WAL.len() as u64));
+    for (path, bytes) in objects {
+        assert_eq!(
+            store.get(&Path::from(path)).await?.bytes().await?.as_ref(),
+            bytes
+        );
+    }
+    let wrong = open([0; 32]);
+    let result = async {
+        let tx = wrong.begin().await?;
+        let mut rows = tx.query("SELECT * FROM notes", ()).await?;
+        rows.next().await
+    }
+    .await;
+    assert!(result.is_err());
     Ok(())
 }

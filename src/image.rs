@@ -1,4 +1,4 @@
-//! Import and export one encrypted database file in Turso's private memory I/O.
+//! Import and export the database and WAL files in Turso's private memory I/O.
 //! Turso owns the WAL, checkpointing and encryption on this same backend.
 
 use std::io::ErrorKind;
@@ -13,25 +13,39 @@ const CHUNK: usize = 1024 * 1024;
 pub(crate) struct WorkingImage {
     pub io: Arc<MemoryIO>,
     file: Arc<dyn File>,
+    wal_name: String,
 }
 
 impl WorkingImage {
     pub fn new(name: &str) -> Result<Self> {
         let io = Arc::new(MemoryIO::new());
         let file = io.open_file(name, OpenFlags::Create, false)?;
-        Ok(Self { io, file })
+        Ok(Self {
+            io,
+            file,
+            wal_name: format!("{name}-wal"),
+        })
     }
 
     pub fn load(&self, bytes: &[u8]) -> Result<()> {
+        self.load_file(&self.file, bytes)
+    }
+
+    pub fn load_wal(&self, bytes: &[u8]) -> Result<()> {
+        let wal = self
+            .io
+            .open_file(&self.wal_name, OpenFlags::Create, false)?;
+        self.load_file(&wal, bytes)
+    }
+
+    fn load_file(&self, file: &Arc<dyn File>, bytes: &[u8]) -> Result<()> {
         let mut offset = 0;
         for chunk in bytes.chunks(CHUNK) {
             let buffer = Arc::new(Buffer::new(chunk.to_vec()));
-            let written = self
-                .file
-                .pwrite(offset, buffer, Completion::new_write(|_| {}))?;
+            let written = file.pwrite(offset, buffer, Completion::new_write(|_| {}))?;
             self.io.wait_for_completion(written)?;
             offset += chunk.len() as u64;
-            if self.file.size()? != offset {
+            if file.size()? != offset {
                 return Err(Error::Invalid("incomplete image import".into()));
             }
         }
@@ -39,7 +53,18 @@ impl WorkingImage {
     }
 
     pub fn bytes(&self) -> Result<Vec<u8>> {
-        let size = usize::try_from(self.file.size()?)
+        self.read_file(&self.file)
+    }
+
+    pub fn wal_bytes(&self) -> Result<Vec<u8>> {
+        let wal = self
+            .io
+            .open_file(&self.wal_name, OpenFlags::Create, false)?;
+        self.read_file(&wal)
+    }
+
+    fn read_file(&self, file: &Arc<dyn File>) -> Result<Vec<u8>> {
+        let size = usize::try_from(file.size()?)
             .map_err(|_| Error::Invalid("image exceeds the address space".into()))?;
         let mut image = Vec::new();
         image
@@ -57,7 +82,7 @@ impl WorkingImage {
                 Err(err) => Some(err),
             });
             self.io
-                .wait_for_completion(self.file.pread(image.len() as u64, read)?)?;
+                .wait_for_completion(file.pread(image.len() as u64, read)?)?;
             image.extend_from_slice(buffer.as_slice());
         }
         Ok(image)

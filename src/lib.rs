@@ -1,6 +1,9 @@
 #![doc = include_str!("../README.md")]
 
 mod image;
+mod storage;
+
+use storage::{Baseline, History, Payload, Record};
 
 use std::sync::Arc;
 
@@ -41,25 +44,24 @@ pub struct Receipt {
     pub id: Uuid,
 }
 
-#[derive(Serialize, Deserialize)]
-struct Record {
-    format: u8,
-    receipt: Receipt,
-    sha256: String,
-}
-
 #[derive(Clone)]
 pub struct Database {
     store: Arc<dyn ObjectStore>,
     prefix: Path,
     key: [u8; 32],
+    incremental: bool,
 }
 
 impl Database {
     /// Use one stable object prefix and one externally held key per database.
     /// The store must support strongly consistent reads and atomic create-only PUTs.
     pub fn new(store: Arc<dyn ObjectStore>, prefix: Path, key: [u8; 32]) -> Self {
-        Self { store, prefix, key }
+        Self {
+            store,
+            prefix,
+            key,
+            incremental: false,
+        }
     }
 
     fn record_path(&self, revision: u64) -> Path {
@@ -68,8 +70,11 @@ impl Database {
             .child(format!("{revision:020}"))
     }
 
-    fn image_path(&self, id: Uuid) -> Path {
-        self.prefix.child("images").child(id.to_string())
+    /// Opt into format 2 on the next commit. All readers should support it
+    /// before enabling this on an existing prefix. It sticks across restarts.
+    pub fn with_incremental_writes(mut self) -> Self {
+        self.incremental = true;
+        self
     }
 
     async fn record(&self, revision: u64) -> Result<Option<Record>> {
@@ -79,12 +84,7 @@ impl Database {
             Err(err) => return Err(err.into()),
         };
         let bytes = object.bytes().await?;
-        let record: Record = serde_json::from_slice(&bytes)
-            .map_err(|err| Error::Invalid(format!("commit {revision}: {err}")))?;
-        if record.format != 1 || record.receipt.revision != revision {
-            return Err(Error::Invalid(format!("unexpected record at {revision}")));
-        }
-        Ok(Some(record))
+        Ok(Some(Record::decode(&bytes, revision)?))
     }
 
     /// Inspect an uncertain outcome. A vacant slot may still have a PUT in flight.
@@ -95,9 +95,9 @@ impl Database {
     /// Rebuild the latest published state into a new private Turso I/O backend.
     pub async fn begin(&self) -> Result<Transaction> {
         let mut next = 1;
-        let mut latest = None;
+        let mut history = History::default();
         while let Some(record) = self.record(next).await? {
-            latest = Some(record);
+            history.push(record)?;
             next = next
                 .checked_add(1)
                 .ok_or_else(|| Error::Invalid("revision overflow".into()))?;
@@ -109,21 +109,8 @@ impl Database {
         };
         let name = receipt.id.to_string();
         let image = image::WorkingImage::new(&name)?;
-        if let Some(record) = latest {
-            let bytes = self
-                .store
-                .get(&self.image_path(record.receipt.id))
-                .await?
-                .bytes()
-                .await?;
-            if hex::encode(Sha256::digest(&bytes)) != record.sha256 {
-                return Err(Error::Invalid(format!(
-                    "image checksum at revision {}",
-                    record.receipt.revision
-                )));
-            }
-            image.load(&bytes)?;
-        }
+        let incremental = self.incremental || history.last().is_some_and(|r| r.format == 2);
+        let baseline = history.restore(self, &image).await?;
         let db = turso::Builder::new_local(&name)
             .with_io_impl(image.io.clone())
             .experimental_encryption(true)
@@ -139,6 +126,8 @@ impl Database {
             db: self.clone(),
             connection,
             image,
+            incremental,
+            baseline,
             receipt,
         })
     }
@@ -156,6 +145,8 @@ pub struct Transaction {
     db: Database,
     connection: Connection,
     image: image::WorkingImage,
+    incremental: bool,
+    baseline: Option<Baseline>,
     receipt: Receipt,
 }
 
@@ -203,6 +194,38 @@ impl Transaction {
     async fn prepare(self) -> Result<PreparedCommit> {
         // Turso's COMMIT is private. The public commit point is the slot PUT below.
         self.connection.execute("COMMIT", ()).await?;
+        let delta = match &self.baseline {
+            Some(base) if self.incremental => base.appended_wal(&self.image)?,
+            _ => None,
+        };
+        let (payload, bytes) = match delta {
+            Some((wal, bytes)) => (Some(wal), bytes),
+            None => (
+                self.incremental.then_some(Payload::Checkpoint),
+                self.checkpoint().await?,
+            ),
+        };
+        let record = Record {
+            format: if self.incremental { 2 } else { 1 },
+            payload,
+            receipt: self.receipt,
+            sha256: Sha256::digest(&bytes).into(),
+        };
+        self.db
+            .store
+            .put_opts(
+                &record.path(&self.db.prefix),
+                bytes.into(),
+                PutMode::Create.into(),
+            )
+            .await?;
+        Ok(PreparedCommit {
+            db: self.db,
+            record,
+        })
+    }
+
+    async fn checkpoint(&self) -> Result<Vec<u8>> {
         let mut rows = self
             .connection
             .query("PRAGMA wal_checkpoint(TRUNCATE)", ())
@@ -215,24 +238,7 @@ impl Transaction {
             return Err(Error::Invalid("incomplete WAL checkpoint".into()));
         }
         drop(rows);
-        let bytes = self.image.bytes()?;
-        let record = Record {
-            format: 1,
-            receipt: self.receipt,
-            sha256: hex::encode(Sha256::digest(&bytes)),
-        };
-        self.db
-            .store
-            .put_opts(
-                &self.db.image_path(self.receipt.id),
-                bytes.into(),
-                PutMode::Create.into(),
-            )
-            .await?;
-        Ok(PreparedCommit {
-            db: self.db,
-            record,
-        })
+        self.image.bytes()
     }
 }
 
@@ -256,8 +262,7 @@ struct PreparedCommit {
 impl PreparedCommit {
     async fn publish(&self) -> Result<Receipt> {
         let receipt = self.record.receipt;
-        let bytes =
-            serde_json::to_vec(&self.record).map_err(|err| Error::Invalid(err.to_string()))?;
+        let bytes = self.record.encode()?;
         match self
             .db
             .store

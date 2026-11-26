@@ -2,6 +2,7 @@ mod http;
 mod sql;
 
 use anyhow::{Context, Result, ensure};
+use base64::prelude::{BASE64_STANDARD, Engine as _};
 use clap::{Parser, Subcommand};
 use object_store::{ObjectStore, aws::AmazonS3Builder, local::LocalFileSystem, path::Path};
 use std::{env, net::SocketAddr, path::PathBuf, sync::Arc};
@@ -28,6 +29,9 @@ enum Command {
         /// Use the S3-compatible bucket configured through AWS environment variables.
         #[arg(long)]
         s3: bool,
+        /// Enable incremental WAL publication on the next commit (requires format-2 readers).
+        #[arg(long)]
+        incremental: bool,
         /// Existing or new database prefix inside the object store.
         #[arg(long, default_value = "databases/main")]
         prefix: String,
@@ -40,6 +44,7 @@ async fn main() -> Result<()> {
         listen,
         data_dir,
         s3,
+        incremental,
         prefix,
     } = Cli::parse().command;
     let token = env::var("CLIONEDB_AUTH_TOKEN").context("set CLIONEDB_AUTH_TOKEN")?;
@@ -48,10 +53,17 @@ async fn main() -> Result<()> {
         "CLIONEDB_AUTH_TOKEN must be a nonempty token without whitespace"
     );
     let secret = env::var("CLIONEDB_ENCRYPTION_KEY")
-        .context("set CLIONEDB_ENCRYPTION_KEY to the database's 64-digit hex key")?;
+        .context("set CLIONEDB_ENCRYPTION_KEY to the database's Base64-encoded 32-byte key")?;
     let mut key = [0; 32];
-    hex::decode_to_slice(secret, &mut key)
-        .context("expected a 64-digit hex CLIONEDB_ENCRYPTION_KEY")?;
+    let valid_key = if secret.len() == 64 {
+        hex::decode_to_slice(secret, &mut key).is_ok()
+    } else {
+        BASE64_STANDARD.decode_slice(secret, &mut key) == Ok(32)
+    };
+    ensure!(
+        valid_key,
+        "CLIONEDB_ENCRYPTION_KEY must encode 32 bytes in standard padded Base64 or 64-digit hex"
+    );
     let prefix = Path::parse(prefix)?;
     let store: Arc<dyn ObjectStore> = if s3 {
         Arc::new(AmazonS3Builder::from_env().build()?)
@@ -60,7 +72,10 @@ async fn main() -> Result<()> {
         std::fs::create_dir_all(&dir)?;
         Arc::new(LocalFileSystem::new_with_prefix(dir)?)
     };
-    let db = clionedb::Database::new(store, prefix, key);
+    let mut db = clionedb::Database::new(store, prefix, key);
+    if incremental {
+        db = db.with_incremental_writes();
+    }
     let listener = tokio::net::TcpListener::bind(listen).await?;
     eprintln!("Serving clionedb on http://{}", listener.local_addr()?);
     axum::serve(listener, http::router(db, token)).await?;

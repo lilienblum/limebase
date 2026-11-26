@@ -2,6 +2,7 @@
 name = "clionedb-cli"
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
 publish = false
 
 [[bin]]
@@ -11,6 +12,7 @@ path = "src/main.rs"
 [dependencies]
 anyhow = "1"
 axum = "0.8"
+base64 = "0.22"
 clap = { version = "4", features = ["derive"] }
 clionedb = { path = ".." }
 hex = "0.4"

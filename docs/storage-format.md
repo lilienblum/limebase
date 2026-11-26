@@ -13,19 +13,49 @@ The JSON object contains `format` (the integer 1), `receipt.revision` (matching 
 
 A writer uploads the image with create-only semantics, then uses another create-only PUT for its numbered record. Only the record publishes the transaction. Readers follow its exact image ID and check the digest before opening Turso. An upload that loses a publication race is unreachable. A record with an unsupported format, an unreadable referenced image, or a checksum mismatch must fail recovery. The contract assumes a strongly consistent bucket and that published slots are never deleted or replaced. A checksum detects accidental corruption. Bucket write authorization is a separate trust boundary.
 
+## Format 2
+
+Format 2 keeps the same numbered publication slots, receipt IDs and create-only protocol. The record adds a required `payload` object. Writers encode `sha256` as standard RFC 4648 Base64 with padding, over exactly the stored payload bytes. Readers also accept a 64-digit hex digest from early format-2 experiments. The binary payload passes directly between Turso and object storage.
+
+| Record payload | Object relative to the prefix | Contents |
+| --- | --- | --- |
+| `{"kind":"checkpoint"}` | `images/{uuid}` | Complete encrypted Turso database after a verified WAL checkpoint. Reading this revision starts a new WAL stream at byte zero. |
+| `{"kind":"wal","parent":{"revision":N,"id":"…"},"offset":B}` | `wal/{uuid}` | A suffix of the native Turso WAL for the current checkpoint. The parent must exactly match the immediately preceding receipt. The offset is the cumulative number of WAL bytes since that checkpoint. |
+
+The first segment includes the 32-byte WAL header. Subsequent segments contain only new frames. Every segment ends on a committed frame. Turso encrypts the page contents. Native frame headers expose page numbers and commit sizes, and the JSON records expose the chain and payload digests.
+
+Recovery scans records from revision 1 to the first absent slot. It loads the latest checkpoint (format 1 or 2), verifies each required object's SHA-256, and concatenates the following WAL segments at their declared offsets. It checks the WAL header, frame boundaries, salts, rolling checksums and final commit marker before opening the files in Turso. An invalid tail fails the open. A client never receives an earlier snapshot as a successful recovery of that tail.
+
+The writer currently checkpoints after 15 consecutive WAL segments, or earlier when the new suffix is at least as large as the database image, the base image or WAL prefix changed, or the engine produced no appendable commit. Checkpoint frequency is a writer policy. Readers accept longer contiguous tails.
+
+## Local S3 measurements
+
+One debug CLI process created an encrypted database with 1 MiB of padding and a counter in one transaction. Seven HTTP autocommits each incremented the counter by one. A fresh CLI process then read the final value of 7. The table shows one run against Moto on loopback, including GETs for the first absent publication slot.
+
+| Measurement | Format 1 | Format 2 |
+| --- | ---: | ---: |
+| Payload uploaded per counter update | 1,069,056 B | 4,152 B first, then 4,120 B |
+| Publication record per update | 157 B | 241–245 B |
+| PUTs per update | 2 | 2 |
+| GETs per update across revisions 2–8 | 3–9 | 3–15 |
+| Median update latency (7 writes) | 62.5 ms | 63.2 ms |
+| First SELECT after restart at revision 8 | 10 GETs, 61.3 ms | 17 GETs, 61.2 ms |
+
+Incremental publication saved about 99.6% of payload upload bytes for this workload. Every transaction still scans the history and loads its checkpoint and tail. Each additional WAL segment costs one GET until the next checkpoint. Provider latency, throttling and lost-response behavior need separate live tests.
+
 ## Evolving the format
 
 1. **Preserve existing bytes.** Keep the format-1 reader and the immutable publication slots. A newer reader may build disposable caches and indexes from them. Bucket lifecycle expiration on published records or reachable images breaks recovery.
 2. **Version changes to meaning.** Additive metadata in a format-1 record must be safe for the original reader to ignore. A different payload codec, key interpretation, log entry type or recovery algorithm needs an explicitly different format. Old v0 binaries ignore unknown JSON fields, so a required feature cannot be expressed by an extra field alone.
-3. **Upgrade readers before enabling new writes.** Ship readers that understand both formats first. Enable a future format per database only after all of its readers and writers support it. A legacy writer encounters the new record during its scan and fails closed. Existing format-1 images stay readable. A mixed-version race for the next slot still has just one winner.
-4. **Preserve historical inputs.** The test fixture under `tests/fixtures/format-1` was written by commit `761053f` with a public test key consisting of 32 bytes of value `0x42`. The compatibility test reads it, appends a revision and compares the original objects byte-for-byte. Preserve this fixture when creating fixtures for later formats.
+3. **Upgrade readers before enabling new writes.** Ship readers that understand both formats first. Enable format 2 per database only after all of its readers and writers support it. A legacy writer encounters the new record during its scan and fails closed. Existing format-1 images stay readable. A mixed-version race for the next slot still has just one winner.
+4. **Preserve historical inputs.** The test fixture under `tests/fixtures/format-1` was written by commit `761053f` with a public test key consisting of 32 bytes of value `0x42`. The compatibility test reads it, appends a revision and compares the original objects byte-for-byte. The format-2 fixture adds one real encrypted WAL segment to that history. The mixed-format test extends it with a Base64 record and verifies the original four objects byte-for-byte.
 
-## Decisions for the next storage milestone
+## Design references
 
 | Reference | Lesson for clionedb |
 | --- | --- |
 | Graft pins reads to immutable snapshots and maps logical pages to immutable remote segments. | Prototype a page-to-segment index under Turso's I/O interface. Pin one snapshot per reader so a query cannot mix pages from different commits. [Graft architecture](https://graft.rs/docs/internals/) |
-| Turso Cloud separates a durably acknowledged WAL from segmented generations that can be read lazily. | Measure a small remote WAL publication independently from checkpoint creation. A new server should be able to fetch the pages needed for its first query. [Turso Cloud durability](https://turso.tech/blog/how-does-the-turso-cloud-keep-your-data-durable-and-safe) |
+| Turso Cloud separates a durably acknowledged WAL from segmented generations that can be read lazily. | Separate small WAL publications from checkpoints. A future page index should let a new server fetch just the pages its first query needs. [Turso Cloud durability](https://turso.tech/blog/how-does-the-turso-cloud-keep-your-data-durable-and-safe) |
 | SlateDB can encounter multiple persistent format versions in one database. Its readers and compactors must understand the files they consume. | Version recovery records and payload encodings explicitly. Exercise mixed-format reads, append and interrupted upgrades before enabling any new writer. [SlateDB compatibility](https://slatedb.io/docs/operations/compatibility/) |
 
-Keep format 1 as the baseline while experimenting in separate prefixes. Compare remote requests per commit, bytes uploaded per changed page, first-read latency after an empty-cache restart and recovery across interrupted publication. Choose segment sizes, compression, and checkpoint intervals from those measurements. Garbage collection requires a proven reachability rule covering pinned readers, published checkpoints and in-flight writers.
+Use the two formats as baselines for live measurements. Evaluate segment sizes and checkpoint intervals against write bandwidth, object request counts, and the time to the first successful read from an empty cache. Garbage collection requires a proven reachability rule covering pinned readers, published checkpoints and in-flight writers.

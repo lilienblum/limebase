@@ -2,10 +2,13 @@
 name = "clionedb"
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
 publish = false
 description = "Embedded Turso databases with object-store durability"
 
 [dependencies]
+base64 = "0.22"
+bytes = "1"
 hex = "0.4"
 object_store = { version = "0.12.5", features = ["aws"] }
 serde = { version = "1", features = ["derive"] }
