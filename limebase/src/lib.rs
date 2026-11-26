@@ -11,6 +11,9 @@ use storage::{Baseline, History, Payload, Record};
 
 use std::sync::{Arc, Mutex};
 
+/// Object store types accepted by [`Database::new`].
+pub use object_store;
+
 use object_store::{ObjectStore, PutMode, path::Path};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};

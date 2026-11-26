@@ -8,7 +8,39 @@ The bucket compatibility contract covers immutable publication records, encrypte
 
 Existing clionedb databases open with their original object prefix and key. The CLI accepts the previous `CLIONEDB_AUTH_TOKEN` and `CLIONEDB_ENCRYPTION_KEY` settings when the corresponding `LIMEBASE_*` variables are unset. For local storage it reuses `clionedb-data/` if `limebase-data/` is absent. If you used the previous quickstart, rename your existing `.clionedb-demo/` directory to `.limebase-demo/` before starting the demo so it reuses your keys and objects.
 
-## Quickstart
+## Embed the library
+
+Add the library directly to the host application's `Cargo.toml`:
+
+```toml
+[dependencies]
+limebase = { git = "https://github.com/lilienblum/limebase.git", branch = "v0" }
+```
+
+The host provides an object store, a stable prefix per database and a 32-byte key. Import the storage types through `limebase::object_store` to use the version accepted by `Database::new`. For S3 or R2, use `limebase::object_store::aws::AmazonS3Builder` with the bucket's endpoint and credentials.
+
+```rust
+use std::sync::Arc;
+use limebase::{Database, Result};
+use limebase::object_store::{ObjectStore, path::Path};
+
+async fn save_note(store: Arc<dyn ObjectStore>, key: [u8; 32]) -> Result<()> {
+    let db = Database::new(store, Path::from("databases/notes"), key);
+    let tx = db.begin().await?;
+    tx.execute("CREATE TABLE IF NOT EXISTS notes(body TEXT)", ()).await?;
+    tx.execute("INSERT INTO notes(body) VALUES (?)", ["first note"]).await?;
+    tx.commit().await?;
+    Ok(())
+}
+```
+
+The first intended host is Tako. Its database host can call the Rust API in process while Tako handles bindings, authorization and request routing. The same crate supplies commit and recovery semantics to the standalone server. [Tako](https://github.com/tako-sh/tako)
+
+## Run a standalone server
+
+Install the CLI with `cargo install --locked --git https://github.com/lilienblum/limebase.git --branch v0 limebase-cli`. This installs the `limebase` executable. Use `limebase serve --help` for storage, listening address and recovery options. The source quickstart below runs one server. The multi-server design starts with one writable primary per database, adds read replicas as needed, and distributes independent databases across primaries. Replication and automatic failover are planned.
+
+### Quickstart
 
 Use a macOS or Linux shell with Git, current stable Rust and Cargo, a C toolchain, OpenSSL, and curl. Clone the repository once using a GitHub account with access.
 
@@ -68,7 +100,8 @@ In a separate Linux build, Turso 0.9.0-pre.6 with SIMD disabled built and tested
 - [x] Reuse verified commit records, encrypted checkpoints and WAL segments across transactions in the same process. Check the next slot on each open so external commits become visible.
 - [x] Resume the commit scan from a verified checkpoint using a disposable local index. Exercise restart with a missing, damaged or stale index.
 - [x] Fetch verified checkpoint ranges on demand through Turso’s I/O interface for cold reads. Enable this with `--paged-checkpoints` or `Database::with_paged_checkpoints()`. [Recovery behavior](docs/storage-format.md#on-demand-checkpoint-reads)
-- [ ] Serve one primary and local read replicas per database. Stream published changes between nodes and resume each replica from its last applied position.
+- [ ] Exercise the embedded API through Tako’s database host, including binding-scoped reads and writes and recovery after replacing the host.
+- [ ] Expose primary and read-replica roles in the library and make them configurable through the CLI. Stream published changes between nodes and resume each replica from its last applied position.
 - [ ] Publish ownership transfers in the same ordered log as commits. Fence former owners, drain healthy nodes and promote replacements after crashes.
 - [ ] Add group commit and safe cleanup of unreachable objects. Exercise full-cluster loss and restore before enabling deletion.
 
@@ -125,24 +158,7 @@ db.close();
 
 Run the SDK smoke test with `cargo build --locked -p limebase-cli`, then `npm ci --prefix limebase-cli/tests/sdk` and `npm test --prefix limebase-cli/tests/sdk`.
 
-## Embed the library
-
-The embedding application provides an `object_store::ObjectStore` and its database key. For S3 or R2, use `object_store::aws::AmazonS3Builder` with the bucket's endpoint and credentials.
-
-```rust
-use std::sync::Arc;
-use limebase::{Database, Result};
-use object_store::{ObjectStore, path::Path};
-
-async fn save_note(store: Arc<dyn ObjectStore>, key: [u8; 32]) -> Result<()> {
-    let db = Database::new(store, Path::from("databases/notes"), key);
-    let tx = db.begin().await?;
-    tx.execute("CREATE TABLE IF NOT EXISTS notes(body TEXT)", ()).await?;
-    tx.execute("INSERT INTO notes(body) VALUES (?)", ["first note"]).await?;
-    tx.commit().await?;
-    Ok(())
-}
-```
+## Testing
 
 Run `cargo test --locked --workspace` for the in-memory, compatibility and filesystem-backed tests. The crash test exits a writer subprocess, removes its scratch directory and opens the same object prefix on a fresh connection.
 
