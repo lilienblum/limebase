@@ -1,6 +1,6 @@
-# limebase
-
 ![limebase — Turso, backed by your object storage.](docs/brand/readme-header.png)
+
+# limebase
 
 limebase is an embeddable Rust library for self-hosted Turso SQL databases. The goal is to replace any server and recover every acknowledged transaction using the organization's S3 or R2 bucket and database key. On `v0`, applications can embed the database directly or connect to the standalone server using Hrana over HTTP.
 
