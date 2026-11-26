@@ -265,3 +265,49 @@ async fn warm_read_request_counts() -> Result<()> {
     assert_eq!(balance(&reader).await?, 12);
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "writes to the configured S3-compatible test bucket"]
+async fn checkpoint_index_restart_request_counts() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let prefix = Path::from("limebase-tests").child(Uuid::new_v4().to_string());
+    let faults = Faults::default();
+    let store = Arc::new(
+        AmazonS3Builder::from_env()
+            .with_http_connector(faults.clone())
+            .with_retry(RetryConfig {
+                max_retries: 0,
+                ..Default::default()
+            })
+            .build()?,
+    );
+    let open = || Database::new(store.clone(), prefix.clone(), KEY);
+    let writer = open();
+    seed(&writer).await?;
+    for _ in 2..=32 {
+        writer
+            .execute("UPDATE accounts SET balance = balance + 1", ())
+            .await?;
+    }
+    assert_eq!(
+        balance(&open().with_checkpoint_index(dir.path())).await?,
+        41
+    );
+    writer
+        .with_incremental_writes()
+        .execute("UPDATE accounts SET balance = 42", ())
+        .await?;
+
+    for (reader, expected_gets) in [(open(), 36), (open().with_checkpoint_index(dir.path()), 5)] {
+        let before = faults.gets.load(Ordering::Relaxed);
+        assert_eq!(balance(&reader).await?, 42);
+        assert_eq!(faults.gets.load(Ordering::Relaxed) - before, expected_gets);
+    }
+    faults.inject("GET", "/commits/00000000000000000034", Fault::Unavailable);
+    assert!(matches!(
+        open().with_checkpoint_index(dir.path()).begin().await,
+        Err(Error::Storage(_))
+    ));
+    faults.assert_consumed();
+    Ok(())
+}

@@ -40,6 +40,10 @@ pub(crate) enum Payload {
 }
 
 impl Record {
+    pub fn is_checkpoint(&self) -> bool {
+        !matches!(self.payload, Some(Payload::Wal { .. }))
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
         let wire = WireRecord {
             format: self.format,
@@ -94,9 +98,10 @@ impl Record {
     }
 
     pub fn path(&self, prefix: &Path) -> Path {
-        let dir = match self.payload {
-            Some(Payload::Wal { .. }) => "wal",
-            _ => "images",
+        let dir = if self.is_checkpoint() {
+            "images"
+        } else {
+            "wal"
         };
         prefix.child(dir).child(self.receipt.id.to_string())
     }
@@ -141,6 +146,10 @@ pub(crate) struct History {
 }
 
 impl History {
+    pub fn checkpoint_receipt(&self) -> Option<Receipt> {
+        self.checkpoint.as_ref().map(|entry| entry.record.receipt)
+    }
+
     pub fn last(&self) -> Option<&Record> {
         self.tail
             .last()

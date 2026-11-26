@@ -1,8 +1,10 @@
 #![doc = include_str!("../README.md")]
 
+mod checkpoint_index;
 mod image;
 mod storage;
 
+use checkpoint_index::CheckpointIndex;
 use storage::{Baseline, History, Payload, Record};
 
 use std::sync::{Arc, Mutex};
@@ -52,6 +54,7 @@ pub struct Database {
     incremental: bool,
     read_cache: Arc<Mutex<History>>,
     read_cache_bytes: usize,
+    checkpoint_index: Option<Arc<CheckpointIndex>>,
 }
 
 impl Database {
@@ -65,6 +68,7 @@ impl Database {
             incremental: false,
             read_cache: Arc::default(),
             read_cache_bytes: 16 * 1024 * 1024,
+            checkpoint_index: None,
         }
     }
 
@@ -74,6 +78,15 @@ impl Database {
     pub fn with_read_cache_bytes(mut self, bytes: usize) -> Self {
         self.read_cache = Arc::default();
         self.read_cache_bytes = bytes;
+        self
+    }
+
+    /// Save a verified checkpoint receipt in a local directory to shorten the
+    /// next process's scan. An unavailable index falls back to bucket recovery.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn with_checkpoint_index(mut self, directory: impl AsRef<std::path::Path>) -> Self {
+        self.checkpoint_index = CheckpointIndex::new(directory.as_ref(), &self).map(Arc::new);
+        self.read_cache = Arc::default();
         self
     }
 
@@ -108,6 +121,13 @@ impl Database {
     /// Rebuild the latest published state into a new private Turso I/O backend.
     pub async fn begin(&self) -> Result<Transaction> {
         let mut history = self.read_cache.lock().unwrap().clone();
+        if history.last().is_none()
+            && let Some(index) = &self.checkpoint_index
+            && let Some(record) = index.checkpoint(self).await
+        {
+            history.push(record)?;
+        }
+        let starting_checkpoint = history.checkpoint_receipt();
         let next = loop {
             let next = history
                 .revision()
@@ -138,7 +158,13 @@ impl Database {
             .await?;
         let connection = db.connect()?;
         connection.execute("BEGIN", ()).await?;
+        let checkpoint = history.checkpoint_receipt();
         self.read_cache.lock().unwrap().remember(history);
+        if let Some(index) = &self.checkpoint_index
+            && let Some(new) = checkpoint.filter(|receipt| Some(*receipt) != starting_checkpoint)
+        {
+            index.save(new).await;
+        }
         Ok(Transaction {
             db: self.clone(),
             connection,

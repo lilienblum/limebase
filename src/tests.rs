@@ -205,6 +205,87 @@ fn file_store(root: &std::path::Path) -> Arc<dyn ObjectStore> {
 }
 
 #[tokio::test]
+async fn disposable_checkpoint_index_survives_restarts_and_cache_loss() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = Arc::new(InMemory::new());
+    let open = || database(store.clone()).with_checkpoint_index(dir.path());
+    let writer = database(store.clone());
+    seed(&writer).await?;
+    writer
+        .execute("UPDATE accounts SET balance = 20", ())
+        .await?;
+    assert_eq!(balance(&open()).await?, 20);
+    let file = std::fs::read_dir(dir.path())?.next().unwrap()?.path();
+    let saved = std::fs::read(&file)?;
+
+    // Another process upgrades the prefix and appends a WAL after the saved checkpoint.
+    writer
+        .with_incremental_writes()
+        .execute("UPDATE accounts SET balance = 30", ())
+        .await?;
+    assert_eq!(balance(&open()).await?, 30);
+    assert_eq!(std::fs::read(&file)?, saved);
+    let other = database(Arc::new(InMemory::new())).with_checkpoint_index(dir.path());
+    seed(&other).await?;
+    other
+        .execute("UPDATE accounts SET balance = 70", ())
+        .await?;
+    assert_eq!(balance(&other).await?, 70);
+    // Same prefix, key and checkpoint revision, different bucket and UUID.
+    assert_ne!(std::fs::read(&file)?, saved);
+    assert_eq!(balance(&open()).await?, 30);
+    assert_eq!(std::fs::read(&file)?, saved);
+
+    let mut bad_tag = saved.clone();
+    *bad_tag.last_mut().unwrap() ^= 1;
+    for damaged in [bad_tag, saved[..8].to_vec(), vec![0; 8192]] {
+        std::fs::write(&file, damaged)?;
+        assert_eq!(balance(&open()).await?, 30);
+        assert_eq!(std::fs::read(&file)?, saved);
+    }
+    std::fs::remove_file(&file)?;
+    assert_eq!(balance(&open()).await?, 30);
+    assert_eq!(std::fs::read(&file)?, saved);
+    // A failed atomic replacement (destination is a directory) cannot block recovery or writes.
+    std::fs::remove_file(&file)?;
+    std::fs::create_dir(&file)?;
+    open()
+        .execute("UPDATE accounts SET balance = 40", ())
+        .await?;
+    assert_eq!(balance(&open()).await?, 40);
+    Ok(())
+}
+
+#[tokio::test]
+async fn indexed_restart_rejects_unreadable_history_and_wrong_key() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = Arc::new(InMemory::new());
+    let db = database(store.clone()).with_checkpoint_index(dir.path());
+    let receipt = seed(&db).await?;
+    assert_eq!(balance(&db).await?, 10);
+    let reopen = || database(store.clone()).with_checkpoint_index(dir.path());
+    let wrong_key =
+        Database::new(store.clone(), db.prefix.clone(), [0; 32]).with_checkpoint_index(dir.path());
+    assert!(balance(&wrong_key).await.is_err());
+    let slot = db.record_path(2);
+    let mut future: serde_json::Value =
+        serde_json::from_slice(&db.record(1).await?.unwrap().encode()?).unwrap();
+    future["format"] = 3.into();
+    future["receipt"]["revision"] = 2.into();
+    store
+        .put(&slot, serde_json::to_vec(&future).unwrap().into())
+        .await?;
+    assert!(matches!(reopen().begin().await, Err(Error::Invalid(_))));
+    store.delete(&slot).await?;
+    let path = db.prefix.child("images").child(receipt.id.to_string());
+    store.put(&path, vec![0; 512].into()).await?;
+    assert!(matches!(reopen().begin().await, Err(Error::Invalid(_))));
+    store.delete(&path).await?;
+    assert!(matches!(reopen().begin().await, Err(Error::Storage(_))));
+    Ok(())
+}
+
+#[tokio::test]
 async fn recovery_after_writer_process_loss() -> Result<()> {
     for mode in ["image", "wal"] {
         for (point, expected, published) in [("before", 10, false), ("after", 42, true)] {

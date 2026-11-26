@@ -37,6 +37,9 @@ enum Command {
         /// Maximum encrypted payload bytes retained between transactions (default: 16 MiB).
         #[arg(long)]
         read_cache_bytes: Option<usize>,
+        /// Save a verified checkpoint receipt here to speed up restarts.
+        #[arg(long, value_name = "DIRECTORY")]
+        checkpoint_index: Option<PathBuf>,
         /// Existing or new database prefix inside the object store.
         #[arg(long, default_value = "databases/main")]
         prefix: String,
@@ -60,6 +63,7 @@ async fn main() -> Result<()> {
         s3,
         incremental,
         read_cache_bytes,
+        checkpoint_index,
         prefix,
     } = Cli::parse().command;
     let token = env_setting("LIMEBASE_AUTH_TOKEN", "CLIONEDB_AUTH_TOKEN")?;
@@ -100,6 +104,9 @@ async fn main() -> Result<()> {
     }
     if let Some(bytes) = read_cache_bytes {
         db = db.with_read_cache_bytes(bytes);
+    }
+    if let Some(directory) = checkpoint_index {
+        db = db.with_checkpoint_index(directory);
     }
     let listener = tokio::net::TcpListener::bind(listen).await?;
     eprintln!("Serving limebase on http://{}", listener.local_addr()?);

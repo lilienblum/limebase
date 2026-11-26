@@ -44,7 +44,7 @@ The first segment includes the 32-byte SQLite WAL header (WAL format number 3007
 
 Turso encrypts the page contents. Native frame headers expose page numbers and commit sizes, and the JSON records expose the chain and payload digests.
 
-Cold recovery scans records from revision 1 to the first absent slot. It loads the latest checkpoint (format 1 or 2), verifies each required object's SHA-256, and concatenates the following WAL segments at their declared offsets. It checks the WAL header, frame boundaries, salts, rolling checksums and final commit marker before opening the files in Turso. An invalid tail fails the open. A client never receives an earlier snapshot as a successful recovery of that tail.
+Recovery from an empty disk scans records from revision 1 to the first absent slot. It loads the latest checkpoint (format 1 or 2), verifies each required object's SHA-256, and concatenates the following WAL segments at their declared offsets. It checks the WAL header, frame boundaries, salts, rolling checksums and final commit marker before opening the files in Turso. An invalid tail fails the open. A client never receives an earlier snapshot as a successful recovery of that tail.
 
 The writer currently checkpoints after 15 consecutive WAL segments, or earlier when the new suffix is at least as large as the database image, the base image or WAL prefix changed, or the engine produced no appendable commit. Checkpoint frequency is a writer policy. Readers accept longer contiguous tails.
 
@@ -74,6 +74,14 @@ A database handle and its clones share an in-memory index of the last successful
 The cache retains verified encrypted bytes from the active checkpoint and WAL tail, up to 16 MiB by default. It considers the checkpoint first, then WAL segments in order, skipping objects that exceed the remaining budget. A new checkpoint replaces the previous checkpoint and tail. Only a successful open can advance the shared index, and a concurrent open finishing at an older revision cannot rewind it. The index retains at most one checkpoint and 15 WAL records between transactions. Readers can still recover longer chains.
 
 The byte budget applies to payloads kept between transactions. Active transactions and concurrent restores allocate their own working memory. A fresh handle or restarted process performs cold recovery from the bucket. Receipt lookups and verification after ambiguous uploads always read the bucket directly.
+
+### Local checkpoint index
+
+After successfully opening a checkpoint, a process configured with a local index saves the checkpoint revision and UUID. An HMAC under the database key binds the receipt to the database prefix and the reader's supported formats. The local filesystem atomically replaces the file. Concurrent processes can leave an older valid receipt, which only lengthens the next scan.
+
+On restart, the reader verifies the tag, fetches the numbered record from the bucket, and checks its UUID and checkpoint type. A missing file, damaged tag or mismatched record triggers the ordinary scan from revision one. From a matching checkpoint the reader scans through the first absent slot, downloads the required payloads, and verifies the checkpoint and WAL as usual. The file contains no database pages and is disposable.
+
+On a local S3 emulator, the test created 32 format-1 checkpoints, saved an index at revision 32, then appended one format-2 WAL commit through another handle. Reading the latest SQL value from a fresh handle took 36 GETs without an index and 5 with it. The five requests read the checkpoint record, WAL record, next empty slot and two payloads. Both paths downloaded the same payload bytes. [Request-count test](../src/tests/s3_faults.rs)
 
 ## Lost replies and outages
 

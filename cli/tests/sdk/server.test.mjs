@@ -42,9 +42,10 @@ async function start(cwd, t, flags, legacy = false) {
 test('real SDKs can read v0, commit, roll back and recover after restart', { timeout: 30000 }, async t => {
   const root = await mkdtemp(join(tmpdir(), 'limebase-sdk-'));
   const dir = join(root, 'clionedb-data');
+  const index = join(root, 'checkpoint-index');
   try {
     await cp(fixture, dir, { recursive: true });
-    const { url, stop } = await start(root, t, ['--data-dir', dir, '--incremental']);
+    const { url, stop } = await start(root, t, ['--data-dir', dir, '--incremental', '--checkpoint-index', index]);
     for (const path of ['/v2/pipeline', '/v3/pipeline', '/v3/cursor']) {
       for (const authorization of ['', 'Bearer incorrect']) {
         const response = await fetch(url + path, { method: 'POST', headers: { authorization }, body: 'invalid' });
@@ -77,7 +78,8 @@ test('real SDKs can read v0, commit, roll back and recover after restart', { tim
     assert.ok((await readdir(join(dir, 'notes', 'wal'))).length > 0);
     await stop();
 
-    const restarted = await start(root, t, [], true);
+    assert.equal((await readdir(index)).length, 1);
+    const restarted = await start(root, t, ['--checkpoint-index', index], true);
     const reader = createClient({ url: restarted.url, authToken });
     const result = await reader.execute('SELECT body FROM notes ORDER BY rowid');
     assert.deepEqual(result.rows.map(r => r.body), ['written by v0', 'first', 'second', 'from Turso SDK']);
