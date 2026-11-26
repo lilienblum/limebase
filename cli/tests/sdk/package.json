@@ -1,5 +1,5 @@
 {
-  "name": "clionedb-sdk-tests",
+  "name": "limebase-sdk-tests",
   "private": true,
   "type": "module",
   "scripts": { "test": "node --test server.test.mjs" },

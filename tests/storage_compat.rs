@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use base64::prelude::{BASE64_STANDARD, Engine as _};
-use clionedb::{Database, Error};
+use limebase::{Database, Error};
 use object_store::{ObjectStore, memory::InMemory, path::Path};
 
 const RECORD: &[u8] = include_bytes!("fixtures/format-1/notes/commits/00000000000000000001");
@@ -133,7 +133,7 @@ async fn frozen_mixed_history_reopens_and_extends() -> Result<(), Box<dyn std::e
     Ok(())
 }
 
-// Interpret the public object layout without clionedb's Record, History or
+// Interpret the public object layout without limebase's Record, History or
 // MemoryIO. Native Turso opens the reconstructed files on a fresh filesystem.
 #[tokio::test]
 async fn canonical_format_2_restores_at_every_revision() -> Result<(), Box<dyn std::error::Error>> {
@@ -144,8 +144,8 @@ async fn canonical_format_2_restores_at_every_revision() -> Result<(), Box<dyn s
     let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/format-2/checkpoints-and-wal");
     let store = LocalFileSystem::new_with_prefix(&fixture)?;
-    let clione = Database::new(Arc::new(store), Path::default(), [0x42; 32]);
-    let tx = clione.begin().await?;
+    let db = Database::new(Arc::new(store), Path::default(), [0x42; 32]);
+    let tx = db.begin().await?;
     let mut rows = tx.query("SELECT body FROM notes ORDER BY id", ()).await?;
     for body in ["second WAL segment", "first WAL segment"] {
         assert_eq!(rows.next().await?.unwrap().get::<String>(0)?, body);

@@ -30,7 +30,7 @@ struct Server {
 type App = Arc<Server>;
 type Failure = (StatusCode, String);
 
-pub fn router(db: clionedb::Database, token: String) -> Router {
+pub fn router(db: limebase::Database, token: String) -> Router {
     let app = Arc::new(Server {
         engine: Engine {
             db,
@@ -107,9 +107,9 @@ impl Server {
 }
 
 fn sql_error(err: anyhow::Error) -> p::Error {
-    let code = match err.downcast_ref::<clionedb::Error>() {
-        Some(clionedb::Error::Conflict(_)) => "SQLITE_BUSY",
-        Some(clionedb::Error::OutcomeUnknown { .. }) => "COMMIT_OUTCOME_UNKNOWN",
+    let code = match err.downcast_ref::<limebase::Error>() {
+        Some(limebase::Error::Conflict(_)) => "SQLITE_BUSY",
+        Some(limebase::Error::OutcomeUnknown { .. }) => "COMMIT_OUTCOME_UNKNOWN",
         _ if err.to_string() == "database is busy" => "SQLITE_BUSY",
         _ => "SQL_ERROR",
     };

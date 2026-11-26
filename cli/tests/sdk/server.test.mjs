@@ -11,12 +11,20 @@ import { createClient } from '@libsql/client';
 import { connect } from '@tursodatabase/serverless';
 
 const fixture = fileURLToPath(new URL('../../../tests/fixtures/format-1', import.meta.url));
-const binary = fileURLToPath(new URL('../../../target/debug/clionedb', import.meta.url));
+const binary = fileURLToPath(new URL('../../../target/debug/limebase', import.meta.url));
 const authToken = 'local-integration-test';
 
-async function start(dir, t, flags = [], keyEncoding = 'base64') {
-  const child = spawn(binary, ['serve', '--listen', '127.0.0.1:0', '--data-dir', dir, '--prefix', 'notes', ...flags], {
-    env: { ...process.env, CLIONEDB_AUTH_TOKEN: authToken, CLIONEDB_ENCRYPTION_KEY: Buffer.alloc(32, 0x42).toString(keyEncoding) },
+async function start(cwd, t, flags, legacy = false) {
+  const key = Buffer.alloc(32, 0x42);
+  const child = spawn(binary, ['serve', '--listen', '127.0.0.1:0', '--prefix', 'notes', ...flags], {
+    cwd,
+    env: {
+      ...process.env,
+      LIMEBASE_AUTH_TOKEN: legacy ? undefined : authToken,
+      LIMEBASE_ENCRYPTION_KEY: legacy ? undefined : key.toString('base64'),
+      CLIONEDB_AUTH_TOKEN: legacy ? authToken : 'old-token',
+      CLIONEDB_ENCRYPTION_KEY: legacy ? key.toString('hex') : 'old-key',
+    },
     stdio: ['ignore', 'ignore', 'pipe'],
   });
   const exited = once(child, 'exit');
@@ -32,10 +40,11 @@ async function start(dir, t, flags = [], keyEncoding = 'base64') {
 }
 
 test('real SDKs can read v0, commit, roll back and recover after restart', { timeout: 30000 }, async t => {
-  const dir = await mkdtemp(join(tmpdir(), 'clionedb-sdk-'));
+  const root = await mkdtemp(join(tmpdir(), 'limebase-sdk-'));
+  const dir = join(root, 'clionedb-data');
   try {
     await cp(fixture, dir, { recursive: true });
-    const { url, stop } = await start(dir, t, ['--incremental']);
+    const { url, stop } = await start(root, t, ['--data-dir', dir, '--incremental']);
     for (const path of ['/v2/pipeline', '/v3/pipeline', '/v3/cursor']) {
       for (const authorization of ['', 'Bearer incorrect']) {
         const response = await fetch(url + path, { method: 'POST', headers: { authorization }, body: 'invalid' });
@@ -68,7 +77,7 @@ test('real SDKs can read v0, commit, roll back and recover after restart', { tim
     assert.ok((await readdir(join(dir, 'notes', 'wal'))).length > 0);
     await stop();
 
-    const restarted = await start(dir, t, [], 'hex');
+    const restarted = await start(root, t, [], true);
     const reader = createClient({ url: restarted.url, authToken });
     const result = await reader.execute('SELECT body FROM notes ORDER BY rowid');
     assert.deepEqual(result.rows.map(r => r.body), ['written by v0', 'first', 'second', 'from Turso SDK']);
@@ -82,6 +91,6 @@ test('real SDKs can read v0, commit, roll back and recover after restart', { tim
     }
     await restarted.stop();
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    await rm(root, { recursive: true, force: true });
   }
 });

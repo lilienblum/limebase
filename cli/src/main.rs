@@ -9,8 +9,9 @@ use std::{env, net::SocketAddr, path::PathBuf, sync::Arc};
 
 #[derive(Parser)]
 #[command(
+    name = "limebase",
     version,
-    about = "Try clionedb over HTTP with a Turso or libSQL client"
+    about = "Try limebase over HTTP with a Turso or libSQL client"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -23,7 +24,7 @@ enum Command {
     Serve {
         #[arg(long, default_value = "127.0.0.1:8080")]
         listen: SocketAddr,
-        /// Local object directory (default: ./clionedb-data).
+        /// Local object directory (default: ./limebase-data).
         #[arg(long, conflicts_with = "s3")]
         data_dir: Option<PathBuf>,
         /// Use the S3-compatible bucket configured through AWS environment variables.
@@ -41,6 +42,14 @@ enum Command {
     },
 }
 
+fn env_setting(primary: &str, previous: &str) -> Result<String> {
+    env::var_os(primary)
+        .or_else(|| env::var_os(previous))
+        .with_context(|| format!("set {primary}"))?
+        .into_string()
+        .map_err(|_| anyhow::anyhow!("{primary} must be valid UTF-8"))
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let Command::Serve {
@@ -51,13 +60,12 @@ async fn main() -> Result<()> {
         read_cache_bytes,
         prefix,
     } = Cli::parse().command;
-    let token = env::var("CLIONEDB_AUTH_TOKEN").context("set CLIONEDB_AUTH_TOKEN")?;
+    let token = env_setting("LIMEBASE_AUTH_TOKEN", "CLIONEDB_AUTH_TOKEN")?;
     ensure!(
         !token.is_empty() && token.bytes().all(|b| b.is_ascii_graphic()),
-        "CLIONEDB_AUTH_TOKEN must be a nonempty token without whitespace"
+        "LIMEBASE_AUTH_TOKEN must be a nonempty token without whitespace"
     );
-    let secret = env::var("CLIONEDB_ENCRYPTION_KEY")
-        .context("set CLIONEDB_ENCRYPTION_KEY to the database's Base64-encoded 32-byte key")?;
+    let secret = env_setting("LIMEBASE_ENCRYPTION_KEY", "CLIONEDB_ENCRYPTION_KEY")?;
     let mut key = [0; 32];
     let valid_key = if secret.len() == 64 {
         hex::decode_to_slice(secret, &mut key).is_ok()
@@ -66,17 +74,23 @@ async fn main() -> Result<()> {
     };
     ensure!(
         valid_key,
-        "CLIONEDB_ENCRYPTION_KEY must encode 32 bytes in standard padded Base64 or 64-digit hex"
+        "LIMEBASE_ENCRYPTION_KEY must encode 32 bytes in standard padded Base64 or 64-digit hex"
     );
     let prefix = Path::parse(prefix)?;
     let store: Arc<dyn ObjectStore> = if s3 {
         Arc::new(AmazonS3Builder::from_env().build()?)
     } else {
-        let dir = data_dir.unwrap_or_else(|| PathBuf::from("clionedb-data"));
+        let default = PathBuf::from("limebase-data");
+        let previous = PathBuf::from("clionedb-data");
+        let dir = match data_dir {
+            Some(dir) => dir,
+            None if !default.try_exists()? && previous.try_exists()? => previous,
+            None => default,
+        };
         std::fs::create_dir_all(&dir)?;
         Arc::new(LocalFileSystem::new_with_prefix(dir)?)
     };
-    let mut db = clionedb::Database::new(store, prefix, key);
+    let mut db = limebase::Database::new(store, prefix, key);
     if incremental {
         db = db.with_incremental_writes();
     }
@@ -84,7 +98,7 @@ async fn main() -> Result<()> {
         db = db.with_read_cache_bytes(bytes);
     }
     let listener = tokio::net::TcpListener::bind(listen).await?;
-    eprintln!("Serving clionedb on http://{}", listener.local_addr()?);
+    eprintln!("Serving limebase on http://{}", listener.local_addr()?);
     axum::serve(listener, http::router(db, token)).await?;
     Ok(())
 }

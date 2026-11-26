@@ -1,12 +1,12 @@
 [package]
-name = "clionedb-cli"
+name = "limebase-cli"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
 publish = false
 
 [[bin]]
-name = "clionedb"
+name = "limebase"
 path = "src/main.rs"
 
 [dependencies]
@@ -14,7 +14,7 @@ anyhow = "1"
 axum = "0.8"
 base64 = "0.22"
 clap = { version = "4", features = ["derive"] }
-clionedb = { path = ".." }
+limebase = { path = ".." }
 hex = "0.4"
 libsql-hrana = "0.10"
 object_store = { version = "0.12.5", features = ["aws"] }

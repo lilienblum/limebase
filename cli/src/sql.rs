@@ -1,8 +1,8 @@
 use std::{collections::HashMap, sync::Arc};
 
 use anyhow::{Result, anyhow, bail, ensure};
-use clionedb::{Database, Transaction};
 use libsql_hrana::proto as p;
+use limebase::{Database, Transaction};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use turso::{Value, params::Params};
 use turso_parser::{

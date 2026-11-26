@@ -505,45 +505,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
-name = "clionedb"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "base64 0.22.1",
- "bytes",
- "hex",
- "object_store",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "thiserror",
- "tokio",
- "turso",
- "uuid",
-]
-
-[[package]]
-name = "clionedb-cli"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "axum",
- "base64 0.22.1",
- "clap",
- "clionedb",
- "hex",
- "libsql-hrana",
- "object_store",
- "serde_json",
- "subtle",
- "tokio",
- "turso",
- "turso_parser",
- "uuid",
-]
-
-[[package]]
 name = "colorchoice"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1452,6 +1413,45 @@ dependencies = [
  "bytes",
  "prost 0.12.6",
  "serde",
+]
+
+[[package]]
+name = "limebase"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "bytes",
+ "hex",
+ "object_store",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "turso",
+ "uuid",
+]
+
+[[package]]
+name = "limebase-cli"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "base64 0.22.1",
+ "clap",
+ "hex",
+ "libsql-hrana",
+ "limebase",
+ "object_store",
+ "serde_json",
+ "subtle",
+ "tokio",
+ "turso",
+ "turso_parser",
+ "uuid",
 ]
 
 [[package]]

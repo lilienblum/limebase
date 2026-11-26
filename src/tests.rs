@@ -215,9 +215,9 @@ async fn recovery_after_writer_process_loss() -> Result<()> {
                     "--ignored",
                     "--nocapture",
                 ])
-                .env("CLIONE_TEST_BUCKET", bucket.path())
-                .env("CLIONE_TEST_CRASH", point)
-                .env("CLIONE_TEST_FORMAT", mode)
+                .env("LIMEBASE_TEST_BUCKET", bucket.path())
+                .env("LIMEBASE_TEST_CRASH", point)
+                .env("LIMEBASE_TEST_FORMAT", mode)
                 .env("TMPDIR", cache.path())
                 .status()?;
             assert_eq!(status.code(), Some(86));
@@ -233,9 +233,9 @@ async fn recovery_after_writer_process_loss() -> Result<()> {
 #[tokio::test]
 #[ignore = "child process of recovery_after_writer_process_loss"]
 async fn crashing_writer() -> Result<()> {
-    let root = std::env::var_os("CLIONE_TEST_BUCKET").expect("test bucket");
+    let root = std::env::var_os("LIMEBASE_TEST_BUCKET").expect("test bucket");
     let db = database(file_store(std::path::Path::new(&root)));
-    let incremental = std::env::var("CLIONE_TEST_FORMAT").as_deref() == Ok("wal");
+    let incremental = std::env::var("LIMEBASE_TEST_FORMAT").as_deref() == Ok("wal");
     let db = if incremental {
         db.with_incremental_writes()
     } else {
@@ -248,7 +248,7 @@ async fn crashing_writer() -> Result<()> {
         matches!(prepared.record.payload, Some(Payload::Wal { .. })),
         incremental
     );
-    match std::env::var("CLIONE_TEST_CRASH").as_deref() {
+    match std::env::var("LIMEBASE_TEST_CRASH").as_deref() {
         Ok("before") => {}
         Ok("after") => {
             prepared.publish().await?;
@@ -262,7 +262,7 @@ async fn crashing_writer() -> Result<()> {
 #[ignore = "writes to the configured S3-compatible test bucket"]
 async fn s3_round_trip() -> Result<()> {
     for incremental in [false, true] {
-        let prefix = Path::from("clionedb-tests").child(Uuid::new_v4().to_string());
+        let prefix = Path::from("limebase-tests").child(Uuid::new_v4().to_string());
         let open = || -> Result<Database> {
             let store = AmazonS3Builder::from_env().build()?;
             Ok(Database::new(Arc::new(store), prefix.clone(), KEY))

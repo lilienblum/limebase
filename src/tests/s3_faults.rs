@@ -83,7 +83,7 @@ struct FaultyClient {
 #[async_trait::async_trait]
 impl HttpService for FaultyClient {
     async fn call(&self, req: HttpRequest) -> std::result::Result<HttpResponse, HttpError> {
-        if req.method() == "GET" && req.uri().path().contains("/clionedb-tests/") {
+        if req.method() == "GET" && req.uri().path().contains("/limebase-tests/") {
             self.faults.gets.fetch_add(1, Ordering::Relaxed);
         }
         match self.faults.take(&req) {
@@ -120,7 +120,7 @@ impl HttpService for FaultyClient {
 #[ignore = "writes to the configured S3-compatible test bucket"]
 async fn s3_commit_faults() -> Result<()> {
     for incremental in [false, true] {
-        let prefix = Path::from("clionedb-tests").child(Uuid::new_v4().to_string());
+        let prefix = Path::from("limebase-tests").child(Uuid::new_v4().to_string());
         let faults = Faults::default();
         let open = || -> Result<Database> {
             let store = AmazonS3Builder::from_env()
@@ -207,7 +207,7 @@ async fn s3_commit_faults() -> Result<()> {
 #[tokio::test]
 #[ignore = "writes to the configured S3-compatible test bucket"]
 async fn warm_read_request_counts() -> Result<()> {
-    let prefix = Path::from("clionedb-tests").child(Uuid::new_v4().to_string());
+    let prefix = Path::from("limebase-tests").child(Uuid::new_v4().to_string());
     let faults = Faults::default();
     let store = Arc::new(
         AmazonS3Builder::from_env()
