@@ -96,6 +96,11 @@ pub struct Database {
 }
 
 impl Database {
+    /// Object-store namespace containing this database's durable history.
+    pub fn storage_prefix(&self) -> &Path {
+        &self.prefix
+    }
+
     /// Use one stable object prefix and one externally held key per database.
     /// The store must support strongly consistent reads and atomic create-only PUTs.
     pub fn new(store: Arc<dyn ObjectStore>, prefix: Path, key: [u8; 32]) -> Self {

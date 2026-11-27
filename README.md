@@ -32,6 +32,22 @@ db.close();
 
 For bucket and replica options, run `cargo run -p limebase-cli -- serve --help`.
 
+## Serve multiple databases
+
+Declare the names at startup. One server and port can serve both databases.
+
+```sh
+limebase serve --data-dir ./limebase-data --database main --database reports
+```
+
+Connect an SDK to `http://127.0.0.1:8080/databases/main/` or `http://127.0.0.1:8080/databases/reports/`, including the trailing slash. Each database has its own tables, transactions, commit revisions, and replication history. The CLI client token grants access to all configured databases, and the CLI uses the same encryption key for each. Unknown database URLs return HTTP 404.
+
+By default these databases live at the object-store prefixes `databases/main` and `databases/reports`. In named mode, `--prefix tenants` selects `tenants/main` and `tenants/reports`. A server previously using the default prefix can reopen its existing data with `--database main`. Starting without any `--database` flags preserves the original root SQL URL and single-database prefix. Removing a name from startup configuration stops serving it and keeps its stored data.
+
+In a cluster, declare the same names on each member and keep using member base URLs for `--node-url` and `--peer`. For a member mounted at `/foobar`, clients use `/foobar/databases/main/`. Each database runs its own election and replication loop, so background bucket probes increase with the number of configured databases. The common load-balancer check at `/foobar/ready` returns HTTP 204 while the node can serve any configured database. Use `/foobar/databases/main/ready` to check that database specifically. Give a fresh replacement the same names, bucket, parent prefix, and key to recover their contents.
+
+For a manual read replica, declare the same names and pass the primary's base URL to `--replica-of`. Each named replica returns HTTP 503 until it has a verified local snapshot. Healthy databases can keep serving while another database recovers. Manual epoch and handoff commands operate on one database at a time. For maintenance, pass the database's full object prefix, for example `limebase epoch --s3 --prefix databases/reports`.
+
 ## Run a peer cluster
 
 Point your load balancer at all members. Each member runs the same server and can accept SQL. Use a load balancer with locality-aware routing to send clients to a nearby node. Each node also needs its own directly reachable address for peer traffic.
@@ -91,6 +107,24 @@ let app = app.nest("/foobar", cluster.router(client_token)?);
 
 This member serves SQL at `/foobar/v3/pipeline` and its load-balancer check at `/foobar/ready`. Set an HTTP client's database URL to `https://example.com/foobar/` so relative requests resolve under the mount. Limebase accepts member addresses with or without the final slash. For a member mounted at the host root, use `app.merge(cluster.router(client_token)?)`.
 
+For multiple databases, build a map of names to database handles at startup and mount one router. In this example `store` is the shared object store and `parent` is its `databases` prefix.
+
+```rust,ignore
+use limebase_server::databases::{DatabaseName, cluster_router};
+use std::collections::BTreeMap;
+
+let mut databases = BTreeMap::new();
+for name in ["main", "reports"] {
+    let name: DatabaseName = name.parse()?;
+    let db = limebase::Database::new(store.clone(), name.storage_prefix(&parent), key);
+    databases.insert(name, db);
+}
+let routes = cluster_router(
+    databases, local_replica_dir, &node_url, &peers, &client_token, &replication_token,
+).await?;
+let app = app.nest("/foobar", routes);
+```
+
 A host with its own SQL API can mount `cluster.peer_router()`, use `cluster.local_database()` for replica reads, and call `cluster.route().await` for leader requests. The returned route contains the local fenced database or the address to forward to. With this setup, members probe the authenticated peer writer endpoint. Hosts that expose a separate SQL path should also check that path from the load balancer. Mounting `cluster.router(client_token)` enables end-to-end Hrana probes between members. [Embedded cluster API](limebase-cli/src/cluster.rs)
 
 Single-server operation and manually configured read replicas (`--replica-of`) are also supported. [Manual writer ownership](docs/storage-format.md#format-3-and-writer-ownership)
@@ -109,6 +143,8 @@ On a Mac with local RustFS, we updated one row at a time in a database seeded wi
 The run measured 32 updates, 32 warm reads, and four cold reads per mode over loopback. [Benchmark setup and results](docs/rustfs-testing.md#loopback-measurements)
 
 ## Development
+
+With Docker running, use `just test` to run the same checks as CI. It checks Rust formatting and lints, installs and type-checks the Bun test dependencies, and runs the Rust workspace, both SQL SDKs, and cluster failover and recovery tests against a disposable RustFS bucket. [Test scenarios](docs/rustfs-testing.md)
 
 With Rust and rustfmt installed, run `mise install` and `mise exec -- hk install --mise` once per clone. The pre-commit hook runs `bun fmt` on supported files and rustfmt on Rust sources. It stages formatting changes and restores any unstaged edits. [Hook configuration](hk.pkl) · [hk setup](https://hk.jdx.dev/getting_started)
 

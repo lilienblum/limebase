@@ -2,12 +2,24 @@
 
 RustFS 1.0.7 passed all six Limebase S3 tests on an Apple silicon Mac, using a single server, a fresh bucket, and a loopback endpoint. The suite covers competing publications, lost replies, paged reads, recovery, and cleanup. Use the same suite against each live backend when qualifying it for deployment. [RustFS release](https://github.com/rustfs/rustfs/releases/tag/1.0.7)
 
-With a local Docker engine running and the project's Rust and Bun toolchains installed, run these commands from the repository root. Testcontainers starts a fresh `rustfs/rustfs:1.0.7` container on a dynamically assigned loopback port. The runner creates its own credentials and bucket, runs the storage and cluster recovery tests, and removes the container and its data. The outage test stops RustFS while Limebase serves replica reads through one load-balanced SQL URL, then restarts the same bucket and verifies that writes resume. CI runs the same command.
+With Rust, rustfmt, Clippy, and Docker installed, run `mise install` once to get the project's Bun and just versions. Start Docker and run the full suite from the repository root.
 
 ```sh
-bun install --cwd e2e --frozen-lockfile
-bun e2e/rustfs.ts
+just test
 ```
+
+Bun builds the CLI, runs the Rust workspace and SDK tests, and exercises the cluster against both filesystem storage and RustFS. The RustFS suite starts its own `rustfs/rustfs:1.0.7` container in `beforeAll`, creates credentials and a bucket, and removes the container and its volumes in `afterAll`. Each scenario uses a fresh object prefix. Docker startup or storage-test failures fail the run. To run only the RustFS cases, use `bun test e2e/rustfs.test.ts`.
+
+| Failure exercised                                                    | What the tests verify                                                                                                                                                                            |
+| -------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Competing replacements or an active writer lost during a transaction | A fresh leader recovers acknowledged rows, drops uncommitted changes, and rejects the previous transaction handle.                                                                               |
+| Concurrent commits and lagging replicas across named databases       | One commit consumes a transaction handle. A pinned read keeps its snapshot and reports a conflict if the client requires a newer revision.                                                       |
+| Missing or damaged checkpoints on cold startup                       | Affected databases reject reads and writes, a healthy sibling stays writable, and restoring the original objects lets recovery finish.                                                           |
+| Complete bucket outage                                               | One load balancer continues serving verified replica reads. A member joining with an empty disk can forward reads. Offline writes fail, and the member catches up locally after RustFS restarts. |
+| Interrupted or misrouted replication                                 | The follower retries from the last verified revision while a sibling database continues replicating.                                                                                             |
+| Damaged local checkpoint on a manual read replica                    | Healthy siblings serve reads during restart. The damaged database resumes serving after its checkpoint is repaired.                                                                              |
+| Lost HTTP response after a forwarded write                           | The follower reports an unknown outcome. A cold replacement finds exactly one committed row after the connection is cut.                                                                         |
+| Lost object-store replies                                            | Recovery resolves the durable outcome against the receipt, including when the caller could not determine whether a commit succeeded.                                                             |
 
 For an existing test bucket, configure `AWS_BUCKET`, `AWS_REGION`, `AWS_ENDPOINT`, and the S3 credentials and run the same suite directly. Set `AWS_ALLOW_HTTP=true` for a loopback HTTP endpoint. Tests use fresh object prefixes.
 

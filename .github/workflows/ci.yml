@@ -11,25 +11,16 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
+    env:
+      RUSTUP_TOOLCHAIN: stable
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: Check Rust and build the CLI
-        run: |
-          rustup toolchain install stable --profile minimal --component clippy --component rustfmt
-          cargo +stable fmt --all --check
-          cargo +stable clippy --locked --workspace --all-features --all-targets -- -D warnings
-          cargo +stable test --locked --workspace
-          cargo +stable build --locked -p limebase-cli
-      - uses: oven-sh/setup-bun@v2
+      - name: Install Rust toolchain
+        run: rustup toolchain install stable --profile minimal --component clippy --component rustfmt
+      - uses: jdx/mise-action@v3
         with:
-          bun-version: 1.4.4
-      - name: Type-check and run SDK tests
-        working-directory: e2e
-        run: |
-          bun install --frozen-lockfile
-          bun check
-          bun test
-      - name: Test S3 storage and cluster recovery on RustFS
-        run: bun e2e/rustfs.ts
+          install_args: bun just
+      - name: Run all checks
+        run: just test

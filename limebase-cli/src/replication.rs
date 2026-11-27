@@ -1,7 +1,8 @@
 use std::time::Duration;
 
 use anyhow::{Result, ensure};
-use limebase::ReadReplica;
+use axum::Router;
+use limebase::{Database, ReadReplica};
 use reqwest::{Client, StatusCode, Url, redirect::Policy};
 
 /// One publication per response supplies backpressure and bounds in-flight work.
@@ -9,11 +10,10 @@ pub struct Follower {
     client: Client,
     endpoint: Url,
     token: String,
-    replica: ReadReplica,
 }
 
 impl Follower {
-    pub fn new(mut primary: Url, token: String, replica: ReadReplica) -> Result<Self> {
+    pub fn new(mut primary: Url, token: String) -> Result<Self> {
         ensure!(
             matches!(primary.scheme(), "http" | "https"),
             "expected an HTTP(S) primary"
@@ -38,16 +38,37 @@ impl Follower {
             client,
             endpoint: primary,
             token,
-            replica,
         })
     }
 
-    async fn advance(&mut self) -> Result<bool> {
+    pub fn start_named(self, db: Database, client_token: String) -> Router {
+        let (routes, serve) = limebase_server::recovering_replica_router(client_token);
+        tokio::spawn(async move {
+            let mut retry = Duration::from_secs(1);
+            let replica = loop {
+                match ReadReplica::open(db.clone()).await {
+                    Ok(replica) => break replica,
+                    Err(err) => {
+                        eprintln!(
+                            "Cannot recover local replica {}: {err}",
+                            db.storage_prefix()
+                        );
+                        tokio::time::sleep(retry).await;
+                        retry = (retry * 2).min(Duration::from_secs(30));
+                    }
+                }
+            };
+            self.run(replica, serve).await;
+        });
+        routes
+    }
+
+    async fn advance(&self, replica: &mut ReadReplica) -> Result<bool> {
         let response = self
             .client
             .post(self.endpoint.clone())
             .bearer_auth(&self.token)
-            .json(&self.replica.position())
+            .json(&replica.position())
             .send()
             .await?;
         if response.status() == StatusCode::NO_CONTENT {
@@ -58,14 +79,21 @@ impl Follower {
             "primary returned {}",
             response.status()
         );
-        self.replica.apply(response.bytes().await?).await?;
+        replica.apply(response.bytes().await?).await?;
         Ok(true)
     }
 
-    pub async fn run(mut self) {
+    pub async fn run(self, mut replica: ReadReplica, on_snapshot: impl FnOnce(&ReadReplica)) {
         let mut retry = Duration::from_secs(1);
+        let mut on_snapshot = Some(on_snapshot);
         loop {
-            match self.advance().await {
+            // An empty directory has no verified view of the primary yet.
+            if replica.position().is_some()
+                && let Some(ready) = on_snapshot.take()
+            {
+                ready(&replica);
+            }
+            match self.advance(&mut replica).await {
                 Ok(changed) => {
                     retry = Duration::from_secs(1);
                     if !changed {
@@ -73,7 +101,7 @@ impl Follower {
                     }
                 }
                 Err(err) => {
-                    eprintln!("Replication paused at {:?}: {err}", self.replica.position());
+                    eprintln!("Replication paused at {:?}: {err}", replica.position());
                     tokio::time::sleep(retry).await;
                     retry = (retry * 2).min(Duration::from_secs(30));
                 }

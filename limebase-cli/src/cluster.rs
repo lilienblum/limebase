@@ -248,6 +248,19 @@ impl Cluster {
         &self.0.state.node
     }
 
+    /// True when this member can serve SQL locally or through a peer.
+    pub async fn can_serve_sql(&self) -> bool {
+        if self.local_position().is_some() {
+            return true;
+        }
+        // A slow writer probe must not hold up a working replica route.
+        tokio::select! {
+            true = self.leader_ready() => true,
+            Some(_) = self.ready_replica(0), if self.0.state.sql_token.get().is_some() => true,
+            else => false,
+        }
+    }
+
     pub(crate) fn sql_client(&self) -> &Client {
         &self.0.state.sql_client
     }
@@ -390,17 +403,7 @@ async fn status(State(cluster): State<Cluster>) -> Json<PeerStatus> {
 }
 
 async fn sql_readiness(State(cluster): State<Cluster>) -> StatusCode {
-    // A warm replica can serve reads even while every bucket probe is failing.
-    if cluster.local_position().is_some() {
-        return StatusCode::NO_CONTENT;
-    }
-    // Cold Hrana nodes can proxy to a writer or a verified replica. A slow
-    // writer probe must not hold up a working replica route.
-    readiness(tokio::select! {
-        true = cluster.leader_ready() => true,
-        Some(_) = cluster.ready_replica(0), if cluster.0.state.sql_token.get().is_some() => true,
-        else => false,
-    })
+    readiness(cluster.can_serve_sql().await)
 }
 
 async fn leader_readiness(State(cluster): State<Cluster>) -> StatusCode {

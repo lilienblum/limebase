@@ -1,6 +1,8 @@
 import { expect, onTestFinished, test } from "bun:test";
 import { createClient } from "@libsql/client";
-import { authToken, workspace } from "./fixtures";
+import { authToken, workspace, buildTestServer } from "./fixtures";
+
+buildTestServer();
 
 function hrana(url: string) {
   function post(path: string, body: unknown) {

@@ -1,9 +1,12 @@
 //! Exercise the embedding API with different storage latencies for two peers.
-use std::{sync::Arc, time::Duration};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use anyhow::Result;
 use limebase::Database;
-use limebase_server::cluster::{Cluster, Route};
+use limebase_server::{
+    cluster::{Cluster, Route},
+    databases::{DatabaseName, cluster_router},
+};
 use object_store::{
     memory::InMemory,
     path::Path,
@@ -11,6 +14,148 @@ use object_store::{
 };
 use reqwest::Url;
 use tokio::{net::TcpListener, time::timeout};
+
+#[test]
+fn named_member_urls_resolve_relative_client_requests() -> Result<()> {
+    let name: DatabaseName = "orders".parse()?;
+    for base in ["https://example.test/app", "https://example.test/app/"] {
+        let member = name.member_url(&Url::parse(base)?)?;
+        assert_eq!(
+            member.join("v3/pipeline")?.as_str(),
+            "https://example.test/app/databases/orders/v3/pipeline"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn named_clusters_reject_overlapping_histories_before_opening_members() -> Result<()> {
+    let store = Arc::new(InMemory::new());
+    let member = Url::parse("http://example.test/db")?;
+    let temp = tempfile::tempdir()?;
+    let replica_dir = temp.path().join("replica");
+    for second in ["notes", "notes/commits/subtree"] {
+        let databases = BTreeMap::from([
+            (
+                "orders".parse()?,
+                Database::new(store.clone(), Path::from("notes"), [42; 32]),
+            ),
+            (
+                "reports".parse()?,
+                Database::new(store.clone(), Path::from(second), [42; 32]),
+            ),
+        ]);
+        let result =
+            cluster_router(databases, &replica_dir, &member, &[], "clients", "peers").await;
+        assert!(matches!(result, Err(err) if err.to_string().contains("overlap")));
+        assert!(!replica_dir.exists());
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn case_distinct_store_prefixes_have_independent_local_replicas() -> Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let base = Url::parse(&format!("http://{}", listener.local_addr()?))?;
+    let dir = tempfile::tempdir()?;
+    let store = Arc::new(InMemory::new());
+    let mut databases = BTreeMap::new();
+    let cases = [
+        ("orders", "Tenants/Orders", 10),
+        ("reports", "tenants/orders", 20),
+    ];
+    for (name, prefix, value) in cases {
+        let db = Database::new(store.clone(), Path::from(prefix), [42; 32]);
+        db.execute(
+            &format!("CREATE TABLE notes AS SELECT {value} AS value"),
+            (),
+        )
+        .await?;
+        databases.insert(name.parse()?, db);
+    }
+    let routes = cluster_router(databases, dir.path(), &base, &[], "clients", "peers").await?;
+    let server = tokio::spawn(axum::serve(listener, routes).into_future());
+    let client = reqwest::Client::new();
+    for (name, prefix, value) in cases {
+        let url = name.parse::<DatabaseName>()?.member_url(&base)?;
+        timeout(Duration::from_secs(15), async {
+            while client.get(url.join("ready/local")?).send().await?.status() != 204 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            anyhow::Ok(())
+        })
+        .await??;
+        let query = serde_json::json!({
+            "requests": [{"type": "execute", "stmt": {"sql": "SELECT value FROM notes"}}]
+        });
+        let result = client
+            .post(url.join("v3/pipeline")?)
+            .bearer_auth("clients")
+            .header("x-limebase-read", "local")
+            .json(&query)
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<serde_json::Value>()
+            .await?;
+        assert_eq!(
+            result["results"][0]["response"]["result"]["rows"][0][0]["value"],
+            value.to_string()
+        );
+        assert!(dir.path().join(name).join(prefix).is_dir());
+    }
+    server.abort();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_warming_database_keeps_its_own_readiness_on_a_shared_mount() -> Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let base = Url::parse(&format!("http://{}/foobar/", listener.local_addr()?))?;
+    let dir = tempfile::tempdir()?;
+    let stalled = ThrottledStore::new(
+        InMemory::new(),
+        ThrottleConfig {
+            wait_get_per_call: Duration::from_secs(120),
+            ..Default::default()
+        },
+    );
+    let databases = BTreeMap::from([
+        (
+            "orders".parse()?,
+            Database::new(Arc::new(InMemory::new()), Path::from("orders"), [42; 32]),
+        ),
+        (
+            "reports".parse()?,
+            Database::new(Arc::new(stalled), Path::from("reports"), [42; 32]),
+        ),
+    ]);
+    let routes = cluster_router(databases, dir.path(), &base, &[], "clients", "peers").await?;
+    let app = axum::Router::new().nest("/foobar", routes);
+    let server = tokio::spawn(axum::serve(listener, app).into_future());
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()?;
+    let orders = base.join("databases/orders/ready")?;
+    timeout(Duration::from_secs(15), async {
+        while client.get(orders.clone()).send().await?.status() != 204 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        anyhow::Ok(())
+    })
+    .await??;
+    assert_eq!(
+        client
+            .get(base.join("databases/reports/ready")?)
+            .send()
+            .await?
+            .status(),
+        503
+    );
+    assert_eq!(client.get(base.join("ready")?).send().await?.status(), 204);
+    server.abort();
+    Ok(())
+}
 
 #[tokio::test]
 async fn trailing_slash_aliases_cannot_count_as_separate_members() -> Result<()> {

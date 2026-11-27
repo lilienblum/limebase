@@ -1,6 +1,6 @@
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -49,6 +49,34 @@ pub fn router(db: limebase::Database, token: String, replication_token: Option<S
         );
     }
     routes
+}
+
+/// Serve SQL after the caller has recovered the local read replica. Until then
+/// authenticated SQL requests receive HTTP 503, independently of sibling routes.
+pub fn recovering_replica_router(token: String) -> (Router, impl FnOnce(&limebase::ReadReplica)) {
+    let ready = Arc::new(OnceLock::<App>::new());
+    let routes = sql_routes()
+        .route_layer(middleware::from_fn_with_state(ready.clone(), replica_ready))
+        .route_layer(middleware::from_fn_with_state(Arc::new(token), authorize));
+    (routes, move |replica| {
+        ready.get_or_init(|| Server::new(replica.database().clone(), String::new()));
+    })
+}
+
+async fn replica_ready(
+    State(ready): State<Arc<OnceLock<App>>>,
+    mut req: Request,
+    next: Next,
+) -> Response {
+    let Some(app) = ready.get() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "local replica is recovering",
+        )
+            .into_response();
+    };
+    req.extensions_mut().insert(app.clone());
+    next.run(req).await
 }
 
 pub(crate) fn sql_routes() -> Router {

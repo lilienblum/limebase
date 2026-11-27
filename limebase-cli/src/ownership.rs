@@ -61,6 +61,10 @@ pub struct Ownership {
 }
 
 impl Ownership {
+    pub fn manually_managed(&self) -> bool {
+        self.promote_from.is_some() || self.primary_epoch.is_some() || self.handoff_on_shutdown
+    }
+
     pub async fn attach(&self, db: Database) -> Result<Database> {
         let epoch = if let Some(expected) = &self.promote_from {
             let expected = match expected {

@@ -3,11 +3,94 @@ import { cp, readdir, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { createClient } from "@libsql/client";
 import { connect } from "@tursodatabase/serverless";
-import { authToken, binary, key, workspace } from "./fixtures";
+import {
+  authToken,
+  binary,
+  eventually,
+  key,
+  workspace,
+  buildTestServer,
+} from "./fixtures";
+
+buildTestServer();
 
 const fixture = join(import.meta.dir, "../limebase/tests/fixtures/format-1");
 
 describe.serial("Hrana over HTTP", () => {
+  test("declared databases reopen existing data and isolate transactions and replicas", async () => {
+    const { root, start } = await workspace("named-databases", null);
+    const single = await start([]);
+    const original = createClient({ url: single.url, authToken });
+    await original.execute("CREATE TABLE notes AS SELECT 'original' AS body");
+    original.close();
+    await single.stop();
+
+    const names = ["--database", "main", "--database", "reports"];
+    const replicationToken = "named-replication";
+    const server = await start(names, { replicationToken });
+    const open = (url: string, name: string) => {
+      const client = createClient({
+        url: url + "/databases/" + name + "/",
+        authToken,
+      });
+      onTestFinished(() => client.close());
+      return client;
+    };
+    const main = open(server.url, "main");
+    const reports = open(server.url, "reports");
+    const tx = await main.transaction("write");
+    await tx.execute("INSERT INTO notes VALUES ('rollback')");
+    await reports.execute("CREATE TABLE notes AS SELECT 'report' AS body");
+    await tx.rollback();
+    const rows = async (client: ReturnType<typeof open>) =>
+      (await client.execute("SELECT body FROM notes ORDER BY rowid")).rows.map(
+        (row) => row.body,
+      );
+    expect(await rows(main)).toEqual(["original"]);
+    expect(await rows(reports)).toEqual(["report"]);
+    for (const path of ["/v3/pipeline", "/databases/missing/v3/pipeline"]) {
+      expect((await fetch(server.url + path, { method: "POST" })).status).toBe(
+        404,
+      );
+    }
+
+    const follower = await start(
+      [...names, "--data-dir", join(root, "copy"), "--replica-of", server.url],
+      { replicationToken },
+    );
+    for (const [name, expected] of [
+      ["main", "original"],
+      ["reports", "report"],
+    ]) {
+      const reader = open(follower.url, name);
+      await eventually(
+        async () => expect(await rows(reader)).toEqual([expected]),
+        10_000,
+      );
+    }
+    await server.stop();
+    const subset = await start(["--database", "reports"]);
+    expect(await rows(open(subset.url, "reports"))).toEqual(["report"]);
+    expect(
+      (
+        await fetch(subset.url + "/databases/main/v3/pipeline", {
+          method: "POST",
+        })
+      ).status,
+    ).toBe(404);
+    await subset.stop();
+    const reopened = await start([]);
+    const legacy = createClient({ url: reopened.url, authToken });
+    onTestFinished(() => legacy.close());
+    expect(await rows(legacy)).toEqual(["original"]);
+    for (const flags of [
+      ["--database", "main", "--database", "main"],
+      ["--database", "../main"],
+    ]) {
+      await expect(start(flags)).rejects.toThrow(/name|invalid value/i);
+    }
+  }, 30_000);
+
   test("real SDKs can read v0, commit, roll back and recover after restart", async () => {
     const { root, start } = await workspace("sdk");
     const dir = join(root, "clionedb-data");
@@ -108,6 +191,112 @@ describe.serial("Hrana over HTTP", () => {
 });
 
 describe.serial("Primary and replica recovery", () => {
+  test("a follower retries the same revision after receiving another database's frame or a partial frame", async () => {
+    const { root, start } = await workspace("replication-interrupt");
+    const names = ["--database", "orders", "--database", "reports"];
+    const options = { replicationToken: "test-replication" };
+    const primary = await start(
+      [...names, "--data-dir", join(root, "primary")],
+      options,
+    );
+    function client(base: string, name: string) {
+      const db = createClient({
+        url: base + "/databases/" + name + "/",
+        authToken,
+      });
+      onTestFinished(() => db.close());
+      return db;
+    }
+    for (const name of ["orders", "reports"]) {
+      const db = client(primary.url, name);
+      await db.execute(`CREATE TABLE notes AS SELECT '${name}' AS body`);
+      await db.execute("INSERT INTO notes VALUES ('second')");
+    }
+
+    const positions: string[] = [];
+    const frameSizes: number[] = [];
+    let repaired = false;
+    const proxy = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(request) {
+        const path = new URL(request.url).pathname;
+        const body = await request.text();
+        const forward = (route: string, position: string) =>
+          fetch(primary.url + route, {
+            method: "POST",
+            headers: {
+              authorization: request.headers.get("authorization")!,
+              "content-type": "application/json",
+            },
+            body: position,
+          }).catch(
+            () =>
+              new Response("replication upstream unavailable", { status: 502 }),
+          );
+        if (
+          repaired ||
+          path !== "/databases/orders/replication/v1/next" ||
+          body === "null"
+        ) {
+          return forward(path, body);
+        }
+        positions.push(body);
+        if (positions.length <= 2) {
+          const wrongDatabase = positions.length === 1;
+          const full = wrongDatabase
+            ? await forward("/databases/reports/replication/v1/next", "null")
+            : await forward(path, body);
+          if (full.status !== 200) return full;
+          const bytes = await full.bytes();
+          frameSizes.push(bytes.length);
+          return new Response(
+            wrongDatabase ? bytes : bytes.subarray(0, bytes.length - 1),
+          );
+        }
+        return new Response(null, { status: 204 });
+      },
+    });
+    onTestFinished(() => proxy.stop(true));
+    const follower = await start(
+      [
+        ...names,
+        "--data-dir",
+        join(root, "follower"),
+        "--replica-of",
+        proxy.url.origin,
+      ],
+      options,
+    );
+    try {
+      const orders = client(follower.url, "orders");
+      const reports = client(follower.url, "reports");
+      const bodies = async (db: ReturnType<typeof client>) =>
+        (await db.execute("SELECT body FROM notes ORDER BY rowid")).rows.map(
+          (row) => row.body,
+        );
+      await eventually(() =>
+        expect(positions.length).toBeGreaterThanOrEqual(3),
+      );
+      expect(frameSizes).toHaveLength(2);
+      expect(Math.min(...frameSizes)).toBeGreaterThan(40);
+      expect(new Set(positions).size).toBe(1);
+      expect(JSON.parse(positions[0]).revision).toBe(1);
+      expect(await bodies(orders)).toEqual(["orders"]);
+      await eventually(async () =>
+        expect(await bodies(reports)).toEqual(["reports", "second"]),
+      );
+      repaired = true;
+      await eventually(async () =>
+        expect(await bodies(orders)).toEqual(["orders", "second"]),
+      );
+    } finally {
+      // Drain background polls while the upstream is still available.
+      await follower.stop();
+      await proxy.stop();
+    }
+  }, 45_000);
+
   test("a replica follows committed changes, reads offline and resumes after restart", async () => {
     const { root, start } = await workspace("replication");
     const primaryDir = join(root, "primary");
@@ -377,3 +566,80 @@ describe.serial("Filesystem object-store recovery", () => {
     await replacement.stop();
   }, 30000);
 });
+
+test("damaged manual replicas recover independently while healthy siblings serve offline", async () => {
+  const { root, start } = await workspace("named-replica-recovery");
+  const names = ["--database", "orders", "--database", "reports"];
+  const credentials = { replicationToken: "replica-recovery" };
+  const primary = await start(
+    [...names, "--data-dir", join(root, "primary")],
+    credentials,
+  );
+  const local = join(root, "follower");
+  const startFollower = () =>
+    start(
+      [...names, "--data-dir", local, "--replica-of", primary.url],
+      credentials,
+    );
+  const open = (url: string, database: string) => {
+    const client = createClient({
+      url: url + "/databases/" + database + "/",
+      authToken,
+    });
+    onTestFinished(() => client.close());
+    return client;
+  };
+  const follower = await startFollower();
+  for (const database of ["reports", "orders"]) {
+    if (database === "orders") {
+      const cold = open(follower.url, database);
+      await expect(cold.execute("SELECT 1")).rejects.toThrow(/503/);
+    }
+    await open(primary.url, database).execute(
+      "CREATE TABLE data AS SELECT ? AS value",
+      [database],
+    );
+    const client = open(follower.url, database);
+    await eventually(async () => {
+      expect(
+        (await client.execute("SELECT value FROM data")).rows[0].value,
+      ).toBe(database);
+    });
+  }
+  await Promise.all([follower.stop(), primary.stop()]);
+
+  const images = join(local, "notes", "orders", "images");
+  const [image] = await readdir(images);
+  const file = Bun.file(join(images, image));
+  const saved = await file.bytes();
+  await Bun.write(file, "damaged checkpoint");
+
+  const restarted = await startFollower();
+  const healthy = open(restarted.url, "reports");
+  await eventually(async () => {
+    expect(
+      (await healthy.execute("SELECT value FROM data")).rows[0].value,
+    ).toBe("reports");
+  });
+  const endpoint = restarted.url + "/databases/orders/v3/pipeline";
+  expect((await fetch(endpoint, { method: "POST" })).status).toBe(401);
+  expect(
+    (
+      await fetch(endpoint, {
+        method: "POST",
+        headers: { authorization: "Bearer " + authToken },
+      })
+    ).status,
+  ).toBe(503);
+
+  await Bun.write(file, saved);
+  const restored = open(restarted.url, "orders");
+  await eventually(async () => {
+    expect(
+      (await restored.execute("SELECT value FROM data")).rows[0].value,
+    ).toBe("orders");
+  });
+  await expect(restored.execute("DELETE FROM data")).rejects.toThrow(
+    /SQLITE_READONLY/,
+  );
+}, 30_000);

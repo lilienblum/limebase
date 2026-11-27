@@ -1,13 +1,30 @@
-import { onTestFinished } from "bun:test";
+import { beforeAll, onTestFinished } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-export const binary = join(import.meta.dir, "../target/debug/limebase");
+export const repo = join(import.meta.dir, "..");
+export const binary = join(repo, "target/debug/limebase");
+let build: Promise<void> | undefined;
+
+// Register in each suite so a filtered test also builds the current checkout.
+export function buildTestServer() {
+  beforeAll(
+    () =>
+      (build ??= Bun.$`cargo build --locked -p limebase-cli --target-dir target`
+        .cwd(repo)
+        .then(() => {})),
+    1_200_000,
+  );
+}
 export const key = new Uint8Array(32).fill(0x42);
 export const authToken = "local-integration-test";
 
-export async function workspace(name: string, prefix = "notes") {
+export async function workspace(
+  name: string,
+  prefix: string | null = "notes",
+  env: NodeJS.ProcessEnv = Bun.env,
+) {
   const root = await mkdtemp(join(tmpdir(), `limebase-${name}-`));
   const cleanup: (() => Promise<void>)[] = [];
   onTestFinished(async () => {
@@ -30,11 +47,18 @@ export async function workspace(name: string, prefix = "notes") {
     } = {},
   ) {
     const child = Bun.spawn(
-      [binary, "serve", "--listen", listen, "--prefix", prefix, ...flags],
+      [
+        binary,
+        "serve",
+        "--listen",
+        listen,
+        ...(prefix === null ? [] : ["--prefix", prefix]),
+        ...flags,
+      ],
       {
         cwd,
         env: {
-          ...Bun.env,
+          ...env,
           LIMEBASE_REPLICATION_TOKEN: replicationToken,
           LIMEBASE_AUTH_TOKEN: legacy ? undefined : authToken,
           LIMEBASE_ENCRYPTION_KEY: legacy ? undefined : key.toBase64(),
@@ -100,4 +124,19 @@ export async function workspace(name: string, prefix = "notes") {
   }
 
   return { root, start };
+}
+
+export async function eventually<T>(
+  observe: () => T | Promise<T>,
+  timeout = 20_000,
+): Promise<T> {
+  const deadline = performance.now() + timeout;
+  for (;;) {
+    try {
+      return await observe();
+    } catch (err) {
+      if (performance.now() >= deadline) throw err;
+      await Bun.sleep(100);
+    }
+  }
 }
