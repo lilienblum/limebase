@@ -225,6 +225,60 @@ async fn local_disk_loss_withdraws_readiness_until_the_snapshot_verifies_again()
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn restart_repairs_a_truncated_mirror_slot_after_authority_recovers() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Arc::new(InMemory::new());
+    let authority =
+        Database::new(store.clone(), Path::from("notes"), [42; 32]).with_paged_checkpoints();
+    let first = authority
+        .execute("CREATE TABLE notes(n INTEGER)", ())
+        .await?;
+    let disk = Arc::new(LocalFileSystem::new_with_prefix(root.path())?);
+    let mut mirror = ReadReplica::open_for(&authority, disk).await?;
+    assert_eq!(mirror.seed_from(&authority).await?, Some(first));
+    let tip = authority
+        .execute("INSERT INTO notes VALUES (6)", ())
+        .await?;
+    assert_eq!(mirror.catch_up_from(&authority).await?, Some(tip));
+    drop(mirror);
+
+    let slot = Path::from(format!("notes/commits/{:020}", tip.revision));
+    let original = store.get(&slot).await?.bytes().await?;
+    let local_slot = root.path().join(slot.as_ref());
+    std::fs::write(&local_slot, &original[..3])?;
+    // The authority also has damage. Leave the node running as the bucket is
+    // restored so verification, retries and readiness use the normal cluster path.
+    store.put(&slot, original.slice(..2).into()).await?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let url = Url::parse(&format!("http://{}", listener.local_addr()?))?;
+    let node = Cluster::open(authority, root.path(), url.clone(), "peers".into()).await?;
+    let server = member(listener, &node).await?;
+    let id = node.node_id();
+    let client = Client::new();
+    for _ in 0..3 {
+        assert_eq!(
+            client.get(url.join("ready/local")?).send().await?.status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(std::fs::read(&local_slot)?, &original[..3]);
+    assert_eq!(store.get(&slot).await?.bytes().await?, original.slice(..2));
+    store.put(&slot, original.clone().into()).await?;
+    wait_ready(&client, &url, "ready/local").await?;
+    assert_eq!(std::fs::read(&local_slot)?, original);
+    assert_eq!(
+        std::fs::read_to_string(root.path().join(".limebase-node-id"))?.trim(),
+        id.to_string()
+    );
+    let tx = node.local_database().begin().await?;
+    let mut rows = tx.query("SELECT n FROM notes", ()).await?;
+    assert_eq!(rows.next().await?.unwrap().get::<i64>(0)?, 6);
+    server.abort();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn restarted_member_recovers_missed_epochs_without_sql_or_a_peer_stream() -> Result<()> {
     let store = Arc::new(InMemory::new());
     let authority = Database::new(store.clone(), Path::from("notes"), [42; 32]);

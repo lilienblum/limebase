@@ -539,7 +539,7 @@ async fn checkpoint_index_restart_request_counts() -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "writes to the configured S3-compatible test bucket"]
-async fn evicted_mvcc_writer_reopens_from_the_index_after_sustained_writes() -> Result<()> {
+async fn confirmed_local_writes_bound_strong_reads_and_evicted_writer_reopens() -> Result<()> {
     let faults = Faults::default();
     let store = Arc::new(
         s3_test_builder()
@@ -553,6 +553,7 @@ async fn evicted_mvcc_writer_reopens_from_the_index_after_sustained_writes() -> 
     let db = Database::new(store, s3_test_prefix(), KEY).with_paged_checkpoints();
     seed(&db).await?;
     let pinned = db.begin_concurrent().await?;
+    let stale = db.read_cache.lock().unwrap().clone();
     for _ in 2..=97 {
         let tx = db.begin_concurrent().await?;
         tx.execute("UPDATE accounts SET balance=balance+1", ())
@@ -561,22 +562,28 @@ async fn evicted_mvcc_writer_reopens_from_the_index_after_sustained_writes() -> 
     }
     drop(pinned);
     assert!(db.mvcc.lock().await.upgrade().is_none());
-    assert_eq!(db.read_cache.lock().unwrap().revision(), 1);
+    db.wait_for_index_worker().await;
+    assert_eq!(db.read_cache.lock().unwrap().revision(), 96);
     let before = faults.gets.load(Ordering::Relaxed);
-    db.scan_history(&db.read_cache).await?;
+    db.scan_from(stale).await?;
     let full_scan = faults.gets.load(Ordering::Relaxed) - before;
+    let before = faults.gets.load(Ordering::Relaxed);
+    let snapshot = db.begin().await?;
+    let mut rows = snapshot.query("SELECT balance FROM accounts", ()).await?;
+    assert_eq!(rows.next().await?.unwrap().get::<i64>(0)?, 106);
+    let strong_read = faults.gets.load(Ordering::Relaxed) - before;
     let before = faults.gets.load(Ordering::Relaxed);
     let tx = db.begin_concurrent().await?;
     let mut rows = tx.query("SELECT balance FROM accounts", ()).await?;
     assert_eq!(rows.next().await?.unwrap().get::<i64>(0)?, 106);
     let reopened = faults.gets.load(Ordering::Relaxed) - before;
     assert!(
-        full_scan >= 96 && reopened < 16,
-        "full scan {full_scan} GETs, reopened {reopened} GETs"
+        full_scan >= 96 && strong_read < 12 && reopened < 12,
+        "full scan {full_scan} GETs, strong read {strong_read}, reopened {reopened}"
     );
     eprintln!("evicted writer after 96 commits: {full_scan} scan GETs, {reopened} indexed GETs");
-    assert_eq!(db.read_cache.lock().unwrap().revision(), 1);
-    faults.inject("GET", "/commits/00000000000000000002", Fault::Unavailable);
+    assert_eq!(db.read_cache.lock().unwrap().revision(), 97);
+    faults.inject("GET", "/commits/00000000000000000098", Fault::Unavailable);
     assert!(matches!(db.begin().await, Err(Error::Storage(_))));
     faults.assert_consumed();
     Ok(())

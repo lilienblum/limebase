@@ -17,6 +17,132 @@ async fn frame(source: &Database, after: Option<Receipt>) -> Result<Bytes> {
 
 #[cfg(feature = "cluster")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cold_repair_verifies_the_whole_lineage_before_replacing_a_slot() -> Result<()> {
+    use object_store::throttle::{ThrottleConfig, ThrottledStore};
+    use std::time::Duration;
+
+    let source = db("data", 3).with_paged_checkpoints();
+    let first = source
+        .execute("CREATE TABLE counter(n INTEGER)", ())
+        .await?;
+    let disk = Arc::new(ThrottledStore::new(
+        InMemory::new(),
+        ThrottleConfig::default(),
+    ));
+    let local = || ReadReplica::on_demand_handle(&source, disk.clone());
+    let mut mirror = ReadReplica::resume_for(&source, local()).await?;
+    mirror.seed_from(&source).await?;
+    let tip = source.execute("INSERT INTO counter VALUES (6)", ()).await?;
+    mirror.catch_up_from(&source).await?;
+    drop(mirror);
+    let seed_path = crate::ReplicaBase::slot_path(&source, first.revision);
+    let tip_path = source.record_path(tip.revision);
+    let damaged = Bytes::from_static(b"bad");
+    disk.put(&seed_path, damaged.clone().into()).await?;
+
+    // A valid signed seed can still have a later slot on a different lineage.
+    let other = db("data", 3);
+    other.execute("CREATE TABLE counter(n INTEGER)", ()).await?;
+    let fork = other.execute("INSERT INTO counter VALUES (9)", ()).await?;
+    let fork_bytes = other.record_bytes(fork.revision).await?.unwrap();
+    disk.put(&tip_path, fork_bytes.clone().into()).await?;
+    let reader = local();
+    assert!(
+        ReadReplica::resume_cluster(&source, reader.clone())
+            .await
+            .is_err()
+    );
+    assert_eq!(disk.get(&seed_path).await?.bytes().await?, damaged);
+    assert_eq!(disk.get(&tip_path).await?.bytes().await?, fork_bytes);
+    assert!(matches!(reader.begin().await, Err(Error::ReplicaWarming)));
+
+    disk.put(&tip_path, damaged.clone().into()).await?;
+    let image = source
+        .record(first.revision)
+        .await?
+        .unwrap()
+        .path(&source.prefix);
+    let original = source.store.get(&image).await?.bytes().await?;
+    source.store.put(&image, damaged.clone().into()).await?;
+    assert!(
+        ReadReplica::resume_cluster(&source, reader.clone())
+            .await
+            .is_err()
+    );
+    assert_eq!(disk.get(&seed_path).await?.bytes().await?, damaged);
+    assert_eq!(disk.get(&tip_path).await?.bytes().await?, damaged);
+    source.store.put(&image, original.into()).await?;
+
+    // An interrupted replacement has no public cursor. A new start can repair
+    // both a staged checkpoint slot and the live tail from the same anchor.
+    disk.config_mut(|cfg| cfg.wait_put_per_call = Duration::from_secs(30));
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(100),
+            ReadReplica::resume_cluster(&source, reader.clone())
+        )
+        .await
+        .is_err()
+    );
+    assert!(!reader.replica_available());
+    disk.config_mut(|cfg| *cfg = ThrottleConfig::default());
+    let repaired = ReadReplica::resume_cluster(&source, reader.clone()).await?;
+    assert_eq!(repaired.position(), Some(tip));
+    assert!(reader.replica_available());
+    assert_eq!(
+        disk.get(&seed_path).await?.bytes().await?,
+        source.record_bytes(first.revision).await?.unwrap()
+    );
+    assert_eq!(
+        disk.get(&tip_path).await?.bytes().await?,
+        source.record_bytes(tip.revision).await?.unwrap()
+    );
+    assert_eq!(
+        ReadReplica::resume_for(&source, local()).await?.position(),
+        Some(tip)
+    );
+
+    let last = source.execute("UPDATE counter SET n=7", ()).await?;
+    let mut mirror = ReadReplica::resume_for(&source, local()).await?;
+    mirror.catch_up_from(&source).await?;
+    let last_path = source.record_path(last.revision);
+    disk.delete(&tip_path).await?;
+    // A gap followed by a genuinely different slot must not release readers.
+    let fork_tail = other.execute("UPDATE counter SET n=8", ()).await?;
+    disk.put(
+        &last_path,
+        other
+            .record_bytes(fork_tail.revision)
+            .await?
+            .unwrap()
+            .into(),
+    )
+    .await?;
+    let reader = local();
+    assert!(
+        ReadReplica::resume_cluster(&source, reader.clone())
+            .await
+            .is_err()
+    );
+    assert!(!reader.replica_available());
+    assert!(matches!(
+        disk.head(&tip_path).await,
+        Err(object_store::Error::NotFound { .. })
+    ));
+
+    // The same gap followed by a bit flip in a signed receipt is repairable.
+    let mut torn = source.record(last.revision).await?.unwrap();
+    assert!(torn.is_patch());
+    torn.receipt.id = uuid::Uuid::from_u128(torn.receipt.id.as_u128() ^ 1);
+    disk.put(&last_path, torn.encode()?.into()).await?;
+    let repaired = ReadReplica::resume_cluster(&source, reader.clone()).await?;
+    assert_eq!(repaired.position(), Some(last));
+    assert!(reader.replica_available());
+    Ok(())
+}
+
+#[cfg(feature = "cluster")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn local_mirror_reuses_only_a_confirmed_inline_successor() -> Result<()> {
     use object_store::throttle::{ThrottleConfig, ThrottledStore};
     use std::time::Duration;

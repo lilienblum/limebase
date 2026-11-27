@@ -156,6 +156,34 @@ async fn a_contested_local_lock_does_not_queue_a_live_takeover() -> Result<()> {
 }
 
 #[tokio::test]
+async fn visible_local_lease_needs_a_durable_directory_before_grant() -> Result<()> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let dir = tempfile::tempdir()?;
+    let store = Arc::new(LocalFileSystem::new_with_prefix(dir.path())?);
+    let db = Database::new_local(store.clone(), Path::from("notes"), [42; 32]);
+    let parent = store.path_to_filesystem(&Path::from("deployment/cluster/v1"))?;
+    let fail = Arc::new(AtomicBool::new(true));
+    *db.publications.local_sync_probe.lock().unwrap() = Some(Arc::new({
+        let fail = fail.clone();
+        move |path, _| {
+            if path == parent && fail.load(Ordering::Relaxed) {
+                return Err(std::io::Error::other(
+                    "injected lease directory flush failure",
+                ));
+            }
+            Ok(())
+        }
+    }));
+    let mut owner = election(&db, "owner")?;
+    assert!(owner.tick(true).await.is_err());
+    assert!(owner.store.read().await?.is_some());
+    fail.store(false, Ordering::Relaxed);
+    assert!(owner.tick(true).await?.leadership.is_some());
+    Ok(())
+}
+
+#[tokio::test]
 async fn adoption_is_idempotent_and_one_damaged_database_does_not_hold_up_others() -> Result<()> {
     let store = Arc::new(InMemory::new());
     let a = Database::new(store.clone(), Path::from("deployment/a"), [42; 32]);

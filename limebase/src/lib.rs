@@ -42,6 +42,10 @@ pub use cluster_lease::{
     ClusterDirectory, ClusterElection, ClusterElectionStatus, ClusterLeadership, ClusterMember,
 };
 mod image;
+#[cfg(not(target_arch = "wasm32"))]
+mod local_publication;
+#[cfg(not(target_arch = "wasm32"))]
+pub use local_publication::open_local_store;
 mod ownership;
 #[cfg(not(target_arch = "wasm32"))]
 mod paged;
@@ -125,6 +129,12 @@ pub struct Receipt {
 }
 
 struct PublicationProgress {
+    #[cfg(all(unix, not(target_arch = "wasm32")))]
+    synced_directories: Mutex<local_publication::SyncedDirectories>,
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    local_sync_probe: Mutex<Option<local_publication::SyncProbe>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    index: Mutex<checkpoint_index::IndexWork>,
     changed: tokio::sync::watch::Sender<()>,
     attempted_revision: AtomicU64,
     #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
@@ -172,7 +182,11 @@ impl Database {
 
     /// Use one stable object prefix and one externally held key per database.
     /// The caller supplies the configured store and encryption key for this handle.
-    /// The store must support strongly consistent reads and atomic create-only PUTs.
+    /// The store must support strongly consistent reads and durable, atomic create-only PUTs.
+    #[cfg_attr(
+        not(target_arch = "wasm32"),
+        doc = "Use [`Database::new_local`] for authoritative filesystem storage."
+    )]
     pub fn new(store: Arc<dyn ObjectStore>, prefix: Path, key: [u8; 32]) -> Self {
         Self {
             store,
@@ -185,6 +199,12 @@ impl Database {
             mvcc: Arc::default(),
             cluster_leadership: None,
             publications: Arc::new(PublicationProgress {
+                #[cfg(all(unix, not(target_arch = "wasm32")))]
+                synced_directories: Mutex::default(),
+                #[cfg(all(test, not(target_arch = "wasm32")))]
+                local_sync_probe: Mutex::default(),
+                #[cfg(not(target_arch = "wasm32"))]
+                index: Mutex::default(),
                 changed: tokio::sync::watch::Sender::new(()),
                 attempted_revision: AtomicU64::new(0),
                 #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
@@ -207,8 +227,12 @@ impl Database {
         }
     }
 
-    /// Use an authoritative local directory. Shared cluster elections implement
-    /// conditional lease updates with process-shared file locks and atomic rename.
+    /// Use an authoritative local directory on a filesystem supporting durable
+    /// file and directory sync. [`open_local_store`] can provision its durable root.
+    /// Keep its path, ancestors, and managed directories in place while open.
+    /// After an offline move or restore, open a fresh store at its destination.
+    /// Shared cluster elections implement conditional lease updates with
+    /// process-shared file locks and atomic rename.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn new_local(
         store: Arc<object_store::local::LocalFileSystem>,

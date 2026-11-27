@@ -70,7 +70,12 @@ impl Database {
 
     /// Inspect an uncertain outcome. A vacant slot may still have a PUT in flight.
     pub async fn receipt_at(&self, revision: u64) -> Result<Option<Receipt>> {
-        Ok(self.record(revision).await?.map(|r| r.receipt))
+        let receipt = self.record(revision).await?.map(|r| r.receipt);
+        if receipt.is_some() {
+            self.confirm_local_object(&self.record_path(revision))
+                .await?;
+        }
+        Ok(receipt)
     }
 
     /// Rebuild the latest published state into a new private Turso I/O backend.

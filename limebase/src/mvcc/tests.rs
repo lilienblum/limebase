@@ -105,6 +105,7 @@ async fn live_writer_advances_recovery_index_without_sql_reads() -> Result<()> {
         let receipt = writer.commit().await?;
         assert_eq!(receipt.revision, revision as u64);
         if revision % 32 == 0 {
+            db.wait_for_index_worker().await;
             let cold = database(store.clone());
             let bytes = cold
                 .store
@@ -167,10 +168,12 @@ async fn failed_recovery_index_refresh_preserves_confirmed_writes() -> Result<()
         let receipt = writer.commit().await?;
         assert_eq!(receipt.revision, revision);
         if revision == 32 {
+            db.wait_for_index_worker().await;
             assert!(db.shared_recovery_index().await.is_none());
             std::fs::remove_dir(&obstacle)?;
         }
     }
+    db.wait_for_index_worker().await;
     assert_eq!(db.shared_recovery_index().await.unwrap().revision(), 64);
     assert_eq!(values(&db).await?, [63, 0]);
     Ok(())

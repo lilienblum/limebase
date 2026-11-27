@@ -3,7 +3,7 @@ use std::collections::{HashMap, VecDeque};
 
 use bytes::Bytes;
 use hmac::{Hmac, Mac};
-use object_store::{PutMode, path::Path};
+use object_store::path::Path;
 use prost::Message;
 use sha2::{Digest, Sha256};
 
@@ -221,11 +221,7 @@ impl Database {
     }
 
     pub(crate) async fn put_index_pack(&self, path: &Path, bytes: Bytes) -> Result<()> {
-        if let Err(err) = self
-            .store
-            .put_opts(path, bytes.clone().into(), PutMode::Create.into())
-            .await
-        {
+        if let Err(err) = self.create_immutable(path, bytes.clone()).await {
             // A retry may have committed the identical immutable object.
             match self.store.get(path).await {
                 Ok(existing) => {
@@ -235,6 +231,7 @@ impl Database {
                             "checkpoint index pack differs at {path}"
                         )));
                     }
+                    self.confirm_local_object(path).await?;
                 }
                 Err(_) => return Err(err.into()),
             }

@@ -74,6 +74,7 @@ struct Block {
 pub(super) struct Inherited {
     bounds: Bounds,
     blocks: Arc<BTreeMap<u64, Block>>,
+    repaired: Arc<OnceCell<BTreeMap<u64, Extents>>>,
     // Later shrink/grow must not resurrect a range in an older block.
     pub(super) limit: u64,
 }
@@ -82,20 +83,14 @@ impl Block {
         self.loaded
             .get_or_try_init(|| async {
                 let r = &self.location;
-                let raw = match db
+                let raw = db
                     .index_block(
                         &pack_path(db, &r.pack_digest),
                         r.offset,
                         r.size as usize,
                         r.block_digest.as_ref().try_into().map_err(|_| invalid())?,
                     )
-                    .await
-                {
-                    Ok(raw) => raw,
-                    // Losing a derived block must not make an intact commit
-                    // history unreadable. Rebuild this group at the pinned tip.
-                    Err(_) => return self.rebuild(db, bounds).await,
-                };
+                    .await?;
                 let columns = Columns::decode(raw).map_err(|_| invalid())?;
                 if columns.index.len() != r.count as usize
                     || columns.index.iter().any(|n| n / GROUP != r.group)
@@ -106,44 +101,89 @@ impl Block {
             })
             .await
     }
+}
 
-    async fn rebuild(&self, db: &Database, bounds: Bounds) -> Result<Extents> {
+impl Inherited {
+    async fn load<'a>(&'a self, db: &Database, block: &'a Block) -> Result<&'a Extents> {
+        if self.repaired.get().is_none()
+            && let Ok(extents) = block.load(db, self.bounds).await
+        {
+            return Ok(extents);
+        }
+        let groups = self.repaired.get_or_try_init(|| self.rebuild(db)).await?;
+        groups.get(&block.location.group).ok_or_else(invalid)
+    }
+
+    // Traverse newest first. A surviving logical range is inserted only once,
+    // so even a history with many truncations is bounded by the signed root.
+    async fn rebuild(&self, db: &Database) -> Result<BTreeMap<u64, Extents>> {
         let store = db.replica_source.as_ref().unwrap_or(&db.store);
         let authority = Database::new(store.clone(), db.prefix.clone(), db.key);
-        let checkpoint = authority
-            .record(bounds.checkpoint.revision)
+        let mut groups = BTreeMap::<u64, Extents>::new();
+        let mut record = authority
+            .record(self.bounds.tip.revision)
             .await?
-            .filter(|r| r.receipt == bounds.checkpoint && r.is_checkpoint())
+            .filter(|r| r.receipt == self.bounds.tip)
             .ok_or_else(invalid)?;
-        let mut overlay = Overlay::new(checkpoint.ranges.as_ref().ok_or_else(invalid)?.len);
-        let mut previous = checkpoint;
-        for predecessor in bounds.checkpoint.revision..bounds.tip.revision {
-            let record = authority
-                .record(predecessor + 1)
+        let mut visible = self.bounds.len;
+        while record.receipt.revision > self.bounds.checkpoint.revision {
+            let crate::storage::Payload::Patch(patch) = &record.payload else {
+                return Err(invalid());
+            };
+            if record.receipt == self.bounds.tip && patch.len != self.bounds.len {
+                return Err(invalid());
+            }
+            let hashes = patch.verify(db, &record)?;
+            for (i, &index) in patch.indices.iter().enumerate() {
+                let start = index * RANGE;
+                if start >= visible {
+                    break;
+                }
+                let group = index / GROUP;
+                let block = self.blocks.get(&group).ok_or_else(invalid)?;
+                let entries = groups.entry(group).or_default();
+                entries.entry(index).or_insert_with(|| {
+                    let mut extent = Extent::from_patch(&record, patch, hashes, i);
+                    extent.visible = extent.visible.min(visible - start);
+                    extent
+                });
+                if entries.len() > block.location.count as usize {
+                    return Err(invalid());
+                }
+            }
+            visible = visible.min(patch.preserved);
+            let previous = authority
+                .record(record.receipt.revision - 1)
                 .await?
                 .ok_or_else(invalid)?;
             History::check_successor(Some(&previous), &record)?;
-            match &record.payload {
-                crate::storage::Payload::Patch(patch) => {
-                    let start = self.location.group * GROUP;
-                    overlay.install_ranges(db, &record, patch, Some(start..start + GROUP))?;
-                }
-                _ => return Err(invalid()),
+            let prev_len = match &previous.payload {
+                crate::storage::Payload::Patch(p) => p.len,
+                _ => previous.ranges.as_ref().ok_or_else(invalid)?.len,
+            };
+            if patch.preserved > prev_len {
+                return Err(invalid());
             }
-            previous = record;
+            record = previous;
         }
-        let encoded = Columns::from_extents(&overlay.patched).encode_to_vec();
-        if previous.receipt != bounds.tip
-            || overlay.len != bounds.len
-            || overlay.patched.len() != self.location.count as usize
-            || encoded.len() != self.location.size as usize
-            || Sha256::digest(&encoded)[..] != self.location.block_digest[..]
-        {
+        if record.receipt != self.bounds.checkpoint || !record.is_checkpoint() {
             return Err(invalid());
         }
-        Ok(overlay.patched)
+        for (&group, block) in self.blocks.iter() {
+            let entries = groups.get(&group).ok_or_else(invalid)?;
+            let encoded = Columns::from_extents(entries).encode_to_vec();
+            let r = &block.location;
+            if entries.len() != r.count as usize
+                || encoded.len() != r.size as usize
+                || Sha256::digest(&encoded)[..] != r.block_digest[..]
+            {
+                return Err(invalid());
+            }
+        }
+        Ok(groups)
     }
 }
+
 impl Columns {
     fn from_extents(extents: &Extents) -> Self {
         let mut c = Self::default();
@@ -207,7 +247,7 @@ impl Overlay {
         let Some(block) = inherited.blocks.get(&(index / GROUP)) else {
             return Ok(None);
         };
-        let extents = block.load(db, inherited.bounds).await?;
+        let extents = inherited.load(db, block).await?;
         Ok(extents.get(&index).cloned().map(|mut extent| {
             extent.visible = extent.visible.min(inherited.limit - index * RANGE);
             extent
@@ -228,9 +268,11 @@ impl Overlay {
         }
         match inherited.blocks.get(&(index / GROUP)) {
             None => Some(None),
-            Some(block) => block
-                .loaded
+            Some(block) => inherited
+                .repaired
                 .get()
+                .and_then(|all| all.get(&(index / GROUP)))
+                .or_else(|| block.loaded.get())
                 .map(|extents| extents.get(&index).map(|e| e.receipt)),
         }
     }
@@ -257,7 +299,7 @@ impl Overlay {
         base: &Inherited,
         into: &mut Extents,
     ) -> Result<()> {
-        for (&index, extent) in block.load(db, base.bounds).await? {
+        for (&index, extent) in base.load(db, block).await? {
             if index >= base.limit.div_ceil(RANGE) {
                 break;
             }
@@ -274,6 +316,7 @@ pub(crate) struct RecoveryIndex {
     overlay: Overlay,
 }
 impl RecoveryIndex {
+    #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(crate) fn pack_digests(&self) -> impl Iterator<Item = &[u8]> {
         self.overlay.inherited.iter().flat_map(|base| {
             base.blocks
@@ -347,6 +390,7 @@ impl RecoveryIndex {
                 bounds,
                 limit: root.len,
                 blocks: Arc::new(blocks),
+                repaired: Arc::default(),
             });
         }
         Self::new(bounds, overlay)

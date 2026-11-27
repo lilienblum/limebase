@@ -1,6 +1,6 @@
 //! Convert a standard SQLite snapshot to the normal encrypted checkpoint format.
 use std::fs::File;
-use std::io::{BufReader, Read, Seek};
+use std::io::{BufReader, Read, Seek, Write};
 use std::path::Path;
 
 use bytes::Bytes;
@@ -132,12 +132,28 @@ impl Database {
         self.check_import_destination().await?;
         let mut snapshot = Snapshot::open(path, self.key).await?;
         let mut record = new_record();
+        self.track_upload(&record).await?;
+        if let Some(local) = self.local_object(&record.path(&self.prefix))? {
+            let (digests, len) = tokio::task::spawn_blocking(move || -> Result<_> {
+                let mut staging = local.stage()?;
+                let mut digests = Digests::default();
+                while let Some(range) = snapshot.next_range()? {
+                    digests.update(&range);
+                    staging.write_all(&range)?;
+                }
+                local.install(staging)?;
+                Ok((digests, snapshot.len))
+            })
+            .await
+            .map_err(object_store::Error::from)??;
+            digests.finish(self, &mut record, len);
+            return self.publish_import(record).await;
+        }
         let mut upload = BufWriter::with_capacity(
             self.store.clone(),
             record.path(&self.prefix),
             part_size(snapshot.len)?,
         );
-        self.track_upload(&record).await?;
         let mut digests = Digests::default();
         let staged = async {
             while let Some(range) = snapshot.next_range()? {

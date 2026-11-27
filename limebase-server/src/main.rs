@@ -245,8 +245,7 @@ impl Storage {
             .data_dir
             .as_deref()
             .unwrap_or(std::path::Path::new("limebase-data"));
-        std::fs::create_dir_all(directory)?;
-        let backend = Backend::Local(Arc::new(LocalFileSystem::new_with_prefix(directory)?));
+        let backend = Backend::Local(Arc::new(limebase::open_local_store(directory)?));
         Ok(Connection { backend, key })
     }
 }

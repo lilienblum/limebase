@@ -144,12 +144,28 @@ fn value(value: &p::Value) -> Result<Value> {
     })
 }
 
+/// A pipeline collects its rows. A cursor encodes each row as Turso produces it.
+pub(crate) trait ResultRows {
+    fn begin(&mut self, cols: &[p::Col]);
+    async fn row(&mut self, row: p::Row) -> Result<()>;
+}
+
+impl ResultRows for Vec<p::Row> {
+    fn begin(&mut self, _: &[p::Col]) {}
+
+    async fn row(&mut self, row: p::Row) -> Result<()> {
+        self.push(row);
+        Ok(())
+    }
+}
+
 pub(super) async fn run_statement(
     tx: &Transaction,
     sql: &str,
     cmd: &Cmd,
     params: Params,
     want_rows: bool,
+    output: &mut impl ResultRows,
 ) -> Result<p::StmtResult> {
     let returning = match cmd {
         Cmd::Stmt(Stmt::Insert { returning, .. } | Stmt::Delete { returning, .. }) => {
@@ -158,20 +174,69 @@ pub(super) async fn run_statement(
         Cmd::Stmt(Stmt::Update(update)) => !update.returning.is_empty(),
         _ => false,
     };
+    if !returning && statement_access(cmd)? != Access::Snapshot {
+        // These statements have no result rows. Keep Turso's native change count.
+        let result = tx.run(sql, params).await?;
+        return Ok(p::StmtResult {
+            cols: columns(result.columns()),
+            affected_row_count: result.rows_affected(),
+            last_insert_rowid: result.last_insert_rowid(),
+            ..Default::default()
+        });
+    }
+
     let savepoint = returning && want_rows;
     if savepoint {
         tx.execute("SAVEPOINT limebase_returning", ()).await?;
     }
-
-    let result = tx.run(sql, params).await;
-    let executed = result.is_ok();
-    let response = match result {
-        Ok(result) => format_result(tx, result, returning, want_rows).await,
-        Err(err) => Err(err.into()),
-    };
+    let before = tx.connection.last_insert_rowid();
+    let mut statement_finished = false;
+    let response = async {
+        let mut rows = tx.query(sql, params).await?;
+        let cols = columns(&rows.columns());
+        // Step once before exposing metadata. A preparation/initial step error
+        // (including the imported-sequence retry) emits no partial step.
+        let mut next = rows.next().await?;
+        output.begin(&cols);
+        let mut encoded = Ok(());
+        while let Some(row) = next {
+            if want_rows && encoded.is_ok() {
+                encoded = match encode_row(row) {
+                    Ok(row) => output.row(row).await,
+                    Err(error) => Err(error),
+                };
+            }
+            // Large want_rows=false scans must also allow cancellation and peers to run.
+            tokio::task::consume_budget().await;
+            next = rows.next().await?;
+        }
+        drop(rows);
+        statement_finished = true;
+        encoded?;
+        let after = tx.connection.last_insert_rowid();
+        let affected_row_count = if returning {
+            // Turso reports zero changes for a statement with result columns.
+            let result = tx.run("SELECT changes()", ()).await?;
+            let row = result
+                .rows()
+                .first()
+                .ok_or_else(|| anyhow!("missing statement change count"))?;
+            u64::try_from(row.get::<i64>(0)?)?
+        } else {
+            0
+        };
+        Ok(p::StmtResult {
+            cols,
+            affected_row_count,
+            last_insert_rowid: (after != before).then_some(after),
+            ..Default::default()
+        })
+    }
+    .await;
     if savepoint && tx.is_active()? {
-        // Undo a successful write if its result cannot be encoded. Preserve SQL conflict policies.
-        if executed && response.is_err() {
+        // A SQL error preserves its conflict policy. A conversion failure rolls
+        // back the successful write, even inside a caller-owned transaction.
+        if statement_finished && response.is_err() {
             tx.execute("ROLLBACK TO limebase_returning", ()).await?;
         }
         tx.execute("RELEASE limebase_returning", ()).await?;
@@ -179,60 +244,32 @@ pub(super) async fn run_statement(
     response
 }
 
-async fn format_result(
-    tx: &Transaction,
-    result: turso::BatchResult,
-    returning: bool,
-    want_rows: bool,
-) -> Result<p::StmtResult> {
-    let affected_row_count = if returning {
-        // Turso's batch API reports zero changes for every statement with result columns.
-        let changes = tx.run("SELECT changes()", ()).await?;
-        let row = changes
-            .rows()
-            .first()
-            .ok_or_else(|| anyhow!("missing statement change count"))?;
-        u64::try_from(row.get::<i64>(0)?)?
-    } else {
-        result.rows_affected()
-    };
-
-    let cols: Vec<_> = result
-        .columns()
-        .iter()
+fn columns(cols: &[turso::Column]) -> Vec<p::Col> {
+    cols.iter()
         .map(|c| p::Col {
             name: Some(c.name().into()),
             decltype: c.decl_type().map(str::to_owned),
         })
-        .collect();
-    let mut rows = Vec::new();
-    if want_rows {
-        for row in result.rows() {
-            let mut values = Vec::with_capacity(cols.len());
-            for i in 0..cols.len() {
-                values.push(match row.get_value(i)? {
-                    Value::Null => p::Value::Null,
-                    Value::Integer(value) => p::Value::Integer { value },
-                    Value::Real(value) => {
-                        ensure!(value.is_finite(), "non-finite floating-point result");
-                        p::Value::Float { value }
-                    }
-                    Value::Text(value) => p::Value::Text {
-                        value: value.into(),
-                    },
-                    Value::Blob(value) => p::Value::Blob {
-                        value: value.into(),
-                    },
-                });
+        .collect()
+}
+
+fn encode_row(row: turso::Row) -> Result<p::Row> {
+    let mut values = Vec::with_capacity(row.column_count());
+    for i in 0..row.column_count() {
+        values.push(match row.get_value(i)? {
+            Value::Null => p::Value::Null,
+            Value::Integer(value) => p::Value::Integer { value },
+            Value::Real(value) => {
+                ensure!(value.is_finite(), "non-finite floating-point result");
+                p::Value::Float { value }
             }
-            rows.push(p::Row { values });
-        }
+            Value::Text(value) => p::Value::Text {
+                value: value.into(),
+            },
+            Value::Blob(value) => p::Value::Blob {
+                value: value.into(),
+            },
+        });
     }
-    Ok(p::StmtResult {
-        cols,
-        rows,
-        affected_row_count,
-        last_insert_rowid: result.last_insert_rowid(),
-        ..Default::default()
-    })
+    Ok(p::Row { values })
 }

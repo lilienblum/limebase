@@ -34,7 +34,12 @@ import {
   selectNotes,
   waitForMembers,
 } from "./cluster-scenarios";
-import { buildTestServer, decodeCommit, eventually } from "./fixtures";
+import {
+  buildTestServer,
+  decodeCommit,
+  eventually,
+  workspace,
+} from "./fixtures";
 import { testClusterCoordination } from "./cluster-coordination";
 import { testColdRecovery } from "./cold-recovery";
 import { RustFSContainer } from "./rustfs-container";
@@ -85,6 +90,71 @@ describe.serial("RustFS", () => {
       await container?.stop({ remove: true, removeVolumes: true });
     }
   }, 180_000);
+
+  test("a stalled recovery index leaves writes and strong reads available", async () => {
+    const release = Promise.withResolvers<void>();
+    let indexWrites = 0;
+    let publishedIndexes = 0;
+    let countRead = false;
+    let commitGets = 0;
+    const gate = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(request) {
+        const url = new URL(request.url);
+        const refreshing =
+          request.method === "PUT" &&
+          url.pathname.endsWith("/recovery-index-v1");
+        if (refreshing && ++indexWrites === 1) await release.promise;
+        if (
+          countRead &&
+          request.method === "GET" &&
+          url.pathname.includes("/commits/")
+        )
+          commitGets++;
+        const response = await fetch(
+          env.LIMEBASE_STORAGE_ENDPOINT + url.pathname + url.search,
+          {
+            method: request.method,
+            headers: request.headers,
+            body: request.body,
+            redirect: "manual",
+          },
+        );
+        if (refreshing && response.ok) publishedIndexes++;
+        return response;
+      },
+    });
+    try {
+      const { start } = await workspace(
+        "index-stall",
+        scope.prefix + "index-stall",
+        {
+          ...env,
+          LIMEBASE_STORAGE_ENDPOINT: gate.url.origin,
+        },
+      );
+      const { url } = await start(["--s3"]);
+      await execute(url, "CREATE TABLE counter AS SELECT 0 AS n");
+      await execute(url, "SELECT n FROM counter");
+      for (let revision = 2; revision <= 98; revision++) {
+        const result = await execute(url, "UPDATE counter SET n=n+1");
+        expect(result.revision).toBe(String(revision));
+      }
+      expect(indexWrites).toBe(1);
+      countRead = true;
+      const { result } = await execute(url, "SELECT n FROM counter");
+      expect(result.rows).toEqual([[{ type: "integer", value: "97" }]]);
+      expect(commitGets).toBeLessThan(8);
+      countRead = false;
+      release.resolve();
+      // Revisions 64 and 96 coalesce while 32 is uploading.
+      await eventually(() => expect(publishedIndexes).toBe(2));
+    } finally {
+      release.resolve();
+      gate.stop(true);
+    }
+  }, 60_000);
 
   test("a replica exposes a streamed change only after RustFS publishes its commit slot", async () => {
     const reachedSlot = Promise.withResolvers<void>();

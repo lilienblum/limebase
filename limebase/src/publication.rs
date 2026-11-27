@@ -13,6 +13,34 @@ use crate::{
 };
 
 impl Database {
+    pub(crate) async fn create_immutable(
+        &self,
+        path: &object_store::path::Path,
+        bytes: bytes::Bytes,
+    ) -> object_store::Result<()> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(object) = self.local_object(path)? {
+            return object.create(bytes).await;
+        }
+        self.store
+            .put_opts(path, bytes.into(), PutMode::Create.into())
+            .await?;
+        Ok(())
+    }
+
+    // Observing bytes after an ambiguous create does not prove their local
+    // directory entry reached disk. Complete the barrier before confirming.
+    pub(crate) async fn confirm_local_object(
+        &self,
+        _path: &object_store::path::Path,
+    ) -> object_store::Result<()> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(object) = self.local_object(_path)? {
+            object.confirm().await?;
+        }
+        Ok(())
+    }
+
     /// Wake a replication worker after a publication attempt through this handle or its clones.
     /// Notifications can coalesce. The numbered slots remain the durable cursor.
     pub fn subscribe_publications(&self) -> tokio::sync::watch::Receiver<()> {
@@ -114,20 +142,12 @@ impl PreparedCommit {
         if self.db.track_uploads {
             self.db.track_upload(record).await?;
         }
-        if let Err(upload_error) = self
-            .db
-            .store
-            .put_opts(
-                &record.path(&self.db.prefix),
-                bytes.into(),
-                PutMode::Create.into(),
-            )
-            .await
-        {
+        let path = record.path(&self.db.prefix);
+        if let Err(upload_error) = self.db.create_immutable(&path, bytes).await {
             // The store may have persisted the payload before the reply was lost.
             // Publish only if the immutable object contains the intended bytes.
             match record.read_verified(&self.db).await {
-                Ok(_) => {}
+                Ok(_) => self.db.confirm_local_object(&path).await?,
                 Err(error @ Error::Invalid(_)) => return Err(error),
                 Err(_) => return Err(upload_error.into()),
             }
@@ -153,7 +173,21 @@ impl Drop for PublicationAttempt<'_> {
 impl PreparedCommit {
     pub(super) async fn publish(&self) -> Result<Receipt> {
         self.publish_slot().await?;
-        self.db.index_published_patch(&self.record, None).await;
+        if Database::index_due(&self.record) {
+            let mut history = self.db.read_cache.lock().unwrap().metadata_cursor();
+            if history.revision().checked_add(1) == Some(self.record.receipt.revision) {
+                let _ = history.push(self.record.clone());
+            }
+            if history
+                .last()
+                .is_some_and(|r| r.receipt == self.record.receipt)
+            {
+                #[cfg(not(target_arch = "wasm32"))]
+                self.db.schedule_recovery_index(&history);
+                #[cfg(target_arch = "wasm32")]
+                self.db.write_recovery_index(&history).await;
+            }
+        }
         Ok(self.record.receipt)
     }
 
@@ -172,12 +206,7 @@ impl PreparedCommit {
         let _attempt = PublicationAttempt(self);
         match self
             .db
-            .store
-            .put_opts(
-                &self.db.record_path(receipt.revision),
-                bytes.clone().into(),
-                PutMode::Create.into(),
-            )
+            .create_immutable(&self.db.record_path(receipt.revision), bytes.clone())
             .await
         {
             Ok(_) => {

@@ -111,6 +111,11 @@ pub struct Rows<'tx> {
 }
 
 impl Rows<'_> {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn columns(&self) -> Vec<turso::Column> {
+        self.inner.columns()
+    }
+
     pub async fn next(&mut self) -> Result<Option<Row>> {
         Ok(self
             .inner

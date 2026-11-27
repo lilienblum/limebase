@@ -148,7 +148,8 @@ impl Image {
     // The unique object is invisible to SQL until the commit slot is created.
     // Validate its durable prefix, then repair any torn or incomplete tail
     // from the authenticated staged bytes before the commit becomes visible.
-    fn install_local(&mut self, path: &Path) -> Result<()> {
+    fn install_local(&mut self, object: &crate::local_publication::LocalObject) -> Result<()> {
+        let path = &object.path;
         let dir = path.parent().ok_or_else(|| invalid("no image directory"))?;
         fs::create_dir_all(dir)?;
         stage_exists(path)?;
@@ -183,9 +184,7 @@ impl Image {
             output.write_all(&bytes)?;
             offset += bytes.len() as u64;
         }
-        output.sync_all()?;
-        #[cfg(unix)]
-        File::open(dir)?.sync_all()?;
+        object.sync_installed(&output)?;
         Ok(())
     }
 }
@@ -250,6 +249,7 @@ impl Database {
                 if record.sha256 != winner.sha256 {
                     return Err(invalid("published slot has an unexpected checksum"));
                 }
+                self.confirm_local_object(&self.record_path(1)).await?;
                 return Ok(winner.receipt);
             }
             if let Some(record) = &prepared
@@ -278,8 +278,8 @@ impl Database {
         let mut image = Image::open(state_dir, &record)?;
         self.ensure_import_intent(&record).await?;
         let path = record.path(&self.prefix);
-        if let Some(local) = &self.local_store {
-            image.install_local(&local.path_to_filesystem(&path)?)?;
+        if let Some(local) = self.local_object(&path)? {
+            image.install_local(&local)?;
         } else {
             let store = multipart
                 .ok_or_else(|| invalid("a multipart-capable storage handle is required"))?;

@@ -38,7 +38,7 @@ pub(crate) async fn cached_range(
 #[derive(Clone, Copy, Serialize, Deserialize)]
 pub(crate) struct ReplicaBase {
     pub checkpoint: Receipt,
-    tip: Receipt,
+    pub(crate) tip: Receipt,
     sparse: bool,
     pub indexed: bool,
 }

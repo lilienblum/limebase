@@ -104,37 +104,100 @@ impl Batch {
     }
 }
 
-fn condition(c: &p::BatchCond, result: &p::BatchResult, autocommit: bool) -> bool {
+/// Skipped steps have neither outcome and satisfy neither kind of reference.
+pub(crate) struct BatchSteps {
+    steps: std::iter::Enumerate<std::vec::IntoIter<p::BatchStep>>,
+    outcomes: Vec<Option<bool>>,
+}
+
+impl BatchSteps {
+    pub(crate) fn next(&mut self, session: &Session) -> Option<(usize, p::Stmt)> {
+        for (index, step) in &mut self.steps {
+            if step
+                .condition
+                .as_ref()
+                .is_none_or(|c| condition(c, &self.outcomes, session.autocommit()))
+            {
+                return Some((index, step.stmt));
+            }
+            self.outcomes.push(None);
+        }
+        None
+    }
+
+    pub(crate) fn record(&mut self, success: bool) {
+        self.outcomes.push(Some(success));
+    }
+}
+
+fn condition(c: &p::BatchCond, outcomes: &[Option<bool>], autocommit: bool) -> bool {
     use p::BatchCond as C;
     match c {
-        C::Ok { step } => result.step_results[*step as usize].is_some(),
-        C::Error { step } => result.step_errors[*step as usize].is_some(),
-        C::Not { cond } => !condition(cond, result, autocommit),
-        C::And(list) => list.conds.iter().all(|c| condition(c, result, autocommit)),
-        C::Or(list) => list.conds.iter().any(|c| condition(c, result, autocommit)),
+        C::Ok { step } => outcomes[*step as usize] == Some(true),
+        C::Error { step } => outcomes[*step as usize] == Some(false),
+        C::Not { cond } => !condition(cond, outcomes, autocommit),
+        C::And(list) => list
+            .conds
+            .iter()
+            .all(|c| condition(c, outcomes, autocommit)),
+        C::Or(list) => list
+            .conds
+            .iter()
+            .any(|c| condition(c, outcomes, autocommit)),
         C::IsAutocommit {} => autocommit,
         C::None => unreachable!("validated batch condition"),
     }
 }
 
 impl Batch {
+    pub(crate) fn into_steps(self) -> BatchSteps {
+        BatchSteps {
+            outcomes: Vec::with_capacity(self.0.steps.len()),
+            steps: self.0.steps.into_iter().enumerate(),
+        }
+    }
+
+    /// A read-only autocommit batch acquires a fresh snapshot per statement.
+    /// Keep the definitions it uses so the next request can change stored SQL
+    /// as soon as it receives the rotated baton.
+    #[cfg(feature = "http")]
+    pub(crate) fn read_session(&self, session: &Session) -> Option<Session> {
+        if !session.autocommit() {
+            return None;
+        }
+        let mut reader = Session::default();
+        for step in &self.0.steps {
+            let sql = match (step.stmt.sql.as_deref(), step.stmt.sql_id) {
+                (Some(text), None) => text,
+                (None, Some(id)) if reader.stored.contains_key(&id) => continue,
+                (None, Some(id)) => session.stored.get(&id)?,
+                _ => return None,
+            };
+            let cmd = super::parse_one(sql).ok()?;
+            if super::statement_access(&cmd).ok()? != super::Access::Snapshot {
+                return None;
+            }
+            if let Some(id) = step.stmt.sql_id {
+                reader.stored.insert(id, sql.to_owned());
+            }
+        }
+        Some(reader)
+    }
+
     pub async fn execute(self, engine: &Engine, session: &mut Session) -> p::BatchResult {
-        let mut result = p::BatchResult::default();
-        for step in self.0.steps {
-            let run = match step.condition {
-                Some(c) => condition(&c, &result, session.autocommit()),
-                None => true,
-            };
-            let (value, error) = if run {
-                match session.execute(engine, step.stmt).await {
-                    Ok(value) => (Some(value), None),
-                    Err(e) => (None, Some(sql_error(e))),
-                }
-            } else {
-                (None, None)
-            };
-            result.step_results.push(value);
-            result.step_errors.push(error);
+        let mut result = p::BatchResult {
+            step_results: vec![None; self.0.steps.len()],
+            step_errors: vec![None; self.0.steps.len()],
+            ..Default::default()
+        };
+        let mut steps = self.into_steps();
+        while let Some((index, stmt)) = steps.next(session) {
+            let value = session.execute(engine, stmt).await;
+            steps.record(value.is_ok());
+            match value {
+                Ok(value) => result.step_results[index] = Some(value),
+                Err(error) => result.step_errors[index] = Some(sql_error(error)),
+            }
         }
         result
     }

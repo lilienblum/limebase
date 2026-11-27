@@ -11,6 +11,7 @@ use turso_parser::ast::{Cmd, Stmt, TransactionType};
 
 pub mod hrana;
 mod statement;
+pub(crate) use statement::ResultRows;
 use statement::{parameters, parse_one, run_statement, slots, statement_access};
 
 #[cfg(test)]
@@ -213,6 +214,18 @@ impl Session {
     }
 
     pub async fn execute(&mut self, engine: &Engine, stmt: p::Stmt) -> Result<p::StmtResult> {
+        let mut rows = Vec::new();
+        let mut result = self.execute_to(engine, stmt, &mut rows).await?;
+        result.rows = rows;
+        Ok(result)
+    }
+
+    pub(crate) async fn execute_to(
+        &mut self,
+        engine: &Engine,
+        stmt: p::Stmt,
+        output: &mut impl ResultRows,
+    ) -> Result<p::StmtResult> {
         let sql = self.sql(stmt.sql, stmt.sql_id)?;
         let cmd = parse_one(&sql)?;
         let bind = || parameters(&sql, &stmt.args, &stmt.named_args);
@@ -262,7 +275,7 @@ impl Session {
             if write && self.writer.is_none() {
                 self.writer = Some(engine.reserve(Access::Exclusive)?);
             }
-            let result = run_statement(tx, &sql, &cmd, params, want_rows).await;
+            let result = run_statement(tx, &sql, &cmd, params, want_rows, output).await;
             // SQLite conflict policies may roll back the whole transaction.
             if !tx.is_active()? {
                 self.transaction = None;
@@ -275,7 +288,7 @@ impl Session {
         }
 
         let (mut permit, mut tx) = engine.begin(access).await?;
-        let mut result = run_statement(&tx, &sql, &cmd, params, want_rows).await;
+        let mut result = run_statement(&tx, &sql, &cmd, params, want_rows, output).await;
         if access == Access::Concurrent && result.as_ref().is_err_and(missing_imported_sequence) {
             // A table imported from SQLite can have only sqlite_sequence. Turso
             // needs a backing sequence to prepare MVCC inserts on that table.
@@ -285,7 +298,7 @@ impl Session {
             }
             drop(permit);
             (permit, tx) = engine.begin(Access::Exclusive).await?;
-            result = run_statement(&tx, &sql, &cmd, bind()?, want_rows).await;
+            result = run_statement(&tx, &sql, &cmd, bind()?, want_rows, output).await;
         }
         let result = result?;
         if write {

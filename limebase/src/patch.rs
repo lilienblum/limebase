@@ -208,6 +208,18 @@ pub(crate) struct Extent {
 }
 
 impl Extent {
+    fn from_patch(record: &Record, patch: &Patch, hashes: &[u8], i: usize) -> Self {
+        Self {
+            inline: patch.inline.is_some(),
+            receipt: record.receipt,
+            offset: i as u64 * RANGE,
+            hash: hashes[i * 32..(i + 1) * 32]
+                .try_into()
+                .expect("verified hash length"),
+            visible: RANGE.min(patch.len - patch.indices[i] * RANGE),
+        }
+    }
+
     pub fn source(&self) -> SourceRange {
         SourceRange {
             receipt: self.receipt,
@@ -240,16 +252,6 @@ impl Overlay {
     }
 
     pub fn install(&mut self, db: &Database, record: &Record, patch: &Patch) -> Result<()> {
-        self.install_ranges(db, record, patch, None)
-    }
-
-    fn install_ranges(
-        &mut self,
-        db: &Database,
-        record: &Record,
-        patch: &Patch,
-        wanted: Option<std::ops::Range<u64>>,
-    ) -> Result<()> {
         let hashes = patch.verify(db, record)?;
         if patch.preserved > self.len {
             return Err(Error::Invalid("patch inherits beyond prior image".into()));
@@ -266,23 +268,9 @@ impl Overlay {
                 extent.visible = extent.visible.min(patch.preserved % RANGE);
             }
         }
-        let selected = wanted.map_or(0..patch.indices.len(), |range| {
-            patch.indices.partition_point(|n| *n < range.start)
-                ..patch.indices.partition_point(|n| *n < range.end)
-        });
-        for i in selected {
-            let index = patch.indices[i];
-            let hash = &hashes[i * 32..i * 32 + 32];
-            self.patched.insert(
-                index,
-                Extent {
-                    inline: patch.inline.is_some(),
-                    receipt: record.receipt,
-                    offset: i as u64 * RANGE,
-                    hash: hash.try_into().expect("32-byte digest"),
-                    visible: RANGE.min(patch.len - index * RANGE),
-                },
-            );
+        for (i, &index) in patch.indices.iter().enumerate() {
+            self.patched
+                .insert(index, Extent::from_patch(record, patch, hashes, i));
         }
         self.len = patch.len;
         Ok(())

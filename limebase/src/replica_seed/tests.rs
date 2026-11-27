@@ -254,6 +254,7 @@ async fn indexed_sparse_replica_resumes_after_many_range_updates() -> Result<()>
     for _ in 0..36 {
         last = Some(writer.execute("UPDATE counter SET n=n+1", ()).await?);
     }
+    writer.wait_for_index_worker().await;
     let fresh = empty_handle();
     let index = fresh
         .shared_recovery_index()

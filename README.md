@@ -22,7 +22,7 @@ export LIMEBASE_AUTH_TOKEN=local-dev-token
 limebase query --url http://127.0.0.1:8080/ 'SELECT 1 AS ready'
 ```
 
-The SQL HTTP API exposes `POST /v1/pipeline` for requests and `POST /v1/cursor` for NDJSON batch results.
+The SQL HTTP API exposes `POST /v1/pipeline` for requests and `POST /v1/cursor` for NDJSON batch results. Read-only autocommit cursors stream rows as the client consumes them. A batch that may write or continue an open transaction finishes before sending its baton and commit revision. Large results from those batches spill to an encrypted temporary file.
 
 ```sh
 curl http://127.0.0.1:8080/v1/pipeline \

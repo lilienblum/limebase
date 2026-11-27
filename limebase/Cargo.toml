@@ -10,7 +10,7 @@ description = "Embedded Turso databases with object-store durability"
 default = ["s3"]
 s3 = ["object_store/aws"]
 cluster = ["dep:reqwest"]
-http = ["cluster", "dep:axum", "dep:hyper-util", "dep:subtle"]
+http = ["cluster", "dep:axum", "dep:hyper-util", "dep:ring", "dep:subtle"]
 replication-tls = [
   "cluster",
   "reqwest/rustls-tls-native-roots",
@@ -36,6 +36,7 @@ uuid = { workspace = true, features = ["serde", "v4"] }
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 axum = { version = "0.8", optional = true }
 hyper-util = { version = "0.1", features = ["service"], optional = true }
+ring = { version = "0.17", optional = true }
 subtle = { version = "2", optional = true }
 anyhow = "1"
 libsql-hrana = "0.10"

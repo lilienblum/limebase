@@ -1,5 +1,6 @@
 import { expect, onTestFinished, test } from "bun:test";
 import { authToken, workspace, buildTestServer } from "./fixtures";
+import { clusterWorkspace, leaderOf, nodeAddresses } from "./cluster-scenarios";
 
 buildTestServer();
 
@@ -336,3 +337,61 @@ test("malformed Hrana requests preserve the active transaction", async () => {
   ]);
   await stop();
 }, 30000);
+
+test("a forwarded cursor delivers report rows and the writer's commit revision", async () => {
+  const { startNode } = await clusterWorkspace("forward-cursor");
+  const [writer, follower] = nodeAddresses(2);
+  await startNode(writer);
+  await leaderOf([writer]);
+  await startNode(follower);
+  expect(await leaderOf([writer, follower])).toBe(writer);
+
+  const { cursor } = hrana(follower);
+  const created = await cursor([
+    { stmt: statement("CREATE TABLE items(id INTEGER PRIMARY KEY)") },
+    {
+      stmt: statement(
+        "INSERT INTO items VALUES (42) RETURNING id, hex(zeroblob(40000))",
+      ),
+    },
+  ]);
+  expect(created.status).toBe(200);
+  expect(
+    Number(created.headers.get("x-limebase-commit-revision")),
+  ).toBeGreaterThan(0);
+  const entries = (await created.text())
+    .trimEnd()
+    .split("\n")
+    .map((line) => JSON.parse(line));
+  expect(entries.at(-1).last_insert_rowid).toBe("42");
+  expect(entries.find((entry) => entry.type === "row").row[1].value).toBe(
+    "0".repeat(80000),
+  );
+
+  const report = await cursor([
+    {
+      stmt: statement(
+        "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<4096) SELECT i, zeroblob(1024) FROM n",
+      ),
+    },
+  ]);
+  expect(report.status).toBe(200);
+  expect(report.headers.get("x-limebase-commit-revision")).toBeNull();
+  const reader = report.body!.pipeThrough(new TextDecoderStream()).getReader();
+  let prefix = "";
+  try {
+    while (!prefix.includes('"type":"row"')) {
+      const { value, done } = await reader.read();
+      if (done) throw new Error("report ended before its first row");
+      prefix += value;
+    }
+    expect(prefix).toContain('"baton":null');
+    expect(prefix).not.toContain('"type":"step_end"');
+  } finally {
+    await reader.cancel();
+  }
+  const after = await (
+    await hrana(writer).pipeline([execute("SELECT id FROM items")])
+  ).json();
+  expect(after.results[0].response.result.rows[0][0].value).toBe("42");
+}, 60_000);

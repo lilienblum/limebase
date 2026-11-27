@@ -61,7 +61,7 @@ struct LeaseStore {
     path: Path,
     directories: Path,
     #[cfg(not(target_arch = "wasm32"))]
-    local: Option<std::path::PathBuf>,
+    local: Option<crate::local_publication::LocalObject>,
 }
 
 impl LeaseStore {
@@ -87,8 +87,16 @@ impl LeaseStore {
     async fn write(&self, before: Option<&Observed>, next: &Lease) -> Result<UpdateVersion> {
         let bytes = wire::encode_lease(next);
         #[cfg(not(target_arch = "wasm32"))]
-        if let (Some(path), Some(before)) = (&self.local, before) {
-            return local::update(path, &before.lease, bytes).await;
+        if let Some(local) = &self.local {
+            let lease = local.child("lease");
+            if let Some(before) = before {
+                return local::update(&lease, &before.lease, bytes).await;
+            }
+            lease.create(bytes.into()).await?;
+            return Ok(UpdateVersion {
+                e_tag: None,
+                version: None,
+            });
         }
         let mode = match before {
             None => PutMode::Create,
@@ -183,6 +191,8 @@ impl ClusterLeadership {
                 .ok_or_else(|| Error::Invalid("missing database writer transfer".into()))?;
             if let Some(grant) = transfer.cluster_epoch {
                 if grant == self.epoch {
+                    db.confirm_local_object(&db.record_path(epoch.revision))
+                        .await?;
                     self.verify().await?;
                     return Ok((writer.with_primary_epoch(epoch), epoch));
                 }
@@ -242,11 +252,7 @@ impl ClusterElection {
             store: Arc::new(LeaseStore {
                 store: authority.store.clone(),
                 #[cfg(not(target_arch = "wasm32"))]
-                local: authority
-                    .local_store
-                    .as_ref()
-                    .map(|store| store.path_to_filesystem(&path))
-                    .transpose()?,
+                local: authority.local_object(&prefix)?,
                 path,
                 directories: prefix.child("directories"),
             }),
@@ -340,6 +346,12 @@ impl ClusterElection {
                 // exact nonce. A subsequent tick can also recover our campaign.
                 let current = self.store.read().await?;
                 self.observe(current).await?;
+                #[cfg(not(target_arch = "wasm32"))]
+                if self.lease() == Some(&lease)
+                    && let Some(local) = &self.store.local
+                {
+                    local.child("lease").confirm().await?;
+                }
                 if self.lease() != Some(&lease)
                     && !matches!(
                         err,

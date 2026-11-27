@@ -76,7 +76,11 @@ async fn mismatched_multipart_handle_cannot_publish_a_missing_image() -> Result<
 #[test]
 fn partial_local_image_repairs_torn_data_and_rejects_damaged_staging() -> Result<()> {
     let dir = tempdir()?;
-    let db = database(Arc::new(InMemory::new()));
+    let db = Database::new_local(
+        Arc::new(crate::open_local_store(dir.path())?),
+        ObjectPath::default(),
+        [21; 32],
+    );
     let journal = Journal {
         db: &db,
         dir: dir.path(),
@@ -87,7 +91,8 @@ fn partial_local_image_repairs_torn_data_and_rejects_damaged_staging() -> Result
     let mut torn = bytes[..(2 * CHECKPOINT_RANGE + 9) as usize].to_vec();
     torn[CHECKPOINT_RANGE as usize] ^= 1;
     fs::write(&path, torn)?;
-    Image::open(dir.path(), &record)?.install_local(&path)?;
+    Image::open(dir.path(), &record)?
+        .install_local(&db.local_object(&"object".into())?.unwrap())?;
     assert_eq!(fs::read(&path)?, bytes);
 
     File::options()
@@ -95,7 +100,7 @@ fn partial_local_image_repairs_torn_data_and_rejects_damaged_staging() -> Result
         .open(dir.path().join(CIPHERTEXT))?
         .write_all(b"bad")?;
     let err = Image::open(dir.path(), &record)?
-        .install_local(&dir.path().join("other"))
+        .install_local(&db.local_object(&"other".into())?.unwrap())
         .unwrap_err();
     assert!(matches!(err, Error::Invalid(_)));
     Ok(())

@@ -12,6 +12,10 @@ If the store loses a payload PUT reply, the writer checks the uploaded object ag
 
 Keep every published slot and its referenced objects. A scan treats the first absent slot as the end of history, so expiring a slot can hide subsequent commits. The encryption protects the database pages. Object names, sizes, and commit metadata are visible to the storage provider.
 
+When the CLI uses a local data directory, it flushes each staged payload and checkpoint index before publishing the numbered slot. It then flushes the slot and its directory entries before acknowledging the write. A failed flush on a visible slot yields an uncertain outcome until reconciliation confirms persistence.
+
+Keep the data directory, its ancestors, and Limebase-managed subdirectories in place while any process has the store open. To move or restore the directory, stop those processes and reopen the store at its destination. Each new local authority verifies directory durability independently.
+
 ## Commit records
 
 Each numbered slot contains a Protobuf commit record. The checkpoint and patch field tags identify v1. Receipts use unsigned 64-bit revisions and 16-byte UUIDs. The payload digest is SHA-256 over the exact stored bytes. [Commit schema](../limebase/proto/commit.proto)
@@ -35,13 +39,13 @@ A ranged checkpoint has a signed index over 64 KiB ciphertext ranges. Up to 128 
 
 An initial bulk load that grows a small database can publish a new ranged checkpoint. This lets an empty replica fetch a few checkpoint ranges for its first query. Incremental inserts continue to use patches as the database grows. [Checkpoint selection](../limebase/src/paged.rs)
 
-The shared `checkpoint-hint-v1` locates a checkpoint. The signed `recovery-index-v1` describes which later objects supply changed ranges. When a patch lands on a multiple of 32 revisions, the writer attempts to refresh this index after the numbered publication PUT. An active MVCC writer tracks confirmed commits even during write-only traffic, and its next index reuses unchanged blocks. A reader checks the recorded receipts against the immutable slots and scans forward. Missing or damaged hints can be rebuilt from the numbered history. The local checkpoint index and replica range cache are disposable. [Recovery index schema](../limebase/proto/recovery.proto)
+The shared `checkpoint-hint-v1` locates a checkpoint. The signed `recovery-index-v1` describes which later objects supply changed ranges. On native servers, every 32nd patch revision schedules an index refresh after publication. A single background worker coalesces pending refreshes and reuses unchanged groups. A strong SQL read following local MVCC writes checks the latest slot and any external successors from its verified cursor. A reader checks the recorded receipts against the immutable slots and scans forward. Keep immutable recovery packs for the lifetime of the history. Open transactions and replica seeds can still reference packs from an older root. If a pack is lost, affected groups in one pinned root share a single verified replay. The local checkpoint index and replica range cache are disposable. [Recovery index schema](../limebase/proto/recovery.proto)
 
 ## Cluster ownership and replicas
 
 One leader conditionally renews `cluster/v1/lease` for the deployment. The lease points to an immutable membership snapshot in `cluster/v1/directories/`. On takeover the successor publishes a writer epoch in each database’s own history. This fences the former writer and allows healthy databases to resume independently if another database is damaged. The cluster can replace a silent owner after observing six seconds without a renewed heartbeat. Replacing an owner that continues renewing during a network partition requires a majority of recorded voters. [Cluster state schema](../limebase/proto/cluster.proto) · [Election implementation](../limebase/src/cluster/election.rs)
 
-Replicas restore a verified snapshot, then stream published changes in order from the leader. A broken stream resumes from the last locally verified receipt after catching up from storage. A new member can serve an indexed replica read before its background download finishes. The database status route `GET /cluster/v1/status` reports `seed_download_complete`. Configure peer proxies to stream responses without buffering and allow idle intervals longer than the five-second heartbeat. [Deployment and client routing](../README.md#serve-a-cluster)
+Replicas restore a verified snapshot, then stream published changes in order from the leader. A broken stream resumes from the last locally verified receipt after catching up from storage. During startup, a member can repair a damaged numbered slot on its own disk from the authority. Repair checks the signed seed and lineage before installing replacements and releasing local readers. A new member can serve an indexed replica read before its background download finishes. The database status route `GET /cluster/v1/status` reports `seed_download_complete`. Configure peer proxies to stream responses without buffering and allow idle intervals longer than the five-second heartbeat. [Deployment and client routing](../README.md#serve-a-cluster)
 
 ## Cleaning up unreachable uploads
 

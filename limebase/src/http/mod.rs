@@ -2,6 +2,7 @@
 //! Use [`Limebase::hyper_service`] to forward Hyper requests or
 //! [`Limebase::router`] to mount the service in an Axum application.
 mod cluster;
+mod cursor;
 mod databases;
 mod peers;
 mod service;
@@ -13,11 +14,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::sql::hrana::{Batch, dispatch, sql_error};
+use crate::sql::hrana::{dispatch, sql_error};
 use anyhow::Result;
 use axum::{
     Extension, Json, Router,
-    body::Body,
     extract::{Request, State},
     http::{HeaderMap, StatusCode, header},
     middleware::{self, Next},
@@ -30,7 +30,17 @@ use uuid::Uuid;
 
 use crate::sql::{Engine, Session};
 
-type Sessions = Mutex<HashMap<String, (Instant, Session)>>;
+// A streaming autocommit read keeps its continuation live until the body ends.
+// Another request can consume that baton immediately, exactly once.
+type Sessions = Mutex<HashMap<String, (Option<Instant>, Session)>>;
+
+fn baton_expiry() -> Instant {
+    Instant::now() + Duration::from_secs(30)
+}
+
+fn live(expiry: Option<Instant>) -> bool {
+    expiry.is_none_or(|deadline| deadline > Instant::now())
+}
 pub(crate) struct Server {
     engine: Engine,
     sessions: Arc<Sessions>,
@@ -51,7 +61,7 @@ fn standalone_router(db: crate::Database, token: String) -> Router {
 pub(crate) fn sql_routes() -> Router {
     Router::new()
         .route("/v1/pipeline", post(pipeline))
-        .route("/v1/cursor", post(cursor))
+        .route("/v1/cursor", post(cursor::cursor))
 }
 
 pub(crate) async fn authorize(
@@ -94,7 +104,7 @@ impl Server {
                 app.sessions
                     .lock()
                     .unwrap()
-                    .retain(|_, (expiry, _)| *expiry > Instant::now());
+                    .retain(|_, (expiry, _)| live(*expiry));
             }
         });
         app
@@ -118,7 +128,7 @@ impl Server {
             .lock()
             .unwrap()
             .get(baton)
-            .filter(|(expiry, _)| *expiry > Instant::now())
+            .filter(|(expiry, _)| live(*expiry))
             .map(|(_, session)| session.snapshot_revision())
             .ok_or((StatusCode::BAD_REQUEST, "invalid or expired baton".into()))
     }
@@ -131,21 +141,25 @@ impl Server {
             .lock()
             .unwrap()
             .remove(&baton)
-            .filter(|(expiry, _)| *expiry > Instant::now())
+            .filter(|(expiry, _)| live(*expiry))
             .map(|(_, s)| s)
             .ok_or((StatusCode::BAD_REQUEST, "invalid or expired baton".into()))
     }
 
-    fn retain(&self, session: Session) -> Option<String> {
+    fn retain_until(&self, session: Session, expiry: Option<Instant>) -> Option<String> {
         if session.autocommit() && session.stored.is_empty() {
             return None;
         }
         let baton = format!("{}{}", self.baton_prefix, Uuid::new_v4());
-        self.sessions.lock().unwrap().insert(
-            baton.clone(),
-            (Instant::now() + Duration::from_secs(30), session),
-        );
+        self.sessions
+            .lock()
+            .unwrap()
+            .insert(baton.clone(), (expiry, session));
         Some(baton)
+    }
+
+    fn retain(&self, session: Session) -> Option<String> {
+        self.retain_until(session, Some(baton_expiry()))
     }
 }
 
@@ -194,45 +208,4 @@ fn with_revision(reply: impl IntoResponse, revision: Option<u64>) -> Response {
         reply.headers_mut().insert(COMMIT_REVISION, revision.into());
     }
     reply
-}
-
-async fn cursor(
-    Extension(app): Extension<App>,
-    Json(body): Json<p::CursorReqBody>,
-) -> Result<Response, Failure> {
-    let batch = Batch::new(body.batch).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
-    let mut session = app.take(body.baton)?;
-    let batch = batch.execute(&app.engine, &mut session).await;
-    let mut body = Vec::new();
-    let mut line = |value: serde_json::Value| {
-        serde_json::to_writer(&mut body, &value).expect("writing JSON to Vec");
-        body.push(b'\n');
-    };
-    let revision = session.committed_revision.take();
-    line(serde_json::json!({"baton":app.retain(session), "base_url":null}));
-    for (step, (result, err)) in batch
-        .step_results
-        .into_iter()
-        .zip(batch.step_errors)
-        .enumerate()
-    {
-        if let Some(result) = result {
-            line(serde_json::json!({"type":"step_begin","step":step,"cols":result.cols}));
-            for row in result.rows {
-                line(serde_json::json!({"type":"row","row":row}));
-            }
-            line(
-                serde_json::json!({"type":"step_end","affected_row_count":result.affected_row_count,"last_insert_rowid":result.last_insert_rowid.map(|n| n.to_string())}),
-            );
-        } else if let Some(error) = err {
-            line(serde_json::json!({"type":"step_error","step":step,"error":error}));
-        }
-    }
-    Ok(with_revision(
-        (
-            [(header::CONTENT_TYPE, "application/x-ndjson")],
-            Body::from(body),
-        ),
-        revision,
-    ))
 }

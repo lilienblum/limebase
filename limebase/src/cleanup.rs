@@ -2,7 +2,7 @@
 //! Only an irrevocably lost slot proves that this attempt can never publish.
 use futures_util::TryStreamExt;
 use hmac::{Hmac, Mac};
-use object_store::{PutMode, path::Path};
+use object_store::path::Path;
 use sha2::Sha256;
 
 use crate::{Database, Error, Receipt, Record, Result, Uuid, checkpoint_blocks::pack_path};
@@ -39,9 +39,7 @@ impl Database {
     pub(crate) async fn track_upload(&self, record: &Record) -> Result<()> {
         let key = self.intent_path(record.receipt, record.payload_directory());
         let tag = self.intent_mac(&key).finalize().into_bytes();
-        self.store
-            .put_opts(&key, tag.to_vec().into(), PutMode::Create.into())
-            .await?;
+        self.create_immutable(&key, tag.to_vec().into()).await?;
         Ok(())
     }
 
@@ -54,6 +52,7 @@ impl Database {
             )) => {
                 let path = self.intent_path(record.receipt, record.payload_directory());
                 if self.valid_import_intent(&path).await? {
+                    self.confirm_local_object(&path).await?;
                     Ok(())
                 } else {
                     Err(Error::Invalid("invalid import intent".into()))

@@ -132,7 +132,7 @@ pub(super) async fn replicate(state: Arc<Shared>, authority: Database) {
         // The durable checkpoint can initialize a replica before discovery
         // finds a reachable peer.
         let open = async {
-            let mut replica = ReadReplica::resume_for(&authority, state.local.clone()).await?;
+            let mut replica = ReadReplica::resume_cluster(&authority, state.local.clone()).await?;
             state.position.send_replace(replica.position());
             let result = replica.catch_up_from(&authority).await;
             state.position.send_replace(replica.position());

@@ -309,20 +309,28 @@ impl Writer {
         let external = prepared.publish_slot().await?;
         let record = external.unwrap_or(prepared.record);
         let receipt = record.receipt;
-        if let Some(indexed) = prepared
-            .db
-            .index_published_patch(&record, Some(&state.history))
-            .await
-        {
-            state.history = indexed;
-        } else if state
-            .history
-            .push(record)
-            .and_then(|()| state.history.compact(&prepared.db))
-            .is_err()
-        {
-            // The slot is durable. Retire this engine if its private cursor cannot
-            // advance. A subsequent writer can reopen from the canonical log.
+        let db = &prepared.db;
+        if let Some(index) = &db.publications.index.lock().unwrap().completed {
+            state.history.adopt_recovery_index(index);
+        }
+        db.read_cache
+            .lock()
+            .unwrap()
+            .follow_writer_parent(&state.history);
+        let index_due = Database::index_due(&record);
+        if state.history.push(record).is_err() {
+            return Ok(receipt);
+        }
+        let compacted = if index_due {
+            // Preserve the preceding interval in the worker's snapshot. Align
+            // the writer's base with this job so late completion can replace it.
+            db.schedule_recovery_index(&state.history);
+            state.history.compact_to_tip(db)
+        } else {
+            state.history.compact(db)
+        };
+        if compacted.is_err() {
+            // The slot is durable. Subsequent writers reopen the canonical log.
             return Ok(receipt);
         }
         *guard = Some(state);

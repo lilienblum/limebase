@@ -149,6 +149,58 @@ impl History {
         }
     }
 
+    /// Carry confirmed local history into the SQL cursor only across its
+    /// contiguous, verified prefix. A new SQL open still validates the last
+    /// publication and probes for writers using other handles.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn follow_writer_parent(&mut self, parent: &Self) {
+        let Some(record) = parent.last() else { return };
+        if self.revision().checked_add(1) != Some(record.receipt.revision)
+            || Self::check_successor(self.last(), record).is_err()
+        {
+            return;
+        }
+        if self.tail.len() + 1 < Self::COMPACT_AFTER && !parent.tail.is_empty() {
+            let _ = self.push(record.clone());
+        } else {
+            let payload = self
+                .checkpoint
+                .as_ref()
+                .filter(|c| Some(c.record.receipt) == parent.checkpoint_receipt())
+                .and_then(|c| c.payload.clone());
+            *self = parent.metadata_cursor();
+            if let Some(c) = &mut self.checkpoint {
+                c.payload = payload;
+            }
+        }
+    }
+
+    /// Substitute a newly published index while keeping later verified slots.
+    /// The worker may finish after several more commits or a new checkpoint.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn adopt_recovery_index(&mut self, index: &Self) -> bool {
+        let Some((tip, overlay)) = &index.indexed else {
+            return false;
+        };
+        if self.checkpoint_receipt() != index.checkpoint_receipt() {
+            return false;
+        }
+        if let Some((current, base)) = &mut self.indexed
+            && current.receipt == tip.receipt
+        {
+            if !std::sync::Arc::ptr_eq(base, overlay) {
+                *base = overlay.clone();
+            }
+            return true;
+        }
+        if let Some(at) = self.tail.iter().position(|r| r.receipt == tip.receipt) {
+            self.tail.drain(..=at);
+            self.indexed = Some((tip.clone(), overlay.clone()));
+            return true;
+        }
+        false
+    }
+
     pub(crate) fn metadata_cursor(&self) -> Self {
         let mut history = self.clone();
         if let Some(checkpoint) = &mut history.checkpoint {
@@ -215,6 +267,10 @@ impl History {
         if self.tail.len() < Self::COMPACT_AFTER {
             return Ok(());
         }
+        self.compact_to_tip(db)
+    }
+
+    pub(crate) fn compact_to_tip(&mut self, db: &Database) -> Result<()> {
         let Some(tip) = self.last().filter(|r| r.is_patch()).cloned() else {
             return Ok(());
         };

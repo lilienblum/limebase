@@ -18,6 +18,14 @@ pub(crate) struct CheckpointIndex {
     signer: Hmac<Sha256>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+pub(super) struct IndexWork {
+    pending: Option<History>,
+    worker: Option<tokio::task::JoinHandle<()>>,
+    pub(super) completed: Option<History>,
+}
+
 impl Database {
     pub(crate) fn recovery_index_path(&self) -> Path {
         self.prefix.child("recovery-index-v1")
@@ -50,30 +58,81 @@ impl Database {
             .ok()
     }
 
-    pub(crate) async fn index_published_patch(
-        &self,
-        record: &Record,
-        parent: Option<&History>,
-    ) -> Option<History> {
-        const INTERVAL: u64 = 32;
-        if !record.is_patch() || !record.receipt.revision.is_multiple_of(INTERVAL) {
-            return None;
-        }
-        let mut history = parent
-            .cloned()
-            .unwrap_or_else(|| self.read_cache.lock().unwrap().clone());
-        if history.revision().checked_add(1) == Some(record.receipt.revision) {
-            history.push(record.clone()).ok()?;
-        }
-        if history.last()?.receipt != record.receipt {
-            return None;
-        }
-        // The slot is already durable. Failed accelerator writes leave the writer's
-        // previous cursor usable. A new root preserves unchanged pack references.
+    pub(crate) fn index_due(record: &Record) -> bool {
+        record.is_patch() && record.receipt.revision.is_multiple_of(32)
+    }
+
+    pub(super) async fn write_recovery_index(&self, history: &History) -> Option<History> {
+        let record = history.last()?;
         let bytes = history.encode_recovery_index(self, self).await.ok()??;
         let root = self.replace_recovery_root(bytes).await.ok()??;
         root.into_history(record, history.checkpoint_record()?.clone(), self)
             .ok()
+    }
+
+    /// One worker and one replaceable pending snapshot per database. Canonical
+    /// publication can continue throughout a slow or failed hint upload.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn schedule_recovery_index(&self, history: &History) {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let mut work = self.publications.index.lock().unwrap();
+        if work
+            .pending
+            .as_ref()
+            .is_none_or(|h| h.revision() < history.revision())
+        {
+            work.pending = Some(history.metadata_cursor());
+        }
+        if work.worker.as_ref().is_some_and(|task| !task.is_finished()) {
+            return;
+        }
+        let db = self.clone();
+        work.worker = Some(runtime.spawn(async move {
+            loop {
+                let (mut history, previous) = {
+                    let mut work = db.publications.index.lock().unwrap();
+                    let Some(history) = work.pending.take() else {
+                        work.worker = None;
+                        return;
+                    };
+                    (history, work.completed.clone())
+                };
+                // If several requests coalesced during a blocked upload, the
+                // writer may already have compacted away the intervening slots.
+                // Reuse stable groups by replaying that gap here, off the writer.
+                if let Some(mut index) = previous
+                    && index.revision() < history.revision()
+                    && index.checkpoint_receipt() == history.checkpoint_receipt()
+                    && !history.adopt_recovery_index(&index)
+                {
+                    if db
+                        .scan_through(&mut index, history.revision())
+                        .await
+                        .is_err()
+                        || index.last().map(|r| r.receipt) != history.last().map(|r| r.receipt)
+                    {
+                        continue;
+                    }
+                    history = index;
+                }
+                if let Some(index) = db.write_recovery_index(&history).await {
+                    db.publications.index.lock().unwrap().completed = Some(index);
+                }
+            }
+        }));
+    }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) async fn wait_for_index_worker(&self) {
+        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            while self.publications.index.lock().unwrap().worker.is_some() {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("recovery index worker stalled");
     }
 
     pub(crate) async fn replace_recovery_root(
@@ -82,7 +141,7 @@ impl Database {
     ) -> Result<Option<RecoveryIndex>> {
         let path = self.recovery_index_path();
         let next = RecoveryIndex::decode(bytes.clone(), self)?;
-        let (mode, previous) = match self.store.get(&path).await {
+        let mode = match self.store.get(&path).await {
             Ok(object) => {
                 let version = UpdateVersion {
                     e_tag: object.meta.e_tag.clone(),
@@ -99,9 +158,9 @@ impl Database {
                 {
                     return Ok(old.filter(|root| root.receipts() == next.receipts()));
                 }
-                (PutMode::Update(version), old)
+                PutMode::Update(version)
             }
-            Err(object_store::Error::NotFound { .. }) => (PutMode::Create, None),
+            Err(object_store::Error::NotFound { .. }) => PutMode::Create,
             Err(err) => return Err(err.into()),
         };
         match self
@@ -118,20 +177,8 @@ impl Database {
             }
             Err(err) => return Err(err.into()),
         }
-        // Only retire previously authenticated, derived packs after switching
-        // the root. Readers pinned to an older root can rebuild from the log.
-        if let Some(previous) = previous {
-            use std::collections::BTreeSet;
-            let before: BTreeSet<_> = previous.pack_digests().collect();
-            let after: BTreeSet<_> = next.pack_digests().collect();
-            for digest in before.difference(&after) {
-                let key = self
-                    .prefix
-                    .child("recovery-packs-v1")
-                    .child(hex::encode(digest));
-                let _ = self.store.delete(&key).await;
-            }
-        }
+        // A remote transaction or durable replica seed can pin any older
+        // signed root. Its immutable packs share the lifetime of the log.
         Ok(Some(next))
     }
 }

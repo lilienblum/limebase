@@ -103,8 +103,7 @@ async fn cold_overlay_reads_only_selected_groups_and_rebuilds_lost_packs_at_the_
         .put(&db.record_path(2), prior.encode()?.into())
         .await?;
     store.delete(&pack).await?;
-    // Restart with no decoded blocks and no pack. Recover one group through
-    // the checkpoint and patches while the other missing groups remain cold.
+    // One authenticated replay serves every missing group in this pinned root.
     let db = fresh();
     let restored = RecoveryIndex::decode(root, &db)?.into_history(&tip, base.clone(), &db)?;
     let roundtrip = restored.overlay(&db, len)?;
@@ -118,6 +117,14 @@ async fn cold_overlay_reads_only_selected_groups_and_rebuilds_lost_packs_at_the_
             .get()
             .is_none()
     );
+    store.delete(&db.record_path(2)).await?;
+    assert_eq!(
+        roundtrip.extent(&db, 0).await?.unwrap().receipt,
+        tip.receipt
+    );
+    store
+        .put(&db.record_path(2), prior.encode()?.into())
+        .await?;
     let mut restored = restored;
     let cutoff = 3 * GROUP * RANGE + 17;
     put(&db, &mut restored, patch(&db, 4, vec![], cutoff, cutoff)).await?;
@@ -181,7 +188,7 @@ async fn inline_boundary_and_authentication() -> Result<()> {
 }
 
 #[tokio::test]
-async fn replacing_recovery_root_retires_only_superseded_packs() -> Result<()> {
+async fn replacing_recovery_root_preserves_packs_for_remote_pinned_snapshots() -> Result<()> {
     let db = Database::new(Arc::new(InMemory::new()), "history".into(), [9; 32]);
     let len = 300 * RANGE;
     let mut base = record(1, Payload::Checkpoint);
@@ -209,13 +216,67 @@ async fn replacing_recovery_root_retires_only_superseded_packs() -> Result<()> {
     let active = pack_path(&db, next_index.pack_digests().next().unwrap());
     assert_ne!(old, active);
     db.replace_recovery_root(second).await?;
-    assert!(matches!(
-        db.store.head(&old).await,
-        Err(object_store::Error::NotFound { .. })
-    ));
+    db.store.head(&old).await?;
+    let retired = first_index
+        .into_history(
+            history.records().nth(1).unwrap(),
+            history.checkpoint_record().unwrap().clone(),
+            &db,
+        )?
+        .overlay(&db, len)?;
+    db.store.delete(&db.record_path(2)).await?;
+    assert_eq!(retired.extent(&db, 7).await?.unwrap().receipt, receipt(2));
     db.store.head(&active).await?;
     db.replace_recovery_root(first).await?;
     assert_eq!(db.shared_recovery_index().await.unwrap().revision(), 3);
     db.store.head(&active).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn coalesced_index_reuses_groups_after_the_writer_compacted_its_suffix() -> Result<()> {
+    let db = Database::new(Arc::new(InMemory::new()), "coalesced".into(), [8; 32]);
+    let len = (GROUP + 1) * RANGE;
+    let mut base = record(1, Payload::Checkpoint);
+    base.ranges = Some(crate::patch::manifest_from_hashes(
+        &db,
+        &base,
+        len,
+        &vec![1; 32 * len.div_ceil(crate::patch::CHECKPOINT_RANGE) as usize],
+    ));
+    let mut history = History::default();
+    put(&db, &mut history, base).await?;
+    put(
+        &db,
+        &mut history,
+        patch(&db, 2, (0..=GROUP).collect(), len, len),
+    )
+    .await?;
+    for revision in 3..=96 {
+        put(&db, &mut history, patch(&db, revision, vec![3], len, len)).await?;
+        history.compact(&db)?;
+        if revision == 32 {
+            db.schedule_recovery_index(&history);
+            db.wait_for_index_worker().await;
+        }
+    }
+    let root = || async {
+        RecoveryIndex::decode(
+            db.store
+                .get(&db.recovery_index_path())
+                .await?
+                .bytes()
+                .await?,
+            &db,
+        )
+    };
+    let old = root().await?;
+    assert_eq!(old.receipts().1.revision, 32);
+    let retained = old.pack_digests().next().unwrap();
+    db.schedule_recovery_index(&history);
+    db.wait_for_index_worker().await;
+    let latest = root().await?;
+    assert_eq!(latest.receipts().1.revision, 96);
+    assert!(latest.pack_digests().any(|digest| digest == retained));
     Ok(())
 }

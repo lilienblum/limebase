@@ -11,6 +11,8 @@ use crate::{Database, Error, History, Receipt, Record, Result};
 
 mod readiness;
 pub(crate) use readiness::ReplicaReadiness;
+#[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
+mod repair;
 
 // Wire format v1: big-endian u64 record length, 32-byte HMAC, exact slot bytes,
 // then the encrypted payload if it is stored outside the slot.
@@ -246,6 +248,10 @@ impl ReadReplica {
             ));
         }
         let replica = Self::open(local.clone()).await?;
+        Self::install_resumed(authority, local, replica).await
+    }
+
+    async fn install_resumed(authority: &Database, local: Database, replica: Self) -> Result<Self> {
         replica.verified_position(authority).await?;
         if let Some(&base) = replica.db.replica_base.get() {
             local.replica_base.get_or_init(|| base);

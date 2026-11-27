@@ -124,6 +124,15 @@ impl LeaseStore {
         if bytes.len() as u64 > MAX_DIRECTORY_BYTES {
             return Err(Error::Invalid("oversized cluster directory".into()));
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(local) = &self.local {
+            local
+                .child("directories")
+                .child(&version.id.to_string())
+                .create(bytes.into())
+                .await?;
+            return Ok(());
+        }
         let path = self.directories.child(version.id.to_string());
         if let Err(err) = self
             .store
@@ -138,10 +147,6 @@ impl LeaseStore {
             {
                 return Err(err.into());
             }
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Some(lease) = &self.local {
-            super::local::sync_directory_snapshot(lease, version.id).await?;
         }
         Ok(())
     }
@@ -184,6 +189,10 @@ impl ClusterLeadership {
             };
             before = self.current_lease().await?;
             if before.lease.directory == Some(version) {
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(local) = &self.store.local {
+                    local.child("lease").confirm().await?;
+                }
                 break;
             }
             if before.lease.directory != expected {
