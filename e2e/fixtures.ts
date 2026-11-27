@@ -11,9 +11,10 @@ let build: Promise<void> | undefined;
 export function buildTestServer() {
   beforeAll(
     () =>
-      (build ??= Bun.$`cargo build --locked -p limebase-cli --target-dir target`
-        .cwd(repo)
-        .then(() => {})),
+      (build ??=
+        Bun.$`cargo build --locked -p limebase-server --target-dir target`
+          .cwd(repo)
+          .then(() => {})),
     1_200_000,
   );
 }

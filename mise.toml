@@ -17,7 +17,7 @@ run = [
 description = "Benchmark the release cluster against RustFS or R2"
 usage = 'arg "[backend]" default="s3" { choices "s3" "r2" }'
 run = [
-  "cargo build --release --locked -p limebase-cli --target-dir target",
+  "cargo build --release --locked -p limebase-server --target-dir target",
   "bun install --cwd e2e --frozen-lockfile",
   'bun test "./e2e/bench/${usage_backend?}.ts"',
 ]

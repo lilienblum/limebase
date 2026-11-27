@@ -13,7 +13,7 @@ From the repository root, start a server for a new local database with Cargo and
 ```sh
 export LIMEBASE_AUTH_TOKEN=local-dev-token
 export LIMEBASE_ENCRYPTION_KEY="$(openssl rand -hex 32)"
-cargo run --locked -p limebase-cli -- serve --data-dir ./limebase-data
+cargo run --locked -p limebase-server -- serve --data-dir ./limebase-data
 ```
 
 Install `@libsql/client` in your TypeScript app and run a query.
@@ -30,7 +30,7 @@ console.log((await db.execute("SELECT 1 AS ready")).rows);
 db.close();
 ```
 
-For bucket and replica options, run `cargo run -p limebase-cli -- serve --help`.
+For bucket and replica options, run `cargo run -p limebase-server -- serve --help`.
 
 ## Serve multiple databases
 
@@ -95,7 +95,7 @@ If only a member’s replica disk is lost, restart that member with an empty rep
 
 ### Embed a member in another server
 
-The `limebase-cli` package exports the `limebase_server` Rust library. Each member advertises the full base URL that reaches its own router. Members can share a hostname when their paths route to different members. Give `Cluster::open` the same authoritative `limebase::Database` configuration as the other members, then nest its routes in the existing Axum application.
+The `limebase-server` package exports the `limebase_server` Rust library. Each member advertises the full base URL that reaches its own router. Members can share a hostname when their paths route to different members. Give `Cluster::open` the same authoritative `limebase::Database` configuration as the other members, then nest its routes in the existing Axum application.
 
 ```rust,ignore
 let cluster = limebase_server::cluster::Cluster::open(
@@ -125,7 +125,7 @@ let routes = cluster_router(
 let app = app.nest("/foobar", routes);
 ```
 
-A host with its own SQL API can mount `cluster.peer_router()`, use `cluster.local_database()` for replica reads, and call `cluster.route().await` for leader requests. The returned route contains the local fenced database or the address to forward to. With this setup, members probe the authenticated peer writer endpoint. Hosts that expose a separate SQL path should also check that path from the load balancer. Mounting `cluster.router(client_token)` enables end-to-end Hrana probes between members. [Embedded cluster API](limebase-cli/src/cluster.rs)
+A host with its own SQL API can mount `cluster.peer_router()`, use `cluster.local_database()` for replica reads, and call `cluster.route().await` for leader requests. The returned route contains the local fenced database or the address to forward to. With this setup, members probe the authenticated peer writer endpoint. Hosts that expose a separate SQL path should also check that path from the load balancer. Mounting `cluster.router(client_token)` enables end-to-end Hrana probes between members. [Embedded cluster API](limebase-server/src/cluster.rs)
 
 Single-server operation and manually configured read replicas (`--replica-of`) are also supported. [Manual writer ownership](docs/storage-format.md#format-3-and-writer-ownership)
 

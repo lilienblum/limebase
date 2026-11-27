@@ -1448,7 +1448,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "limebase-cli"
+name = "limebase-server"
 version = "0.1.0"
 dependencies = [
  "anyhow",
