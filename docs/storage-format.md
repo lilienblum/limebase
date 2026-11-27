@@ -68,7 +68,7 @@ A manual read replica uses `--replica-of <primary-base-url>` and a separate loca
 
 ### Automatic cluster ownership
 
-![Three peers behind one load balancer use a shared bucket for durable commits, ownership and recovery.](replication.svg)
+![Clients reach three peers through a load balancer or DNS. The peers use a shared bucket for durable commits, ownership and recovery.](cluster-routing.svg)
 
 `--node-url` with `--cluster-local-dir` enables automatic promotion using format-3 ownership transactions. Add one `--peer` for each other member. Upgrade every reader to support format 3 and stop any manually managed writer before enabling the cluster on an existing database. Configure the same membership on every peer, using each member’s full base URL, including its mount path. Declare the same database names on each member. For each database, all members share an authoritative store, object prefix and encryption key. Peer traffic uses the replication token. For an unnamed database, its endpoints are relative to the member’s mount. In named mode, append `databases/<name>/` first. For example, `GET /foobar/databases/orders/cluster/v1/status` reports that database’s node, observed leader and smoothed bucket latency in microseconds.
 
@@ -78,7 +78,7 @@ After six seconds of silence, a follower checks the authoritative epoch and can 
 
 Each member also checks whether it can reach the current writer at the advertised HTTP base URL. A sustained loss of this path can trigger a conditional takeover when a majority of the configured membership can reach and approve the same candidate for the same epoch. A single disconnected follower continues to serve its verified local snapshot while its leader readiness check returns 503. A one-node recovery configuration can take over a silent epoch. It cannot displace a writer with a live bucket heartbeat. Keep the membership lists identical for peer voting and transaction routing.
 
-One load balancer can use the mount’s `GET /ready` for the entire SQL pool. In named mode this returns 204 if any declared database can serve SQL. Each database has its own `ready`, `ready/leader`, and `ready/local` endpoints.
+When clients connect through a load balancer, it can use the mount’s `GET /ready` to check each member. In named mode this returns 204 if any declared database can serve SQL. Each database has its own `ready`, `ready/leader`, and `ready/local` endpoints.
 
 During a complete bucket outage, an already-running member with a verified local snapshot can serve read-only SQL. A fresh member can forward a request with `x-limebase-read: replica` to a ready peer. With `x-limebase-read: local`, the receiving member must have a verified local copy at the requested revision. If every member restarts during the outage, local replica readiness must wait for bucket verification. Writes resume after a leader can verify ownership and durably publish again.
 

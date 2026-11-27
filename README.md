@@ -2,11 +2,14 @@
 
 # Limebase
 
-Limebase is a self-hosted SQL database built on Turso that keeps your data in your S3 or Cloudflare R2 bucket. Run it as a standalone server and connect over HTTP, or embed the Rust library in your own server and bring your own API.
+Limebase is a self-hosted SQL database built on [Turso](https://github.com/tursodatabase/turso) that keeps your data in an AWS S3-compatible bucket. Run it as a standalone server and connect over HTTP, or embed the Rust library in your own server and bring your own API.
 
-In a cluster, clients use one load-balanced SQL endpoint. Any member can accept a request. One elected leader per database publishes commits to the bucket, and each member keeps a local read replica. If every server is lost, a new member can recover acknowledged writes from the bucket with the original prefix and encryption key.
+In a cluster, any member can accept SQL requests. One elected leader per database publishes commits to the bucket, and each member keeps a local read replica. If every server is lost, a new member can recover acknowledged writes from the bucket.
 
-![One SQL endpoint routes to three peers. Followers forward leader requests, pull published changes and serve verified replica reads.](docs/replication.svg)
+<picture>
+  <source media="(prefers-reduced-motion: reduce)" srcset="docs/cluster-routing.svg">
+  <img src="docs/cluster-routing.webp" alt="Clients reach cluster members through a load balancer or DNS. Followers forward leader requests, pull published changes and serve verified replica reads.">
+</picture>
 
 ## Start a server
 
@@ -52,18 +55,18 @@ For a manual read replica, declare the same names and pass the primary's base UR
 
 ## Run a peer cluster
 
-In the diagram, Tokyo holds the writer role for one database. Any member can become its next leader. The load balancer chooses the ingress member and can prefer one near the client. Each member also has a directly reachable URL for forwarding and replication.
+In the diagram, Singapore holds the writer role for one database. Any member can become its next leader. Clients can connect through a load balancer or a DNS hostname that resolves to multiple member IP addresses. That hostname can be a CNAME pointing to a name with multiple addresses. Each member also has a directly reachable URL for forwarding and replication.
 
 The leader uploads the encrypted payload and publishes its numbered commit record before acknowledging the write. An acknowledged write can survive the loss of every server even if no follower has applied it yet. Followers long-poll the leader for committed changes.
 
 On each CLI server, supply the same `LIMEBASE_ENCRYPTION_KEY`, `LIMEBASE_AUTH_TOKEN`, and a shared `LIMEBASE_REPLICATION_TOKEN` dedicated to peer traffic. Configure `AWS_BUCKET`, `AWS_REGION`, and credentials for the shared bucket. For R2, set `AWS_REGION=auto` and `AWS_ENDPOINT` to the account’s S3 endpoint.
 
-For example, run this on the first LAX node. On the Tokyo and second LAX nodes, change `--node-url` to that member’s address and list the other two with `--peer`.
+For example, run this on the US East node. On the Singapore and Germany nodes, change `--node-url` to that member’s address and list the other two with `--peer`.
 
 ```sh
 limebase serve --listen 0.0.0.0:8080 --s3 --prefix databases/main \
-  --node-url https://lax-1.example.com \
-  --peer https://tko.example.com --peer https://lax-2.example.com \
+  --node-url https://us-east.example.com \
+  --peer https://singapore.example.com --peer https://germany.example.com \
   --cluster-local-dir ./replica
 ```
 
@@ -78,7 +81,7 @@ All three members use the same bucket and storage prefix. Each has its own persi
 
 Successful HTTP commits return `x-limebase-commit-revision`. Send that value as `x-limebase-min-revision` on a replica read to observe at least that revision. If no eligible replica has applied it yet, the server returns HTTP 503. A pinned read transaction keeps its original snapshot and returns HTTP 409 if the requested revision is newer.
 
-Use **`GET /ready` as the health check for one load-balancer pool**. Send writes and replica reads to the same SQL URL. During a bucket outage, requests with `x-limebase-read: replica` can still read from a reachable verified copy. New leader requests, including writes, return HTTP 503 when the writer cannot verify ownership. Writes resume once the writer can commit to the bucket again.
+If you use a load balancer, configure **`GET /ready` as its health check**. During a bucket outage, requests with `x-limebase-read: replica` can still read from a reachable verified copy. New leader requests, including writes, return HTTP 503 when the writer cannot verify ownership. Writes resume once the writer can commit to the bucket again.
 
 `/ready` returns HTTP 204 if a member can serve local replica reads, forward replica reads to a ready peer, or reach the writer. It returns HTTP 503 when all three paths are unavailable. Use `/ready/leader` to monitor the writer path and `/ready/local` to monitor this member’s replica. A joining member can forward requests while its local replica warms up.
 
@@ -126,7 +129,7 @@ The `limebase-server` package exports the `limebase_server` Rust library. Each m
 ```rust,ignore
 let cluster = limebase_server::cluster::Cluster::open(
     database, "./replica", "https://example.com/foobar".parse()?,
-    vec!["https://example.com/services/tokyo/db".parse()?], replication_token,
+    vec!["https://example.com/services/singapore/db".parse()?], replication_token,
 ).await?;
 let app = app.nest("/foobar", cluster.router(client_token)?);
 ```
