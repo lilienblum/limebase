@@ -8,7 +8,7 @@ use limebase::Database;
 use object_store::path::Path;
 use reqwest::Url;
 
-use crate::cluster::Cluster;
+use crate::cluster::{Cluster, PeerTransport};
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct DatabaseName(String);
@@ -65,6 +65,28 @@ pub async fn cluster_router(
     client_token: &str,
     replication_token: &str,
 ) -> Result<Router> {
+    cluster_router_with_transport(
+        databases,
+        local_dir,
+        node_url,
+        peers,
+        client_token,
+        replication_token,
+        PeerTransport::from_builder(PeerTransport::direct_builder)?,
+    )
+    .await
+}
+
+/// Open all named databases with the same host-configured peer transport.
+pub async fn cluster_router_with_transport(
+    databases: BTreeMap<DatabaseName, Database>,
+    local_dir: &std::path::Path,
+    node_url: &Url,
+    peers: &[Url],
+    client_token: &str,
+    replication_token: &str,
+    transport: PeerTransport,
+) -> Result<Router> {
     ensure!(!databases.is_empty(), "declare at least one database");
     // A nested prefix could put another database's objects inside a commit log.
     let mut prefixes: Vec<Vec<_>> = databases
@@ -82,7 +104,7 @@ pub async fn cluster_router(
     let mut routes = Router::new();
     let mut clusters = Vec::with_capacity(databases.len());
     for (name, db) in databases {
-        let cluster = Cluster::open(
+        let cluster = Cluster::open_with_transport(
             db,
             // Object stores can distinguish prefixes that a local filesystem aliases.
             name.replica_directory(local_dir),
@@ -92,6 +114,7 @@ pub async fn cluster_router(
                 .map(|url| name.member_url(url))
                 .collect::<Result<_>>()?,
             replication_token.to_owned(),
+            transport.clone(),
         )
         .await?;
         routes = routes.nest(&name.mount_path(), cluster.router(client_token.to_owned())?);

@@ -7,7 +7,7 @@ use base64::prelude::{BASE64_STANDARD, Engine as _};
 use clap::{Parser, Subcommand};
 use limebase::Database;
 use limebase_server::{
-    cluster::Cluster,
+    cluster::{Cluster, PeerTransport},
     databases::{self, DatabaseName},
 };
 use object_store::{ObjectStore, local::LocalFileSystem, path::Path};
@@ -189,16 +189,28 @@ async fn serve(mut args: Serve) -> Result<()> {
             .context("set --cluster-local-dir")?;
         let secret =
             replication_token.context("set LIMEBASE_REPLICATION_TOKEN for cluster traffic")?;
+        // The standalone server uses the deployment's proxy and native CA settings.
+        let transport = PeerTransport::from_builder(reqwest::Client::builder)?;
         let routes = if names.is_empty() {
-            Cluster::open(open(parent), local, base.clone(), args.peer.clone(), secret)
-                .await?
-                .router(token)?
+            Cluster::open_with_transport(
+                open(parent),
+                local,
+                base.clone(),
+                args.peer.clone(),
+                secret,
+                transport,
+            )
+            .await?
+            .router(token)?
         } else {
             let databases = names
                 .iter()
                 .map(|name| (name.clone(), open(name.storage_prefix(&parent))))
                 .collect();
-            databases::cluster_router(databases, local, base, &args.peer, &token, &secret).await?
+            databases::cluster_router_with_transport(
+                databases, local, base, &args.peer, &token, &secret, transport,
+            )
+            .await?
         };
         if base.path() == "/" {
             routes

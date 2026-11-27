@@ -34,6 +34,50 @@ const LONG_POLL: Duration = Duration::from_secs(5);
 #[derive(Clone)]
 pub struct Cluster(Arc<Runtime>);
 
+/// HTTP configuration shared by a member's peer probes, replication, and forwarded SQL.
+#[derive(Clone)]
+pub struct PeerTransport {
+    control: Client,
+    sql: Client,
+}
+
+impl PeerTransport {
+    /// Start a direct connection using bundled public CA roots for HTTPS.
+    /// Hosts can add their own roots or an explicit proxy to this builder.
+    pub fn direct_builder() -> reqwest::ClientBuilder {
+        let builder = Client::builder().no_proxy();
+        #[cfg(feature = "replication-tls")]
+        let builder = {
+            // Configure roots per client. Enabling reqwest's bundled-roots feature
+            // would also change the trust policy of the host's other HTTP clients.
+            let mut builder = builder.use_rustls_tls().tls_built_in_root_certs(false);
+            for certificate in webpki_root_certs::TLS_SERVER_ROOT_CERTS {
+                let root = reqwest::Certificate::from_der(certificate)
+                    .expect("compiled-in root certificate must be valid DER");
+                builder = builder.add_root_certificate(root);
+            }
+            builder
+        };
+        builder
+    }
+
+    /// Build both clients from host-supplied settings. Forwarded writes must never
+    /// follow redirects or retry, even if the host configured other HTTP defaults.
+    pub fn from_builder(builder: impl Fn() -> reqwest::ClientBuilder) -> Result<Self> {
+        let peer = || {
+            builder()
+                .connect_timeout(Duration::from_secs(2))
+                .redirect(reqwest::redirect::Policy::none())
+                .retry(reqwest::retry::never())
+        };
+        Ok(Self {
+            control: peer().read_timeout(Duration::from_secs(60)).build()?,
+            // A SQL query can produce its first response byte only after committing.
+            sql: peer().build()?,
+        })
+    }
+}
+
 struct Runtime {
     state: Arc<Shared>,
     tasks: [JoinHandle<()>; 4],
@@ -97,9 +141,29 @@ impl Cluster {
     pub async fn open(
         authority: Database,
         local_dir: impl AsRef<Path>,
+        node_url: Url,
+        peers: Vec<Url>,
+        replication_token: String,
+    ) -> Result<Self> {
+        Self::open_with_transport(
+            authority,
+            local_dir,
+            node_url,
+            peers,
+            replication_token,
+            PeerTransport::from_builder(PeerTransport::direct_builder)?,
+        )
+        .await
+    }
+
+    /// Start a member using the host's explicit peer transport.
+    pub async fn open_with_transport(
+        authority: Database,
+        local_dir: impl AsRef<Path>,
         mut node_url: Url,
         mut peers: Vec<Url>,
         replication_token: String,
+        transport: PeerTransport,
     ) -> Result<Self> {
         validate_token(&replication_token)?;
         for url in peers.iter_mut().chain([&mut node_url]) {
@@ -131,12 +195,6 @@ impl Cluster {
         std::fs::create_dir_all(dir)?;
         let local =
             ReadReplica::local_handle(&authority, Arc::new(LocalFileSystem::new_with_prefix(dir)?));
-        let peer_client = || {
-            Client::builder()
-                .connect_timeout(Duration::from_secs(2))
-                .redirect(reqwest::redirect::Policy::none())
-                .retry(reqwest::retry::never())
-        };
         let election = LeaderElection::new(authority.clone(), node_url.to_string(), FAILOVER)?;
         let mut members: Vec<_> = peers
             .iter()
@@ -151,12 +209,8 @@ impl Cluster {
             peers,
             secret: replication_token,
             sql_token: Default::default(),
-            client: peer_client()
-                .read_timeout(Duration::from_secs(60))
-                .build()?,
-            // A long SQL query can produce its first response byte only after
-            // committing. Proxy it with the same execution window as a local query.
-            sql_client: peer_client().build()?,
+            client: transport.control,
+            sql_client: transport.sql,
             local,
             position: watch::Sender::new(None),
             local_probe_started: Default::default(),

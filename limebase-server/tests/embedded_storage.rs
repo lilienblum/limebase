@@ -1,0 +1,115 @@
+//! A host process configured by its parent through stdin. Run via the storage E2E suite.
+#![cfg(feature = "s3")]
+
+use std::{sync::Arc, time::Duration};
+
+use anyhow::{Result, ensure};
+use limebase::{
+    Database,
+    object_store::{StaticCredentialProvider, aws::AwsCredential, client::HttpClient, path::Path},
+};
+use limebase_server::cluster::{Cluster, PeerTransport, Route};
+use reqwest::Url;
+use serde::Deserialize;
+use serde_json::json;
+use tokio::{
+    net::TcpListener,
+    time::{sleep, timeout},
+};
+
+#[derive(Deserialize)]
+struct Settings {
+    bucket: String,
+    region: String,
+    endpoint: Option<String>,
+    access_key: String,
+    secret_key: String,
+    token: Option<String>,
+    prefix: String,
+}
+
+#[tokio::test]
+#[ignore = "requires a scoped bucket configuration on stdin"]
+async fn embedded_configuration() -> Result<()> {
+    let settings: Settings = serde_json::from_reader(std::io::stdin().lock())?;
+    let client = PeerTransport::direct_builder()
+        .timeout(Duration::from_secs(30))
+        .build()?;
+    let store = Arc::new(limebase::s3_store(
+        &settings.bucket,
+        &settings.region,
+        settings.endpoint.as_deref(),
+        Arc::new(StaticCredentialProvider::new(AwsCredential {
+            key_id: settings.access_key,
+            secret_key: settings.secret_key,
+            token: settings.token,
+        })),
+        HttpClient::new(client.clone()),
+    )?);
+    let open = || {
+        Database::new(
+            store.clone(),
+            Path::from(settings.prefix.as_str()),
+            [37; 32],
+        )
+    };
+    let db = open();
+    let tx = db.begin().await?;
+    tx.execute("CREATE TEMP TABLE scratch AS SELECT 42 AS answer", ())
+        .await?;
+    tx.execute("CREATE TABLE notes AS SELECT * FROM scratch", ())
+        .await?;
+    let receipt = tx.commit().await?;
+    assert_eq!(open().receipt_at(receipt.revision).await?, Some(receipt));
+
+    let first = TcpListener::bind("127.0.0.1:0").await?;
+    let second = TcpListener::bind("127.0.0.1:0").await?;
+    let url = |listener: &TcpListener| -> Result<Url> {
+        Ok(format!("http://{}/db/", listener.local_addr()?).parse()?)
+    };
+    let (a, b) = (url(&first)?, url(&second)?);
+    let dir = tempfile::tempdir()?;
+    let mut members = Vec::new();
+    for (listener, address, peer) in [(first, &a, &b), (second, &b, &a)] {
+        let node = Cluster::open(
+            open(),
+            dir.path().join(address.port().unwrap().to_string()),
+            address.clone(),
+            vec![peer.clone()],
+            "embedded-peers".into(),
+        )
+        .await?;
+        let routes = axum::Router::new().nest("/db", node.router("embedded-client".into())?);
+        tokio::spawn(axum::serve(listener, routes).into_future());
+        members.push(node);
+    }
+    let follower = timeout(Duration::from_secs(90), async {
+        loop {
+            for node in &members {
+                if matches!(node.route().await, Ok(Route::Remote(_))) {
+                    return node;
+                }
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await?;
+    let sql = follower.node_url().join("v3/pipeline")?;
+    let request = json!({
+        "requests": [{"type":"execute","stmt":{"sql":"SELECT answer FROM notes"}},{"type":"close"}]
+    });
+    let result = client
+        .post(sql)
+        .bearer_auth("embedded-client")
+        .json(&request)
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<serde_json::Value>()
+        .await?;
+    ensure!(
+        result["results"][0]["response"]["result"]["rows"][0][0]["value"] == "42",
+        "forwarded SQL returned {result}"
+    );
+    Ok(())
+}

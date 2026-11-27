@@ -15,6 +15,10 @@ mod ownership;
 mod paged;
 mod replica;
 mod replica_seed;
+#[cfg(feature = "s3")]
+mod s3;
+#[cfg(feature = "s3")]
+pub use s3::s3_store;
 mod storage;
 pub use replica::{PublishedChange, ReadReplica};
 
@@ -102,6 +106,7 @@ impl Database {
     }
 
     /// Use one stable object prefix and one externally held key per database.
+    /// The caller supplies the configured store and encryption key for this handle.
     /// The store must support strongly consistent reads and atomic create-only PUTs.
     pub fn new(store: Arc<dyn ObjectStore>, prefix: Path, key: [u8; 32]) -> Self {
         Self {
@@ -382,6 +387,8 @@ impl Database {
             .build()
             .await?;
         let connection = db.connect()?;
+        // Private SQL scratch data belongs to this connection, including temporary tables.
+        connection.execute("PRAGMA temp_store = MEMORY", ()).await?;
         connection.execute("BEGIN", ()).await?;
         Ok(Transaction {
             db: self.clone(),
