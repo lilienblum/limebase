@@ -27,6 +27,7 @@ message RecoveryExtents {
   repeated uint64 offset = 4;
   repeated uint64 visible = 5;
   bytes hashes = 6;
+  repeated bool inline_payload = 7;
 }
 // A block contains extents for group * 512 through group * 512 + 511.
 message RecoveryBlock {

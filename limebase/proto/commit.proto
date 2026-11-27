@@ -41,4 +41,6 @@ message Patch {
   repeated uint64 indices = 4;
   bytes hashes = 5;
   bytes mac = 6;
+  // Presence includes the empty patch. Absent payloads live in patches/<uuid>.
+  optional bytes inline_payload = 7;
 }

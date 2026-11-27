@@ -25,6 +25,7 @@ fn patch(db: &Database, n: u64, indices: Vec<u64>, preserved: u64, len: u64) -> 
         .collect();
     let mut p = Patch {
         parent: receipt(n - 1),
+        inline: None,
         preserved,
         len,
         indices,
@@ -59,7 +60,7 @@ async fn cold_overlay_reads_only_selected_groups_and_rebuilds_lost_packs_at_the_
         &db,
         &base,
         len,
-        &vec![1; 32 * (len / RANGE) as usize],
+        &vec![1; 32 * len.div_ceil(crate::patch::CHECKPOINT_RANGE) as usize],
     ));
     put(&db, &mut history, base.clone()).await?;
     let prior = patch(&db, 2, vec![], len, len);
@@ -139,6 +140,7 @@ async fn inline_boundary_and_authentication() -> Result<()> {
     let len = GROUP * RANGE;
     let mut overlay = Overlay::new(len);
     let mut e = Extent {
+        inline: false,
         receipt: receipt(2),
         offset: 0,
         visible: RANGE,
@@ -187,7 +189,7 @@ async fn replacing_recovery_root_retires_only_superseded_packs() -> Result<()> {
         &db,
         &base,
         len,
-        &[1; 300 * 32],
+        &vec![1; 32 * len.div_ceil(crate::patch::CHECKPOINT_RANGE) as usize],
     ));
     let mut history = History::default();
     put(&db, &mut history, base).await?;

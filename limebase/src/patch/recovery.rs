@@ -152,6 +152,7 @@ impl Columns {
             c.revision.push(e.receipt.revision);
             c.uuids.extend_from_slice(e.receipt.id.as_bytes());
             c.offset.push(e.offset);
+            c.inline_payload.push(e.inline);
             c.visible.push(e.visible);
             c.hashes.extend_from_slice(&e.hash);
         }
@@ -163,6 +164,7 @@ impl Columns {
             || self.revision.len() != count
             || self.offset.len() != count
             || self.visible.len() != count
+            || self.inline_payload.len() != count
             || self.uuids.len() != 16 * count
             || self.hashes.len() != 32 * count
             || self.index.windows(2).any(|w| w[0] >= w[1])
@@ -172,6 +174,7 @@ impl Columns {
         let mut out = Extents::new();
         for (i, index) in self.index.into_iter().enumerate() {
             let extent = Extent {
+                inline: self.inline_payload[i],
                 receipt: Receipt {
                     revision: self.revision[i],
                     id: uuid::Uuid::from_slice(&self.uuids[i * 16..i * 16 + 16])

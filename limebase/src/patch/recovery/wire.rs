@@ -45,6 +45,8 @@ pub(super) struct Columns {
     pub visible: Vec<u64>,
     #[prost(bytes = "vec", tag = "6")]
     pub hashes: Vec<u8>,
+    #[prost(bool, repeated, tag = "7")]
+    pub inline_payload: Vec<bool>,
 }
 
 #[derive(Clone, PartialEq, prost::Message)]

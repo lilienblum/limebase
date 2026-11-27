@@ -16,7 +16,7 @@ use super::{Digests, Snapshot, new_record, part_size};
 use crate::sqlite_file::stage_exists;
 use object_store::PutMode;
 
-use crate::{Database, Error, Receipt, Record, Result, patch::RANGE};
+use crate::{Database, Error, Receipt, Record, Result, patch::CHECKPOINT_RANGE};
 
 const CIPHERTEXT: &str = "encrypted-checkpoint";
 const MANIFEST: &str = "import-record";
@@ -115,18 +115,17 @@ impl Image {
         let len = file.metadata()?.len();
         let hashes = match &record.ranges {
             Some(map) if map.len == len => map.hashes.to_vec(),
-            None if (1..=RANGE).contains(&len) => record.sha256.to_vec(),
             _ => return Err(invalid("staged image length changed")),
         };
-        if hashes.len() as u64 != len.div_ceil(RANGE) * 32 {
+        if hashes.len() as u64 != len.div_ceil(CHECKPOINT_RANGE) * 32 {
             return Err(invalid("bad range manifest length"));
         }
         Ok(Self { file, len, hashes })
     }
 
     fn verify(&self, offset: u64, bytes: &[u8]) -> Result<()> {
-        let start = (offset / RANGE) as usize;
-        for (i, chunk) in bytes.chunks(RANGE as usize).enumerate() {
+        let start = (offset / CHECKPOINT_RANGE) as usize;
+        for (i, chunk) in bytes.chunks(CHECKPOINT_RANGE as usize).enumerate() {
             let hash = (start + i) * 32;
             if Sha256::digest(chunk)[..] != self.hashes[hash..hash + 32] {
                 return Err(invalid(
@@ -167,7 +166,7 @@ impl Image {
         let keep = if end == self.len {
             end
         } else {
-            end / RANGE * RANGE
+            end / CHECKPOINT_RANGE * CHECKPOINT_RANGE
         };
         let mut buf = vec![0; (4 * 1024 * 1024).min(self.len) as usize];
         while offset < keep {

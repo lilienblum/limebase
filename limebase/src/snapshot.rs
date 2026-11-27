@@ -5,6 +5,8 @@ use std::sync::Mutex;
 use object_store::path::Path;
 use uuid::Uuid;
 
+pub(super) const SCAN_WINDOW: u64 = 64;
+
 #[cfg(not(target_arch = "wasm32"))]
 use crate::paged;
 use crate::{
@@ -22,6 +24,10 @@ impl Database {
         {
             return ReplicaBase::slot_path(self, revision);
         }
+        self.canonical_record_path(revision)
+    }
+
+    pub(super) fn canonical_record_path(&self, revision: u64) -> Path {
         self.prefix
             .child("commits")
             .child(format!("{revision:020}"))
@@ -125,7 +131,14 @@ impl Database {
         &self,
         cursor: &Mutex<History>,
     ) -> Result<(Option<Receipt>, History)> {
-        let mut history = cursor.lock().unwrap().clone();
+        let history = cursor.lock().unwrap().clone();
+        self.scan_from(history).await
+    }
+
+    pub(super) async fn scan_from(
+        &self,
+        mut history: History,
+    ) -> Result<(Option<Receipt>, History)> {
         if history.last().is_none() {
             if let Some(base) = self.replica_base.get().filter(|b| b.indexed) {
                 history = self.read_recovery_index(&base.index_path(self)).await?;
@@ -157,7 +170,7 @@ impl Database {
         // Short and warm histories need only their usual contiguous GETs. If
         // the reader is still behind after a window, pin a published revision
         // before the remaining walk so it cannot chase new commits forever.
-        let window_end = history.revision().saturating_add(64);
+        let window_end = history.revision().saturating_add(SCAN_WINDOW);
         self.scan_through(&mut history, window_end).await?;
         if history.revision() == window_end {
             let tip = self.published_tip_after(window_end).await?;
@@ -246,7 +259,6 @@ impl Database {
             #[cfg(not(target_arch = "wasm32"))]
             concurrent: None,
             image,
-            #[cfg(not(target_arch = "wasm32"))]
             parent: history.last().map(|record| record.receipt),
             receipt,
         })

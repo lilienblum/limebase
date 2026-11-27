@@ -136,7 +136,7 @@ describe.serial("Filesystem cluster", () => {
     ).rejects.toThrow(/overlaps shared storage/);
   });
 
-  test("a lost writer response reports an unknown outcome and the write is applied once", async () => {
+  test("a lost writer response reports an unknown outcome and an order retry survives failover", async () => {
     const { startNode } = await clusterWorkspace("lost-writer-response");
     const [backend, followerUrl, replacementUrl, relayUrl] = nodeAddresses(4);
     const connections = new Set<Socket>();
@@ -178,25 +178,67 @@ describe.serial("Filesystem cluster", () => {
     await leaderOf([writerUrl]);
     const follower = await startNode(followerUrl);
     expect(await leaderOf(members)).toBe(writerUrl);
+    async function loseReply(
+      sql: string,
+      verifyPublished: () => Promise<void>,
+    ) {
+      holdReplies = true;
+      const outcome = execute(followerUrl, sql).then(
+        () => null,
+        (err: Error) => err,
+      );
+      // The writer committed before the forwarding peer lost its response.
+      await eventually(verifyPublished);
+      for (const peer of connections) peer.destroy();
+      holdReplies = false;
+      expect((await outcome)?.message).toMatch(/^HTTP 502: .*unknown/i);
+    }
+
     await execute(followerUrl, "CREATE TABLE notes (body TEXT)");
-    holdReplies = true;
-    const outcome = execute(
-      followerUrl,
-      "INSERT INTO notes VALUES ('once')",
-    ).then(
-      () => null,
-      (err: Error) => err,
+    await loseReply("INSERT INTO notes VALUES ('once')", () =>
+      expectNotes(backend + "/west", ["once"]),
     );
-    // Observe publication directly on the writer before breaking the peer's
-    // connection. New connections can succeed immediately, including an unsafe retry.
-    await eventually(() => expectNotes(backend + "/west", ["once"]));
-    for (const peer of connections) peer.destroy();
-    holdReplies = false;
-    expect((await outcome)?.message).toMatch(/^HTTP 502: .*unknown/i);
     await expectNotes(followerUrl, ["once"]);
+
+    await execute(
+      followerUrl,
+      `CREATE TABLE orders(
+      id INTEGER PRIMARY KEY, request_id TEXT NOT NULL UNIQUE, quantity INTEGER NOT NULL
+    )`,
+    );
+    const insertOrder = (
+      quantity: number,
+    ) => `INSERT INTO orders(request_id, quantity)
+      VALUES ('checkout-123', ${quantity}) ON CONFLICT(request_id) DO NOTHING`;
+    const findOrder = (quantity: number) => `SELECT id FROM orders
+      WHERE request_id = 'checkout-123' AND quantity = ${quantity}`;
+    const originalOrder = [[{ type: "integer", value: "1" }]];
+    await loseReply(insertOrder(2), async () => {
+      expect(
+        (await execute(backend + "/west", findOrder(2))).result.rows,
+      ).toEqual(originalOrder);
+    });
     await Promise.all([writer.stop("SIGKILL"), follower.stop("SIGKILL")]);
     await startNode(replacementUrl);
     await leaderOf([replacementUrl]);
     await expectNotes(replacementUrl, ["once"]);
+
+    await execute(replacementUrl, insertOrder(2));
+    expect((await execute(replacementUrl, findOrder(2))).result.rows).toEqual(
+      originalOrder,
+    );
+    await execute(replacementUrl, insertOrder(9));
+    expect((await execute(replacementUrl, findOrder(9))).result.rows).toEqual(
+      [],
+    );
+    expect(
+      (await execute(replacementUrl, "SELECT id, quantity FROM orders")).result
+        .rows,
+    ).toEqual([
+      [
+        { type: "integer", value: "1" },
+        { type: "integer", value: "2" },
+      ],
+    ]);
   }, 60_000);
 });

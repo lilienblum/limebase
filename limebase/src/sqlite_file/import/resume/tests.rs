@@ -11,7 +11,7 @@ fn database(store: Arc<InMemory>) -> Database {
 
 fn stage_image(journal: &Journal<'_>, bytes: &[u8]) -> Result<Record> {
     let mut digests = Digests::default();
-    for chunk in bytes.chunks(RANGE as usize) {
+    for chunk in bytes.chunks(CHECKPOINT_RANGE as usize) {
         digests.update(chunk);
     }
     let mut record = new_record();
@@ -81,11 +81,11 @@ fn partial_local_image_repairs_torn_data_and_rejects_damaged_staging() -> Result
         db: &db,
         dir: dir.path(),
     };
-    let bytes = vec![54; (3 * RANGE + 4096) as usize];
+    let bytes = vec![54; (3 * CHECKPOINT_RANGE + 4096) as usize];
     let record = stage_image(&journal, &bytes)?;
     let path = dir.path().join("object");
-    let mut torn = bytes[..(2 * RANGE + 9) as usize].to_vec();
-    torn[RANGE as usize] ^= 1;
+    let mut torn = bytes[..(2 * CHECKPOINT_RANGE + 9) as usize].to_vec();
+    torn[CHECKPOINT_RANGE as usize] ^= 1;
     fs::write(&path, torn)?;
     Image::open(dir.path(), &record)?.install_local(&path)?;
     assert_eq!(fs::read(&path)?, bytes);

@@ -5,11 +5,24 @@ use turso::{IntoParams, Row};
 use crate::{Error, Receipt, Result, Transaction};
 
 impl Transaction {
+    fn note_sql_error(&self, error: &turso::Error) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(writer) = &self.concurrent {
+            writer.note_sql_error(error);
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = error;
+    }
+
     /// Execute one statement and collect its column metadata, rows and change count.
     pub async fn run(&self, sql: &str, params: impl IntoParams) -> Result<turso::BatchResult> {
         #[cfg(not(target_arch = "wasm32"))]
         self.check_concurrent_statement(sql)?;
-        let mut results = self.connection.batch([(sql, params)]).await?;
+        let mut results = self
+            .connection
+            .batch([(sql, params)])
+            .await
+            .inspect_err(|error| self.note_sql_error(error))?;
         results
             .pop()
             .ok_or_else(|| Error::Invalid("missing statement result".into()))
@@ -35,15 +48,23 @@ impl Transaction {
     pub async fn execute(&self, sql: &str, params: impl IntoParams) -> Result<u64> {
         #[cfg(not(target_arch = "wasm32"))]
         self.check_concurrent_statement(sql)?;
-        Ok(self.connection.execute(sql, params).await?)
+        Ok(self
+            .connection
+            .execute(sql, params)
+            .await
+            .inspect_err(|error| self.note_sql_error(error))?)
     }
 
     pub async fn query(&self, sql: &str, params: impl IntoParams) -> Result<Rows<'_>> {
         #[cfg(not(target_arch = "wasm32"))]
         self.check_concurrent_statement(sql)?;
         Ok(Rows {
-            inner: self.connection.query(sql, params).await?,
-            _transaction: self,
+            inner: self
+                .connection
+                .query(sql, params)
+                .await
+                .inspect_err(|error| self.note_sql_error(error))?,
+            transaction: self,
         })
     }
 
@@ -86,11 +107,15 @@ impl Transaction {
 /// A live SQL cursor borrows its transaction so it cannot run across publication.
 pub struct Rows<'tx> {
     inner: turso::Rows,
-    _transaction: &'tx Transaction,
+    transaction: &'tx Transaction,
 }
 
 impl Rows<'_> {
     pub async fn next(&mut self) -> Result<Option<Row>> {
-        Ok(self.inner.next().await?)
+        Ok(self
+            .inner
+            .next()
+            .await
+            .inspect_err(|error| self.transaction.note_sql_error(error))?)
     }
 }

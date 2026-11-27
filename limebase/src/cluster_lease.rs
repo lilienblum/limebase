@@ -159,7 +159,22 @@ impl ClusterLeadership {
         }
         let mut writer = db.clone();
         writer.cluster_leadership = Some(self.clone());
+        // A surviving replica can have an old bucket-SQL cursor even when its
+        // disk is caught up. Recover this writer independently, then verify the
+        // canonical suffix before fencing. Existing SQL readers keep their cursor.
+        let cached = writer.read_cache.lock().unwrap().revision();
+        if writer.paged
+            && cached > 0
+            && let Some(index) = writer.shared_recovery_index().await
+            && index.revision() > cached
+        {
+            writer.read_cache = Arc::new(std::sync::Mutex::new(index));
+        }
         let tx = writer.open_snapshot(None).await?;
+        if writer.paged {
+            let verified = writer.read_cache.lock().unwrap().metadata_cursor();
+            writer.epoch_cache.lock().unwrap().remember(verified);
+        }
         if let Some(epoch) = tx.observed_epoch {
             let transfer = db
                 .record(epoch.revision)

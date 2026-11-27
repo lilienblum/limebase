@@ -10,7 +10,7 @@ use sha2::Digest;
 use sha2::Sha256;
 use std::sync::Arc;
 
-use crate::{Database, Error, History, Receipt, Record, Result};
+use crate::{Database, Error, History, Receipt, Record, Result, patch::RecoveryIndex};
 
 pub(crate) struct CheckpointIndex {
     files: Arc<dyn ObjectStore>,
@@ -50,28 +50,36 @@ impl Database {
             .ok()
     }
 
-    pub(crate) async fn index_published_patch(&self, record: &Record) {
+    pub(crate) async fn index_published_patch(
+        &self,
+        record: &Record,
+        parent: Option<&History>,
+    ) -> Option<History> {
         const INTERVAL: u64 = 32;
         if !record.is_patch() || !record.receipt.revision.is_multiple_of(INTERVAL) {
-            return;
+            return None;
         }
-        let mut history = self.read_cache.lock().unwrap().clone();
-        if history.revision().checked_add(1) == Some(record.receipt.revision)
-            && history.push(record.clone()).is_err()
-        {
-            return;
+        let mut history = parent
+            .cloned()
+            .unwrap_or_else(|| self.read_cache.lock().unwrap().clone());
+        if history.revision().checked_add(1) == Some(record.receipt.revision) {
+            history.push(record.clone()).ok()?;
         }
-        if history.last().map(|r| r.receipt) == Some(record.receipt)
-            && let Ok(Some(bytes)) = history.encode_recovery_index(self, self).await
-        {
-            // The numbered slot is already durable. A failed accelerator
-            // refresh can be retried from the same canonical history.
-            let _ = self.replace_recovery_root(bytes).await;
+        if history.last()?.receipt != record.receipt {
+            return None;
         }
+        // The slot is already durable. Failed accelerator writes leave the writer's
+        // previous cursor usable. A new root preserves unchanged pack references.
+        let bytes = history.encode_recovery_index(self, self).await.ok()??;
+        let root = self.replace_recovery_root(bytes).await.ok()??;
+        root.into_history(record, history.checkpoint_record()?.clone(), self)
+            .ok()
     }
 
-    pub(crate) async fn replace_recovery_root(&self, bytes: Bytes) -> Result<()> {
-        use crate::patch::RecoveryIndex;
+    pub(crate) async fn replace_recovery_root(
+        &self,
+        bytes: Bytes,
+    ) -> Result<Option<RecoveryIndex>> {
         let path = self.recovery_index_path();
         let next = RecoveryIndex::decode(bytes.clone(), self)?;
         let (mode, previous) = match self.store.get(&path).await {
@@ -89,7 +97,7 @@ impl Database {
                     .as_ref()
                     .is_some_and(|old| old.receipts().1.revision >= next.receipts().1.revision)
                 {
-                    return Ok(());
+                    return Ok(old.filter(|root| root.receipts() == next.receipts()));
                 }
                 (PutMode::Update(version), old)
             }
@@ -124,7 +132,7 @@ impl Database {
                 let _ = self.store.delete(&key).await;
             }
         }
-        Ok(())
+        Ok(Some(next))
     }
 }
 

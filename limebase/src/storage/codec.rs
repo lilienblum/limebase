@@ -68,6 +68,8 @@ struct WirePatch {
     hashes: Bytes,
     #[prost(bytes = "bytes", tag = "6")]
     mac: Bytes,
+    #[prost(bytes = "bytes", optional, tag = "7")]
+    inline_payload: Option<Bytes>,
 }
 
 impl From<Receipt> for ProtoReceipt {
@@ -153,6 +155,7 @@ impl Record {
                 indices: patch.indices.clone(),
                 hashes: patch.hashes.clone(),
                 mac: patch.mac.clone(),
+                inline_payload: patch.inline.clone(),
             }),
         };
         Ok(Commit {
@@ -175,6 +178,7 @@ impl Record {
             WirePayload::Patch(patch) => (
                 Payload::Patch(Patch {
                     parent: required(patch.parent)?,
+                    inline: patch.inline_payload,
                     preserved: patch.preserved,
                     len: patch.len,
                     indices: patch.indices,
@@ -199,6 +203,7 @@ impl Record {
         if record.receipt.revision != revision || revision == 0 {
             return Err(Error::Invalid(format!("unexpected record at {revision}")));
         }
+        record.validate_inline_payload()?;
         if let Some(epoch) = record.epoch {
             let valid =
                 epoch.revision > 0 && (epoch.revision < revision || epoch == record.receipt);
@@ -224,6 +229,54 @@ impl Record {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sha2::{Digest, Sha256};
+
+    #[test]
+    fn inline_payload_requires_bounded_whole_pages_and_matching_digest() -> Result<()> {
+        let parent = Receipt {
+            revision: 1,
+            id: Uuid::new_v4(),
+        };
+        let page = crate::patch::RANGE as usize;
+        let slot = |bytes: Bytes, pages: usize| Record {
+            receipt: Receipt {
+                revision: 2,
+                id: Uuid::new_v4(),
+            },
+            epoch: None,
+            cluster_epoch: None,
+            ranges: None,
+            sha256: Sha256::digest(&bytes).into(),
+            payload: Payload::Patch(Patch {
+                parent,
+                inline: Some(bytes),
+                len: (pages * page) as u64,
+                preserved: 0,
+                indices: (0..pages as u64).collect(),
+                hashes: Bytes::new(),
+                mac: Bytes::new(),
+            }),
+        };
+        for size in [0, page, Record::MAX_INLINE_BYTES] {
+            let record = slot(vec![0; size].into(), size / page);
+            let decoded = Record::decode(&record.encode()?, 2)?;
+            assert_eq!(decoded.inline_payload(), record.inline_payload());
+        }
+        for (size, pages) in [
+            (1, 1),
+            (
+                Record::MAX_INLINE_BYTES + page,
+                Record::MAX_INLINE_BYTES / page + 1,
+            ),
+        ] {
+            let record = slot(vec![0; size].into(), pages);
+            assert!(Record::decode(&record.encode()?, 2).is_err());
+        }
+        let mut record = slot(vec![1; page].into(), 1);
+        record.sha256[0] ^= 1;
+        assert!(Record::decode(&record.encode()?, 2).is_err());
+        Ok(())
+    }
 
     #[test]
     fn checkpoint_root_requires_exactly_one_hash_layout() {

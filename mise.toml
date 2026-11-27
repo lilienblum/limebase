@@ -15,8 +15,8 @@ run = [
 ]
 
 [tasks.bench]
-description = "Benchmark application queries on RustFS or R2, or cold recovery on RustFS"
-usage = 'arg "[backend]" default="s3" { choices "s3" "r2" "cold" }'
+description = "Benchmark application queries, sustained writes, or cold recovery"
+usage = 'arg "[backend]" default="s3" { choices "s3" "aws" "r2" "cold" "sustained" }'
 run = '''
 set -eu
 if [ "${usage_backend?}" = cold ]; then

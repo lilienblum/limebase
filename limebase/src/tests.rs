@@ -178,6 +178,11 @@ async fn different_payload_at_receipt_key_prevents_publication() -> Result<()> {
         seed_accounts(&db, paged).await?;
         let tx = db.begin().await?;
         tx.execute("UPDATE accounts SET balance = 42", ()).await?;
+        if paged {
+            // Exercise an external patch large enough to have its own bucket key.
+            tx.execute("INSERT INTO padding VALUES(randomblob(32768))", ())
+                .await?;
+        }
         let receipt = tx.receipt();
         let dir = if paged { "patches" } else { "images" };
         let path = db.prefix.child(dir).child(receipt.id.to_string());

@@ -105,10 +105,11 @@ export async function workspace(
 ) {
   const root = await mkdtemp(join(tmpdir(), `limebase-${name}-`));
   const cleanup: (() => Promise<void>)[] = [];
+  // Sustained runs leave tens of thousands of local replica slots to unlink.
   onTestFinished(async () => {
     await Promise.all(cleanup.map((stop) => stop()));
     await rm(root, { recursive: true, force: true });
-  });
+  }, 120_000);
 
   async function start(
     flags: string[],

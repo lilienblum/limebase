@@ -1,6 +1,7 @@
 use super::*;
 use crate::ReadReplica;
 use bytes::Bytes;
+use futures_util::TryStreamExt;
 use object_store::{ObjectStore, memory::InMemory};
 use std::sync::Arc;
 
@@ -225,8 +226,9 @@ async fn warmup_repairs_damage_and_resumes_without_refetching_verified_ranges() 
     warm.download().await?;
     // Retain only local bytes. The whole seeded snapshot, including the
     // overlay, should serve SQL and pass another background scan.
-    for record in resumed.history.records() {
-        bucket.delete(&record.path(&writer.prefix)).await?;
+    let objects: Vec<_> = bucket.list(Some(&writer.prefix)).try_collect().await?;
+    for object in objects {
+        bucket.delete(&object.location).await?;
     }
     ReplicaWarmup::new(resumed.database()).download().await?;
     let tx = resumed.database().begin().await?;

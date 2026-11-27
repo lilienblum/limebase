@@ -127,6 +127,8 @@ pub struct Receipt {
 struct PublicationProgress {
     changed: tokio::sync::watch::Sender<()>,
     attempted_revision: AtomicU64,
+    #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
+    last_inline: Mutex<Option<replica::InlinePublication>>,
 }
 
 #[derive(Clone)]
@@ -185,6 +187,8 @@ impl Database {
             publications: Arc::new(PublicationProgress {
                 changed: tokio::sync::watch::Sender::new(()),
                 attempted_revision: AtomicU64::new(0),
+                #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
+                last_inline: Mutex::default(),
             }),
             admission: Arc::default(),
             read_only: false,
@@ -216,9 +220,10 @@ impl Database {
         db
     }
 
-    /// Set the maximum encrypted payload bytes retained between transactions
-    /// (default 16 MiB). Zero keeps only commit metadata. This handle starts
-    /// with an empty cache and subsequent clones share it.
+    /// Set the cache budget for external checkpoint payloads (default 16 MiB).
+    /// Zero disables that cache. The history cursor also retains recent commit
+    /// records, including up to 16 KiB of inline data per small patch.
+    /// This handle starts with an empty cache and subsequent clones share it.
     pub fn with_read_cache_bytes(mut self, bytes: usize) -> Self {
         self.read_cache = Arc::default();
         self.read_cache_bytes = bytes;
@@ -234,7 +239,7 @@ impl Database {
         self
     }
 
-    /// Publish range checksums on large checkpoints and fetch verified ranges on first read.
+    /// Publish range checksums on nonempty checkpoints and fetch verified ranges on first read.
     /// Paged I/O uses [`tokio::task::block_in_place`] on multithreaded runtimes.
     /// Use ordinary Tokio tasks for paged transactions when embedding with a `LocalSet`.
     #[cfg(not(target_arch = "wasm32"))]
@@ -265,7 +270,6 @@ pub struct Transaction {
     #[cfg(not(target_arch = "wasm32"))]
     concurrent: Option<Arc<mvcc::Writer>>,
     image: image::WorkingImage,
-    #[cfg(not(target_arch = "wasm32"))]
     parent: Option<Receipt>,
     receipt: Receipt,
 }

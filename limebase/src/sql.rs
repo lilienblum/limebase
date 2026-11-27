@@ -19,7 +19,7 @@ mod tests;
 #[derive(Default)]
 pub struct Session {
     transaction: Option<Transaction>,
-    writer: Option<OwnedSemaphorePermit>,
+    writer: Option<WriterPermit>,
     dirty: bool,
     pub committed_revision: Option<u64>,
     pub stored: HashMap<i32, String>,
@@ -35,10 +35,53 @@ enum Access {
     Exclusive,
 }
 
+#[cfg(feature = "http")]
+struct WarmWriterCache {
+    writer: Option<Arc<crate::mvcc::Writer>>,
+    used_since_sweep: bool,
+    file_budget: u64,
+}
+
+#[cfg(feature = "http")]
+impl WarmWriterCache {
+    // Budget the two materialized database images and the private WAL/log
+    // retained between requests. Live transactions own their working set.
+    const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
+    fn discard_oversized(&mut self) {
+        if self.writer.as_ref().is_some_and(|writer| {
+            !writer
+                .private_file_bytes()
+                .is_ok_and(|bytes| bytes <= self.file_budget)
+        }) {
+            self.writer = None;
+        }
+    }
+}
+
+struct WriterPermit {
+    _permit: OwnedSemaphorePermit,
+    #[cfg(feature = "http")]
+    warm_writer: Option<Arc<Mutex<WarmWriterCache>>>,
+}
+
+#[cfg(feature = "http")]
+impl Drop for WriterPermit {
+    fn drop(&mut self) {
+        // Commit, rollback and abandoned sessions can all leave larger
+        // private files than this generation had when it was admitted.
+        if let Some(cache) = &self.warm_writer {
+            cache.lock().unwrap().discard_oversized();
+        }
+    }
+}
+
 pub struct Engine {
     pub db: Database,
     writers: Arc<Semaphore>,
     first_read: Option<Mutex<Option<Transaction>>>,
+    #[cfg(feature = "http")]
+    warm_writer: Option<Arc<Mutex<WarmWriterCache>>>,
 }
 
 /// Execute one autocommit statement directly against storage with the same
@@ -64,10 +107,38 @@ impl Engine {
             db,
             writers: Arc::new(Semaphore::new(WRITE_PERMITS as usize)),
             first_read: first.map(|tx| Mutex::new(Some(tx))),
+            #[cfg(feature = "http")]
+            warm_writer: None,
         }
     }
 
-    fn reserve(&self, access: Access) -> Result<OwnedSemaphorePermit> {
+    #[cfg(feature = "http")]
+    pub(crate) fn for_server(db: Database) -> Self {
+        let cache_writes = !db.is_read_only();
+        let mut engine = Self::new(db);
+        engine.warm_writer = cache_writes.then(|| {
+            Arc::new(Mutex::new(WarmWriterCache {
+                writer: None,
+                used_since_sweep: false,
+                file_budget: WarmWriterCache::MAX_FILE_BYTES,
+            }))
+        });
+        engine
+    }
+
+    #[cfg(feature = "http")]
+    pub(crate) fn sweep_warm_writer(&self) {
+        if let Some(cache) = &self.warm_writer {
+            let mut cache = cache.lock().unwrap();
+            if std::mem::take(&mut cache.used_since_sweep) {
+                cache.discard_oversized();
+            } else {
+                cache.writer = None;
+            }
+        }
+    }
+
+    fn reserve(&self, access: Access) -> Result<WriterPermit> {
         if self.db.is_read_only() {
             return Err(crate::Error::ReadOnly.into());
         }
@@ -76,13 +147,19 @@ impl Engine {
             Access::Exclusive => WRITE_PERMITS,
             Access::Snapshot => unreachable!("readers do not reserve writer permits"),
         };
-        self.writers
+        let permit = self
+            .writers
             .clone()
             .try_acquire_many_owned(permits)
-            .map_err(|_| anyhow!("database is busy"))
+            .map_err(|_| anyhow!("database is busy"))?;
+        Ok(WriterPermit {
+            _permit: permit,
+            #[cfg(feature = "http")]
+            warm_writer: self.warm_writer.clone(),
+        })
     }
 
-    async fn begin(&self, access: Access) -> Result<(Option<OwnedSemaphorePermit>, Transaction)> {
+    async fn begin(&self, access: Access) -> Result<(Option<WriterPermit>, Transaction)> {
         if access == Access::Snapshot {
             if let Some(tx) = self
                 .first_read
@@ -101,6 +178,13 @@ impl Engine {
             self.db.try_begin().await?
         }
         .ok_or_else(|| anyhow!("database is busy"))?;
+        #[cfg(feature = "http")]
+        if let (Some(cache), Some(generation)) = (&self.warm_writer, &tx.concurrent) {
+            let mut cache = cache.lock().unwrap();
+            cache.writer = Some(generation.clone());
+            cache.used_since_sweep = true;
+            cache.discard_oversized();
+        }
         Ok((Some(writer), tx))
     }
 }
@@ -260,10 +344,17 @@ fn missing_imported_sequence(error: &anyhow::Error) -> bool {
 pub(crate) fn is_write_conflict(error: &turso::Error) -> bool {
     match error {
         turso::Error::Busy(_) | turso::Error::BusySnapshot(_) => true,
+        turso::Error::BatchStatementFailed { error, .. } => is_write_conflict(error),
+        _ => is_row_conflict(error),
+    }
+}
+
+pub(crate) fn is_row_conflict(error: &turso::Error) -> bool {
+    match error {
         turso::Error::Error(message) => {
             message == &turso::core::LimboError::WriteWriteConflict.to_string()
         }
-        turso::Error::BatchStatementFailed { error, .. } => is_write_conflict(error),
+        turso::Error::BatchStatementFailed { error, .. } => is_row_conflict(error),
         _ => false,
     }
 }

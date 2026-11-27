@@ -76,6 +76,11 @@ impl ReplicaBase {
         (self.checkpoint.revision..=self.tip.revision).contains(&revision)
     }
 
+    pub(crate) fn staged_slot(&self, receipt: Receipt) -> bool {
+        self.contains(receipt.revision)
+            && (!self.indexed || receipt == self.checkpoint || receipt == self.tip)
+    }
+
     pub fn check_record(&self, record: &Record) -> Result<()> {
         let receipt = record.receipt;
         if (receipt.revision == self.checkpoint.revision
@@ -133,18 +138,26 @@ impl ReplicaBase {
 }
 
 impl Database {
-    // The history already pins this immutable record. Fetch its exact wire
-    // bytes for the mirror and check its payload is present in one round trip.
+    // Inline bytes are verified by decoding the slot. External seed payloads
+    // may be large: check their size now and authenticate ranges as SQL reads them.
+    async fn check_seed_payload_size(&self, record: &Record) -> Result<()> {
+        if record.inline_payload().is_none() {
+            let object = self.store.head(&record.path(&self.prefix)).await?;
+            if record.payload_len_hint() != Some(object.size) {
+                return Err(Error::Invalid("invalid ranged replica payload size".into()));
+            }
+        }
+        Ok(())
+    }
+
+    // Fetch the exact slot and check any external payload in one round trip.
     async fn ranged_seed_slot(&self, record: &Record) -> Result<(u64, Bytes)> {
         let rev = record.receipt.revision;
-        let path = record.path(&self.prefix);
-        let (slot, object) = tokio::try_join!(self.record_bytes(rev), async {
-            Ok(self.store.head(&path).await?)
-        })?;
+        let (slot, ()) =
+            tokio::try_join!(self.record_bytes(rev), self.check_seed_payload_size(record))?;
         let slot =
             slot.ok_or_else(|| Error::Invalid(format!("missing source slot at revision {rev}")))?;
-        if Record::decode(&slot, rev)? != *record || record.payload_len_hint() != Some(object.size)
-        {
+        if Record::decode(&slot, rev)? != *record {
             return Err(Error::Invalid(format!(
                 "ranged seed disagrees with its source at revision {rev}"
             )));
@@ -178,8 +191,6 @@ impl Database {
             return self.read_payload_range(source).await;
         }
         let receipt = source.receipt;
-        let start = source.offset;
-        let end = source.end;
         // Only immutable ranges from the sparse seed belong in the disk cache.
         // A live stream installs later publications as complete local objects.
         let sparse = self
@@ -202,18 +213,24 @@ impl Database {
         if let Ok(Some(bytes)) = cached_range(self.store.as_ref(), &key, source).await {
             return Ok(bytes);
         }
+        if source.inline
+            && self
+                .replica_base
+                .get()
+                .is_some_and(|base| base.staged_slot(receipt))
+            && let Ok(bytes) = source
+                .read_verified_from(self, self.store.as_ref(), true)
+                .await
+        {
+            return Ok(bytes);
+        }
         let store = self
             .replica_source
             .as_ref()
             .ok_or_else(|| Error::Invalid("sparse replica requires its authority".into()))?;
-        let bytes = store
-            .get_range(&source.path(&self.prefix), start..end)
+        let bytes = source
+            .read_verified_from(self, store.as_ref(), false)
             .await?;
-        if !source.verifies(&bytes) {
-            return Err(Error::Invalid(format!(
-                "checkpoint range checksum mismatch at byte {start}"
-            )));
-        }
         let _ = self.store.put(&key, bytes.clone().into()).await;
         Ok(bytes)
     }
@@ -297,14 +314,8 @@ impl ReadReplica {
                 let record = Record::decode(&slot, revision)?;
                 base.check_record(&record)?;
                 if sparse && (record.ranges.is_some() || record.is_patch()) {
-                    let object = authority
-                        .store
-                        .head(&record.path(&authority.prefix))
-                        .await?;
-                    if record.payload_len_hint() != Some(object.size) {
-                        return Err(Error::Invalid("invalid ranged replica payload size".into()));
-                    }
-                } else {
+                    authority.check_seed_payload_size(&record).await?;
+                } else if record.inline_payload().is_none() {
                     self.copy_seed_payload(authority, &record).await?;
                 }
                 candidate.push(record)?;

@@ -19,6 +19,53 @@ pub(crate) struct WriterCache {
     seed: Arc<OnceLock<ReplicaBase>>,
 }
 
+impl SourceRange {
+    pub(crate) fn inline_slice(&self, payload: &Bytes) -> Result<Bytes> {
+        if self.offset > self.end || self.end > payload.len() as u64 {
+            return Err(Error::Invalid("invalid inline patch range".into()));
+        }
+        let bytes = payload.slice(self.offset as usize..self.end as usize);
+        self.verify_bytes(bytes)
+    }
+
+    fn verify_bytes(&self, bytes: Bytes) -> Result<Bytes> {
+        if !self.verifies(&bytes) {
+            return Err(Error::Invalid(format!(
+                "checkpoint range checksum mismatch at byte {}",
+                self.offset
+            )));
+        }
+        Ok(bytes)
+    }
+
+    pub(crate) async fn read_verified_from(
+        &self,
+        db: &Database,
+        store: &dyn ObjectStore,
+        seed_slot: bool,
+    ) -> Result<Bytes> {
+        if !self.inline {
+            let bytes = store
+                .get_range(&self.path(&db.prefix), self.offset..self.end)
+                .await?;
+            return self.verify_bytes(bytes);
+        }
+        let revision = self.receipt.revision;
+        let path = if seed_slot {
+            ReplicaBase::slot_path(db, revision)
+        } else {
+            db.canonical_record_path(revision)
+        };
+        let slot = store.get(&path).await?.bytes().await?;
+        let record = Record::decode(&slot, revision)?;
+        let payload = record
+            .inline_payload()
+            .filter(|_| record.receipt == self.receipt)
+            .ok_or_else(|| Error::Invalid("inline patch disagrees with its slot".into()))?;
+        self.inline_slice(payload)
+    }
+}
+
 impl WriterCache {
     fn seed_key(&self, prefix: &Path, source: &SourceRange) -> Option<Path> {
         self.seed
@@ -82,17 +129,20 @@ impl Database {
     }
 
     pub(crate) async fn read_payload_range(&self, source: &SourceRange) -> Result<Bytes> {
-        let path = source.path(&self.prefix);
-        let range = source.offset..source.end;
         let cache = self.writer_cache.as_ref();
         let sparse = cache.and_then(|c| c.seed_key(&self.prefix, source));
         let range_key = sparse.clone().or_else(|| {
             (cache.is_some() && self.read_only).then(|| range_cache_key(&self.prefix, source))
         });
         if let Some(cache) = cache {
-            if sparse.is_none()
-                && let Ok(bytes) = cache.disk.get_range(&path, range.clone()).await
-                && source.verifies(&bytes)
+            let seed_slot = cache
+                .seed
+                .get()
+                .is_some_and(|base| base.staged_slot(source.receipt));
+            if (sparse.is_none() || source.inline && seed_slot)
+                && let Ok(bytes) = source
+                    .read_verified_from(self, cache.disk.as_ref(), seed_slot)
+                    .await
             {
                 return Ok(bytes);
             }
@@ -103,13 +153,14 @@ impl Database {
             }
         }
         let store = cache.map_or(&self.store, |c| &c.bucket);
-        let bytes = store.get_range(&path, range).await?;
-        if !source.verifies(&bytes) {
-            return Err(Error::Invalid(format!(
-                "checkpoint range checksum mismatch at byte {}",
-                source.offset
-            )));
-        }
+        let seed_slot = cache.is_none()
+            && self
+                .replica_base
+                .get()
+                .is_some_and(|base| base.staged_slot(source.receipt));
+        let bytes = source
+            .read_verified_from(self, store.as_ref(), seed_slot)
+            .await?;
         if let (Some(cache), Some(key)) = (cache, range_key) {
             // Share verified ranges with subsequent reads and background seeding.
             let _ = cache.disk.put(&key, bytes.clone().into()).await;
@@ -121,6 +172,9 @@ impl Database {
     // Only SQL restoration uses this path. Reconciliation of a lost PUT reply
     // must always read the object from the authoritative store.
     pub(crate) async fn read_snapshot_payload(&self, record: &Record) -> Result<Bytes> {
+        if let Some(payload) = record.inline_payload() {
+            return Ok(payload.clone());
+        }
         let Some(cache) = &self.writer_cache else {
             return record.read_verified(self).await;
         };
@@ -145,7 +199,7 @@ impl Database {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
-    use crate::{ReadReplica, patch::RANGE};
+    use crate::{ReadReplica, patch::CHECKPOINT_RANGE};
     use object_store::memory::InMemory;
 
     async fn tail(db: &Database) -> Result<String> {
@@ -179,7 +233,12 @@ mod tests {
         };
         assert_eq!(query(1).await?, 4000);
         let record = db.record(receipt.revision).await?.unwrap();
-        let total = record.ranges.as_ref().unwrap().len.div_ceil(RANGE);
+        let total = record
+            .ranges
+            .as_ref()
+            .unwrap()
+            .len
+            .div_ceil(CHECKPOINT_RANGE);
         let cached = disk
             .list(Some(&db.prefix.child("replica-ranges-v1")))
             .count()
@@ -226,11 +285,12 @@ mod tests {
             .child("replica-ranges-v1")
             .child(base.id.to_string())
             .child("0");
-        disk.put(&header, vec![7; RANGE as usize].into()).await?;
+        disk.put(&header, vec![7; CHECKPOINT_RANGE as usize].into())
+            .await?;
         assert_eq!(tail(&writer).await?, initial);
         assert_eq!(
             disk.get(&header).await?.bytes().await?,
-            image.slice(..RANGE as usize)
+            image.slice(..CHECKPOINT_RANGE as usize)
         );
 
         let revision = writer

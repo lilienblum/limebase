@@ -10,6 +10,11 @@ use crate::{Error, Result};
 
 const CHUNK: usize = 1024 * 1024;
 
+pub(super) struct CommitPayload {
+    pub bytes: Vec<u8>,
+    pub patch: Option<(crate::patch::Patch, Vec<u8>)>,
+}
+
 #[derive(Clone)]
 pub(crate) struct WorkingImage {
     pub io: Arc<dyn IO>,
@@ -88,6 +93,23 @@ impl WorkingImage {
             self.write_range(offset, &chunk[..len])?;
         }
         Ok(())
+    }
+
+    pub(super) fn commit_payload(&self, _parent: Option<crate::Receipt>) -> Result<CommitPayload> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let (Some(file), Some(parent)) = (&self.patch_file, _parent)
+            && !file.is_initial_bulk_load()?
+        {
+            let (patch, bytes, hashes) = file.patch(parent, self.io.as_ref())?;
+            return Ok(CommitPayload {
+                bytes,
+                patch: Some((patch, hashes)),
+            });
+        }
+        Ok(CommitPayload {
+            bytes: self.bytes()?,
+            patch: None,
+        })
     }
 
     pub fn bytes(&self) -> Result<Vec<u8>> {

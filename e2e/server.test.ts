@@ -295,6 +295,8 @@ describe.serial("SQL over HTTP", () => {
 
     await statements(
       url,
+      // Publish a second checkpoint so the next snapshot refreshes its local hint.
+      "CREATE TABLE padding AS SELECT zeroblob(131072) AS body",
       "CREATE TABLE things (id INTEGER PRIMARY KEY, data BLOB)",
       "CREATE INDEX by_data ON things(data)",
     );
@@ -433,9 +435,7 @@ describe.serial("Filesystem object-store recovery", () => {
       parent: first.receipt,
     });
     expect(second.patch!.indices.length).toBeGreaterThan(0);
-    expect(second.patch!.indices.length * 65_536).toBeLessThan(
-      first.checkpoint!.index!.len,
-    );
+    expect(second.patch!.indices.length * 4_096).toBeLessThan(65_536);
     await writer.stop("SIGKILL");
 
     const replacement = await start(flags);
@@ -463,17 +463,18 @@ describe.serial("Filesystem object-store recovery", () => {
     const flags = ["--data-dir", dir];
     const first = await start(flags);
     const second = await start(flags);
-    await execute(first.url, "CREATE TABLE notes (body TEXT)");
+    await execute(first.url, "CREATE TABLE notes (body TEXT, padding BLOB)");
     let { baton: winner } = await execute(first.url, "BEGIN IMMEDIATE");
     let { baton: loser } = await execute(second.url, "BEGIN IMMEDIATE");
+    // External payloads are uploaded before the two commits compete for their slot.
     ({ baton: winner } = await execute(
       first.url,
-      "INSERT INTO notes VALUES ('winner')",
+      "INSERT INTO notes VALUES ('winner', zeroblob(131072))",
       { baton: winner },
     ));
     ({ baton: loser } = await execute(
       second.url,
-      "INSERT INTO notes VALUES ('loser')",
+      "INSERT INTO notes VALUES ('loser', zeroblob(131072))",
       { baton: loser },
     ));
     await execute(first.url, "COMMIT", { baton: winner });

@@ -15,6 +15,118 @@ fn engine() -> Engine {
     ))
 }
 
+#[cfg(feature = "http")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn server_reuses_sequential_writes_and_releases_its_idle_engine() -> Result<()> {
+    let store = Arc::new(InMemory::new());
+    let open = || Database::new(store.clone(), "warm".into(), [42; 32]).with_paged_checkpoints();
+    let db = open();
+    let server = Engine::for_server(db.clone());
+    let mut client = Session::default();
+    db.execute("CREATE TABLE counters(value INTEGER)", ())
+        .await?;
+    let update = p::Stmt::new("UPDATE counters SET value=value+1", false);
+    client
+        .execute(
+            &server,
+            p::Stmt::new("INSERT INTO counters VALUES (0)", false),
+        )
+        .await?;
+    let first = db.mvcc.lock().await.clone();
+    assert!(first.upgrade().is_some());
+    server.sweep_warm_writer();
+    client.execute(&server, update.clone()).await?;
+    server.sweep_warm_writer();
+    assert!(first.ptr_eq(&*db.mvcc.lock().await));
+    assert!(first.upgrade().is_some());
+
+    open().execute("UPDATE counters SET value=40", ()).await?;
+    client.execute(&server, update).await?;
+    assert!(first.upgrade().is_none());
+    let latest = db.mvcc.lock().await.clone();
+    assert!(latest.upgrade().is_some());
+    server.sweep_warm_writer();
+    assert!(latest.upgrade().is_some());
+    server.sweep_warm_writer();
+    assert!(latest.upgrade().is_none());
+    let reader = open().begin().await?;
+    let mut rows = reader.query("SELECT value FROM counters", ()).await?;
+    assert_eq!(rows.next().await?.unwrap().get::<i64>(0)?, 41);
+    Ok(())
+}
+
+#[cfg(feature = "http")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn warm_cache_budgets_materialized_pages_and_skips_large_full_images() -> Result<()> {
+    let store = Arc::new(InMemory::new());
+    let open = || Database::new(store.clone(), "warm-size".into(), [42; 32]);
+    let paged = open().with_paged_checkpoints();
+    paged
+        .execute(
+            "CREATE TABLE padding AS SELECT zeroblob(1048576) AS data",
+            (),
+        )
+        .await?;
+    let file_budget = 512 * 1024;
+    for (db, sparse) in [(paged, true), (open(), false)] {
+        let server = Engine::for_server(db.clone());
+        server
+            .warm_writer
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .file_budget = file_budget;
+        let (permit, tx) = server.begin(super::Access::Concurrent).await?;
+        let files = tx.concurrent.as_ref().unwrap().private_file_bytes()?;
+        if sparse {
+            assert!(files < file_budget, "resident file bytes: {files}");
+        } else {
+            assert!(files > file_budget, "resident file bytes: {files}");
+        }
+        tx.rollback().await?;
+        drop(permit);
+        assert_eq!(db.mvcc.lock().await.upgrade().is_some(), sparse);
+    }
+    Ok(())
+}
+
+#[cfg(feature = "http")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn commit_immediately_releases_a_writer_that_grew_beyond_its_cache_budget() -> Result<()> {
+    let db = engine().db.with_paged_checkpoints();
+    db.execute("CREATE TABLE padding(data BLOB)", ()).await?;
+    let server = Engine::for_server(db.clone());
+    let cache = server.warm_writer.as_ref().unwrap();
+    cache.lock().unwrap().file_budget = 512 * 1024;
+    let mut client = Session::default();
+    client
+        .execute(&server, p::Stmt::new("BEGIN CONCURRENT", false))
+        .await?;
+    assert!(cache.lock().unwrap().writer.is_some());
+    client
+        .execute(
+            &server,
+            p::Stmt::new("INSERT INTO padding VALUES (zeroblob(1048576))", false),
+        )
+        .await?;
+    client
+        .execute(&server, p::Stmt::new("COMMIT", false))
+        .await?;
+    assert!(db.mvcc.lock().await.upgrade().is_none());
+    let result = client
+        .execute(
+            &server,
+            p::Stmt::new("SELECT length(data) FROM padding", true),
+        )
+        .await?;
+    assert!(matches!(
+        result.rows[0].values[0],
+        p::Value::Integer { value: 1048576 }
+    ));
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn autocommit_can_update_another_row_while_a_concurrent_transaction_is_open() -> Result<()> {
     let engine = engine();

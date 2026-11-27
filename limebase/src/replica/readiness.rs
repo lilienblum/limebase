@@ -68,7 +68,7 @@ impl Database {
     /// A reported failure must pass verification before readiness is restored.
     pub async fn check_replica_storage(&self, position: Receipt) -> Result<()> {
         let ready = self.replica_ready.as_ref().ok_or(Error::ReplicaWarming)?;
-        let failures = ready.failures.lock().unwrap().clone();
+        let mut failures = ready.failures.lock().unwrap().clone();
         let history = match self
             .inspect_replica_storage(position, failures.metadata)
             .await
@@ -96,17 +96,15 @@ impl Database {
             // A newer patch can replace the sole reference to a missing file.
             let sources = crate::patch::Sources::new(self, checkpoint, map, &history)?;
             if failures.audit_all_ranges {
-                for index in 0..sources.overlay.len.div_ceil(crate::patch::RANGE) {
-                    if let Some(source) = sources.extent(self, index).await? {
-                        self.verify_local_range(index, &source).await?;
-                    }
-                }
+                self.verify_local_ranges(
+                    &sources,
+                    0..sources.overlay.len.div_ceil(crate::patch::RANGE),
+                )
+                .await?;
             } else {
-                for &index in &failures.ranges {
-                    if let Some(source) = sources.extent(self, index).await? {
-                        self.verify_local_range(index, &source).await?;
-                    }
-                }
+                failures.ranges.sort_unstable();
+                self.verify_local_ranges(&sources, failures.ranges.iter().copied())
+                    .await?;
             }
         }
         if !failures.is_empty() {
@@ -116,6 +114,28 @@ impl Database {
                 current.metadata = false;
                 current.ranges.clear();
                 current.audit_all_ranges = false;
+            }
+        }
+        Ok(())
+    }
+
+    async fn verify_local_ranges(
+        &self,
+        sources: &crate::patch::Sources,
+        indices: impl Iterator<Item = u64>,
+    ) -> Result<()> {
+        let mut checked_checkpoint = None;
+        for index in indices {
+            let Some(source) = sources.extent(self, index).await? else {
+                continue;
+            };
+            // A single checkpoint block authenticates every inherited page it contains.
+            if !source.patch && checked_checkpoint == Some(source.offset) {
+                continue;
+            }
+            self.verify_local_range(index, &source).await?;
+            if !source.patch {
+                checked_checkpoint = Some(source.offset);
             }
         }
         Ok(())
@@ -148,7 +168,8 @@ impl Database {
             self.store
                 .head(&self.record_path(record.receipt.revision))
                 .await?;
-            if !self.is_remote_replica_payload(record)
+            if record.inline_payload().is_none()
+                && !self.is_remote_replica_payload(record)
                 && let Err(err) = self.store.head(&record.path(&self.prefix)).await
                 && self.report_missing_payload(&history, record)
             {

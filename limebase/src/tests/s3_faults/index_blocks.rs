@@ -33,7 +33,7 @@ impl Reads {
         if let Some((_, key)) = index {
             self.blocks.push((key.to_owned(), start, end + 1));
         } else {
-            assert!(end - start < crate::patch::RANGE);
+            assert!(end - start < crate::patch::CHECKPOINT_RANGE);
             self.image_offsets.push(start);
         }
     }
@@ -117,7 +117,7 @@ async fn s3_cold_indexed_read_fetches_only_its_checkpoint_index_blocks() -> Resu
             .image_offsets
             .iter()
             .map(|offset| {
-                let block = offset / crate::patch::RANGE / 128;
+                let block = offset / crate::patch::CHECKPOINT_RANGE / 128;
                 (
                     key.clone(),
                     block * LEAF_BYTES,

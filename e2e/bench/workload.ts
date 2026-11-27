@@ -38,7 +38,7 @@ function sample(samples: Samples, label: string, start: number) {
   (samples[label] ??= []).push(performance.now() - start);
 }
 
-function summarize(samples: Samples) {
+export function summarize(samples: Samples) {
   return Object.fromEntries(
     Object.entries(samples).map(([label, times]) => {
       const ordered = [...times].sort((a, b) => a - b);
@@ -46,20 +46,29 @@ function summarize(samples: Samples) {
         +ordered[Math.ceil(p * ordered.length) - 1].toFixed(3);
       return [
         label,
-        { n: times.length, p50_ms: percentile(0.5), p95_ms: percentile(0.95) },
+        {
+          n: times.length,
+          p50_ms: percentile(0.5),
+          p95_ms: percentile(0.95),
+          p99_ms: percentile(0.99),
+        },
       ];
     }),
   );
 }
 
 // Drain all in-flight requests before stopping members or removing objects on failure.
-async function underLoad(operation: (worker: number) => Promise<void>) {
+export async function underLoad(
+  operation: (worker: number) => Promise<void>,
+  clients = workers,
+  durationMs = loadWindowMs,
+) {
   const start = performance.now();
   let stop = false;
   const results = await Promise.allSettled(
-    Array.from({ length: workers }, async (_, worker) => {
+    Array.from({ length: clients }, async (_, worker) => {
       try {
-        while (!stop && performance.now() - start < loadWindowMs) {
+        while (!stop && performance.now() - start < durationMs) {
           await operation(worker);
         }
       } catch (error) {
@@ -74,7 +83,7 @@ async function underLoad(operation: (worker: number) => Promise<void>) {
   return (performance.now() - start) / 1000;
 }
 
-async function query(
+export async function query(
   url: string,
   sql: string,
   {
@@ -200,7 +209,7 @@ async function runRound(
     "perf",
     prefix,
     env,
-    join(repo, "target/release/limebase"),
+    Bun.env.LIMEBASE_BENCH_BINARY ?? join(repo, "target/release/limebase"),
   );
   const nodes: Awaited<ReturnType<typeof start>>[] = [];
   const [a, b, cold] = nodeAddresses(3);
@@ -448,7 +457,7 @@ export async function benchmark(settings: StorageSettings) {
   try {
     if (settings.createBucket)
       await s3.send(new CreateBucketCommand({ Bucket: bucket }));
-    const scope = storageScope(s3, bucket, "bench");
+    const scope = storageScope(s3, bucket, "bench", settings.listVersions);
     const { prefix } = scope;
     try {
       const probe = { Bucket: bucket, Key: prefix + "probe" };

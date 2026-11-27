@@ -65,6 +65,118 @@ async fn disjoint_writes_recover_in_order_on_both_image_types() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_writer_advances_recovery_index_without_sql_reads() -> Result<()> {
+    use object_store::ObjectStore;
+    use std::collections::BTreeSet;
+    let store = Arc::new(InMemory::new());
+    let db = database(store.clone()).with_read_cache_bytes(0);
+    let seed = db.begin().await?;
+    seed.execute(
+        "CREATE TABLE accounts(id INTEGER PRIMARY KEY, value INTEGER)",
+        (),
+    )
+    .await?;
+    seed.execute("INSERT INTO accounts VALUES (1, 0), (2, 0)", ())
+        .await?;
+    seed.execute("CREATE TABLE padding(data BLOB)", ()).await?;
+    seed.commit().await?;
+    let pinned = db.begin_concurrent().await?;
+    // The live writer creates a checkpoint with a separate signed range-index pack,
+    // then a patch large enough to span several recovery-index groups.
+    for mib in [9, 3] {
+        let writer = db.begin_concurrent().await?;
+        writer
+            .execute(
+                "INSERT INTO padding VALUES (zeroblob(?))",
+                [mib * 1024 * 1024],
+            )
+            .await?;
+        writer.commit().await?;
+    }
+    let mut packs = BTreeSet::new();
+    for revision in 4..=65 {
+        let writer = db.begin_concurrent().await?;
+        writer
+            .execute(
+                "UPDATE accounts SET value=value+1 WHERE id=?",
+                [1 + revision % 2],
+            )
+            .await?;
+        let receipt = writer.commit().await?;
+        assert_eq!(receipt.revision, revision as u64);
+        if revision % 32 == 0 {
+            let cold = database(store.clone());
+            let bytes = cold
+                .store
+                .get(&cold.recovery_index_path())
+                .await?
+                .bytes()
+                .await?;
+            let indexed = crate::patch::RecoveryIndex::decode(bytes, &cold)?;
+            assert_eq!(indexed.receipts().1, receipt);
+            assert_eq!(indexed.receipts().0.revision, 2);
+            let checkpoint = cold.record(2).await?.unwrap();
+            assert!(!checkpoint.ranges.as_ref().unwrap().blocks.is_empty());
+            let next: BTreeSet<_> = indexed.pack_digests().map(<[u8]>::to_vec).collect();
+            if revision == 32 {
+                assert_eq!(next.len(), 1);
+            } else {
+                // The accounts rows change again. Other groups still point at the original pack.
+                assert_eq!(next.len(), 2);
+                assert!(packs.is_subset(&next));
+            }
+            packs = next;
+            assert_eq!(values(&cold).await?, [revision / 2 - 1, revision / 2 - 2]);
+        }
+    }
+    drop(pinned);
+    let cold = database(store.clone());
+    assert_eq!(values(&cold).await?, [31, 31]);
+    let tx = cold.begin().await?;
+    let mut rows = tx
+        .query("SELECT sum(length(data)) FROM padding", ())
+        .await?;
+    assert_eq!(rows.next().await?.unwrap().get::<i64>(0)?, 12 * 1024 * 1024);
+    // SQL still verifies canonical slots independently of the live writer's private cursor.
+    store.put(&db.record_path(65), vec![0].into()).await?;
+    assert!(matches!(db.begin().await, Err(Error::Invalid(_))));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_recovery_index_refresh_preserves_confirmed_writes() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let store = Arc::new(object_store::local::LocalFileSystem::new_with_prefix(
+        directory.path(),
+    )?);
+    let db = Database::new(store, "orders".into(), [5; 32]).with_paged_checkpoints();
+    seed(&db, 8).await?;
+    let pinned = db.begin_concurrent().await?;
+    // A directory at the hint's path makes replacement fail while immutable slots remain writable.
+    let obstacle = directory.path().join(db.recovery_index_path().as_ref());
+    std::fs::create_dir(&obstacle)?;
+    for revision in 2..=64 {
+        let writer = db.begin_concurrent().await?;
+        assert!(Arc::ptr_eq(
+            writer.concurrent.as_ref().unwrap(),
+            pinned.concurrent.as_ref().unwrap()
+        ));
+        writer
+            .execute("UPDATE accounts SET value=value+1 WHERE id=1", ())
+            .await?;
+        let receipt = writer.commit().await?;
+        assert_eq!(receipt.revision, revision);
+        if revision == 32 {
+            assert!(db.shared_recovery_index().await.is_none());
+            std::fs::remove_dir(&obstacle)?;
+        }
+    }
+    assert_eq!(db.shared_recovery_index().await.unwrap().revision(), 64);
+    assert_eq!(values(&db).await?, [63, 0]);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn published_ranges_stay_bounded_while_an_old_snapshot_reads() -> Result<()> {
     let store = Arc::new(InMemory::new());
     let db = database(store.clone());
@@ -89,7 +201,7 @@ async fn published_ranges_stay_bounded_while_an_old_snapshot_reads() -> Result<(
             panic!("expected range patch")
         };
         assert!(
-            patch.indices.len() <= 8,
+            patch.indices.len() as u64 * crate::patch::RANGE <= 128 * 1024,
             "commit {id} uploaded {} ranges",
             patch.indices.len()
         );
@@ -268,6 +380,199 @@ async fn cancellation_after_engine_commit_discards_unpublished_rows() -> Result<
         .await?;
     next.commit().await?;
     assert_eq!(values(&db).await?, [0, 7]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_row_conflict_temporarily_paces_opens_while_publication_remains_available() -> Result<()>
+{
+    use object_store::throttle::{ThrottleConfig, ThrottledStore};
+    use std::time::Duration;
+
+    let store = Arc::new(ThrottledStore::new(
+        InMemory::new(),
+        ThrottleConfig::default(),
+    ));
+    let db = Database::new(store.clone(), "contended".into(), [1; 32]);
+    seed(&db, 8).await?;
+    let first = db.begin_concurrent().await?;
+    let generation = first.concurrent.as_ref().unwrap().clone();
+    let second = db.begin_concurrent().await?;
+    let sql = "UPDATE accounts SET value=value+1 WHERE id=1";
+    first.execute(sql, ()).await?;
+    let err = second.run(sql, ()).await.unwrap_err();
+    assert!(matches!(err, Error::Sql(ref e) if crate::sql::is_row_conflict(e)));
+    drop(second);
+    let paced = generation.paced_opens.load(Ordering::Relaxed);
+    assert!(paced > 0);
+
+    store.config_mut(|cfg| cfg.wait_get_per_call = Duration::from_millis(100));
+    let opening = db.begin_concurrent();
+    tokio::pin!(opening);
+    assert!(futures_util::poll!(&mut opening).is_pending());
+    assert!(db.mvcc.try_lock().is_err());
+    assert!(generation.published.try_lock().is_ok());
+    store.config_mut(|cfg| cfg.wait_get_per_call = Duration::ZERO);
+    first.commit().await?;
+    opening.await?.rollback().await?;
+    for _ in 1..paced {
+        db.begin_concurrent().await?.rollback().await?;
+    }
+    assert_eq!(generation.paced_opens.load(Ordering::Relaxed), 0);
+    assert_eq!(values(&db).await?, [1, 0]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn pending_slot_probe_allows_publication_and_observes_the_new_snapshot() -> Result<()> {
+    use object_store::throttle::{ThrottleConfig, ThrottledStore};
+    use std::time::Duration;
+
+    let store = Arc::new(ThrottledStore::new(
+        InMemory::new(),
+        ThrottleConfig::default(),
+    ));
+    let db = Database::new(store.clone(), "overlap".into(), [1; 32]);
+    seed(&db, 8).await?;
+    let first = db.begin_concurrent().await?;
+    first
+        .execute("UPDATE accounts SET value=10 WHERE id=1", ())
+        .await?;
+    let generation = first.concurrent.as_ref().unwrap().clone();
+
+    store.config_mut(|cfg| cfg.wait_get_per_call = Duration::from_millis(100));
+    let opening = db.begin_concurrent();
+    tokio::pin!(opening);
+    assert!(futures_util::poll!(&mut opening).is_pending());
+    assert!(generation.published.try_lock().is_ok());
+    assert!(db.mvcc.try_lock().is_ok());
+    store.config_mut(|cfg| cfg.wait_get_per_call = Duration::ZERO);
+    first.commit().await?;
+
+    let second = opening.await?;
+    assert!(Arc::ptr_eq(
+        second.concurrent.as_ref().unwrap(),
+        &generation
+    ));
+    let mut row = second
+        .query("SELECT value FROM accounts WHERE id=1", ())
+        .await?;
+    assert_eq!(row.next().await?.unwrap().get::<i64>(0)?, 10);
+    drop(row);
+    second
+        .execute("UPDATE accounts SET value=20 WHERE id=2", ())
+        .await?;
+    assert_eq!(second.commit().await?.revision, 3);
+    assert_eq!(values(&db).await?, [10, 20]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn paced_open_can_probe_the_exact_successor_of_an_in_flight_publication() -> Result<()> {
+    use object_store::throttle::{ThrottleConfig, ThrottledStore};
+    use std::time::Duration;
+
+    let store = Arc::new(ThrottledStore::new(
+        InMemory::new(),
+        ThrottleConfig::default(),
+    ));
+    let db = Database::new(store.clone(), "paced-overlap".into(), [1; 32]);
+    seed(&db, 8).await?;
+    let first = db.begin_concurrent().await?;
+    let writer = first.concurrent.as_ref().unwrap().clone();
+    first
+        .execute("UPDATE accounts SET value=10 WHERE id=1", ())
+        .await?;
+    writer.paced_opens.store(1, Ordering::Relaxed);
+    store.config_mut(|cfg| cfg.wait_put_per_call = Duration::from_millis(100));
+    let publishing = first.commit();
+    tokio::pin!(publishing);
+    assert!(futures_util::poll!(&mut publishing).is_pending());
+    assert!(writer.published.try_lock().is_err());
+    let opening = db.begin_concurrent();
+    tokio::pin!(opening);
+    assert!(futures_util::poll!(&mut opening).is_pending());
+    store.config_mut(|cfg| cfg.wait_get_per_call = Duration::from_secs(60));
+    assert_eq!(publishing.await?.revision, 2);
+    let opened = tokio::time::timeout(Duration::from_secs(1), opening)
+        .await
+        .unwrap()?;
+    assert_eq!(opened.receipt().revision, 3);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_mismatched_paced_probe_checks_the_actual_slot_and_reopens_an_external_commit()
+-> Result<()> {
+    let store = Arc::new(InMemory::new());
+    let open = || Database::new(store.clone(), "paced-external".into(), [1; 32]);
+    let db = open();
+    seed(&db, 8).await?;
+    let first = db.begin_concurrent().await?;
+    let writer = first.concurrent.as_ref().unwrap();
+    writer.paced_opens.store(1, Ordering::Relaxed);
+    let held = writer.published.lock().await;
+    let opening = db.begin_concurrent();
+    tokio::pin!(opening);
+    assert!(futures_util::poll!(&mut opening).is_pending());
+    open()
+        .execute("UPDATE accounts SET value=70 WHERE id=1", ())
+        .await?;
+    drop(held);
+    let reopened = opening.await?;
+    assert!(!Arc::ptr_eq(reopened.concurrent.as_ref().unwrap(), writer));
+    let mut rows = reopened
+        .query("SELECT value FROM accounts WHERE id=1", ())
+        .await?;
+    assert_eq!(rows.next().await?.unwrap().get::<i64>(0)?, 70);
+    Ok(())
+}
+
+#[tokio::test]
+async fn concurrent_slot_probes_share_the_replacement_for_a_stale_writer() -> Result<()> {
+    use object_store::throttle::{ThrottleConfig, ThrottledStore};
+    use std::time::Duration;
+
+    let store = Arc::new(ThrottledStore::new(
+        InMemory::new(),
+        ThrottleConfig::default(),
+    ));
+    let open = || Database::new(store.clone(), "replace".into(), [1; 32]);
+    let db = open();
+    seed(&db, 8).await?;
+    let stale = db.begin_concurrent().await?;
+    open()
+        .execute("UPDATE accounts SET value=10 WHERE id=1", ())
+        .await?;
+
+    store.config_mut(|cfg| cfg.wait_get_per_call = Duration::from_millis(100));
+    let first = db.begin_concurrent();
+    let second = db.begin_concurrent();
+    tokio::pin!(first, second);
+    assert!(futures_util::poll!(&mut first).is_pending());
+    assert!(futures_util::poll!(&mut second).is_pending());
+    store.config_mut(|cfg| cfg.wait_get_per_call = Duration::ZERO);
+
+    let first = first.await?;
+    let second = second.await?;
+    assert!(Arc::ptr_eq(
+        first.concurrent.as_ref().unwrap(),
+        second.concurrent.as_ref().unwrap()
+    ));
+    assert!(!Arc::ptr_eq(
+        first.concurrent.as_ref().unwrap(),
+        stale.concurrent.as_ref().unwrap()
+    ));
+    first
+        .execute("UPDATE accounts SET value=value+1 WHERE id=1", ())
+        .await?;
+    second
+        .execute("UPDATE accounts SET value=20 WHERE id=2", ())
+        .await?;
+    first.commit().await?;
+    second.commit().await?;
+    assert!(matches!(stale.commit().await, Err(Error::Conflict(2))));
+    assert_eq!(values(&open()).await?, [11, 20]);
     Ok(())
 }
 

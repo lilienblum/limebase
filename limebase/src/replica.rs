@@ -13,7 +13,7 @@ mod readiness;
 pub(crate) use readiness::ReplicaReadiness;
 
 // Wire format v1: big-endian u64 record length, 32-byte HMAC, exact slot bytes,
-// then the encrypted payload. The SQL-facing API never exposes a plaintext key.
+// then the encrypted payload if it is stored outside the slot.
 const HEADER: usize = 40;
 const RECORD_DOMAIN: &[u8] = b"limebase/replication/v1\0";
 const LENGTH_DOMAIN: &[u8] = b"limebase/cluster/stream-length/v1\0";
@@ -25,6 +25,16 @@ pub struct PublishedChange {
     stream_header: Bytes,
     header_and_record: Bytes,
     payload: Bytes,
+}
+
+// The local mirror commonly follows the writer by one revision. A successful
+// inline slot PUT already supplied all of the bytes it needs.
+#[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
+#[derive(Clone)]
+pub(super) struct InlinePublication {
+    pub parent: Receipt,
+    pub receipt: Receipt,
+    pub slot: Bytes,
 }
 
 impl PublishedChange {
@@ -76,7 +86,17 @@ impl Database {
         self.read_only
     }
 
-    async fn next_record_after(&self, after: Option<Receipt>) -> Result<Option<(Bytes, Record)>> {
+    /// Fetch the next complete publication after the replica's last receipt.
+    /// A mismatched receipt indicates divergent histories and fails closed.
+    pub async fn change_after(&self, after: Option<Receipt>) -> Result<Option<PublishedChange>> {
+        self.change_from_store(after, None).await
+    }
+
+    async fn change_from_store(
+        &self,
+        after: Option<Receipt>,
+        confirmed: Option<Receipt>,
+    ) -> Result<Option<PublishedChange>> {
         if self
             .replica_base
             .get()
@@ -85,6 +105,7 @@ impl Database {
             return Err(Error::Conflict(after.map_or(0, |r| r.revision)));
         }
         if let Some(previous) = after
+            && Some(previous) != confirmed
             && self.receipt_at(previous.revision).await? != after
         {
             return Err(Error::Conflict(previous.revision));
@@ -104,24 +125,55 @@ impl Database {
         if let Some(base) = self.replica_base.get() {
             base.check_record(&record)?;
         }
-        Ok(Some((slot, record)))
+        let payload = if record.inline_payload().is_some() {
+            Bytes::new()
+        } else {
+            record.read_verified(self).await?
+        };
+        Ok(Some(self.replication_frame(
+            after,
+            record.receipt,
+            &slot,
+            payload,
+        )))
     }
 
-    /// Fetch the next complete publication after the replica's last receipt.
-    /// A mismatched receipt indicates divergent histories and fails closed.
-    pub async fn change_after(&self, after: Option<Receipt>) -> Result<Option<PublishedChange>> {
-        let Some((slot, record)) = self.next_record_after(after).await? else {
-            return Ok(None);
-        };
-        let payload = record.read_verified(self).await?;
+    #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
+    pub(crate) async fn change_for_local_mirror(
+        &self,
+        after: Option<Receipt>,
+    ) -> Result<Option<PublishedChange>> {
+        let latest = self.publications.last_inline.lock().unwrap().clone();
+        if let Some(entry) = &latest
+            && Some(entry.parent) == after
+        {
+            return Ok(Some(self.replication_frame(
+                after,
+                entry.receipt,
+                &entry.slot,
+                Bytes::new(),
+            )));
+        }
+        // Still probe the next slot: an independent handle may have published it.
+        self.change_from_store(after, latest.map(|entry| entry.receipt))
+            .await
+    }
+
+    fn replication_frame(
+        &self,
+        after: Option<Receipt>,
+        receipt: Receipt,
+        slot: &[u8],
+        payload: Bytes,
+    ) -> PublishedChange {
         let mut header = Vec::with_capacity(HEADER + slot.len());
         header.extend_from_slice(&(slot.len() as u64).to_be_bytes());
         header.extend_from_slice(
-            &authenticator(self, after, RECORD_DOMAIN, &slot)
+            &authenticator(self, after, RECORD_DOMAIN, slot)
                 .finalize()
                 .into_bytes(),
         );
-        header.extend_from_slice(&slot);
+        header.extend_from_slice(slot);
         let length = ((header.len() + payload.len()) as u64).to_be_bytes();
         let mut stream_header = Vec::with_capacity(40);
         stream_header.extend_from_slice(&length);
@@ -130,12 +182,12 @@ impl Database {
                 .finalize()
                 .into_bytes(),
         );
-        Ok(Some(PublishedChange {
-            receipt: record.receipt,
+        PublishedChange {
+            receipt,
             stream_header: stream_header.into(),
             header_and_record: header.into(),
             payload,
-        }))
+        }
     }
 }
 
@@ -303,17 +355,26 @@ impl ReadReplica {
             })?;
         let revision = next(self.position())?;
         let record = Record::decode(&slot, revision)?;
-        if Sha256::digest(&payload)[..] != record.sha256 {
-            return Err(Error::Invalid(format!(
-                "replication checksum at revision {revision}"
-            )));
-        }
         let receipt = record.receipt;
         let mut candidate = self.history.clone();
-        let path = record.path(&self.db.prefix);
-        self.db.install_replica_index(&record, &payload).await?;
         candidate.push(record)?;
-        self.put_immutable(&path, payload).await?;
+        let record = candidate.last().expect("appended a revision");
+        if record.inline_payload().is_some() {
+            if !payload.is_empty() {
+                return Err(Error::Invalid(
+                    "unexpected trailing replication payload".into(),
+                ));
+            }
+        } else {
+            if Sha256::digest(&payload)[..] != record.sha256 {
+                return Err(Error::Invalid(format!(
+                    "replication checksum at revision {revision}"
+                )));
+            }
+            self.db.install_replica_index(record, &payload).await?;
+            self.put_immutable(&record.path(&self.db.prefix), payload)
+                .await?;
+        }
         // Verify that the publication restores a usable snapshot before exposing its slot.
         self.db.verify_replica_snapshot(&mut candidate).await?;
         candidate.compact(&self.db)?;

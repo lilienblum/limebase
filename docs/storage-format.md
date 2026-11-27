@@ -4,11 +4,11 @@ A database consists of a storage prefix, the immutable objects published under i
 
 ## Publication
 
-1. The writer assigns the transaction a UUID and prepares its encrypted payload. It uploads the payload and any checkpoint index blocks under that UUID.
+1. The writer assigns the transaction a UUID and prepares its encrypted payload. A patch of up to 16 KiB fits inside the numbered commit object. For a larger patch or a checkpoint, the service records an upload intent and writes the separate payload before publishing its slot.
 2. The writer conditionally creates the next numbered object under `commits/`. Revisions start at 1 and use 20 decimal digits, such as `commits/00000000000000000001`. Only one writer can create that slot.
 3. The writer acknowledges the commit once it can establish that the slot contains its receipt, the pair of revision and UUID. Replicas can apply the commit after publication.
 
-If the store loses a payload PUT reply, the writer checks the uploaded object against its expected SHA-256 digest. If it loses the slot PUT reply, it reads the slot. A matching receipt confirms the commit. A different receipt means another writer won. If the writer cannot establish which receipt occupies the slot, the Rust API returns `Error::OutcomeUnknown`. Use `Database::receipt_at(revision)` with the reported receipt before deciding whether to retry. An HTTP client that loses its response should check the application state before repeating a write. [Publication code](../limebase/src/lib.rs)
+If the store loses a payload PUT reply, the writer checks the uploaded object against its expected SHA-256 digest. If it loses the slot PUT reply, it reads the slot. A matching receipt confirms the commit. A different receipt means another writer won. If the writer cannot establish which receipt occupies the slot, the Rust API returns `Error::OutcomeUnknown`. Use `Database::receipt_at(revision)` with the reported receipt before deciding whether to retry. An HTTP client that loses its response should check the application state before repeating a write. [Publication code](../limebase/src/publication.rs)
 
 Keep every published slot and its referenced objects. A scan treats the first absent slot as the end of history, so expiring a slot can hide subsequent commits. The encryption protects the database pages. Object names, sizes, and commit metadata are visible to the storage provider.
 
@@ -16,12 +16,10 @@ Keep every published slot and its referenced objects. A scan treats the first ab
 
 Each numbered slot contains a Protobuf commit record. The checkpoint and patch field tags identify v1. Receipts use unsigned 64-bit revisions and 16-byte UUIDs. The payload digest is SHA-256 over the exact stored bytes. [Commit schema](../limebase/proto/commit.proto)
 
-| Payload                                      | Recovery rule                                                                                                                                                                                                 |
-| -------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Encrypted checkpoint at `images/<uuid>`      | Verify the digest or the signed range index and open with the database key.                                                                                                                                   |
-| Changed encrypted ranges at `patches/<uuid>` | Verify the signed map and parent receipt. Retain the specified prefix of the previous image, apply the changed ranges, and use the recorded logical length. An ownership transfer can publish an empty patch. |
-
-Prefixes written by older builds need a migration. Stop existing writers, then export each database with `limebase dump` from the previous build. Run `limebase import` with the new build and a fresh prefix. The import starts a new history at revision 1. Use a fresh cluster namespace and replica directories for the new deployment.
+| Payload                                 | Recovery rule                                                                                                                                                                                                                                                                          |
+| --------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Encrypted checkpoint at `images/<uuid>` | Verify the digest or the signed range index and open with the database key.                                                                                                                                                                                                            |
+| Changed encrypted pages                 | Read the inline bytes in the slot or the external object at `patches/<uuid>`. Verify the digest, signed page map and parent receipt. Apply the changed 4 KiB pages to the inherited prefix and use the recorded logical length. An ownership transfer can carry an empty inline patch. |
 
 ## Concurrent writers
 
@@ -29,11 +27,15 @@ Each `BEGIN CONCURRENT` transaction uses a separate connection on a shared Turso
 
 Each successful transaction gets its own durable receipt. If publication fails or is interrupted after the private engine has committed, Limebase retires that engine so later writers recover from published history. A pinned reader continues to see its original snapshot. [MVCC writer](../limebase/src/mvcc.rs) · [Concurrency and recovery tests](../limebase/src/mvcc/tests.rs)
 
+Between HTTP requests, a writable database can reuse its MVCC engine while its private database files, WAL, and log fit within 64 MiB. The service drops this cache after an idle sweep or when a transaction ends above budget. Active transactions retain their own references. This budget covers retained private files per database. [HTTP writer lifetime](../limebase/src/sql.rs)
+
 ## On-demand checkpoint reads
 
 A ranged checkpoint has a signed index over 64 KiB ciphertext ranges. Up to 128 SHA-256 digests fit inline. Larger indexes store blocks in `index-blocks/<checkpoint-uuid>`. The reader authenticates the index, fetches the needed block, and verifies each range before passing it to SQL. Keep the block pack with its checkpoint. A checkpoint without a range map requires whole-image verification. [Checkpoint block schema](../limebase/proto/checkpoint_block.proto)
 
-The shared `checkpoint-hint-v1` locates a checkpoint. The signed `recovery-index-v1` can also describe which later objects supply changed ranges. A reader checks the recorded receipts against the immutable slots and scans forward. Missing or damaged hints can be rebuilt from the numbered history. The local checkpoint index and replica range cache are disposable. [Recovery index schema](../limebase/proto/recovery.proto)
+An initial bulk load that grows a small database can publish a new ranged checkpoint. This lets an empty replica fetch a few checkpoint ranges for its first query. Incremental inserts continue to use patches as the database grows. [Checkpoint selection](../limebase/src/paged.rs)
+
+The shared `checkpoint-hint-v1` locates a checkpoint. The signed `recovery-index-v1` describes which later objects supply changed ranges. When a patch lands on a multiple of 32 revisions, the writer attempts to refresh this index after the numbered publication PUT. An active MVCC writer tracks confirmed commits even during write-only traffic, and its next index reuses unchanged blocks. A reader checks the recorded receipts against the immutable slots and scans forward. Missing or damaged hints can be rebuilt from the numbered history. The local checkpoint index and replica range cache are disposable. [Recovery index schema](../limebase/proto/recovery.proto)
 
 ## Cluster ownership and replicas
 
@@ -43,6 +45,6 @@ Replicas restore a verified snapshot, then stream published changes in order fro
 
 ## Cleaning up unreachable uploads
 
-The service tracks upload attempts under `upload-intents/`. The collector authenticates each intent and checks its numbered slot. A vacant slot leaves the attempt pending. A matching receipt protects the payload and allows the completed intent to be removed. A different winning receipt proves the losing payload and its checkpoint index blocks are unreachable.
+The service tracks separate payload uploads under `upload-intents/`. An inline patch needs only its commit slot. The collector authenticates each intent and checks its numbered slot. A vacant slot leaves the attempt pending. A matching receipt protects the payload and allows the completed intent to be removed. A different winning receipt proves the losing payload and its checkpoint index blocks are unreachable.
 
 Run `limebase cleanup` with the database’s storage options to preview the counts, then add `--apply` to perform the cleanup. Published history and untracked uploads are retained. [Collector implementation](../limebase/src/cleanup.rs)

@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 use crate::{
     ClusterLeadership, Database, Error, PreparedCommit, Receipt, Result, Transaction,
     checkpoint_index::CheckpointIndex,
-    patch,
+    image::CommitPayload,
     storage::{Payload, Record},
 };
 
@@ -54,24 +54,17 @@ impl Transaction {
         // Turso's COMMIT is private. The public commit point is the slot PUT below.
         self.connection.execute("COMMIT", ()).await?;
         self.checkpoint_wal().await?;
-        #[cfg(not(target_arch = "wasm32"))]
-        if let (Some(file), Some(parent)) = (&self.image.patch_file, self.parent) {
-            let (patch, bytes, hashes) = file.patch(parent, self.image.io.as_ref())?;
-            return self
-                .prepare_payload(epoch, transfer, bytes, Some((patch, hashes)))
-                .await;
-        }
-        let bytes = self.image.bytes()?;
-        self.prepare_payload(epoch, transfer, bytes, None).await
+        let payload = self.image.commit_payload(self.parent)?;
+        self.prepare_payload(epoch, transfer, payload).await
     }
 
     pub(super) async fn prepare_payload(
         self,
         epoch: Option<Receipt>,
         transfer: bool,
-        bytes: Vec<u8>,
-        patch: Option<(patch::Patch, Vec<u8>)>,
+        payload: CommitPayload,
     ) -> Result<PreparedCommit> {
+        let bytes = bytes::Bytes::from(payload.bytes);
         let mut record = Record {
             cluster_epoch: if transfer {
                 self.db
@@ -87,21 +80,39 @@ impl Transaction {
             receipt: self.receipt,
             sha256: Sha256::digest(&bytes).into(),
         };
-        if let Some((mut patch, hashes)) = patch {
+        if let Some((mut patch, hashes)) = payload.patch {
+            if bytes.len() <= Record::MAX_INLINE_BYTES {
+                patch.inline = Some(bytes.clone());
+            }
             patch.sign(&self.db, &record, &hashes);
             record.payload = Payload::Patch(patch);
         }
         #[cfg(not(target_arch = "wasm32"))]
         let record = if self.db.paged && record.is_checkpoint() {
             Record {
-                ranges: patch::manifest(&self.db, &record, &bytes),
+                ranges: crate::patch::manifest(&self.db, &record, &bytes),
                 ..record
             }
         } else {
             record
         };
+        let prepared = PreparedCommit {
+            db: self.db,
+            _permit: self.permit,
+            record,
+        };
+        if prepared.record.inline_payload().is_none() {
+            prepared.upload_payload(bytes).await?;
+        }
+        Ok(prepared)
+    }
+}
+
+impl PreparedCommit {
+    async fn upload_payload(&self, bytes: bytes::Bytes) -> Result<()> {
+        let record = &self.record;
         if self.db.track_uploads {
-            self.db.track_upload(&record).await?;
+            self.db.track_upload(record).await?;
         }
         if let Err(upload_error) = self
             .db
@@ -121,11 +132,7 @@ impl Transaction {
                 Err(_) => return Err(upload_error.into()),
             }
         }
-        Ok(PreparedCommit {
-            db: self.db,
-            _permit: self.permit,
-            record,
-        })
+        Ok(())
     }
 }
 
@@ -145,12 +152,17 @@ impl Drop for PublicationAttempt<'_> {
 
 impl PreparedCommit {
     pub(super) async fn publish(&self) -> Result<Receipt> {
+        self.publish_slot().await?;
+        self.db.index_published_patch(&self.record, None).await;
+        Ok(self.record.receipt)
+    }
+
+    /// Return the canonical checkpoint record if its flat range map was replaced by a signed root.
+    pub(super) async fn publish_slot(&self) -> Result<Option<Record>> {
         let receipt = self.record.receipt;
         // Publish the immutable index blocks before exposing their signed root.
-        let bytes = match self.db.external_checkpoint(&self.record).await? {
-            Some(record) => record.encode()?,
-            None => self.record.encode()?,
-        };
+        let external = self.db.external_checkpoint(&self.record).await?;
+        let bytes = bytes::Bytes::from(external.as_ref().unwrap_or(&self.record).encode()?);
         // A cached writer can outlive its cluster role, including while the
         // successor is still restoring this database. Check immediately before
         // the slot PUT. A racing takeover is ordered by the immutable slot.
@@ -163,12 +175,25 @@ impl PreparedCommit {
             .store
             .put_opts(
                 &self.db.record_path(receipt.revision),
-                bytes.into(),
+                bytes.clone().into(),
                 PutMode::Create.into(),
             )
             .await
         {
-            Ok(_) => {}
+            Ok(_) => {
+                #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
+                if self.db.cluster_leadership.is_some()
+                    && let Payload::Patch(patch) = &self.record.payload
+                    && patch.inline.is_some()
+                {
+                    *self.db.publications.last_inline.lock().unwrap() =
+                        Some(crate::replica::InlinePublication {
+                            parent: patch.parent,
+                            receipt,
+                            slot: bytes,
+                        });
+                }
+            }
             // A retry can observe a conflict after the original PUT succeeded.
             // Read the slot before deciding what happened to this transaction.
             Err(source) => match self.db.receipt_at(receipt.revision).await {
@@ -177,10 +202,18 @@ impl PreparedCommit {
                 _ => return Err(Error::OutcomeUnknown { receipt, source }),
             },
         }
+        if self.db.cluster_leadership.is_some() {
+            // The next route can start at our confirmed slot. It still probes
+            // the authority for a successor in case a different writer took over.
+            self.db
+                .epoch_cache
+                .lock()
+                .unwrap()
+                .follow_publication(external.as_ref().unwrap_or(&self.record));
+        }
         if self.db.paged && self.record.ranges.is_some() && self.record.is_checkpoint() {
             CheckpointIndex::shared(&self.db).save(receipt).await;
         }
-        self.db.index_published_patch(&self.record).await;
-        Ok(receipt)
+        Ok(external)
     }
 }

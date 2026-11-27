@@ -1,4 +1,4 @@
-//! A patch contains encrypted replacements for the 64 KiB
+//! A patch contains encrypted replacements for the 4 KiB
 //! ranges written by Turso's checkpoint, in increasing database-offset order.
 //! The authenticated manifest lets a reader verify one range independently.
 use bytes::Bytes;
@@ -7,7 +7,8 @@ use sha2::{Digest, Sha256};
 
 use crate::{Database, Error, History, Receipt, Record, Result, storage::RangeMap};
 
-pub(crate) const RANGE: u64 = 64 * 1024;
+pub(crate) const RANGE: u64 = 4 * 1024;
+pub(crate) const CHECKPOINT_RANGE: u64 = 64 * 1024;
 
 fn signer(db: &Database, record: &Record, len: u64, hashes: &[u8]) -> Hmac<Sha256> {
     let mut mac = Hmac::new_from_slice(&db.key).expect("32-byte key");
@@ -21,11 +22,11 @@ fn signer(db: &Database, record: &Record, len: u64, hashes: &[u8]) -> Hmac<Sha25
 #[cfg(not(target_arch = "wasm32"))]
 pub fn manifest(db: &Database, record: &Record, bytes: &[u8]) -> Option<RangeMap> {
     let len = bytes.len() as u64;
-    if len <= RANGE {
+    if len == 0 {
         return None;
     }
     let hashes: Vec<u8> = bytes
-        .chunks(RANGE as usize)
+        .chunks(CHECKPOINT_RANGE as usize)
         .flat_map(Sha256::digest)
         .collect();
     Some(manifest_from_hashes(db, record, len, &hashes))
@@ -51,6 +52,7 @@ pub(crate) struct Sources {
 pub(crate) struct SourceRange {
     pub receipt: crate::Receipt,
     pub patch: bool,
+    pub inline: bool,
     pub offset: u64,
     pub end: u64,
     pub hash: [u8; 32],
@@ -58,6 +60,16 @@ pub(crate) struct SourceRange {
 }
 
 impl SourceRange {
+    /// Position of this logical page in a verified storage read.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn page_offset(&self, index: u64) -> usize {
+        if self.patch {
+            0
+        } else {
+            (index * RANGE - self.offset) as usize
+        }
+    }
+
     pub(crate) fn verifies(&self, bytes: &[u8]) -> bool {
         self.end.checked_sub(self.offset) == Some(bytes.len() as u64)
             && Sha256::digest(bytes).as_slice() == self.hash
@@ -73,7 +85,7 @@ impl SourceRange {
 impl Sources {
     pub fn new(db: &Database, record: &Record, map: &RangeMap, history: &History) -> Result<Self> {
         if map.blocks.is_empty() {
-            if map.hashes.len() as u64 != map.len.div_ceil(RANGE) * 32 {
+            if map.hashes.len() as u64 != map.len.div_ceil(CHECKPOINT_RANGE) * 32 {
                 return Err(Error::Invalid("invalid checkpoint range map".into()));
             }
             signer(db, record, map.len, &map.hashes)
@@ -99,12 +111,15 @@ impl Sources {
         if start >= self.overlay.preserved {
             return Ok(None);
         }
+        let block = start / CHECKPOINT_RANGE;
+        let offset = block * CHECKPOINT_RANGE;
         Ok(Some(SourceRange {
             receipt: self.base,
             patch: false,
-            offset: start,
-            end: self.map.len.min(start.saturating_add(RANGE)),
-            hash: self.map.range_hash(db, self.base, index).await?,
+            inline: false,
+            offset,
+            end: self.map.len.min(offset.saturating_add(CHECKPOINT_RANGE)),
+            hash: self.map.range_hash(db, self.base, block).await?,
             visible: RANGE.min(self.overlay.preserved - start),
         }))
     }
@@ -113,6 +128,8 @@ impl Sources {
 #[derive(Clone, PartialEq)]
 pub(crate) struct Patch {
     pub parent: Receipt,
+    /// Small encrypted page replacements live in the numbered slot itself.
+    pub inline: Option<Bytes>,
     /// Prefix inherited from the parent. A shrink followed by growth must not
     /// resurrect discarded pages from an earlier version.
     pub preserved: u64,
@@ -141,6 +158,7 @@ impl Patch {
             }
         }
         mac.update(&record.sha256);
+        mac.update(&[u8::from(self.inline.is_some())]);
         mac.update(&self.preserved.to_be_bytes());
         mac.update(&self.len.to_be_bytes());
         for index in &self.indices {
@@ -182,6 +200,7 @@ impl Patch {
 
 #[derive(Clone)]
 pub(crate) struct Extent {
+    pub inline: bool,
     pub receipt: Receipt,
     pub offset: u64,
     pub hash: [u8; 32],
@@ -193,6 +212,7 @@ impl Extent {
         SourceRange {
             receipt: self.receipt,
             patch: true,
+            inline: self.inline,
             offset: self.offset,
             end: self.offset + RANGE,
             hash: self.hash,
@@ -256,6 +276,7 @@ impl Overlay {
             self.patched.insert(
                 index,
                 Extent {
+                    inline: patch.inline.is_some(),
                     receipt: record.receipt,
                     offset: i as u64 * RANGE,
                     hash: hash.try_into().expect("32-byte digest"),

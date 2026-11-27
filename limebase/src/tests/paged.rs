@@ -47,6 +47,140 @@ pub(super) async fn paged_checkpoint_round_trip(
 
 #[cfg(not(target_arch = "wasm32"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn initial_bulk_load_keeps_existing_rows_and_small_commits_inline() -> Result<()> {
+    let store = Arc::new(InMemory::new());
+    let open = || database(store.clone()).with_paged_checkpoints();
+    seed(&open()).await?;
+    open()
+        .execute("CREATE TABLE padding(body BLOB)", ())
+        .await?;
+    let load = open().begin_concurrent().await?;
+    load.execute("INSERT INTO padding VALUES (zeroblob(1048576))", ())
+        .await?;
+    let receipt = load.commit().await?;
+    let db = open();
+    assert!(db.record(receipt.revision).await?.unwrap().is_checkpoint());
+    assert_eq!(balance(&db).await?, 10);
+    let read = db.begin().await?;
+    let row = read
+        .query("SELECT length(body) FROM padding", ())
+        .await?
+        .next()
+        .await?
+        .unwrap();
+    assert_eq!(row.get::<i64>(0)?, 1048576);
+    let update = open()
+        .execute("UPDATE accounts SET balance = 11", ())
+        .await?;
+    let record = open().record(update.revision).await?.unwrap();
+    assert!(record.inline_payload().is_some());
+    assert_eq!(balance(&open()).await?, 11);
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn incremental_growth_across_a_checkpoint_block_stays_patched() -> Result<()> {
+    let db = database(Arc::new(InMemory::new())).with_paged_checkpoints();
+    db.execute("CREATE TABLE blocks(body BLOB)", ()).await?;
+    for _ in 0..32 {
+        let receipt = db
+            .execute("INSERT INTO blocks VALUES (zeroblob(3000))", ())
+            .await?;
+        let record = db.record(receipt.revision).await?.unwrap();
+        let Payload::Patch(patch) = record.payload else {
+            panic!("a single small insert rewrote the checkpoint");
+        };
+        if patch.len > crate::patch::CHECKPOINT_RANGE {
+            assert!(patch.preserved <= crate::patch::CHECKPOINT_RANGE);
+            return Ok(());
+        }
+    }
+    panic!("fixture never crossed a checkpoint block");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn export_crosses_page_patches_inside_verified_checkpoint_blocks() -> Result<()> {
+    let eager = database(Arc::new(InMemory::new()));
+    let writer = eager.clone().with_paged_checkpoints();
+    let tx = writer.begin().await?;
+    tx.execute("CREATE TABLE items(id INTEGER PRIMARY KEY, body BLOB)", ())
+        .await?;
+    tx.execute(
+        "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<100)
+        INSERT INTO items SELECT i, randomblob(3200) FROM n",
+        (),
+    )
+    .await?;
+    tx.commit().await?;
+    let commit = writer
+        .execute("UPDATE items SET body=randomblob(3200) WHERE id=38", ())
+        .await?;
+    let record = writer.record(commit.revision).await?.unwrap();
+    assert!(record.is_patch());
+    assert!(record.payload_len_hint().unwrap() < crate::patch::CHECKPOINT_RANGE);
+    let expected = eager.begin().await?.image.bytes()?;
+    let tx = writer.begin().await?;
+    let file = tx.image.patch_file.as_ref().unwrap();
+    for (start, end) in [(0, expected.len()), (317, expected.len() - 101)] {
+        let chunk = file
+            .export_chunk(&tx.image, start as u64, end - start)
+            .await?;
+        assert_eq!(&chunk[..], &expected[start..end]);
+    }
+    // Hydrating a base block around a replaced page must preserve the replacement.
+    assert_eq!(tx.image.bytes()?, expected);
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interleaved_pages_reuse_each_authenticated_checkpoint_block() -> Result<()> {
+    use crate::patch::{CHECKPOINT_RANGE, RANGE};
+    let store = Arc::new(InMemory::new());
+    let writer = database(store.clone()).with_paged_checkpoints();
+    let tx = writer.begin().await?;
+    tx.execute("CREATE TABLE blobs(body BLOB)", ()).await?;
+    tx.execute("INSERT INTO blobs VALUES (randomblob(1048576))", ())
+        .await?;
+    let receipt = tx.commit().await?;
+    let path = writer
+        .record(receipt.revision)
+        .await?
+        .unwrap()
+        .path(&writer.prefix);
+    let original = store.get(&path).await?.bytes().await?;
+    let tx = writer.begin().await?;
+    let check_page = |block: u64, page: u64| -> Result<()> {
+        let offset = block * CHECKPOINT_RANGE + page * RANGE;
+        let actual = tx
+            .image
+            .read_chunk(&tx.image.file, offset, RANGE as usize)?;
+        assert_eq!(
+            actual.as_slice(),
+            &original[offset as usize..(offset + RANGE) as usize]
+        );
+        Ok(())
+    };
+    check_page(2, 0)?;
+    check_page(5, 0)?;
+    store.delete(&path).await?;
+    // All 32 pages are served by the first two authenticated object reads.
+    for page in 1..CHECKPOINT_RANGE / RANGE {
+        check_page(2, page)?;
+        check_page(5, page)?;
+    }
+    assert!(
+        tx.image
+            .read_chunk(&tx.image.file, 7 * CHECKPOINT_RANGE, RANGE as usize)
+            .is_err()
+    );
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn paged_reads_verify_only_requested_ranges() -> Result<()> {
     paged_checkpoint_round_trip(Arc::new(InMemory::new()), Path::from("paged")).await
 }

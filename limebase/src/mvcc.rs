@@ -2,7 +2,10 @@
 //! slot makes a commit public. A failed publication retires the private engine.
 mod checkpoint;
 use checkpoint::WalCursor;
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU8, Ordering},
+};
 use tokio::sync::{Mutex, OwnedRwLockReadGuard};
 use turso::core::OpenFlags;
 use turso_parser::{
@@ -10,26 +13,31 @@ use turso_parser::{
     parser::Parser,
 };
 
-use crate::{Database, Error, Receipt, Result, Transaction, image::WorkingImage};
+use crate::{Database, Error, History, Receipt, Result, Transaction, image::WorkingImage};
+
+// A group of clients retrying the same row can otherwise collide again as
+// soon as pacing expires. Bound the cost when the workload returns to disjoint keys.
+const PACED_OPENS_AFTER_ROW_CONFLICT: u8 = 128;
 
 pub(super) struct Writer {
     engine: turso::Database,
     log: Arc<dyn turso::core::File>,
     image: WorkingImage,
+    output: WorkingImage,
     epoch: Option<Receipt>,
     published: Mutex<Option<Published>>,
+    paced_opens: AtomicU8,
 }
 
 struct Published {
-    tip: Option<Receipt>,
-    image: WorkingImage,
+    history: History,
     wal: WalCursor,
 }
 
 impl Published {
     fn next_revision(&self) -> Result<u64> {
-        self.tip
-            .map_or(0, |r| r.revision)
+        self.history
+            .revision()
             .checked_add(1)
             .ok_or_else(|| Error::Invalid("revision overflow".into()))
     }
@@ -57,21 +65,78 @@ impl Database {
             return Err(Error::ReadOnly);
         }
         let mut cache = self.mvcc.lock().await;
-        if let Some(writer) = cache.upgrade()
+        while let Some(writer) = cache.upgrade()
             && writer.epoch == self.writer_epoch
         {
+            // After a Turso write conflict, briefly space out new snapshots.
+            // A probe can still overlap publication of the preceding write.
+            let pace = writer
+                .paced_opens
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+                .is_ok();
+            // A pending local commit usually owns the publication mutex. Fetch
+            // its likely successor while it publishes, using that read only
+            // if the confirmed cursor identifies exactly the same slot.
+            let probe = if pace
+                && writer.published.try_lock().is_err()
+                && let Some(candidate) = self.attempted_revision().checked_add(2)
+            {
+                Some((candidate, self.receipt_at(candidate).await))
+            } else {
+                None
+            };
+            let next = {
+                let mut head = writer.published.lock().await;
+                let Some(published) = head.as_ref() else {
+                    break;
+                };
+                let next = published.next_revision()?;
+                if let Some((candidate, receipt)) = probe
+                    && candidate == next
+                {
+                    if receipt?.is_none() {
+                        return writer.begin(self, next, permit).await;
+                    }
+                    *head = None;
+                    break;
+                }
+                next
+            };
+            let gate = pace.then_some(cache);
+            let occupied = self.receipt_at(next).await?.is_some();
             let mut head = writer.published.lock().await;
             if let Some(published) = head.as_ref() {
-                let next = published.next_revision()?;
-                if self.receipt_at(next).await?.is_none() {
-                    return writer.begin(self, next, permit).await;
+                let current = published.next_revision()?;
+                // If this writer advanced during the probe, its own confirmed
+                // commit supplies a newer snapshot within this open operation.
+                if current != next || !occupied {
+                    return writer.begin(self, current, permit).await;
                 }
-                // A separate handle published a new revision. Existing snapshots
-                // may still finish reading but may no longer publish this image.
+                // A separate handle won the slot. Its successor must reopen
+                // from the canonical history before another transaction begins.
                 *head = None;
             }
+            drop(head);
+            drop(gate);
+            cache = self.mvcc.lock().await;
         }
-        let (_, mut history) = self.scan_history(&self.read_cache).await?;
+        let cursor = self.read_cache.lock().unwrap().clone();
+        // A busy writer can publish for hours without a SQL snapshot read.
+        // After eviction, recover it from the same verified index as a cold
+        // process when the local SQL cursor trails by more than a scan window.
+        let indexed = if self.paged
+            && cursor.revision() > 0
+            && self.attempted_revision().saturating_sub(cursor.revision())
+                > crate::snapshot::SCAN_WINDOW
+        {
+            self.shared_recovery_index()
+                .await
+                .filter(|history| history.revision() > cursor.revision())
+        } else {
+            None
+        };
+        let scanned_from_sql = indexed.is_none();
+        let (_, mut history) = self.scan_from(indexed.unwrap_or(cursor)).await?;
         let epoch = history.last().and_then(|record| record.epoch);
         if epoch != self.writer_epoch {
             return Err(Error::Fenced {
@@ -101,11 +166,13 @@ impl Database {
             output.load(&image.bytes()?)?;
         }
         let published = Published {
-            tip,
-            image: output,
+            // The live writer may advance for many commits without an ordinary SQL open.
+            history: history.metadata_cursor(),
             wal: WalCursor::default(),
         };
-        self.read_cache.lock().unwrap().remember(history);
+        if scanned_from_sql {
+            self.read_cache.lock().unwrap().remember(history);
+        }
         let next = published.next_revision()?;
         let log = image
             .io
@@ -114,8 +181,10 @@ impl Database {
             engine,
             log,
             image,
+            output,
             epoch,
             published: Mutex::new(Some(published)),
+            paced_opens: AtomicU8::new(0),
         });
         *cache = Arc::downgrade(&writer);
         writer.begin(self, next, permit).await
@@ -141,7 +210,39 @@ async fn journal_mode(connection: &turso::Connection, sql: &str, expected: &str)
     Ok(())
 }
 
+#[cfg(feature = "http")]
+impl WorkingImage {
+    fn resident_bytes(&self) -> Result<u64> {
+        let len = self.file.size()?;
+        Ok(self
+            .patch_file
+            .as_ref()
+            .map_or(len, |file| file.resident_bytes(len)))
+    }
+}
+
 impl Writer {
+    pub(super) fn note_sql_error(&self, error: &turso::Error) {
+        if crate::sql::is_row_conflict(error) {
+            self.paced_opens
+                .store(PACED_OPENS_AFTER_ROW_CONFLICT, Ordering::Relaxed);
+        }
+    }
+
+    #[cfg(feature = "http")]
+    pub(crate) fn private_file_bytes(&self) -> Result<u64> {
+        let wal = self
+            .image
+            .io
+            .open_file(&self.image.wal_name, OpenFlags::ReadOnly, false)?;
+        Ok(self
+            .image
+            .resident_bytes()?
+            .saturating_add(self.output.resident_bytes()?)
+            .saturating_add(wal.size()?)
+            .saturating_add(self.log.size()?))
+    }
+
     async fn begin(
         self: &Arc<Self>,
         db: &Database,
@@ -176,6 +277,7 @@ impl Writer {
         let mut state = guard.take().ok_or(Error::Conflict(tx.receipt.revision))?;
         tx.receipt.revision = state.next_revision()?;
         if let Err(err) = tx.connection.execute("COMMIT", ()).await {
+            self.note_sql_error(&err);
             if crate::sql::is_write_conflict(&err) {
                 *guard = Some(state);
             }
@@ -196,19 +298,33 @@ impl Writer {
         {
             return Err(Error::Invalid("incomplete MVCC checkpoint".into()));
         }
-        state.wal.apply(&self.image, &state.image, frames)?;
-        state.image.set_wal_header(&tx.db.key)?;
-        let (bytes, patch) =
-            if let (Some(file), Some(parent)) = (&state.image.patch_file, state.tip) {
-                let (patch, bytes, hashes) = file.patch(parent, state.image.io.as_ref())?;
-                file.finish_patch()?;
-                (bytes, Some((patch, hashes)))
-            } else {
-                (state.image.bytes()?, None)
-            };
-        let prepared = tx.prepare_payload(self.epoch, false, bytes, patch).await?;
-        let receipt = prepared.publish().await?;
-        state.tip = Some(receipt);
+        state.wal.apply(&self.image, &self.output, frames)?;
+        self.output.set_wal_header(&tx.db.key)?;
+        let parent = state.history.last().map(|record| record.receipt);
+        let payload = self.output.commit_payload(parent)?;
+        if let Some(file) = &self.output.patch_file {
+            file.finish_patch()?;
+        }
+        let prepared = tx.prepare_payload(self.epoch, false, payload).await?;
+        let external = prepared.publish_slot().await?;
+        let record = external.unwrap_or(prepared.record);
+        let receipt = record.receipt;
+        if let Some(indexed) = prepared
+            .db
+            .index_published_patch(&record, Some(&state.history))
+            .await
+        {
+            state.history = indexed;
+        } else if state
+            .history
+            .push(record)
+            .and_then(|()| state.history.compact(&prepared.db))
+            .is_err()
+        {
+            // The slot is durable. Retire this engine if its private cursor cannot
+            // advance. A subsequent writer can reopen from the canonical log.
+            return Ok(receipt);
+        }
         *guard = Some(state);
         Ok(receipt)
     }

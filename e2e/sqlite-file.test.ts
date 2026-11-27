@@ -22,8 +22,11 @@ test("dump restores a checkpoint and its patches into a standalone SQLite file",
   }
   await execute(server.url, "UPDATE notes SET body = 'changed'");
   await execute(server.url, "INSERT INTO notes VALUES ('second')");
+  await execute(server.url, "UPDATE padding SET body = randomblob(524288)");
   await server.stop();
-  expect(await readdir(join(dir, "patches"))).toHaveLength(2);
+  // The two notes changes live inside their slots; only the large update has a payload object.
+  expect(await readdir(join(dir, "patches"))).toHaveLength(1);
+  expect(await readdir(join(dir, "commits"))).toHaveLength(4);
 
   const file = join(root, "dump.sqlite");
   await Bun.$`${binary} dump --data-dir ${dir} ${file}`
@@ -66,9 +69,12 @@ test("competing and interrupted imports preserve the winning first revision", as
   const slots = join(store, prefix, "commits");
   const [slot] = await readdir(slots);
   expect(slot).toBe("00000000000000000001");
-  // Recreate the visible state of an import killed between payload and slot PUT.
+  // Both the numbered slot and its post-publication hint are absent if the
+  // importer is killed after staging its payload and before publishing.
+  await rm(join(store, prefix, "checkpoint-hint-v1"));
   await rm(join(slots, slot));
-  expect((await cli("import", paths[1 - winner])).exitCode).toBe(0);
+  const retry = await cli("import", paths[1 - winner]);
+  expect(retry.exitCode, retry.stderr.toString()).toBe(0);
   expect(await read()).toEqual([[1 - winner]]);
 }, 30_000);
 

@@ -79,7 +79,7 @@ pub(crate) async fn authorize(
 impl Server {
     pub(crate) fn new(db: crate::Database, baton_prefix: String) -> App {
         let app = Arc::new(Self {
-            engine: Engine::new(db),
+            engine: Engine::for_server(db),
             sessions: Default::default(),
             baton_prefix,
         });
@@ -88,6 +88,9 @@ impl Server {
             loop {
                 tokio::time::sleep(Duration::from_secs(5)).await;
                 let Some(app) = weak.upgrade() else { break };
+                // Active transactions retain their own generation. Release an
+                // idle tenant's private writer images with the session sweep.
+                app.engine.sweep_warm_writer();
                 app.sessions
                     .lock()
                     .unwrap()

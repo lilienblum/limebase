@@ -22,14 +22,37 @@ Use a test bucket. The suites print a unique `limebase-e2e/<uuid>/` or `limebase
 
 ## Run a benchmark
 
-| Command               | Measurement                                                                                                                                        |
-| --------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `mise run bench s3`   | Application requests, concurrent load, failover, and recovery on two local Limebase processes with a disposable RustFS bucket.                     |
-| `mise run bench r2`   | The same workload against the configured Cloudflare R2 test bucket.                                                                                |
-| `mise run bench cold` | Process launch to the first verified indexed replica row, plus storage requests and transferred bytes across 30 empty-disk replacements on RustFS. |
+| Command                    | Measurement                                                                                                                                        |
+| -------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `mise run bench s3`        | Application requests, concurrent load, failover, and recovery on two local Limebase processes with a disposable RustFS bucket.                     |
+| `mise run bench aws`       | The same workload against the configured Amazon S3 test bucket. Run on a host in the bucket's region to measure regional latency.                  |
+| `mise run bench r2`        | The same workload against the configured Cloudflare R2 test bucket.                                                                                |
+| `mise run bench cold`      | Process launch to the first verified indexed replica row, plus storage requests and transferred bytes across 30 empty-disk replacements on RustFS. |
+| `mise run bench sustained` | Eight clients placing indexed orders through a follower while two clients read recent orders on that replica.                                      |
 
 Each of the three application rounds starts a fresh release cluster and seeds 2,048 users with eight paid orders each. One client sends four parameterized SQL requests to the leader for each selected user. The reads fetch the profile by primary key and join it to the five most recent orders using an index on `orders(user_id, id DESC)`. The writes update the display name and insert a pending order. Reads run before writes, and each operation runs first in its pair half the time. [SQL and fixture](../e2e/bench/scenario.ts)
 
 Each round visits five users for warm-up and 100 more for measurement. The README reports nearest-rank p50 and p95 across all 300 timed HTTP round trips per operation. Timings include reading and decoding the response. Both writes must return a commit revision. [Local results](../README.md#performance)
 
 The remaining phases measure forwarded writes, replica reads, and 32-row updates. Separate ten-second windows run eight clients reading loyalty points, updating one shared user's points, or updating one user per client. Writers retry `SQLITE_BUSY`. The harness kills the leader, writes through the surviving peer, then starts a replacement with an empty disk. It checks the recovered names, new order details, and loyalty points against acknowledged writes. [Benchmark implementation](../e2e/bench/workload.ts)
+
+The sustained workload defaults to one minute and one order per transaction. It measures write latency through the final acknowledgement, including busy retries. It verifies that the follower applies the greatest acknowledged revision, kills both servers, starts an empty-disk replacement, and checks every new order’s ID, customer, amount, and status. It then runs `PRAGMA integrity_check` on the recovered database. The report includes commits per second, verified orders per second, p99 latency, and ten-second commit counts. [Sustained workload](../e2e/bench/sustained.ts)
+
+```sh
+LIMEBASE_BENCH_SECONDS=300 mise run bench sustained
+LIMEBASE_BENCH_ORDERS_PER_TRANSACTION=8 mise run bench sustained
+```
+
+### Local results for small commits
+
+The one-minute order workload compared commit `0ba4274` and the updated release consecutively on the same machine. Throughput went from 37.3 to 99.4 individually acknowledged orders/s. Write p95 fell from 270 to 110 ms and p99 from 303 to 146 ms. Both runs recovered every order from an empty disk.
+
+With eight orders per transaction, the updated build committed 64.0 transactions/s and recovered all 30,744 orders, or 511.6 orders/s. Transaction latency was 176 ms at p95 and 208 ms at p99. Each eight-order insertion shared one atomic database commit and one acknowledgement.
+
+On November 28, 2026, the prior MVCC build (`0ba4274`) and the updated build each ran three application rounds on the same machine. Eight clients updating independent rows went from 45 to 119 durable commits/s. Client p95 including retries fell from 211 to 82 ms. The final build acknowledged the first write after a leader kill in 5.91–5.93 s in all three rounds. Updating a shared row reached 117 commits/s, with 5.2% of attempts returning a retryable busy response. In a separate 96-write trace, a single-row update went from a 64 KiB patch, an upload intent and a commit slot to a single commit slot of about 12 KiB.
+
+A five-minute write-heavy run on November 28, 2026, overlapped the local correctness suite. Eight clients committed 28,041 individual orders at 93.4 commits/s. Write p95 was 137 ms and p99 was 180 ms. The two replica readers completed 5,868 reads with a p95 of 1.7 ms. Ten-second write counts ranged from 768 to 1,076. The run recorded zero retries or errors. After the final acknowledgement, the harness confirmed the follower had applied the last revision and read the last order in 15 ms. After both nodes lost their disks, the replacement started and verified all 28,041 orders in 6.61 s. The recovered database passed `PRAGMA integrity_check`.
+
+In a separate traced leader kill, recovery from a stale SQL cursor fetched 3,633 existing commit records before the first new write, taking 8.21 s with a durable tip of 1,956. Starting takeover from the verified recovery index reduced that to 39 existing commit records and 6.11 s with a tip of 2,559. The configured election waits for six seconds of silence. [Takeover implementation](../limebase/src/cluster_lease.rs)
+
+A local proxy added a fixed delay to every RustFS response to measure how much one database depends on storage latency. Eight writers updating independent rows completed 120 durable writes per condition. With zero added delay they reached 117 commits/s at 81 ms p95. Adding 4 ms per response reduced throughput to 45 commits/s at 213 ms p95. Adding 12 ms reduced it to 24 commits/s at 380 ms p95. The writer verifies the cluster lease and conditionally publishes a numbered slot before acknowledgement. Regional S3 and R2 have their own latency distributions.

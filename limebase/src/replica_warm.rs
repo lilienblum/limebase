@@ -9,7 +9,7 @@ use tokio::time::timeout;
 
 // One background request can occupy the bucket while foreground SQL starts.
 // Bound both its response size and the number of local probes per turn.
-const BATCH_RANGES: u64 = 16;
+const BATCH_RANGES: u64 = (1024 * 1024) / RANGE;
 const BATCH_TIMEOUT: Duration = Duration::from_secs(60);
 
 fn stalled(_: tokio::time::error::Elapsed) -> Error {
@@ -127,6 +127,7 @@ impl WarmPlan {
         let base = self.db.replica_base.get().expect("installed sparse seed");
         let mut next = self.next;
         let mut missing: Vec<SourceRange> = Vec::new();
+        let mut checked_checkpoint = None;
         for index in self.next..end {
             // Never hold the foreground history mutex across index-block I/O.
             let candidate = self.sources.extent(&self.db, index).await?;
@@ -142,6 +143,41 @@ impl WarmPlan {
                 })
             };
             if let Some(source) = candidate {
+                if source.inline {
+                    if !missing.is_empty() {
+                        break;
+                    }
+                    let key = range_cache_key(&self.db.prefix, &source);
+                    let disk = self.db.store.as_ref();
+                    if cached_range(disk, &key, &source).await?.is_none()
+                        && !(base.staged_slot(source.receipt)
+                            && source
+                                .read_verified_from(&self.db, disk, true)
+                                .await
+                                .is_ok())
+                    {
+                        // Warmup may declare this page complete only after a
+                        // verified copy has reached disk.
+                        let bucket = self.db.replica_source.as_ref().ok_or_else(|| {
+                            Error::Invalid("sparse replica requires its authority".into())
+                        })?;
+                        let bytes = source
+                            .read_verified_from(&self.db, bucket.as_ref(), false)
+                            .await?;
+                        disk.put(&key, bytes.into()).await?;
+                    }
+                    self.next = index + 1;
+                    return Ok(self.next == total);
+                }
+                // Sibling pages share one authenticated checkpoint block and
+                // one disk cache entry. Probe it at most once in this batch.
+                if !source.patch && checked_checkpoint == Some(source.offset) {
+                    next += 1;
+                    continue;
+                }
+                if !source.patch {
+                    checked_checkpoint = Some(source.offset);
+                }
                 if let Some(last) = missing.last()
                     && (source.receipt != last.receipt || source.offset != last.end)
                 {

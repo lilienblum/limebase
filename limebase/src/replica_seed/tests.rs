@@ -192,22 +192,33 @@ async fn compacted_range_readiness_tracks_disk_repairs_and_replacements() -> Res
     assert!(local.replica_available());
 
     // A superseded patch can also still be described by the replay tail.
-    let first = writer.execute("UPDATE counter SET n=n+1", ()).await?;
-    let change = writer.change_after(replica.position()).await?.unwrap();
-    replica.apply_change(change).await?;
-    writer.execute("UPDATE counter SET n=n+1", ()).await?;
-    let change = writer.change_after(replica.position()).await?.unwrap();
-    let current = replica.apply_change(change).await?;
+    // Spread the counters over several pages so both updates have an external payload.
+    let tx = writer.begin().await?;
+    tx.execute("CREATE TABLE more_counts(n INTEGER, body BLOB)", ())
+        .await?;
+    tx.execute("WITH RECURSIVE t(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM t WHERE n<8) INSERT INTO more_counts SELECT 10, zeroblob(3700) FROM t", ()).await?;
+    tx.commit().await?;
+    replica
+        .apply_change(writer.change_after(replica.position()).await?.unwrap())
+        .await?;
+    let update = async |replica: &mut ReadReplica| -> Result<Receipt> {
+        writer.execute("UPDATE more_counts SET n=n+1", ()).await?;
+        let change = writer.change_after(replica.position()).await?.unwrap();
+        replica.apply_change(change).await
+    };
+    let first = update(&mut replica).await?;
+    let current = update(&mut replica).await?;
     assert!(replica.history.records().any(|r| r.receipt == first));
     let path = writer
         .record(first.revision)
         .await?
         .unwrap()
         .path(&writer.prefix);
+    assert!(disk.head(&path).await?.size > 0);
     disk.delete(&path).await?;
     local.check_replica_storage(current).await?;
     assert!(local.replica_available());
-    assert_eq!(count(&local).await?, 35);
+    assert_eq!(count(&local).await?, 33);
     Ok(())
 }
 
@@ -227,6 +238,18 @@ async fn indexed_sparse_replica_resumes_after_many_range_updates() -> Result<()>
     writer
         .execute("INSERT INTO padding VALUES (randomblob(262144))", ())
         .await?;
+    writer
+        .execute("CREATE TABLE marker AS SELECT 0 AS value", ())
+        .await?;
+    let marker = writer.execute("UPDATE marker SET value=29", ()).await?;
+    assert!(
+        writer
+            .record(marker.revision)
+            .await?
+            .unwrap()
+            .inline_payload()
+            .is_some()
+    );
     let mut last = None;
     for _ in 0..36 {
         last = Some(writer.execute("UPDATE counter SET n=n+1", ()).await?);
@@ -257,6 +280,19 @@ async fn indexed_sparse_replica_resumes_after_many_range_updates() -> Result<()>
     let resumed = ReadReplica::resume_for(&fresh, local()).await?;
     assert_eq!(resumed.position(), last);
     assert_eq!(count(&resumed.db).await?, 36);
+    // The compact seed stages only the base and tip slots. This live page is
+    // inside an older slot, and its verified local range must survive an outage.
+    let read_marker = async || -> Result<i64> {
+        let tx = resumed.db.begin().await?;
+        let mut rows = tx.query("SELECT value FROM marker", ()).await?;
+        Ok(rows.next().await?.unwrap().get(0)?)
+    };
+    assert_eq!(read_marker().await?, 29);
+    let slot = writer.record_path(marker.revision);
+    let saved = store.get(&slot).await?.bytes().await?;
+    store.delete(&slot).await?;
+    assert_eq!(read_marker().await?, 29);
+    store.put(&slot, saved.into()).await?;
 
     // Corrupting a disposable shared index falls back to the canonical log.
     store

@@ -33,6 +33,31 @@ pub(crate) enum Payload {
 }
 
 impl Record {
+    // A bounded slot keeps history scans and receipt lookups cheap, while
+    // covering several dirty database pages in the ordinary autocommit case.
+    pub(crate) const MAX_INLINE_BYTES: usize = 16 * 1024;
+
+    pub(crate) fn inline_payload(&self) -> Option<&Bytes> {
+        match &self.payload {
+            Payload::Patch(patch) => patch.inline.as_ref(),
+            Payload::Checkpoint => None,
+        }
+    }
+
+    fn validate_inline_payload(&self) -> Result<()> {
+        if let Some(bytes) = self.inline_payload()
+            && (bytes.len() > Self::MAX_INLINE_BYTES
+                || self.payload_len_hint() != Some(bytes.len() as u64)
+                || Sha256::digest(bytes)[..] != self.sha256)
+        {
+            return Err(Error::Invalid(format!(
+                "invalid inline payload at revision {}",
+                self.receipt.revision
+            )));
+        }
+        Ok(())
+    }
+
     pub fn is_checkpoint(&self) -> bool {
         matches!(self.payload, Payload::Checkpoint)
     }
@@ -71,7 +96,10 @@ impl Record {
         store: &dyn object_store::ObjectStore,
         prefix: &object_store::path::Path,
     ) -> Result<Bytes> {
-        let bytes = store.get(&self.path(prefix)).await?.bytes().await?;
+        let bytes = match self.inline_payload() {
+            Some(bytes) => return Ok(bytes.clone()), // checked when decoding the slot
+            None => store.get(&self.path(prefix)).await?.bytes().await?,
+        };
         if Sha256::digest(&bytes)[..] != self.sha256 {
             return Err(Error::Invalid(format!(
                 "payload checksum at revision {}",
@@ -109,6 +137,26 @@ pub(crate) struct History {
 }
 
 impl History {
+    const COMPACT_AFTER: usize = 32;
+
+    pub(super) fn follow_publication(&mut self, record: &Record) {
+        if self.revision().checked_add(1) == Some(record.receipt.revision)
+            && (record.is_checkpoint() || self.tail.len() + 1 < Self::COMPACT_AFTER)
+        {
+            // A mismatched parent leaves this cursor at its last verified slot.
+            // At the compaction boundary the ordinary scan does the work outside the mutex.
+            let _ = self.push(record.clone());
+        }
+    }
+
+    pub(crate) fn metadata_cursor(&self) -> Self {
+        let mut history = self.clone();
+        if let Some(checkpoint) = &mut history.checkpoint {
+            checkpoint.payload = None;
+        }
+        history
+    }
+
     pub(crate) fn indexed_extent_for_probe(
         &self,
         cursor: u64,
@@ -164,7 +212,7 @@ impl History {
     /// interval as the shared recovery index. Existing SQL snapshots retain
     /// their own immutable view while this cursor advances.
     pub(crate) fn compact(&mut self, db: &Database) -> Result<()> {
-        if self.tail.len() < 32 {
+        if self.tail.len() < Self::COMPACT_AFTER {
             return Ok(());
         }
         let Some(tip) = self.last().filter(|r| r.is_patch()).cloned() else {

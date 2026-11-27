@@ -7,7 +7,7 @@ use object_store::{PutMode, path::Path};
 use prost::Message;
 use sha2::{Digest, Sha256};
 
-use crate::{Database, Error, Receipt, Record, Result, patch::RANGE, storage::RangeMap};
+use crate::{Database, Error, Receipt, Record, Result, patch::CHECKPOINT_RANGE, storage::RangeMap};
 
 const RANGES_PER_BLOCK: usize = 128;
 const HASH_BYTES: usize = 32;
@@ -89,7 +89,7 @@ impl RangeMap {
     }
 
     pub(crate) fn verify_root(&self, db: &Database, record: &Record) -> Result<()> {
-        let ranges = self.len.div_ceil(RANGE);
+        let ranges = self.len.div_ceil(CHECKPOINT_RANGE);
         if !self.hashes.is_empty()
             || ranges <= RANGES_PER_BLOCK as u64
             || self.blocks.len() as u64
@@ -108,7 +108,7 @@ impl RangeMap {
         base: Receipt,
         index: u64,
     ) -> Result<[u8; 32]> {
-        let ranges = self.len.div_ceil(RANGE);
+        let ranges = self.len.div_ceil(CHECKPOINT_RANGE);
         if index >= ranges {
             return Err(invalid());
         }
@@ -280,7 +280,7 @@ impl Database {
             return Err(invalid());
         }
         let hashes = image
-            .chunks(RANGE as usize)
+            .chunks(CHECKPOINT_RANGE as usize)
             .flat_map(Sha256::digest)
             .collect::<Vec<_>>();
         let (pack, blocks) = build_pack(&hashes.into());
@@ -299,7 +299,7 @@ impl Database {
         };
         map.verify_root(self, record)?;
         let path = pack_path(source, record.receipt);
-        let ranges = map.len.div_ceil(RANGE);
+        let ranges = map.len.div_ceil(CHECKPOINT_RANGE);
         let full = encoded_len(FULL_HASHES);
         let last = ((ranges - 1) % RANGES_PER_BLOCK as u64 + 1) as usize;
         let expected_len = ((ranges - 1) / RANGES_PER_BLOCK as u64) * full as u64

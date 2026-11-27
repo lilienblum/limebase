@@ -12,7 +12,7 @@ use turso::core::{self, Buffer, Completion, File, IO, MemoryIO, OpenFlags};
 use crate::{
     Database, Error, History, Record, Result,
     image::WorkingImage,
-    patch::{Patch, RANGE, Sources},
+    patch::{CHECKPOINT_RANGE, Patch, RANGE, SourceRange, Sources},
     storage::RangeMap,
 };
 
@@ -36,12 +36,17 @@ pub fn open(
     let file = Arc::new(PagedFile {
         inner,
         db: db.clone(),
+        inline_tip: history.last().and_then(|tip| {
+            tip.inline_payload()
+                .map(|payload| (tip.receipt, payload.clone()))
+        }),
         state: Mutex::new(PageState {
             preserved: sources.overlay.len,
             patch_preserved: sources.overlay.len,
             ..Default::default()
         }),
         sources,
+        checkpoint_block: Mutex::new(None),
     });
     Ok(WorkingImage {
         io: Arc::new(PagedIo {
@@ -96,11 +101,27 @@ struct PageState {
 pub(crate) struct PagedFile {
     inner: Arc<dyn File>,
     db: Database,
+    // A replica authenticates and opens its candidate snapshot before installing the tip slot.
+    inline_tip: Option<(crate::Receipt, bytes::Bytes)>,
     sources: Sources,
     state: Mutex<PageState>,
+    // A checkpoint GET authenticates 16 logical pages. Reuse it for sequential
+    // reads even if a subsequent write overlays one of its pages.
+    checkpoint_block: Mutex<Option<(u64, bytes::Bytes)>>,
 }
 
 impl PagedFile {
+    #[cfg(feature = "http")]
+    pub(crate) fn resident_bytes(&self, len: u64) -> u64 {
+        // Inherited pages enter MemoryIO only after hydration. Pages beyond
+        // the preserved prefix may all have been written since this file opened.
+        // Use the full size when another task holds the range lock during I/O.
+        self.state.try_lock().map_or(len, |state| {
+            let grown = len.div_ceil(RANGE).saturating_sub(state.preserved / RANGE);
+            (state.loaded.len() as u64 + grown).saturating_mul(RANGE)
+        })
+    }
+
     async fn source_bytes(&self, index: u64, preserved: u64) -> Result<Option<bytes::Bytes>> {
         let start = index * RANGE;
         if start >= preserved {
@@ -109,81 +130,141 @@ impl PagedFile {
         let Some(source) = self.sources.extent(&self.db, index).await? else {
             return Ok(None);
         };
-        let bytes = self.db.read_checkpoint_range(index, &source).await?;
+        let bytes = self.verified_bytes(index, &source).await?;
+        let first = source.page_offset(index);
         let visible = source.visible.min(preserved - start) as usize;
-        Ok(Some(bytes.slice(..visible)))
+        Ok(Some(bytes.slice(first..first + visible)))
     }
 
-    /// Return the next chunk of a sequential dump without retaining it in
-    /// MemoryIO. Coalesce adjacent extents of an immutable object in one GET.
+    async fn verified_bytes(&self, index: u64, source: &SourceRange) -> Result<bytes::Bytes> {
+        if source.inline
+            && let Some((receipt, bytes)) = &self.inline_tip
+            && *receipt == source.receipt
+        {
+            return source.inline_slice(bytes);
+        }
+        if !source.patch
+            && let Some((offset, bytes)) = &*self.checkpoint_block.lock().unwrap()
+            && source.offset == *offset
+        {
+            return Ok(bytes.clone());
+        }
+        let bytes = self.db.read_checkpoint_range(index, source).await?;
+        if !source.patch {
+            *self.checkpoint_block.lock().unwrap() = Some((source.offset, bytes.clone()));
+        }
+        Ok(bytes)
+    }
+
+    /// Assemble a bounded dump chunk, including SQLite pages larger than a patch page.
+    /// Keep streamed bytes out of MemoryIO.
     pub(crate) async fn export_chunk(
         &self,
         image: &WorkingImage,
         pos: u64,
         limit: usize,
     ) -> Result<Vec<u8>> {
-        let index = pos / RANGE;
-        let len = limit.min(RANGE as usize);
-        let (preserved, next_dirty) = {
-            let state = self.state.lock().unwrap();
-            if state.loaded.contains(&index) || state.dirty.contains(&index) {
-                return Ok(image.read_chunk(&self.inner, pos, len)?.as_slice().to_vec());
+        let mut out = Vec::with_capacity(limit);
+        while out.len() < limit {
+            let offset = pos + out.len() as u64;
+            let index = offset / RANGE;
+            let remaining = limit - out.len();
+            let len = remaining.min((RANGE - offset % RANGE) as usize);
+            let (local, preserved, next_dirty) = {
+                let state = self.state.lock().unwrap();
+                (
+                    state.loaded.contains(&index) || state.dirty.contains(&index),
+                    state.preserved,
+                    state.dirty.range(index..).next().copied(),
+                )
+            };
+            if local {
+                out.extend_from_slice(image.read_chunk(&self.inner, offset, len)?.as_slice());
+                continue;
             }
-            (state.preserved, state.dirty.range(index..).next().copied())
-        };
-        // Replicas can have verified ranges locally while the bucket is offline.
-        // Keep their normal local-first path. For direct storage, group whole
-        // ranges, stopping before a truncation, WAL write, or change of object.
-        if self.db.replica_source.is_none()
-            && self.db.writer_cache.is_none()
-            && let Some(first) = self.sources.extent(&self.db, index).await?
-        {
-            let end = (pos + limit as u64).min(preserved) / RANGE;
-            let end = next_dirty.map_or(end, |dirty| end.min(dirty));
-            let mut hashes = Vec::new();
-            for i in index..end {
-                let Some(extent) = self.sources.extent(&self.db, i).await? else {
-                    break;
-                };
-                if extent.receipt != first.receipt
-                    || extent.patch != first.patch
-                    || extent.visible != RANGE
-                    || extent.end - extent.offset != RANGE
-                    || extent.offset != first.offset + (i - index) * RANGE
-                {
-                    break;
+            // Sparse replicas can serve a fully cached dump while the bucket is
+            // offline. Only direct storage reads may bypass their cache.
+            if self.db.replica_source.is_none()
+                && self.db.writer_cache.is_none()
+                && offset.is_multiple_of(RANGE)
+                && remaining >= RANGE as usize
+            {
+                let end = (pos + limit as u64).min(preserved) / RANGE;
+                let end = next_dirty.map_or(end, |dirty| end.min(dirty));
+                if let Some(bytes) = self.export_contiguous(index, end).await? {
+                    out.extend_from_slice(&bytes);
+                    continue;
                 }
-                hashes.push(extent.hash);
             }
-            if hashes.len() > 1 {
-                let length = hashes.len() * RANGE as usize;
-                let bytes = self
-                    .db
-                    .store
-                    .get_range(
-                        &first.path(&self.db.prefix),
-                        first.offset..first.offset + length as u64,
-                    )
-                    .await?;
-                if bytes.len() != length
-                    || bytes
-                        .chunks_exact(RANGE as usize)
-                        .zip(hashes)
-                        .any(|(part, hash)| Sha256::digest(part).as_slice() != hash)
-                {
-                    return Err(Error::Invalid(format!(
-                        "checkpoint range checksum mismatch at byte {pos}"
-                    )));
+            let begin = out.len();
+            out.resize(begin + len, 0);
+            if let Some(bytes) = self.source_bytes(index, preserved).await? {
+                let start = (offset % RANGE) as usize;
+                if start < bytes.len() {
+                    let n = len.min(bytes.len() - start);
+                    out[begin..begin + n].copy_from_slice(&bytes[start..start + n]);
                 }
-                return Ok(bytes.to_vec());
             }
-        }
-        let mut out = vec![0; len];
-        if let Some(bytes) = self.source_bytes(index, preserved).await? {
-            let n = bytes.len().min(len);
-            out[..n].copy_from_slice(&bytes[..n]);
         }
         Ok(out)
+    }
+
+    // Coalesce adjacent pages from an immutable object. A checkpoint GET can
+    // start before the first requested page and end after the last so that each
+    // complete 64 KiB block is verifiable even beside a patched or truncated page.
+    async fn export_contiguous(&self, index: u64, end: u64) -> Result<Option<bytes::Bytes>> {
+        let mut ranges: Vec<SourceRange> = Vec::new();
+        let mut length = 0usize;
+        for i in index..end {
+            let Some(source) = self.sources.extent(&self.db, i).await? else {
+                break;
+            };
+            if source.inline || source.visible != RANGE {
+                break;
+            }
+            if let Some(last) = ranges.last() {
+                if source.receipt != last.receipt || source.patch != last.patch {
+                    break;
+                }
+                if !source.patch && source.offset == last.offset {
+                    length += RANGE as usize;
+                    continue;
+                }
+                if source.offset != last.end {
+                    break;
+                }
+            }
+            ranges.push(source);
+            length += RANGE as usize;
+        }
+        let Some(first) = ranges.first() else {
+            return Ok(None);
+        };
+        let bytes = if ranges.len() == 1 {
+            self.verified_bytes(index, first).await?
+        } else {
+            let last = ranges.last().unwrap();
+            let bytes = self
+                .db
+                .store
+                .get_range(&first.path(&self.db.prefix), first.offset..last.end)
+                .await?;
+            if bytes.len() as u64 != last.end - first.offset
+                || ranges.iter().any(|s| {
+                    !s.verifies(
+                        &bytes[(s.offset - first.offset) as usize..(s.end - first.offset) as usize],
+                    )
+                })
+            {
+                return Err(Error::Invalid(format!(
+                    "checkpoint range checksum mismatch at byte {}",
+                    index * RANGE
+                )));
+            }
+            bytes
+        };
+        let start = first.page_offset(index);
+        Ok(Some(bytes.slice(start..start + length)))
     }
 
     fn hydrate(&self, state: &mut PageState, pos: u64, end: u64) -> core::Result<()> {
@@ -198,19 +279,49 @@ impl PagedFile {
                     "paged reads require a multithreaded Tokio runtime".into(),
                 ));
             }
-            let bytes = tokio::task::block_in_place(|| {
-                runtime.block_on(self.source_bytes(index, state.preserved))
-            })
-            .map_err(|err| core::LimboError::InternalError(err.to_string()))?;
-            if let Some(bytes) = bytes {
-                let start = index * RANGE;
-                let _completed = self.inner.pwrite(
-                    start,
-                    Arc::new(Buffer::new(bytes.to_vec())),
-                    Completion::new_write(|_| {}),
-                )?;
-            }
+            tokio::task::block_in_place(|| runtime.block_on(self.hydrate_page(state, index)))
+                .map_err(|err| core::LimboError::InternalError(err.to_string()))?;
+        }
+        Ok(())
+    }
+
+    async fn hydrate_page(&self, state: &mut PageState, index: u64) -> Result<()> {
+        let Some(source) = self.sources.extent(&self.db, index).await? else {
             state.loaded.insert(index);
+            return Ok(());
+        };
+        let bytes = self.verified_bytes(index, &source).await?;
+        // Install the inherited siblings of a checkpoint read too. Interleaved
+        // B-tree walks then fetch each block once. Private writes, patched pages
+        // and tails discarded by a prior truncate retain their own contents.
+        let (first, end) = if source.patch {
+            (index, state.preserved.min(index * RANGE + source.visible))
+        } else {
+            (
+                source.offset / RANGE,
+                source
+                    .end
+                    .min(state.preserved)
+                    .min(self.sources.overlay.preserved),
+            )
+        };
+        for page in first..end.div_ceil(RANGE) {
+            if page != index
+                && (state.loaded.contains(&page)
+                    || state.dirty.contains(&page)
+                    || self.sources.overlay.cached_owner(page) != Some(None))
+            {
+                continue;
+            }
+            let pos = page * RANGE;
+            let from = source.page_offset(page);
+            let n = RANGE.min(end - pos) as usize;
+            let _completed_memory_write = self.inner.pwrite(
+                pos,
+                Arc::new(Buffer::new(bytes[from..from + n].to_vec())),
+                Completion::new_write(|_| {}),
+            )?;
+            state.loaded.insert(page);
         }
         Ok(())
     }
@@ -222,6 +333,17 @@ impl PagedFile {
         state.patch_preserved = self.inner.size()?;
         state.dirty.clear();
         Ok(())
+    }
+
+    // A bulk insert into a new database should establish a ranged checkpoint.
+    // Bound the inherited bytes a writer may need to fetch to produce it.
+    pub(super) fn is_initial_bulk_load(&self) -> Result<bool> {
+        let state = self.state.lock().unwrap();
+        let len = self.inner.size()?;
+        let dirty_pages = state.dirty.len() as u64;
+        Ok(state.patch_preserved <= CHECKPOINT_RANGE
+            && dirty_pages > CHECKPOINT_RANGE / RANGE
+            && dirty_pages >= len.div_ceil(RANGE).div_ceil(2))
     }
 
     pub(crate) fn patch(
@@ -267,6 +389,7 @@ impl PagedFile {
         Ok((
             Patch {
                 parent,
+                inline: None,
                 preserved: state.patch_preserved,
                 len,
                 indices,

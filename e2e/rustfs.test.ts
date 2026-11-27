@@ -380,10 +380,23 @@ describe.serial("RustFS", () => {
       await docker.start(rustfsContainer);
     }
 
-    await eventually(() => expectNotes(url, ["durable"]), 30_000);
+    // The pool admits a node when any database is ready. Wait for both leader
+    // routes on every backend before checking single-attempt writes through it.
+    await Promise.all(
+      urls.flatMap((node) => [
+        eventually(
+          () => expectNotes(node + "/databases/orders", ["durable"]),
+          30_000,
+        ),
+        eventually(
+          () => expectNotes(node + "/databases/reports", ["report"]),
+          30_000,
+        ),
+      ]),
+    );
     await execute(url, "INSERT INTO notes VALUES ('recovered')");
     await expectNotes(url, ["durable", "recovered"]);
-    await eventually(() => expectNotes(reports, ["report"]));
+    await expectNotes(reports, ["report"]);
     await execute(reports, "INSERT INTO notes VALUES ('reports recovered')");
     await eventually(() =>
       expectNotes(cold + "/databases/orders", ["durable", "recovered"], true),

@@ -38,6 +38,7 @@ struct Step {
 struct Faults {
     steps: Arc<Mutex<VecDeque<Step>>>,
     gets: Arc<AtomicUsize>,
+    puts: Arc<AtomicUsize>,
     #[cfg(not(target_arch = "wasm32"))]
     checkpoint_reads: Option<Arc<Mutex<index_blocks::Reads>>>,
 }
@@ -95,6 +96,9 @@ impl HttpService for FaultyClient {
         if req.method() == "GET" && req.uri().path().contains("/limebase-tests/") {
             self.faults.gets.fetch_add(1, Ordering::Relaxed);
         }
+        if req.method() == "PUT" {
+            self.faults.puts.fetch_add(1, Ordering::Relaxed);
+        }
         match self.faults.take(&req) {
             None => self.upstream.execute(req).await,
             Some(Fault::LosePutReply) => {
@@ -143,18 +147,32 @@ async fn s3_commit_faults() -> Result<()> {
         };
         let db = open()?;
         let db = if paged {
-            db.with_paged_checkpoints()
+            db.with_paged_checkpoints().with_cleanup_tracking()
         } else {
             db
         };
         let payload_dir = if paged { "patches" } else { "images" };
         seed_accounts(&db, paged).await?;
+        if paged {
+            let tx = db.begin_concurrent().await?;
+            tx.execute("UPDATE accounts SET name = 'small change'", ())
+                .await?;
+            let puts = faults.puts.load(Ordering::Relaxed);
+            let receipt = tx.commit().await?;
+            assert_eq!(faults.puts.load(Ordering::Relaxed) - puts, 1);
+            let record = db.record(receipt.revision).await?.unwrap();
+            assert!(record.inline_payload().is_some());
+        }
 
         // One provider throttle before upload, then both successful PUTs lose
         // their replies. Confirming the objects must acknowledge exactly once.
         let tx = db.begin().await?;
         tx.execute("UPDATE accounts SET balance = balance + 1", ())
             .await?;
+        if paged {
+            tx.execute("INSERT INTO padding VALUES(randomblob(32768))", ())
+                .await?;
+        }
         let receipt = tx.receipt();
         let payload = format!("/{payload_dir}/{}", receipt.id);
         let slot = format!("/commits/{:020}", receipt.revision);
@@ -168,6 +186,10 @@ async fn s3_commit_faults() -> Result<()> {
         // Both attempts fail before the payload is stored. The slot stays free.
         let tx = db.begin().await?;
         tx.execute("UPDATE accounts SET balance = 0", ()).await?;
+        if paged {
+            tx.execute("INSERT INTO padding VALUES(randomblob(32768))", ())
+                .await?;
+        }
         let receipt = tx.receipt();
         let payload = format!("/{payload_dir}/{}", receipt.id);
         for _ in 0..2 {
@@ -279,8 +301,31 @@ async fn lost_cluster_lease_and_database_transfer_replies() -> Result<()> {
         panic!("lost transfer receipt should be uncertain");
     };
     faults.assert_consumed();
-    assert_eq!(grant.adopt(&db).await?.1, receipt);
-    assert!(db.receipt_at(2).await?.is_none());
+    let (writer, adopted) = grant.adopt(&db).await?;
+    assert_eq!(adopted, receipt);
+    let before = faults.gets.load(Ordering::Relaxed);
+    assert_eq!(writer.cluster_epoch().await?, Some(adopted));
+    // The unconfirmed transfer must be read back before routing past it.
+    assert_eq!(faults.gets.load(Ordering::Relaxed) - before, 2);
+
+    let slot = writer
+        .execute("CREATE TABLE orders(id INTEGER)", ())
+        .await?;
+    assert_eq!(slot.revision, 2);
+    let before = faults.gets.load(Ordering::Relaxed);
+    assert_eq!(writer.cluster_epoch().await?, Some(adopted));
+    // A local ACK supplies its canonical slot. The vacant successor is still checked.
+    assert_eq!(faults.gets.load(Ordering::Relaxed) - before, 1);
+    faults.inject("GET", "/commits/00000000000000000003", Fault::Unavailable);
+    assert!(matches!(
+        writer.cluster_epoch().await,
+        Err(Error::Storage(_))
+    ));
+    faults.assert_consumed();
+
+    let independent = Database::new(db.store.clone(), db.prefix.clone(), KEY);
+    let epoch = independent.promote(Some(adopted)).await?;
+    assert_eq!(writer.cluster_epoch().await?, Some(epoch));
     Ok(())
 }
 
@@ -335,6 +380,112 @@ async fn warm_read_request_counts() -> Result<()> {
     Ok(())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "writes to the configured S3-compatible test bucket"]
+async fn adoption_with_old_read_and_route_cursors_uses_indexed_recovery() -> Result<()> {
+    let faults = Faults::default();
+    let store = Arc::new(
+        s3_test_builder()
+            .with_http_connector(faults.clone())
+            .build()?,
+    );
+    let prefix = s3_test_prefix();
+    let open = || Database::new(store.clone(), prefix.clone(), KEY).with_paged_checkpoints();
+    let db = open();
+    let survivor = open();
+    seed(&db).await?;
+    assert_eq!(balance(&survivor).await?, 10);
+    assert_eq!(survivor.cluster_epoch().await?, None);
+    let active = db.begin_concurrent().await?;
+    for _ in 0..96 {
+        let tx = db.begin_concurrent().await?;
+        tx.execute("UPDATE accounts SET balance=balance+1", ())
+            .await?;
+        tx.commit().await?;
+    }
+    drop(active);
+    let grant = crate::ClusterElection::new(
+        &survivor,
+        prefix,
+        "survivor".into(),
+        std::time::Duration::from_secs(30),
+    )?
+    .tick(true)
+    .await?
+    .leadership
+    .unwrap();
+    let before = faults.gets.load(Ordering::Relaxed);
+    let (writer, epoch) = grant.adopt(&survivor).await?;
+    assert_eq!(epoch.revision, 98);
+    assert_eq!(writer.cluster_epoch().await?, Some(epoch));
+    let tx = writer.begin_concurrent().await?;
+    tx.execute("UPDATE accounts SET balance=balance+1", ())
+        .await?;
+    assert_eq!(tx.commit().await?.revision, 99);
+    let reads = faults.gets.load(Ordering::Relaxed) - before;
+    assert!(
+        reads < 40,
+        "adoption and first durable write used {reads} GETs"
+    );
+    assert_eq!(balance(&writer).await?, 107);
+    assert_eq!(survivor.read_cache.lock().unwrap().revision(), 1);
+    assert!(matches!(
+        db.begin_concurrent().await,
+        Err(Error::Fenced { .. })
+    ));
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "writes to the configured S3-compatible test bucket"]
+async fn replica_audit_reads_each_inherited_checkpoint_block_once() -> Result<()> {
+    let prefix = s3_test_prefix();
+    let faults = Faults::default();
+    let store = Arc::new(
+        s3_test_builder()
+            .with_http_connector(faults.clone())
+            .build()?,
+    );
+    let authority = Database::new(Arc::new(InMemory::new()), prefix, KEY).with_paged_checkpoints();
+    let tip = seed_accounts(&authority, true).await?;
+    let record = authority.record(tip.revision).await?.unwrap();
+    let blocks = record
+        .ranges
+        .unwrap()
+        .len
+        .div_ceil(crate::patch::CHECKPOINT_RANGE);
+    let local = crate::ReadReplica::local_handle(&authority, store).with_paged_checkpoints();
+    let mut replica = crate::ReadReplica::resume_for(&authority, local.clone()).await?;
+    replica
+        .apply_change(authority.change_after(None).await?.unwrap())
+        .await?;
+
+    // Interleaved failures in two checkpoint blocks. Seventeen failures then
+    // exceed the tracked set and force a complete physical audit.
+    let pages_per_block = crate::patch::CHECKPOINT_RANGE / crate::patch::RANGE;
+    for (failed, expected) in [
+        (vec![0, pages_per_block, 1, pages_per_block + 1], 2),
+        ((0..17).collect(), blocks),
+    ] {
+        for index in failed {
+            local
+                .replica_ready
+                .as_ref()
+                .unwrap()
+                .record_range_failure(index);
+        }
+        let before = faults.gets.load(Ordering::Relaxed);
+        local.check_replica_storage(tip).await?;
+        assert_eq!(
+            (faults.gets.load(Ordering::Relaxed) - before) as u64,
+            expected
+        );
+    }
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "writes to the configured S3-compatible test bucket"]
 async fn checkpoint_index_restart_request_counts() -> Result<()> {
@@ -370,7 +521,9 @@ async fn checkpoint_index_restart_request_counts() -> Result<()> {
         .execute("UPDATE accounts SET balance = 42", ())
         .await?;
 
-    for (reader, expected_gets) in [(open(), 36), (open().with_checkpoint_index(dir.path()), 5)] {
+    // Scan slots 1..=34 (or 32..=34 from the index), including the first
+    // vacant slot. Only the checkpoint needs a separate payload GET.
+    for (reader, expected_gets) in [(open(), 35), (open().with_checkpoint_index(dir.path()), 4)] {
         let before = faults.gets.load(Ordering::Relaxed);
         assert_eq!(balance(&reader).await?, 42);
         assert_eq!(faults.gets.load(Ordering::Relaxed) - before, expected_gets);
@@ -380,6 +533,51 @@ async fn checkpoint_index_restart_request_counts() -> Result<()> {
         open().with_checkpoint_index(dir.path()).begin().await,
         Err(Error::Storage(_))
     ));
+    faults.assert_consumed();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "writes to the configured S3-compatible test bucket"]
+async fn evicted_mvcc_writer_reopens_from_the_index_after_sustained_writes() -> Result<()> {
+    let faults = Faults::default();
+    let store = Arc::new(
+        s3_test_builder()
+            .with_http_connector(faults.clone())
+            .with_retry(RetryConfig {
+                max_retries: 0,
+                ..Default::default()
+            })
+            .build()?,
+    );
+    let db = Database::new(store, s3_test_prefix(), KEY).with_paged_checkpoints();
+    seed(&db).await?;
+    let pinned = db.begin_concurrent().await?;
+    for _ in 2..=97 {
+        let tx = db.begin_concurrent().await?;
+        tx.execute("UPDATE accounts SET balance=balance+1", ())
+            .await?;
+        tx.commit().await?;
+    }
+    drop(pinned);
+    assert!(db.mvcc.lock().await.upgrade().is_none());
+    assert_eq!(db.read_cache.lock().unwrap().revision(), 1);
+    let before = faults.gets.load(Ordering::Relaxed);
+    db.scan_history(&db.read_cache).await?;
+    let full_scan = faults.gets.load(Ordering::Relaxed) - before;
+    let before = faults.gets.load(Ordering::Relaxed);
+    let tx = db.begin_concurrent().await?;
+    let mut rows = tx.query("SELECT balance FROM accounts", ()).await?;
+    assert_eq!(rows.next().await?.unwrap().get::<i64>(0)?, 106);
+    let reopened = faults.gets.load(Ordering::Relaxed) - before;
+    assert!(
+        full_scan >= 96 && reopened < 16,
+        "full scan {full_scan} GETs, reopened {reopened} GETs"
+    );
+    eprintln!("evicted writer after 96 commits: {full_scan} scan GETs, {reopened} indexed GETs");
+    assert_eq!(db.read_cache.lock().unwrap().revision(), 1);
+    faults.inject("GET", "/commits/00000000000000000002", Fault::Unavailable);
+    assert!(matches!(db.begin().await, Err(Error::Storage(_))));
     faults.assert_consumed();
     Ok(())
 }

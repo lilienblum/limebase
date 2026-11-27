@@ -36,9 +36,16 @@ async fn invalid_new_patch_never_advances_a_warm_cache() -> Result<()> {
     let receipt = writer
         .execute("UPDATE accounts SET balance = 12", ())
         .await?;
-    let path = writer.prefix.child("patches").child(receipt.id.to_string());
+    let path = writer.record_path(receipt.revision);
     let bytes = store.get(&path).await?.bytes().await?;
-    store.put(&path, b"corrupt".as_slice().into()).await?;
+    let mut record = Record::decode(&bytes, receipt.revision)?;
+    let Payload::Patch(patch) = &mut record.payload else {
+        panic!("expected a patch")
+    };
+    let mut damaged = patch.inline.as_ref().expect("inline update").to_vec();
+    damaged[0] ^= 1;
+    patch.inline = Some(damaged.into());
+    store.put(&path, record.encode()?.into()).await?;
     assert!(matches!(reader.begin().await, Err(Error::Invalid(_))));
     assert_eq!(reader.read_cache.lock().unwrap().revision(), 1);
     store.put(&path, bytes.into()).await?;

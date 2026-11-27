@@ -33,16 +33,20 @@ curl http://127.0.0.1:8080/v1/pipeline \
 
 ## Performance
 
-Client-observed HTTP latency on November 27, 2026, with two release-mode Limebase nodes and a local RustFS 1.0.7 container on an Apple M1 Pro with 16 GiB RAM. Each round started with 2,048 users and 16,384 orders.
+Client-observed HTTP latency on November 28, 2026, with two release-mode Limebase nodes and a local RustFS 1.0.7 container on an Apple M1 Pro with 16 GiB RAM. Each round started with 2,048 users and 16,384 orders.
 
 | Operation                                                        |  Median |     p95 |
 | ---------------------------------------------------------------- | ------: | ------: |
-| Get a user profile by ID                                         |  3.3 ms |  4.8 ms |
-| Get a user and their five most recent orders in one indexed join |  4.1 ms |  5.5 ms |
-| Update a user's display name                                     | 27.9 ms | 43.2 ms |
-| Place an order                                                   | 33.7 ms | 51.9 ms |
+| Get a user profile by ID                                         |  3.0 ms |  4.6 ms |
+| Get a user and their five most recent orders in one indexed join |  3.4 ms |  5.0 ms |
+| Update a user's display name                                     | 10.8 ms | 25.6 ms |
+| Place an order                                                   | 10.9 ms | 19.2 ms |
 
-One client sent requests directly to the leader. Each row summarizes 300 requests after warm-up across three rounds. Write latency includes publishing the commit to the bucket. To reproduce locally, run `mise run bench s3` with Docker running. [Benchmark method and SQL](docs/rustfs-testing.md#run-a-benchmark)
+One client sent requests directly to the leader. Each row summarizes 300 requests after warm-up across three rounds. Write latency includes publishing the commit to the bucket.
+
+With eight clients sending writes through the follower, the cluster reached **119 durable updates/s** on independent rows at **82 ms p95**, including retries. Updating one shared row reached **117 updates/s** at **85 ms p95**. Each workload ran for ten seconds per round.
+
+In a five-minute run, eight writers placed **28,041 individually committed orders** while two clients read from the follower. Write latency was **137 ms p95** and **180 ms p99**. An empty-disk replacement recovered every order after both nodes were killed. A separate one-minute run placing eight orders per transaction reached **512 orders/s** across **64 durable commits/s**. To reproduce locally, run `mise run bench s3` and `mise run bench sustained` with Docker running. [Benchmark method and SQL](docs/rustfs-testing.md#run-a-benchmark)
 
 ## Object storage
 
@@ -60,7 +64,7 @@ Start the server with `limebase --s3` to use Amazon S3, Cloudflare R2, or RustFS
 
 On AWS, omit explicit credentials to use an EC2 instance profile, ECS task role, or EKS workload identity. The credential provider uses the role settings supplied by the platform.
 
-Limebase stores commits as unversioned Protobuf records using the v1 schema. To upgrade an existing prefix from an older build, export with that build and import into a fresh prefix. [Storage migration](docs/storage-format.md#commit-records)
+Limebase stores small encrypted updates directly in the numbered commit object. A patch of up to 16 KiB takes one publication PUT. Larger changes use a separate payload object. [Storage format](docs/storage-format.md#commit-records)
 
 ## Serve a cluster
 
@@ -91,11 +95,33 @@ The SQL service uses row-level MVCC for autocommit `INSERT`, `UPDATE`, and `DELE
 
 A successful HTTP commit returns `x-limebase-commit-revision`. Send it as `x-limebase-min-revision` on a replica read to see at least that revision. A member can open the committed snapshot from the bucket when its local copy is behind. It returns 503 if the requested snapshot is unavailable. An open transaction stays on its original node and snapshot. Send its baton through the same leader or replica path. Requesting a newer revision inside that transaction returns 409.
 
+### Retry an order after a lost response
+
+Generate a unique request ID before checkout and keep it for every retry. Store the ID and the original order inputs together.
+
+```sql
+CREATE TABLE orders (
+  id INTEGER PRIMARY KEY,
+  request_id TEXT NOT NULL UNIQUE,
+  quantity INTEGER NOT NULL
+);
+```
+
+Send these statements to the leader URL for each attempt, binding the same request ID and quantity both times.
+
+```sql
+INSERT INTO orders(request_id, quantity) VALUES (?1, ?2)
+ON CONFLICT(request_id) DO NOTHING;
+SELECT id FROM orders WHERE request_id = ?1 AND quantity = ?2;
+```
+
+If the response is lost, repeat the pair. The lookup returns the original order ID even after failover. An empty result means the request ID was used with different inputs. Keep the request ID and its original inputs for the lifetime of the retry window. [Failover test](e2e/cluster.test.ts)
+
 ### Recover a member
 
 A restarting member reuses verified data from its replica directory. After losing every disk, run the same cluster command on a fresh member with its own reachable URL and empty replica directory. Restore the original bucket, prefix, declared database names, key, and tokens. Point the load balancer at the replacement. Peers discover one another through the bucket.
 
-Replica reads can start as soon as a snapshot is verified, while the rest downloads in the background. Writes resume after the replacement claims the lease and publishes a writer epoch for the database. During a bucket outage, a running replica can read ranges it has already cached. If a connection breaks during a write, check application state before retrying. [Storage and recovery](docs/storage-format.md)
+Replica reads can start as soon as a snapshot is verified, while the rest downloads in the background. Writes resume after the replacement claims the lease and publishes a writer epoch for the database. During a bucket outage, a running replica can read ranges it has already cached. If a connection breaks during a write, use the application's request ID or check application state before retrying. [Storage and recovery](docs/storage-format.md)
 
 ## Query, dump, import, and clean up
 

@@ -206,7 +206,7 @@ async fn advance(
         Route::Local { db, .. } => {
             commits.borrow_and_update();
             let after = replica.position();
-            if let Some(change) = db.change_after(after).await? {
+            if let Some(change) = db.change_for_local_mirror(after).await? {
                 let position = replica.apply_change(change.clone()).await?;
                 state.feed_cache.remember(after, change);
                 state.position.send_replace(Some(position));

@@ -15,6 +15,85 @@ async fn frame(source: &Database, after: Option<Receipt>) -> Result<Bytes> {
     Ok([header, payload].concat().into())
 }
 
+#[cfg(feature = "cluster")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_mirror_reuses_only_a_confirmed_inline_successor() -> Result<()> {
+    use object_store::throttle::{ThrottleConfig, ThrottledStore};
+    use std::time::Duration;
+
+    let store = Arc::new(ThrottledStore::new(
+        InMemory::new(),
+        ThrottleConfig::default(),
+    ));
+    let db = Database::new(store.clone(), Path::from("data"), [3; 32]).with_paged_checkpoints();
+    let mut election = crate::ClusterElection::new(
+        &db,
+        Path::from("cluster"),
+        "writer".into(),
+        Duration::from_secs(30),
+    )?;
+    let grant = election.tick(true).await?.leadership.unwrap();
+    let (writer, _) = grant.adopt(&db).await?;
+    let before = writer.execute("CREATE TABLE notes(body TEXT)", ()).await?;
+    let tx = writer.begin().await?;
+    tx.execute("INSERT INTO notes VALUES ('durable')", ())
+        .await?;
+    let prepared = tx.prepare().await?;
+    assert!(
+        writer
+            .change_for_local_mirror(Some(before))
+            .await?
+            .is_none()
+    );
+    let committed = prepared.publish().await?;
+    let expected = writer
+        .change_after(Some(before))
+        .await?
+        .unwrap()
+        .into_stream_chunks();
+
+    store.config_mut(|cfg| cfg.wait_get_per_call = Duration::from_secs(30));
+    let frame = tokio::time::timeout(
+        Duration::from_secs(1),
+        writer.change_for_local_mirror(Some(before)),
+    )
+    .await
+    .unwrap()?
+    .unwrap();
+    assert_eq!(frame.receipt(), committed);
+    assert_eq!(frame.into_stream_chunks(), expected);
+    store.config_mut(|cfg| cfg.wait_get_per_call = Duration::ZERO);
+
+    let other = Receipt {
+        id: uuid::Uuid::new_v4(),
+        ..before
+    };
+    assert!(matches!(
+        writer.change_for_local_mirror(Some(other)).await,
+        Err(Error::Conflict(_))
+    ));
+    let later = writer
+        .execute("INSERT INTO notes VALUES ('later')", ())
+        .await?;
+    assert_eq!(
+        writer
+            .change_for_local_mirror(Some(before))
+            .await?
+            .unwrap()
+            .receipt(),
+        committed
+    );
+    assert_eq!(
+        writer
+            .change_for_local_mirror(Some(committed))
+            .await?
+            .unwrap()
+            .receipt(),
+        later
+    );
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn authenticated_changes_resume_after_partial_delivery() -> Result<()> {
     let source = db("notes", 3).with_paged_checkpoints();
@@ -31,7 +110,7 @@ async fn authenticated_changes_resume_after_partial_delivery() -> Result<()> {
         .await?;
     let initial = frame(&source, None).await?;
     let update = frame(&source, Some(first)).await?;
-    let destination = db("notes", 3);
+    let destination = db("notes", 3).with_paged_checkpoints();
     let mut follower = ReadReplica::open(destination.clone()).await?;
     let empty = follower.database().begin().await?;
     assert!(empty.execute("CREATE TABLE local(x)", ()).await.is_err());
@@ -69,18 +148,27 @@ async fn authenticated_changes_resume_after_partial_delivery() -> Result<()> {
     assert_eq!(follower.position(), Some(first));
     source.store.put(&slot, valid.into()).await?;
 
-    // A cancelled apply may have published the second payload locally.
     let record = source.record(2).await?.unwrap();
-    destination
-        .store
-        .put(
-            &record.path(&destination.prefix),
-            record.read_verified(&source).await?.into(),
-        )
-        .await?;
-    let mut follower = ReadReplica::open(destination).await?;
+    assert!(record.inline_payload().is_some());
+    assert_eq!(update.len(), HEADER + record.encode()?.len());
+    let with_trailing_bytes = [update.as_ref(), &[0]].concat().into();
+    assert!(follower.apply(with_trailing_bytes).await.is_err());
+    let mut follower = ReadReplica::open(destination.clone()).await?;
     assert_eq!(follower.position(), Some(first));
     assert_eq!(follower.apply(update).await?, second);
+    assert!(
+        destination
+            .store
+            .head(&record.path(&destination.prefix))
+            .await
+            .is_err()
+    );
+    let follower = ReadReplica::open(destination).await?;
+    let snapshot = follower.database().begin().await?;
+    let mut rows = snapshot.query("SELECT body FROM notes", ()).await?;
+    assert_eq!(rows.next().await?.unwrap().get::<String>(0)?, "restored");
+    drop(rows);
+    drop(snapshot);
     assert!(source.change_after(Some(second)).await?.is_none());
     assert!(matches!(
         source

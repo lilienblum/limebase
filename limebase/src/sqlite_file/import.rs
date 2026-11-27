@@ -70,9 +70,9 @@ impl Snapshot {
         if self.done == self.pages {
             return Ok(None);
         }
-        let mut range = Vec::with_capacity(patch::RANGE as usize);
+        let mut range = Vec::with_capacity(patch::CHECKPOINT_RANGE as usize);
         let tail = self.page.len() - CIPHER.metadata_size();
-        while self.done < self.pages && range.len() < patch::RANGE as usize {
+        while self.done < self.pages && range.len() < patch::CHECKPOINT_RANGE as usize {
             self.source.read_exact(&mut self.page)?;
             self.page[tail..].fill(0);
             self.done += 1;
@@ -99,7 +99,8 @@ fn new_record() -> Record {
 fn part_size(len: u64) -> Result<usize> {
     // All parts except the last have equal length and align to whole ranges.
     // S3 permits at most 10,000 parts.
-    let size = (len.div_ceil(10_000 * patch::RANGE) * patch::RANGE).max(10 * 1024 * 1024);
+    let size = (len.div_ceil(10_000 * patch::CHECKPOINT_RANGE) * patch::CHECKPOINT_RANGE)
+        .max(10 * 1024 * 1024);
     usize::try_from(size).map_err(|_| Error::Invalid("snapshot too large for this host".into()))
 }
 
@@ -117,9 +118,7 @@ impl Digests {
 
     fn finish(self, db: &Database, record: &mut Record, len: u64) {
         record.sha256 = self.whole.finalize().into();
-        if len > patch::RANGE {
-            record.ranges = Some(patch::manifest_from_hashes(db, record, len, &self.ranges));
-        }
+        record.ranges = Some(patch::manifest_from_hashes(db, record, len, &self.ranges));
     }
 }
 

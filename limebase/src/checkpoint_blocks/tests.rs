@@ -25,7 +25,7 @@ fn checkpoint(db: &Database, ranges: usize) -> Record {
     record.ranges = Some(crate::patch::manifest_from_hashes(
         db,
         &record,
-        ranges as u64 * RANGE,
+        ranges as u64 * CHECKPOINT_RANGE,
         &hashes,
     ));
     record
