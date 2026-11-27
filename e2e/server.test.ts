@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, onTestFinished, test } from "bun:test";
 import { cp, readdir, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { createClient } from "@libsql/client";
@@ -184,7 +184,20 @@ describe.serial("Primary and replica recovery", () => {
     reader.close();
     await replica.stop();
     await primaryClient.execute("INSERT INTO notes VALUES ('third')");
-    const resumed = await startReplica(primary.url);
+    const mountedPrimary = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(request) {
+        if (new URL(request.url).pathname !== "/apps/db/replication/v1/next") {
+          return new Response(null, { status: 404 });
+        }
+        return fetch(
+          new Request(primary.url + "/replication/v1/next", request),
+        );
+      },
+    });
+    onTestFinished(() => mountedPrimary.stop(true));
+    const resumed = await startReplica(mountedPrimary.url.origin + "/apps/db");
     const resumedReader = createClient({ url: resumed.url, authToken });
     await waitForRows(resumedReader, 3);
     primaryClient.close();

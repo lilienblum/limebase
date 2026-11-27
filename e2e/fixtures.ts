@@ -7,7 +7,7 @@ export const binary = join(import.meta.dir, "../target/debug/limebase");
 export const key = new Uint8Array(32).fill(0x42);
 export const authToken = "local-integration-test";
 
-export async function workspace(name: string) {
+export async function workspace(name: string, prefix = "notes") {
   const root = await mkdtemp(join(tmpdir(), `limebase-${name}-`));
   const cleanup: (() => Promise<void>)[] = [];
   onTestFinished(async () => {
@@ -20,20 +20,19 @@ export async function workspace(name: string) {
     {
       legacy = false,
       replicationToken,
-    }: { legacy?: boolean; replicationToken?: string } = {},
+      listen = "127.0.0.1:0",
+      cwd = root,
+    }: {
+      legacy?: boolean;
+      replicationToken?: string;
+      listen?: string;
+      cwd?: string;
+    } = {},
   ) {
     const child = Bun.spawn(
-      [
-        binary,
-        "serve",
-        "--listen",
-        "127.0.0.1:0",
-        "--prefix",
-        "notes",
-        ...flags,
-      ],
+      [binary, "serve", "--listen", listen, "--prefix", prefix, ...flags],
       {
-        cwd: root,
+        cwd,
         env: {
           ...Bun.env,
           LIMEBASE_REPLICATION_TOKEN: replicationToken,
@@ -82,7 +81,22 @@ export async function workspace(name: string) {
       }
     }
     void readStderr().catch(ready.reject);
-    return { url: await ready.promise, stop };
+    const timeout = setTimeout(
+      () =>
+        ready.reject(
+          new Error("Limebase did not start listening within 15 seconds"),
+        ),
+      15_000,
+    );
+    try {
+      return {
+        url: await ready.promise,
+        stop,
+        signal: (signal: NodeJS.Signals) => child.kill(signal),
+      };
+    } finally {
+      clearTimeout(timeout);
+    }
   }
 
   return { root, start };

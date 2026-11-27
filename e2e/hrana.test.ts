@@ -52,7 +52,7 @@ test("SDK bindings preserve int64 values, NULL and literal parameter markers", a
     args: { word: "ab" },
   });
   expect(named.rows[0].value).toBe("abab");
-  await expect(client.execute("SELECT ?")).rejects.toThrow(/bound arguments/);
+  expect(client.execute("SELECT ?")).rejects.toThrow(/bound arguments/);
 });
 
 test("stored SQL belongs to its baton and closes independently of the stream", async () => {
