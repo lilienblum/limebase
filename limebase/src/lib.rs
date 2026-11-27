@@ -2,9 +2,11 @@
 
 mod checkpoint_index;
 mod cleanup;
+mod cluster_election;
 #[cfg(not(target_arch = "wasm32"))]
 mod group_commit;
 pub use cleanup::CleanupReport;
+pub use cluster_election::{ElectionStatus, LeaderElection};
 #[cfg(not(target_arch = "wasm32"))]
 pub use group_commit::GroupWriter;
 mod image;
@@ -12,13 +14,15 @@ mod ownership;
 #[cfg(not(target_arch = "wasm32"))]
 mod paged;
 mod replica;
+mod replica_seed;
 mod storage;
 pub use replica::{PublishedChange, ReadReplica};
 
 use checkpoint_index::CheckpointIndex;
 use storage::{Baseline, History, Payload, Record};
 
-use std::sync::{Arc, Mutex};
+use replica_seed::ReplicaBase;
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// Object store types accepted by [`Database::new`].
 pub use object_store;
@@ -36,6 +40,8 @@ pub enum Error {
     GroupInterrupted(Receipt),
     #[error("database is a read replica")]
     ReadOnly,
+    #[error("the local replica has no verified snapshot yet")]
+    ReplicaWarming,
     #[error(transparent)]
     Sql(#[from] turso::Error),
     #[error(transparent)]
@@ -75,12 +81,16 @@ pub struct Database {
     prefix: Path,
     key: [u8; 32],
     writer_epoch: Option<Receipt>,
+    publications: tokio::sync::watch::Sender<()>,
     admission: Arc<tokio::sync::RwLock<()>>,
     read_only: bool,
+    replica_ready: Option<Arc<replica::ReplicaReadiness>>,
+    replica_base: Arc<OnceLock<ReplicaBase>>,
     track_uploads: bool,
     paged: bool,
     incremental: bool,
     read_cache: Arc<Mutex<History>>,
+    epoch_cache: Arc<Mutex<History>>,
     read_cache_bytes: usize,
     checkpoint_index: Option<Arc<CheckpointIndex>>,
 }
@@ -94,12 +104,16 @@ impl Database {
             prefix,
             key,
             writer_epoch: None,
+            publications: tokio::sync::watch::Sender::new(()),
             admission: Arc::default(),
             read_only: false,
+            replica_ready: None,
+            replica_base: Arc::default(),
             track_uploads: false,
             paged: false,
             incremental: false,
             read_cache: Arc::default(),
+            epoch_cache: Arc::default(),
             read_cache_bytes: 16 * 1024 * 1024,
             checkpoint_index: None,
         }
@@ -133,6 +147,11 @@ impl Database {
     }
 
     fn record_path(&self, revision: u64) -> Path {
+        if let Some(base) = self.replica_base.get()
+            && base.contains(revision)
+        {
+            return ReplicaBase::slot_path(self, revision);
+        }
         self.prefix
             .child("commits")
             .child(format!("{revision:020}"))
@@ -145,14 +164,45 @@ impl Database {
         self
     }
 
-    async fn record(&self, revision: u64) -> Result<Option<Record>> {
+    /// Wake a replication worker after a commit through this handle or its clones.
+    /// Notifications can coalesce. The numbered slots remain the durable cursor.
+    pub fn subscribe_publications(&self) -> tokio::sync::watch::Receiver<()> {
+        self.publications.subscribe()
+    }
+
+    async fn record_bytes(&self, revision: u64) -> Result<Option<bytes::Bytes>> {
+        if self
+            .replica_ready
+            .as_ref()
+            .is_some_and(|ready| !ready.installed.load(std::sync::atomic::Ordering::Acquire))
+        {
+            return Err(Error::ReplicaWarming);
+        }
         let object = match self.store.get(&self.record_path(revision)).await {
             Ok(object) => object,
+            Err(err @ object_store::Error::NotFound { .. })
+                if self
+                    .replica_base
+                    .get()
+                    .is_some_and(|base| base.contains(revision)) =>
+            {
+                return Err(err.into());
+            }
             Err(object_store::Error::NotFound { .. }) => return Ok(None),
             Err(err) => return Err(err.into()),
         };
-        let bytes = object.bytes().await?;
-        Ok(Some(Record::decode(&bytes, revision)?))
+        Ok(Some(object.bytes().await?))
+    }
+
+    async fn record(&self, revision: u64) -> Result<Option<Record>> {
+        let Some(bytes) = self.record_bytes(revision).await? else {
+            return Ok(None);
+        };
+        let record = Record::decode(&bytes, revision)?;
+        if let Some(base) = self.replica_base.get() {
+            base.check_record(&record)?;
+        }
+        Ok(Some(record))
     }
 
     /// Inspect an uncertain outcome. A vacant slot may still have a PUT in flight.
@@ -179,7 +229,25 @@ impl Database {
         &self,
         permit: Option<tokio::sync::OwnedRwLockReadGuard<()>>,
     ) -> Result<Transaction> {
-        let (starting_checkpoint, mut history) = self.scan_history().await?;
+        let result = self.load_snapshot(permit).await;
+        if let Some(ready) = &self.replica_ready
+            && result
+                .as_ref()
+                .is_err_and(|err| !matches!(err, Error::ReplicaWarming))
+        {
+            ready.record_failure();
+        }
+        result
+    }
+
+    async fn load_snapshot(
+        &self,
+        permit: Option<tokio::sync::OwnedRwLockReadGuard<()>>,
+    ) -> Result<Transaction> {
+        let (starting_checkpoint, mut history) = self.scan_history(&self.read_cache).await?;
+        if self.replica_ready.is_some() && history.last().is_none() {
+            return Err(Error::ReplicaWarming);
+        }
         let tx = self.restore_transaction(&mut history, permit).await?;
         let checkpoint = history.checkpoint_receipt();
         self.read_cache.lock().unwrap().remember(history);
@@ -191,26 +259,83 @@ impl Database {
         Ok(tx)
     }
 
-    async fn scan_history(&self) -> Result<(Option<Receipt>, History)> {
-        let mut history = self.read_cache.lock().unwrap().clone();
-        if history.last().is_none()
-            && let Some(index) = &self.checkpoint_index
-            && let Some(record) = index.checkpoint(self).await
-        {
-            history.push(record)?;
+    async fn scan_history(&self, cursor: &Mutex<History>) -> Result<(Option<Receipt>, History)> {
+        let mut history = cursor.lock().unwrap().clone();
+        if history.last().is_none() {
+            if let Some(base) = self.replica_base.get() {
+                let checkpoint = self
+                    .record(base.checkpoint.revision)
+                    .await?
+                    .ok_or_else(|| Error::Invalid("missing replica checkpoint".into()))?;
+                history.push(checkpoint)?;
+            } else if let Some(index) = &self.checkpoint_index
+                && let Some(record) = index.checkpoint(self).await
+            {
+                history.push(record)?;
+            }
         }
         let starting_checkpoint = history.checkpoint_receipt();
-        loop {
-            let next = history
-                .revision()
-                .checked_add(1)
-                .ok_or_else(|| Error::Invalid("revision overflow".into()))?;
-            let Some(record) = self.record(next).await? else {
+        // Short and warm histories need only their usual contiguous GETs. If
+        // the reader is still behind after a window, pin a published revision
+        // before the remaining walk so it cannot chase new commits forever.
+        let window_end = history.revision().saturating_add(64);
+        self.scan_through(&mut history, window_end).await?;
+        if history.revision() == window_end {
+            let tip = self.published_tip_after(window_end).await?;
+            self.scan_through(&mut history, tip).await?;
+        }
+        Ok((starting_checkpoint, history))
+    }
+
+    async fn scan_through(&self, history: &mut History, end: u64) -> Result<()> {
+        while history.revision() < end {
+            let Some(record) = self.record(history.revision() + 1).await? else {
                 break;
             };
             history.push(record)?;
         }
-        Ok((starting_checkpoint, history))
+        Ok(())
+    }
+
+    // Exponential probes reach a vacant slot or the end of the revision
+    // address space. Binary search pins a known occupied slot. The
+    // sequential walk to that slot still checks every format, parent and epoch
+    // and stops at the first gap. Probes alone never authorize a snapshot.
+    async fn published_tip_after(&self, start: u64) -> Result<u64> {
+        let occupied = async |revision| match self.store.head(&self.record_path(revision)).await {
+            Ok(_) => Ok(true),
+            Err(object_store::Error::NotFound { .. })
+                if !self
+                    .replica_base
+                    .get()
+                    .is_some_and(|base| base.contains(revision)) =>
+            {
+                Ok(false)
+            }
+            Err(err) => Err(Error::Storage(err)),
+        };
+        let mut low = start;
+        let mut step = 1u64;
+        let mut high = loop {
+            let probe = start.saturating_add(step);
+            if !occupied(probe).await? {
+                break probe;
+            }
+            if probe == u64::MAX {
+                return Err(Error::Invalid("revision overflow".into()));
+            }
+            low = probe;
+            step = step.saturating_mul(2);
+        };
+        while high - low > 1 {
+            let middle = low + (high - low) / 2;
+            if occupied(middle).await? {
+                low = middle;
+            } else {
+                high = middle;
+            }
+        }
+        Ok(low)
     }
 
     async fn restore_transaction(
@@ -459,15 +584,17 @@ impl PreparedCommit {
             )
             .await
         {
-            Ok(_) => Ok(receipt),
+            Ok(_) => {}
             // A retry can observe a conflict after the original PUT succeeded.
             // Read the slot before deciding what happened to this transaction.
             Err(source) => match self.db.receipt_at(receipt.revision).await {
-                Ok(Some(existing)) if existing == receipt => Ok(receipt),
-                Ok(Some(_)) => Err(Error::Conflict(receipt.revision)),
-                _ => Err(Error::OutcomeUnknown { receipt, source }),
+                Ok(Some(existing)) if existing == receipt => {}
+                Ok(Some(_)) => return Err(Error::Conflict(receipt.revision)),
+                _ => return Err(Error::OutcomeUnknown { receipt, source }),
             },
         }
+        self.db.publications.send_replace(());
+        Ok(receipt)
     }
 }
 

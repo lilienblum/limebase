@@ -1,6 +1,6 @@
 //! Ordered writer ownership. The transfer receipt is the new epoch and a
 //! subsequent transfer creates a fresh one, even when moving back to a node.
-use crate::{Database, Receipt, Result};
+use crate::{Database, PreparedCommit, Receipt, Result};
 
 impl Database {
     /// Attach an epoch returned by a successful promotion or handoff. Every
@@ -14,6 +14,16 @@ impl Database {
     /// have no epoch until their first promotion.
     pub async fn primary_epoch(&self) -> Result<Option<Receipt>> {
         Ok(self.open_snapshot(None).await?.observed_epoch)
+    }
+
+    /// Inspect committed ownership metadata without restoring SQL payloads.
+    /// The election and routing loops share this cursor. SQL opens keep their
+    /// own cache of verified payloads.
+    pub async fn cluster_epoch(&self) -> Result<Option<Receipt>> {
+        let (_, history) = self.scan_history(&self.epoch_cache).await?;
+        let epoch = history.last().and_then(|record| record.epoch);
+        self.epoch_cache.lock().unwrap().remember(history);
+        Ok(epoch)
     }
 
     /// Replace a crashed primary or activate fencing on a legacy database.
@@ -31,12 +41,19 @@ impl Database {
     }
 
     async fn transfer_epoch(&self, expected: Option<Receipt>) -> Result<Receipt> {
+        self.prepare_epoch_transfer(expected).await?.publish().await
+    }
+
+    pub(crate) async fn prepare_epoch_transfer(
+        &self,
+        expected: Option<Receipt>,
+    ) -> Result<PreparedCommit> {
         if self.is_read_only() {
             return Err(crate::Error::ReadOnly);
         }
         let tx = self.open_snapshot(None).await?;
         tx.check_epoch(expected)?;
         let epoch = tx.receipt();
-        tx.prepare_for(Some(epoch), true).await?.publish().await
+        tx.prepare_for(Some(epoch), true).await
     }
 }

@@ -73,3 +73,30 @@ async fn handoff_drains_admitted_writes_before_publishing_successor() -> crate::
     assert_eq!(balance(&replacement).await?, 42);
     Ok(())
 }
+
+#[tokio::test]
+async fn metadata_epoch_checks_preserve_verified_snapshot_caching() -> crate::Result<()> {
+    use object_store::ObjectStore;
+
+    let store = Arc::new(InMemory::new());
+    let writer = database(store.clone());
+    seed(&writer).await?;
+    let epoch = writer.promote(None).await?;
+    let checkpoint = writer.prefix.child("images").child(epoch.id.to_string());
+    let bytes = store.get(&checkpoint).await?.bytes().await?;
+    store.put(&checkpoint, b"corrupt".as_slice().into()).await?;
+
+    let reader = database(store.clone());
+    assert_eq!(reader.cluster_epoch().await?, Some(epoch));
+    assert!(matches!(
+        reader.primary_epoch().await,
+        Err(Error::Invalid(_))
+    ));
+
+    store.put(&checkpoint, bytes.into()).await?;
+    assert_eq!(balance(&reader).await?, 10);
+    // This warm read must use the encrypted bytes verified by the first SQL open.
+    store.delete(&checkpoint).await?;
+    assert_eq!(balance(&reader).await?, 10);
+    Ok(())
+}

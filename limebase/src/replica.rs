@@ -1,5 +1,7 @@
 //! Ship immutable committed objects in revision order. The local slot PUT
 //! doubles as the durable replication cursor and the point of reader visibility.
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
 use bytes::Bytes;
 use hmac::{Hmac, Mac};
 use object_store::{PutMode, path::Path};
@@ -10,6 +12,18 @@ use crate::{Database, Error, History, Receipt, Record, Result};
 // Wire format v1: big-endian u64 record length, 32-byte HMAC, exact slot bytes,
 // then the encrypted payload. The SQL-facing API never exposes a plaintext key.
 const HEADER: usize = 40;
+
+#[derive(Default)]
+pub(crate) struct ReplicaReadiness {
+    pub(crate) installed: AtomicBool,
+    failures: AtomicU64,
+}
+
+impl ReplicaReadiness {
+    pub(crate) fn record_failure(&self) {
+        self.failures.fetch_add(1, Ordering::AcqRel);
+    }
+}
 
 /// One published revision, ready to send over a trusted transport.
 pub struct PublishedChange {
@@ -60,12 +74,20 @@ impl Database {
             return Err(Error::Conflict(previous.revision));
         }
         let revision = next(after)?;
-        let slot = match self.store.get(&self.record_path(revision)).await {
-            Ok(object) => object.bytes().await?,
-            Err(object_store::Error::NotFound { .. }) => return Ok(None),
-            Err(err) => return Err(err.into()),
+        if self
+            .replica_base
+            .get()
+            .is_some_and(|base| revision < base.checkpoint.revision)
+        {
+            return Err(Error::Conflict(after.map_or(0, |r| r.revision)));
+        }
+        let Some(slot) = self.record_bytes(revision).await? else {
+            return Ok(None);
         };
         let record = Record::decode(&slot, revision)?;
+        if let Some(base) = self.replica_base.get() {
+            base.check_record(&record)?;
+        }
         let payload = record.read_verified(self).await?;
         let mut header = Vec::with_capacity(HEADER + slot.len());
         header.extend_from_slice(&(slot.len() as u64).to_be_bytes());
@@ -81,17 +103,75 @@ impl Database {
 /// A local database that serves pinned SQL snapshots as it follows a primary.
 /// Use a dedicated store/prefix for the replica and the primary's database key.
 pub struct ReadReplica {
-    db: Database,
-    history: History,
+    pub(crate) db: Database,
+    pub(crate) history: History,
 }
 
 impl ReadReplica {
+    /// Create a read-only cluster handle without doing any I/O. Its clones
+    /// reject reads until a matching local snapshot has been verified.
+    pub fn local_handle(
+        authority: &Database,
+        local: std::sync::Arc<dyn object_store::ObjectStore>,
+    ) -> Database {
+        let mut db = Database::new(local, authority.prefix.clone(), authority.key)
+            .with_read_cache_bytes(authority.read_cache_bytes);
+        db.read_only = true;
+        db.replica_ready = Some(Default::default());
+        db
+    }
+
+    /// Resume a local copy of this authority's database. The caller supplies
+    /// a dedicated local store. Check its last receipt against the bucket so
+    /// accidentally reusing another database's directory fails at startup.
+    pub async fn open_for(
+        authority: &Database,
+        local: std::sync::Arc<dyn object_store::ObjectStore>,
+    ) -> Result<Self> {
+        Self::resume_for(authority, Self::local_handle(authority, local)).await
+    }
+
+    /// Check an existing local snapshot before releasing readers of a
+    /// `local_handle`. An empty directory stays unavailable until replication.
+    pub async fn resume_for(authority: &Database, local: Database) -> Result<Self> {
+        if local.replica_ready.is_none()
+            || local.prefix != authority.prefix
+            || local.key != authority.key
+        {
+            return Err(Error::Invalid(
+                "expected a matching cluster replica handle".into(),
+            ));
+        }
+        let replica = Self::open(local.clone()).await?;
+        replica.verified_position(authority).await?;
+        if let Some(&base) = replica.db.replica_base.get() {
+            local.replica_base.get_or_init(|| base);
+        }
+        let replica = Self {
+            db: local,
+            history: replica.history,
+        };
+        replica.expose_position();
+        Ok(replica)
+    }
+
     /// Resume from the last complete local slot. Missing or damaged durable
     /// data fails recovery in exactly the same way as a standalone database.
     pub async fn open(mut db: Database) -> Result<Self> {
         db.read_only = true;
-        let (_, mut history) = db.scan_history().await?;
-        db.restore_transaction(&mut history, None).await?;
+        // Verify through private state. No concurrent reader of a cluster
+        // handle can observe staged or mismatched data during a resume.
+        db.replica_ready = None;
+        db.replica_base = Default::default();
+        db.read_cache = Default::default();
+        db.epoch_cache = Default::default();
+        if let Some(base) = crate::ReplicaBase::load(&db).await? {
+            db.replica_base = std::sync::Arc::new(std::sync::OnceLock::from(base));
+        }
+        let (_, mut history) = db.scan_history(&db.read_cache).await?;
+        if history.last().is_some() {
+            db.verify_replica_snapshot(&mut history).await?;
+        }
         Ok(Self { db, history })
     }
 
@@ -102,6 +182,31 @@ impl ReadReplica {
 
     pub fn position(&self) -> Option<Receipt> {
         self.history.last().map(|record| record.receipt)
+    }
+
+    pub(crate) async fn verified_position(&self, authority: &Database) -> Result<Option<Receipt>> {
+        let position = self.position();
+        if let Some(last) = position
+            && authority.receipt_at(last.revision).await? != position
+        {
+            return Err(Error::Invalid(
+                "local replica does not match the authoritative database".into(),
+            ));
+        }
+        Ok(position)
+    }
+
+    pub(crate) fn expose_position(&self) {
+        if self.position().is_some() {
+            self.db
+                .read_cache
+                .lock()
+                .unwrap()
+                .remember(self.history.clone());
+            if let Some(ready) = &self.db.replica_ready {
+                ready.installed.store(true, Ordering::Release);
+            }
+        }
     }
 
     /// Apply one complete frame, authenticated against this exact predecessor.
@@ -115,15 +220,25 @@ impl ReadReplica {
             .checked_add(len)
             .filter(|end| *end <= frame.len())
             .ok_or_else(invalid)?;
-        let slot = frame.slice(HEADER..end);
+        self.apply_parts(frame.slice(..end), frame.slice(end..))
+            .await
+    }
+
+    /// Apply a complete local publication without copying its encrypted payload.
+    pub async fn apply_change(&mut self, change: PublishedChange) -> Result<Receipt> {
+        self.apply_parts(change.header_and_record, change.payload)
+            .await
+    }
+
+    async fn apply_parts(&mut self, header_and_record: Bytes, payload: Bytes) -> Result<Receipt> {
+        let slot = header_and_record.slice(HEADER..);
         authenticator(&self.db, self.position(), &slot)
-            .verify_slice(&header[8..])
+            .verify_slice(&header_and_record[8..HEADER])
             .map_err(|_| {
                 Error::Invalid("replication key, prefix, predecessor or record mismatch".into())
             })?;
         let revision = next(self.position())?;
         let record = Record::decode(&slot, revision)?;
-        let payload = frame.slice(end..);
         if Sha256::digest(&payload)[..] != record.sha256 {
             return Err(Error::Invalid(format!(
                 "replication checksum at revision {revision}"
@@ -136,18 +251,15 @@ impl ReadReplica {
         self.put_immutable(&path, payload).await?;
         // A primary may have a damaged bucket with a valid digest but a broken
         // WAL chain. Exercise normal recovery before readers can see the slot.
-        let snapshot = self.db.restore_transaction(&mut candidate, None).await?;
-        snapshot
-            .run("SELECT count(*) FROM sqlite_schema", ())
-            .await?;
-        drop(snapshot);
+        self.db.verify_replica_snapshot(&mut candidate).await?;
         self.put_immutable(&self.db.record_path(revision), slot)
             .await?;
         self.history = candidate;
+        self.expose_position();
         Ok(receipt)
     }
 
-    async fn put_immutable(&self, path: &Path, bytes: Bytes) -> Result<()> {
+    pub(crate) async fn put_immutable(&self, path: &Path, bytes: Bytes) -> Result<()> {
         if let Err(err) = self
             .db
             .store
@@ -163,6 +275,76 @@ impl ReadReplica {
             }
             return Err(err.into());
         }
+        Ok(())
+    }
+}
+
+impl Database {
+    /// Whether a cluster replica has an installed snapshot and its local store
+    /// has passed verification since its most recent read failure.
+    pub fn replica_available(&self) -> bool {
+        self.replica_ready.as_ref().is_some_and(|ready| {
+            ready.installed.load(Ordering::Acquire) && ready.failures.load(Ordering::Acquire) == 0
+        })
+    }
+
+    /// Check the local files required by the published snapshot. Healthy
+    /// probes use metadata. After a failed read, fully verify the on-disk
+    /// checkpoint and WAL before advertising the replica again.
+    pub async fn check_replica_storage(&self, position: Receipt) -> Result<()> {
+        let ready = self.replica_ready.as_ref().ok_or(Error::ReplicaWarming)?;
+        let failures = ready.failures.load(Ordering::Acquire);
+        let result = self.inspect_replica_storage(position, failures != 0).await;
+        if result.is_err() {
+            ready.record_failure();
+        } else if failures != 0 {
+            // A read may have discovered another failure during verification.
+            let _ =
+                ready
+                    .failures
+                    .compare_exchange(failures, 0, Ordering::AcqRel, Ordering::Acquire);
+        }
+        result
+    }
+
+    async fn inspect_replica_storage(&self, position: Receipt, verify: bool) -> Result<()> {
+        let mut history = self.read_cache.lock().unwrap().clone();
+        if history.revision() < position.revision {
+            (_, history) = self.scan_history(&self.read_cache).await?;
+        }
+        if history.revision() < position.revision {
+            return Err(Error::Invalid("missing local replica history".into()));
+        }
+        let mut recovered = History::default();
+        for record in history.records() {
+            let revision = record.receipt.revision;
+            if verify {
+                let actual = self
+                    .record(revision)
+                    .await?
+                    .filter(|actual| actual.receipt == record.receipt)
+                    .ok_or_else(|| {
+                        Error::Invalid(format!("missing or mismatched replica slot {revision}"))
+                    })?;
+                recovered.push(actual)?;
+            } else {
+                self.store.head(&self.record_path(revision)).await?;
+                self.store.head(&record.path(&self.prefix)).await?;
+            }
+        }
+        if verify {
+            let mut verifier = self.clone();
+            verifier.paged = false;
+            verifier.verify_replica_snapshot(&mut recovered).await?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn verify_replica_snapshot(&self, history: &mut History) -> Result<()> {
+        self.restore_transaction(history, None)
+            .await?
+            .run("SELECT count(*) FROM sqlite_schema", ())
+            .await?;
         Ok(())
     }
 }

@@ -177,6 +177,13 @@ pub(crate) struct History {
 }
 
 impl History {
+    pub(crate) fn records(&self) -> impl Iterator<Item = &Record> {
+        self.checkpoint
+            .iter()
+            .chain(&self.tail)
+            .map(|entry| &entry.record)
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     pub fn checkpoint_record(&self) -> Option<&Record> {
         self.checkpoint.as_ref().map(|entry| &entry.record)
