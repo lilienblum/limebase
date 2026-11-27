@@ -1,0 +1,76 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="700" height="288" viewBox="0 0 700 288" role="img" aria-labelledby="title description">
+  <title id="title">Limebase with a primary and two read replicas</title>
+  <desc id="description">An app sends SQL to the primary. The primary saves encrypted commits to object storage and sends committed changes to two read replicas.</desc>
+  <style>
+    @media (prefers-reduced-motion: reduce) {
+      .pulse { display: none; }
+    }
+  </style>
+  <defs>
+    <marker id="arrow" viewBox="0 0 8 8" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M0 0L8 4L0 8Z" fill="#9baa9e"/>
+    </marker>
+    <marker id="commit-arrow" viewBox="0 0 8 8" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M0 0L8 4L0 8Z" fill="#cbe58b"/>
+    </marker>
+  </defs>
+
+  <rect x="0.5" y="0.5" width="699" height="287" rx="19" fill="#111512" stroke="#2c372e"/>
+
+  <g fill="none" stroke="#9baa9e" stroke-width="1.7" stroke-linecap="round" marker-end="url(#arrow)">
+    <path id="sql" d="M146 149H217"/>
+    <path id="feed" d="M374 154H508"/>
+    <path d="M433 154Q445 154 445 166V220Q445 232 457 232H508"/>
+  </g>
+  <path id="publish" d="M374 127H407Q421 127 421 113V70Q421 56 435 56H508" fill="none" stroke="#cbe58b" stroke-width="1.7" stroke-linecap="round" marker-end="url(#commit-arrow)"/>
+  <path id="second-feed" d="M374 154H433Q445 154 445 166V220Q445 232 457 232H508" fill="none" stroke="none"/>
+
+  <g font-family="system-ui, -apple-system, sans-serif" font-size="13" font-weight="600">
+    <text x="182" y="138" text-anchor="middle" fill="#b5c1b7">SQL</text>
+    <text x="497" y="45" text-anchor="end" fill="#cbe58b">Encrypted commits</text>
+    <text x="441" y="144" text-anchor="middle" fill="#b5c1b7">Change feed</text>
+  </g>
+
+  <g fill="#1b231d" stroke="#465649">
+    <rect x="24" y="114" width="122" height="70" rx="12"/>
+    <rect x="512" y="24" width="164" height="64" rx="12"/>
+    <rect x="512" y="122" width="164" height="64" rx="12"/>
+    <rect x="512" y="200" width="164" height="64" rx="12"/>
+  </g>
+  <rect x="221" y="114" width="153" height="70" rx="12" fill="#293425" stroke="#a9c76e" stroke-width="1.2"/>
+
+  <g font-family="system-ui, -apple-system, sans-serif">
+    <g fill="#f4f3eb" font-size="17" font-weight="650">
+      <text x="85" y="155" text-anchor="middle">Your app</text>
+      <text x="238" y="145" fill="#e3f3b8">Primary</text>
+      <text x="528" y="52">Object storage</text>
+      <text x="528" y="150">Replica 1</text>
+      <text x="528" y="228">Replica 2</text>
+    </g>
+    <g fill="#b8c4b9" font-size="13" font-weight="500">
+      <text x="238" y="165">Reads and writes</text>
+      <text x="528" y="72">S3 or R2</text>
+      <text x="528" y="170">Read-only</text>
+      <text x="528" y="248">Read-only</text>
+    </g>
+  </g>
+
+  <g class="pulse" fill="#cbe58b" aria-hidden="true">
+    <circle r="3.2" opacity="0">
+      <animateMotion begin="0.2s" dur="0.7s"><mpath href="#sql"/></animateMotion>
+      <animate attributeName="opacity" values="0;1;1;0" keyTimes="0;0.15;0.85;1" begin="0.2s" dur="0.7s"/>
+    </circle>
+    <circle r="3.2" opacity="0">
+      <animateMotion begin="1s" dur="1.2s"><mpath href="#publish"/></animateMotion>
+      <animate attributeName="opacity" values="0;1;1;0" keyTimes="0;0.15;0.85;1" begin="1s" dur="1.2s"/>
+    </circle>
+    <circle r="3.2" opacity="0">
+      <animateMotion begin="2.35s" dur="1s"><mpath href="#feed"/></animateMotion>
+      <animate attributeName="opacity" values="0;1;1;0" keyTimes="0;0.15;0.85;1" begin="2.35s" dur="1s"/>
+    </circle>
+    <circle r="3.2" opacity="0">
+      <animateMotion begin="2.75s" dur="1.45s"><mpath href="#second-feed"/></animateMotion>
+      <animate attributeName="opacity" values="0;1;1;0" keyTimes="0;0.15;0.85;1" begin="2.75s" dur="1.45s"/>
+    </circle>
+  </g>
+</svg>

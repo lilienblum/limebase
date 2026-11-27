@@ -10,22 +10,22 @@ Formats 1, 2 and 3 are permanent read-compatibility targets. Once limebase has a
 
 **What an implementation must preserve**
 
-| Item | Contract |
-| --- | --- |
-| Publication | Within a database prefix, the first slot is `commits/00000000000000000001`. Slot names use unsigned decimal revisions, padded to 20 ASCII digits. Consecutive slots define one history. Upload the payload under a fresh UUID, then atomically create the next slot. A writer may acknowledge only after it can establish that its own receipt occupies the slot. |
-| Identity | A receipt combines a revision and a UUID. New writers emit lowercase hyphenated UUIDs. The record's revision must match its slot. Parse revisions and byte offsets as unsigned 64-bit integers without rounding. |
-| Integrity | Hash the exact stored binary payload with SHA-256. The record version determines its text encoding. S3 ETags are storage-provider metadata. |
+| Item          | Contract                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| ------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Publication   | Within a database prefix, the first slot is `commits/00000000000000000001`. Slot names use unsigned decimal revisions, padded to 20 ASCII digits. Consecutive slots define one history. Upload the payload under a fresh UUID, then atomically create the next slot. A writer may acknowledge only after it can establish that its own receipt occupies the slot.                                                                                                                        |
+| Identity      | A receipt combines a revision and a UUID. New writers emit lowercase hyphenated UUIDs. The record's revision must match its slot. Parse revisions and byte offsets as unsigned 64-bit integers without rounding.                                                                                                                                                                                                                                                                         |
+| Integrity     | Hash the exact stored binary payload with SHA-256. The record version determines its text encoding. S3 ETags are storage-provider metadata.                                                                                                                                                                                                                                                                                                                                              |
 | Page encoding | The reference codec for all three formats is Turso 0.8.4 native page encryption, `aes256gcm`, with the original 32 key bytes. Its encrypted database header starts with `Turso`, a version byte and a cipher ID. Restoring requires an engine that understands this encoding. A stock SQLite CLI cannot open these encrypted images directly. [Pinned Turso page codec](https://github.com/tursodatabase/turso/blob/72eafab83fee6ad5876657c5861b1fc9e5a39ec1/core/storage/encryption.rs) |
-| Evolution | JSON object member order and whitespace are immaterial. Additional fields must be safe for old readers to ignore. A required feature, new payload kind, incompatible page cipher, or changed commit semantics needs a new record format. Readers must stop on an unsupported format or payload kind encountered in the published history. |
+| Evolution     | JSON object member order and whitespace are immaterial. Additional fields must be safe for old readers to ignore. A required feature, new payload kind, incompatible page cipher, or changed commit semantics needs a new record format. Readers must stop on an unsupported format or payload kind encountered in the published history.                                                                                                                                                |
 
 The store must provide strongly consistent reads and atomic create-if-absent writes. Two writers can upload different payloads for the same candidate revision, but at most one can publish that slot. Preserving each numbered slot matters. A cold scan treats the first missing slot as end-of-history, so deleting a slot can hide later commits. Keep the database key separately from the bucket. [S3 conditional writes](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html) · [R2 conditional operations](https://developers.cloudflare.com/r2/api/s3/api/#conditional-operations)
 
 ## Format 1
 
-| Object relative to the prefix | Meaning |
-| --- | --- |
-| `commits/{revision:020}` | UTF-8 JSON publication record. Revisions start at 1 and are contiguous. The first absent slot is the candidate for the next commit. |
-| `images/{uuid}` | Complete Turso database file after a successful WAL checkpoint. The UUID is the record's receipt ID in lowercase hyphenated form. |
+| Object relative to the prefix | Meaning                                                                                                                             |
+| ----------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
+| `commits/{revision:020}`      | UTF-8 JSON publication record. Revisions start at 1 and are contiguous. The first absent slot is the candidate for the next commit. |
+| `images/{uuid}`               | Complete Turso database file after a successful WAL checkpoint. The UUID is the record's receipt ID in lowercase hyphenated form.   |
 
 The JSON object contains `format` (the integer 1), `receipt.revision` (matching the slot), `receipt.id` (UUID), and `sha256` (lowercase hex of the stored image bytes). JSON field order and whitespace are insignificant. Turso owns the encrypted database page encoding. The existing format uses Turso's `aes256gcm` cipher with a caller-supplied 32-byte key. The record contains neither a key nor user rows. Object names, record fields and object sizes are visible in the bucket.
 
@@ -35,10 +35,10 @@ A writer uploads the image with create-only semantics, then uses another create-
 
 Format 2 keeps the same numbered publication slots, receipt IDs and create-only protocol. The record adds a required `payload` object. Writers encode `sha256` as standard RFC 4648 Base64 with padding, over exactly the stored payload bytes. Readers also accept a 64-digit hex digest from early format-2 experiments. The binary payload passes directly between Turso and object storage.
 
-| Record payload | Object relative to the prefix | Contents |
-| --- | --- | --- |
-| `{"kind":"checkpoint"}` | `images/{uuid}` | Complete encrypted Turso database after a verified WAL checkpoint. Reading this revision starts a new WAL stream at byte zero. |
-| `{"kind":"wal","parent":{"revision":N,"id":"…"},"offset":B}` | `wal/{uuid}` | A suffix of the native Turso WAL for the current checkpoint. The parent must exactly match the immediately preceding receipt. The offset is the cumulative number of WAL bytes since that checkpoint. |
+| Record payload                                               | Object relative to the prefix | Contents                                                                                                                                                                                              |
+| ------------------------------------------------------------ | ----------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `{"kind":"checkpoint"}`                                      | `images/{uuid}`               | Complete encrypted Turso database after a verified WAL checkpoint. Reading this revision starts a new WAL stream at byte zero.                                                                        |
+| `{"kind":"wal","parent":{"revision":N,"id":"…"},"offset":B}` | `wal/{uuid}`                  | A suffix of the native Turso WAL for the current checkpoint. The parent must exactly match the immediately preceding receipt. The offset is the cumulative number of WAL bytes since that checkpoint. |
 
 The first segment includes the 32-byte SQLite WAL header (WAL format number 3007000). Subsequent segments contain only new frames. Each frame has a 24-byte header followed by one database page. Every segment ends on a frame with a nonzero database-size field, the native commit marker. [SQLite WAL file format and checksums](https://sqlite.org/fileformat2.html#walformat)
 
@@ -60,6 +60,26 @@ To activate fencing, start the primary with `limebase serve --promote-from unown
 - After a crash, a replacement can run `--promote-from REVISION:UUID` with the **former** epoch. Promotion checks the expected epoch and publishes a fresh one. A delayed or partitioned former writer cannot publish past this slot with its old epoch.
 - The embedding host can use `Database::promote(expected)`, `Database::with_primary_epoch(epoch)` and `Database::handoff()`. Handoff waits for transactions on that handle and its clones to finish. Read replicas cannot publish ownership changes. The host chooses when and where to promote a replacement.
 
+![In a manually configured deployment, the primary publishes encrypted commits and feeds fixed read replicas.](replication.svg)
+
+### Automatic cluster ownership
+
+`--node-url` with `--cluster-local-dir` enables automatic promotion using format-3 ownership transactions. Add one `--peer` for each other member. Upgrade every reader to support format 3 and stop any manually managed writer before enabling the cluster on an existing database. All members in a multi-node deployment must use the same static membership, database prefix, encryption key, and authoritative store. Each member serves peer traffic under `cluster/v1/` relative to its configured base URL, using the replication token. An authenticated `GET cluster/v1/status` relative to that base reports the node, its observed leader, and its recent bucket latency in microseconds.
+
+On startup, members sample storage latency and exchange scores. Each normally probes the bucket once per second. A follower times reads of the current epoch’s small heartbeat object at `cluster/v1/<epoch UUID>` under the database prefix. The owner overwrites that object with its address and a fresh nonce after checking the current epoch. Followers measure elapsed time since the nonce last changed with their own monotonic clocks. Each generation has its own heartbeat object so a delayed renewal from the old leader cannot overwrite its successor’s heartbeat.
+
+After six seconds of silence, a follower checks the authoritative epoch and can campaign. The lowest recent latency among responding eligible peers gets priority, with the advertised address breaking ties. If that candidate fails to take over, other peers may try. The successful promotion publishes a checkpoint in the next commit slot. It fences the previous writer and establishes the recovered bucket state before the new leader accepts writes. This works with a single surviving member that can reach the bucket. Timing is approximate and recovery time depends on the database and storage.
+
+Each member also checks whether it can reach the current writer at the advertised HTTP base URL. A sustained loss of this path can trigger a conditional takeover when a majority of the configured membership can reach and approve the same candidate for the same epoch. A single disconnected follower continues to serve its verified local snapshot while its leader readiness check returns 503. A one-node recovery configuration can take over a silent epoch. It cannot displace a writer with a live bucket heartbeat. Keep the membership lists identical for peer voting and transaction routing.
+
+During a bucket outage, a load balancer checking `GET /ready` keeps a member in the same SQL pool while it can serve a verified replica or forward to one. Clients opt into these reads with `x-limebase-read: replica` and can specify a minimum revision.
+
+For a leader request, the elected writer allows up to six seconds to verify ownership in the bucket before executing SQL. A failed check returns HTTP 503. Once execution starts, writes follow the usual durable commit protocol. SQL proxies send each write once, and an interrupted commit can have an unknown outcome. Failover time includes producing a full ownership checkpoint, and competing commits can delay a promotion.
+
+A cluster replica on a fresh disk selects a finite committed revision, so new writes can continue during recovery. It verifies the numbered commit records up to that revision. On an empty disk this metadata scan grows with the length of the history. It downloads the encrypted payloads for the latest checkpoint and its subsequent WAL, validates the snapshot, and publishes its local base atomically. While that runs, the new member can forward SQL to a reachable configured writer. A crash before publication leaves the replica warming. Restart verifies the saved position against the bucket before reopening local reads. Later changes are long-polled from the current leader’s local feed. A follower whose predecessor predates that feed can bridge the gap from the bucket.
+
+The local readiness endpoint returns 204 once a verified snapshot is installed. A failed snapshot open or a failed or stalled local disk check withdraws readiness. After a storage error, the member verifies the local checkpoint and WAL before advertising that copy again. The authenticated status endpoint reports `local_ready` and `applied_revision`. A specific replica read can require a minimum revision. A pinned read transaction that predates that revision returns HTTP 409 and can still be closed using its original baton. During initial seeding or after a lost writer, a fresh leader read can return 503 until this node has a path to a fenced writer.
+
 ## Recovering the files without the limebase server
 
 1. Select a published revision. Walk the numbered records from 1 through that revision, checking versions, slot numbers and WAL parents. For the latest state, stop at the first absent slot. An unrelated object in `images/` or `wal/` cannot publish a change.
@@ -69,11 +89,11 @@ To activate fencing, start the primary with `limebase serve --promote-from unown
 
 The frozen format-2 example was written by limebase commit `312c1ff` with the public test key `0x42` repeated 32 times. The first WAL segment includes its header and the second continues at byte 4,152. The test reads the same history through limebase and reconstructs ordinary local Turso files separately for each revision. [Example bucket](../limebase/tests/fixtures/format-2/checkpoints-and-wal) · [Recovery test](../limebase/tests/storage_compat.rs)
 
-| Revision | Published payload under the example prefix | Stored bytes | WAL offset |
-| ---: | --- | ---: | ---: |
-| 1 | `images/872f67bd-a6b7-45d4-9280-b80140394b00` | 8,192 | — |
-| 2 | `wal/f6a6eee9-a932-4ac0-9287-c462dfd19fed` | 4,152 | 0 |
-| 3 | `wal/e24e970c-8162-485f-95e7-4c1be8f84e9e` | 4,120 | 4,152 |
+| Revision | Published payload under the example prefix    | Stored bytes | WAL offset |
+| -------: | --------------------------------------------- | -----------: | ---------: |
+|        1 | `images/872f67bd-a6b7-45d4-9280-b80140394b00` |        8,192 |          — |
+|        2 | `wal/f6a6eee9-a932-4ac0-9287-c462dfd19fed`    |        4,152 |          0 |
+|        3 | `wal/e24e970c-8162-485f-95e7-4c1be8f84e9e`    |        4,120 |      4,152 |
 
 The second publication record identifies the WAL object by its own receipt UUID and the checkpoint by its parent receipt. Only that record makes the second revision visible. [Exact record bytes](../limebase/tests/fixtures/format-2/checkpoints-and-wal/commits/00000000000000000002)
 
@@ -123,14 +143,14 @@ Published slots, checkpoints and WAL segments are retained for historical recove
 
 Before the read cache was added (commit `36caf08`), one debug CLI process created an encrypted database with 1 MiB of padding and a counter in one transaction. Seven HTTP autocommits each incremented the counter by one. A fresh CLI process then read the final value of 7. The table shows one run against Moto on loopback, including GETs for the first absent publication slot.
 
-| Measurement | Format 1 | Format 2 |
-| --- | ---: | ---: |
-| Payload uploaded per counter update | 1,069,056 B | 4,152 B first, then 4,120 B |
-| Publication record per update | 157 B | 241–245 B |
-| PUTs per update | 2 | 2 |
-| GETs per update across revisions 2–8 | 3–9 | 3–15 |
-| Median update latency (7 writes) | 62.5 ms | 63.2 ms |
-| First SELECT after restart at revision 8 | 10 GETs, 61.3 ms | 17 GETs, 61.2 ms |
+| Measurement                              |         Format 1 |                    Format 2 |
+| ---------------------------------------- | ---------------: | --------------------------: |
+| Payload uploaded per counter update      |      1,069,056 B | 4,152 B first, then 4,120 B |
+| Publication record per update            |            157 B |                   241–245 B |
+| PUTs per update                          |                2 |                           2 |
+| GETs per update across revisions 2–8     |              3–9 |                        3–15 |
+| Median update latency (7 writes)         |          62.5 ms |                     63.2 ms |
+| First SELECT after restart at revision 8 | 10 GETs, 61.3 ms |            17 GETs, 61.2 ms |
 
 Incremental publication saved about 99.6% of payload upload bytes for this workload. During cold recovery, each additional WAL segment costs one payload GET until the next checkpoint. Provider latency, throttling and lost-response behavior need separate live tests.
 
@@ -138,11 +158,11 @@ Incremental publication saved about 99.6% of payload upload bytes for this workl
 
 Two debug CLI builds read the same format-2 database at revision 8 through `/v2/pipeline` on the local Moto endpoint. Each process opened cold, then issued seven separate SELECTs while the database fit within the 16 MiB cache. The counts include the probe for the next publication slot.
 
-| SELECT workload | Before cache (`760c209`) | With cache |
-| --- | ---: | ---: |
-| First read after process restart | 17 GETs | 17 GETs |
-| Subsequent read at the same revision | 17 GETs | 1 GET |
-| Median elapsed time across seven subsequent reads | 61.8 ms | 8.9 ms |
+| SELECT workload                                   | Before cache (`760c209`) | With cache |
+| ------------------------------------------------- | -----------------------: | ---------: |
+| First read after process restart                  |                  17 GETs |    17 GETs |
+| Subsequent read at the same revision              |                  17 GETs |      1 GET |
+| Median elapsed time across seven subsequent reads |                  61.8 ms |     8.9 ms |
 
 A second server then published one WAL segment. The cached reader returned the new SQL value on its next SELECT using three GETs to fetch the new record, check the next slot, and fetch the segment. These timings describe one loopback run.
 
@@ -157,29 +177,29 @@ A second server then published one WAL segment. The cached reader returned the n
 
 The closest alternative to storing raw WAL frames is publishing changed pages plus a versioned page map. That would let a cold reader fetch just the pages it needs. It also requires an index that can be published atomically, verified and recovered after a crash. The current whole-image SHA-256 lets a reader verify a complete checkpoint. A future range reader needs a way to verify a fetched range against the chosen snapshot.
 
-| Project | Published design and consequence for limebase |
-| --- | --- |
-| Turso Cloud | Its 2025 AWS design acknowledges recent WAL after storing it on S3 Express and stores checkpoint generations as reusable 128 kB segments. This supports our remote-before-ack rule and gives us a concrete alternative to full-image checkpoints. [Turso Cloud durability](https://turso.tech/blog/how-does-the-turso-cloud-keep-your-data-durable-and-safe) |
-| Graft | A remote push collects the latest version of each changed page in an immutable segment, then conditionally creates a commit record. This demonstrates how we could keep the same publication rule with a future page-oriented payload. Graft's local commit and remote push are distinct events. [Graft internals](https://graft.rs/docs/internals/) |
-| turbolite | Its VFS locates versioned page groups through a manifest. Frame offsets allow range GETs for cold reads. That optimizes a different cost from limebase's incremental upload. [turbolite design](https://github.com/russellromney/turbolite#readme) |
-| walrust | Its watcher extracts committed pages from SQLite WAL and packages them as changesets with periodic snapshots. Its documented replication window illustrates why limebase includes remote publication in the acknowledgement path. [walrust safety and recovery](https://github.com/russellromney/walrust#readme) |
-| SlateDB | Its WAL allows frequent durable flushes independently of the L0 SSTs used for reads. Its versioned manifests describe the files that make up a database. Keep checkpoint and batching thresholds tunable. [SlateDB WAL rationale](https://slatedb.io/docs/get-started/faq/) · [File layout](https://slatedb.io/docs/design/files/) |
-| Neon | Compute waits for a quorum of WAL safekeepers. Pageservers materialize page versions and object storage holds long-term history. Copying its WAL design would also entail a different durability service and acknowledgement rule. [Neon architecture](https://neon.com/docs/introduction/architecture-overview) |
-| turbopuffer | Concurrent writes can share a per-namespace WAL object and indexing proceeds after commitment. For limebase, any future group commit must preserve the ability to resolve each acknowledged transaction's receipt. [turbopuffer architecture](https://turbopuffer.com/docs/architecture) |
-| Apache Iceberg | It writes immutable data and metadata files, then atomically switches the current metadata reference. The same design principle gives readers a consistent snapshot, even though Iceberg serves analytical tables. [Iceberg reliability](https://iceberg.apache.org/docs/latest/reliability/) |
-| LTX | This published SQLite changeset format describes transaction ranges, page images and compaction. It is a candidate for a future payload. Adoption would require verifying the exact LTX version against Turso's encrypted pages, including database growth and truncation, and testing independent restore. [LTX file specification](https://github.com/superfly/ltx/blob/main/README.md) |
-| Rust `object_store` | `PutMode::Create` supplies the portable operation for publishing a numbered slot. The prefix layout and recovery semantics belong to limebase. [PutMode](https://docs.rs/object_store/0.12.5/object_store/enum.PutMode.html) |
+| Project             | Published design and consequence for limebase                                                                                                                                                                                                                                                                                                                                             |
+| ------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Turso Cloud         | Its 2025 AWS design acknowledges recent WAL after storing it on S3 Express and stores checkpoint generations as reusable 128 kB segments. This supports our remote-before-ack rule and gives us a concrete alternative to full-image checkpoints. [Turso Cloud durability](https://turso.tech/blog/how-does-the-turso-cloud-keep-your-data-durable-and-safe)                              |
+| Graft               | A remote push collects the latest version of each changed page in an immutable segment, then conditionally creates a commit record. This demonstrates how we could keep the same publication rule with a future page-oriented payload. Graft's local commit and remote push are distinct events. [Graft internals](https://graft.rs/docs/internals/)                                      |
+| turbolite           | Its VFS locates versioned page groups through a manifest. Frame offsets allow range GETs for cold reads. That optimizes a different cost from limebase's incremental upload. [turbolite design](https://github.com/russellromney/turbolite#readme)                                                                                                                                        |
+| walrust             | Its watcher extracts committed pages from SQLite WAL and packages them as changesets with periodic snapshots. Its documented replication window illustrates why limebase includes remote publication in the acknowledgement path. [walrust safety and recovery](https://github.com/russellromney/walrust#readme)                                                                          |
+| SlateDB             | Its WAL allows frequent durable flushes independently of the L0 SSTs used for reads. Its versioned manifests describe the files that make up a database. Keep checkpoint and batching thresholds tunable. [SlateDB WAL rationale](https://slatedb.io/docs/get-started/faq/) · [File layout](https://slatedb.io/docs/design/files/)                                                        |
+| Neon                | Compute waits for a quorum of WAL safekeepers. Pageservers materialize page versions and object storage holds long-term history. Copying its WAL design would also entail a different durability service and acknowledgement rule. [Neon architecture](https://neon.com/docs/introduction/architecture-overview)                                                                          |
+| turbopuffer         | Concurrent writes can share a per-namespace WAL object and indexing proceeds after commitment. For limebase, any future group commit must preserve the ability to resolve each acknowledged transaction's receipt. [turbopuffer architecture](https://turbopuffer.com/docs/architecture)                                                                                                  |
+| Apache Iceberg      | It writes immutable data and metadata files, then atomically switches the current metadata reference. The same design principle gives readers a consistent snapshot, even though Iceberg serves analytical tables. [Iceberg reliability](https://iceberg.apache.org/docs/latest/reliability/)                                                                                             |
+| LTX                 | This published SQLite changeset format describes transaction ranges, page images and compaction. It is a candidate for a future payload. Adoption would require verifying the exact LTX version against Turso's encrypted pages, including database growth and truncation, and testing independent restore. [LTX file specification](https://github.com/superfly/ltx/blob/main/README.md) |
+| Rust `object_store` | `PutMode::Create` supplies the portable operation for publishing a numbered slot. The prefix layout and recovery semantics belong to limebase. [PutMode](https://docs.rs/object_store/0.12.5/object_store/enum.PutMode.html)                                                                                                                                                              |
 
 **Decision for v0.** Preserve the two existing interpretations and keep incremental WAL opt-in. Defer a third format until segmented checkpoints or another codec demonstrate a concrete benefit on limebase workloads. Checkpoint interval, cache capacity and object upload batching are implementation choices as long as they preserve the record meanings and acknowledgement rule. Changes to these operational settings need no bucket migration.
 
-**Release evidence.** Run the frozen fixtures on every engine upgrade. For a writer that continues to emit an existing format, also check that its new output reopens with that format's reference reader. Production qualification requires cold restores and conditional-write races on each live object store. See the [live test status](../README.md#todo). The [upload cleanup protocol](#unreachable-uploads) preserves published history and unresolved attempts.
+**Release evidence.** Run the frozen fixtures on every engine upgrade. For a writer that continues to emit an existing format, also check that its new output reopens with that format's reference reader. Production qualification requires cold restores and conditional-write races on each live object store. Cloudflare R2 passed those checks for formats 1 and 2, including injected upload failures. Live AWS S3 qualification is pending. The [upload cleanup protocol](#unreachable-uploads) preserves published history and unresolved attempts.
 
 ### S3 client choices
 
 The default S3 adapter in `object_store` 0.12.5 sends `If-None-Match: *` for `PutMode::Create`. If two writers race, the store can create the numbered commit slot only once. If a reply is lost, limebase reads the slot and compares its receipt before reporting success. We use the same storage interface for S3, R2 and local recovery tests. [Apache object_store](https://github.com/apache/arrow-rs-object-store) · [S3 implementation](https://docs.rs/object_store/0.12.5/src/object_store/aws/mod.rs.html)
 
-| Alternative | What adopting it would mean |
-| --- | --- |
-| `rusty-s3` | Its pure-Rust signer can sign a conditional PUT. The caller supplies HTTP, TLS and retry handling, which puts those integration choices in limebase. [rusty-s3](https://github.com/paolobarbolini/rusty-s3) |
-| `rust-s3` | Its async client accepts per-PUT headers and has an R2 example. It defaults to native TLS and offers rustls features. An adapter would need to preserve conflict and lost-reply handling. [rust-s3](https://github.com/durch/rust-s3) |
+| Alternative      | What adopting it would mean                                                                                                                                                                                                                                                                                                                                      |
+| ---------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `rusty-s3`       | Its pure-Rust signer can sign a conditional PUT. The caller supplies HTTP, TLS and retry handling, which puts those integration choices in limebase. [rusty-s3](https://github.com/paolobarbolini/rusty-s3)                                                                                                                                                      |
+| `rust-s3`        | Its async client accepts per-PUT headers and has an R2 example. It defaults to native TLS and offers rustls features. An adapter would need to preserve conflict and lost-reply handling. [rust-s3](https://github.com/durch/rust-s3)                                                                                                                            |
 | AWS SDK for Rust | Its S3 client exposes `if_none_match("*")` directly. It would be a candidate if an AWS-specific feature justified maintaining a separate adapter. [AWS SDK for Rust](https://github.com/awslabs/aws-sdk-rust/) · [PutObject](https://docs.rs/aws-sdk-s3/latest/aws_sdk_s3/operation/put_object/builders/struct.PutObjectFluentBuilder.html#method.if_none_match) |
