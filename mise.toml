@@ -1,4 +1,35 @@
 [tools]
-hk = "2.14.0"
 bun = "1.4.4"
-just = "1.58.0"
+hk = "2.14.0"
+rust = { version = "1.95.0", profile = "minimal", components = "rustfmt,clippy" }
+
+[tasks.test]
+description = "Run formatting, lint, type, and test checks, including RustFS"
+run = [
+  "cargo fmt --all --check",
+  "cargo clippy --locked --workspace --all-features --all-targets -- -D warnings",
+  "bun install --cwd e2e --frozen-lockfile",
+  "bun check --project e2e/tsconfig.json",
+  "bun test",
+]
+
+[tasks.bench]
+description = "Benchmark the release cluster against RustFS or R2"
+usage = 'arg "[backend]" default="s3" { choices "s3" "r2" }'
+run = [
+  "cargo build --release --locked -p limebase-cli --target-dir target",
+  "bun install --cwd e2e --frozen-lockfile",
+  'bun test "./e2e/bench/${usage_backend?}.ts"',
+]
+
+[tasks.e2e]
+description = "Run storage correctness and recovery tests on RustFS, Amazon S3, or Cloudflare R2"
+usage = 'arg "[backend]" default="rustfs" { choices "rustfs" "s3" "r2" }'
+run = [
+  "bun install --cwd e2e --frozen-lockfile",
+  '''
+  suite="${usage_backend?}"
+  if [ "$suite" = rustfs ]; then suite=rustfs.test; fi
+  exec bun test "./e2e/$suite.ts"
+  ''',
+]

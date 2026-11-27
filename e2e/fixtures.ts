@@ -24,6 +24,7 @@ export async function workspace(
   name: string,
   prefix: string | null = "notes",
   env: NodeJS.ProcessEnv = Bun.env,
+  executable = binary,
 ) {
   const root = await mkdtemp(join(tmpdir(), `limebase-${name}-`));
   const cleanup: (() => Promise<void>)[] = [];
@@ -48,7 +49,7 @@ export async function workspace(
   ) {
     const child = Bun.spawn(
       [
-        binary,
+        executable,
         "serve",
         "--listen",
         listen,
@@ -118,6 +119,9 @@ export async function workspace(
         stop,
         signal: (signal: NodeJS.Signals) => child.kill(signal),
       };
+    } catch (error) {
+      await stop("SIGKILL");
+      throw error;
     } finally {
       clearTimeout(timeout);
     }

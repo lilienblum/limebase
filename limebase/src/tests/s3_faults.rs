@@ -120,7 +120,7 @@ impl HttpService for FaultyClient {
 #[ignore = "writes to the configured S3-compatible test bucket"]
 async fn s3_commit_faults() -> Result<()> {
     for incremental in [false, true] {
-        let prefix = Path::from("limebase-tests").child(Uuid::new_v4().to_string());
+        let prefix = s3_test_prefix();
         let faults = Faults::default();
         let open = || -> Result<Database> {
             let store = AmazonS3Builder::from_env()
@@ -207,7 +207,7 @@ async fn s3_commit_faults() -> Result<()> {
 #[tokio::test]
 #[ignore = "writes to the configured S3-compatible test bucket"]
 async fn warm_read_request_counts() -> Result<()> {
-    let prefix = Path::from("limebase-tests").child(Uuid::new_v4().to_string());
+    let prefix = s3_test_prefix();
     let faults = Faults::default();
     let store = Arc::new(
         AmazonS3Builder::from_env()
@@ -270,7 +270,7 @@ async fn warm_read_request_counts() -> Result<()> {
 #[ignore = "writes to the configured S3-compatible test bucket"]
 async fn checkpoint_index_restart_request_counts() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let prefix = Path::from("limebase-tests").child(Uuid::new_v4().to_string());
+    let prefix = s3_test_prefix();
     let faults = Faults::default();
     let store = Arc::new(
         AmazonS3Builder::from_env()

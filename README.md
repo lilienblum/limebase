@@ -131,21 +131,24 @@ Single-server operation and manually configured read replicas (`--replica-of`) a
 
 ## Performance
 
-On a Mac with local RustFS, we updated one row at a time in a database seeded with a 1 MiB blob. With incremental writes enabled, the median update took about 32% less time and the run uploaded about 91% fewer encrypted payload bytes.
+With two Limebase processes and RustFS on one Apple M1 Pro, eight clients sustained **5,548 verified replica reads/s** across 2,048 keys. Three independent runs used incremental writes and 1 MiB of seeded payload.
 
-| Local RustFS benchmark                |   Full snapshots | Incremental writes |
-| ------------------------------------- | ---------------: | -----------------: |
-| Single-row update, median / p95       | 41.12 / 58.89 ms |   27.78 / 46.71 ms |
-| Warm read, median                     |          0.84 ms |            0.90 ms |
-| Cold read, median                     |         14.84 ms |           15.18 ms |
-| Encrypted payload, including the seed |         33.6 MiB |            3.2 MiB |
+| Local RustFS, one client                               |   Median |      p95 |
+| ------------------------------------------------------ | -------: | -------: |
+| Read one key from the replica                          |  1.06 ms |  1.36 ms |
+| Read the same key from the leader                      |  2.19 ms |  2.76 ms |
+| Commit a single-row update through the forwarding peer | 21.13 ms | 26.73 ms |
 
-The run measured 32 updates, 32 warm reads, and four cold reads per mode over loopback. [Benchmark setup and results](docs/rustfs-testing.md#loopback-measurements)
+With eight clients continuously updating the same row, **54 commits/s** succeeded and **99.0%** of attempts returned `SQLITE_BUSY`. After both nodes were killed, a fresh process recovered all acknowledged updates in **7.82–7.84 s**. Remote R2 measurements are pending. Run `mise run bench s3` locally or `mise run bench r2` with R2 credentials. [Benchmark setup and detailed results](docs/rustfs-testing.md#cluster-benchmark)
 
 ## Development
 
-With Docker running, use `just test` to run the same checks as CI. It checks Rust formatting and lints, installs and type-checks the Bun test dependencies, and runs the Rust workspace, both SQL SDKs, and cluster failover and recovery tests against a disposable RustFS bucket. [Test scenarios](docs/rustfs-testing.md)
+On a fresh clone, trust the project with `mise trust`, then run `mise install`. This installs Rust with Cargo, rustfmt, and Clippy, plus Bun and hk. Rust builds also use your system's C compiler and linker, such as the Xcode Command Line Tools on macOS or `build-essential` on Ubuntu. [Pinned tool versions](mise.toml)
 
-With Rust and rustfmt installed, run `mise install` and `mise exec -- hk install --mise` once per clone. The pre-commit hook runs `bun fmt` on supported files and rustfmt on Rust sources. It stages formatting changes and restores any unstaged edits. [Hook configuration](hk.pkl) · [hk setup](https://hk.jdx.dev/getting_started)
+With Docker running, use `mise run test` to run the same checks as CI. It checks Rust formatting and lints, installs and type-checks the Bun test dependencies, and runs the Rust workspace, both SQL SDKs, and cluster failover and recovery tests against a disposable RustFS bucket. [Test scenarios](docs/rustfs-testing.md)
+
+Run the storage end-to-end suite with `mise run e2e rustfs` locally, `mise run e2e s3` against an Amazon S3 test bucket, or `mise run e2e r2` against Cloudflare R2. Each cloud run reads credentials from the environment and cleans up its own prefix. [Cloud test configuration](docs/rustfs-testing.md#cloud-end-to-end-tests)
+
+Run `mise exec -- hk install --mise` once per clone to install the pre-commit hook. It runs `bun fmt` on supported files and rustfmt on Rust sources, stages formatting changes, and restores any unstaged edits. [Hook configuration](hk.pkl) · [hk setup](https://hk.jdx.dev/getting_started)
 
 [MIT license](https://github.com/lilienblum/limebase/blob/v0/LICENSE)

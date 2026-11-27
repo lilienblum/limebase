@@ -10,6 +10,14 @@ use std::process::Command;
 
 const KEY: [u8; 32] = [0x5a; 32];
 
+#[cfg(feature = "s3")]
+fn s3_test_prefix() -> Path {
+    let root = std::env::var("LIMEBASE_S3_TEST_PREFIX").unwrap_or_default();
+    Path::from(root)
+        .child("limebase-tests")
+        .child(Uuid::new_v4().to_string())
+}
+
 fn database(store: Arc<dyn ObjectStore>) -> Database {
     Database::new(store, Path::from("orders"), KEY)
 }
@@ -348,7 +356,7 @@ async fn crashing_writer() -> Result<()> {
 #[ignore = "writes to the configured S3-compatible test bucket"]
 async fn s3_round_trip() -> Result<()> {
     for incremental in [false, true] {
-        let prefix = Path::from("limebase-tests").child(Uuid::new_v4().to_string());
+        let prefix = s3_test_prefix();
         let open = || -> Result<Database> {
             let store = AmazonS3Builder::from_env().build()?;
             let db = Database::new(Arc::new(store), prefix.clone(), KEY);
@@ -583,7 +591,7 @@ async fn local_set_can_delegate_paged_io_to_a_runtime_worker() -> Result<()> {
 async fn s3_paged_checkpoint() -> Result<()> {
     paged_checkpoint_round_trip(
         Arc::new(AmazonS3Builder::from_env().build()?),
-        Path::from("limebase-tests").child(Uuid::new_v4().to_string()),
+        s3_test_prefix(),
     )
     .await
 }
@@ -684,7 +692,7 @@ async fn group_commit_survives_loss_of_all_nodes_and_cleanup() -> Result<()> {
 #[tokio::test]
 #[ignore = "writes and deletes synthetic losing uploads in a fresh test prefix"]
 async fn s3_cluster_loss_and_cleanup() -> std::result::Result<(), Box<dyn std::error::Error>> {
-    let prefix = Path::from("limebase-tests").child(Uuid::new_v4().to_string());
+    let prefix = s3_test_prefix();
     let open = || -> Result<Database> {
         Ok(Database::new(
             Arc::new(AmazonS3Builder::from_env().build()?),

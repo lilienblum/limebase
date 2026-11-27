@@ -8,14 +8,18 @@ import {
 } from "bun:test";
 import {
   CreateBucketCommand,
+  CreateMultipartUploadCommand,
+  DeleteBucketCommand,
   DeleteObjectCommand,
   GetObjectCommand,
   ListObjectsV2Command,
+  ListObjectVersionsCommand,
+  ListMultipartUploadsCommand,
+  PutBucketVersioningCommand,
   PutObjectCommand,
   S3Client,
 } from "@aws-sdk/client-s3";
 import {
-  GenericContainer,
   Wait,
   getContainerRuntimeClient,
   type StartedTestContainer,
@@ -28,33 +32,18 @@ import {
   leaderOf,
   nodeAddresses,
   selectNotes,
-  testCluster,
 } from "./cluster-scenarios";
-import { buildTestServer, eventually, repo } from "./fixtures";
-
-class RustFSContainer extends GenericContainer {
-  constructor() {
-    super("rustfs/rustfs:1.0.7");
-    this.withExposedPorts(9000);
-    // Docker may reassign an ephemeral port on restart. The running database
-    // members must be able to reach the recovered bucket through the same URL.
-    const socket = Bun.listen({
-      hostname: "127.0.0.1",
-      port: 0,
-      socket: { data() {} },
-    });
-    this.hostConfig.PortBindings = {
-      "9000/tcp": [{ HostIp: socket.hostname, HostPort: String(socket.port) }],
-    };
-    socket.stop(true);
-  }
-}
+import { buildTestServer, eventually } from "./fixtures";
+import { RustFSContainer } from "./rustfs-container";
+import { storageScope, storageConnection } from "./storage";
+import { testStorage } from "./storage-scenarios";
 
 describe.serial("RustFS", () => {
   buildTestServer();
   let container: StartedTestContainer;
   let s3: S3Client;
   let env: NodeJS.ProcessEnv;
+  let scope: ReturnType<typeof storageScope>;
   const bucket = "limebase-integration-tests";
 
   beforeAll(async () => {
@@ -72,114 +61,97 @@ describe.serial("RustFS", () => {
       .withWaitStrategy(Wait.forHttp("/health/ready", 9000))
       .start();
     const endpoint = `http://127.0.0.1:${container.getMappedPort(9000)}`;
-    s3 = new S3Client({ endpoint, region, credentials, forcePathStyle: true });
+    ({ client: s3, env } = storageConnection({
+      backend: "RustFS",
+      bucket,
+      region,
+      endpoint,
+      credentials,
+    }));
+    env.AWS_MAX_ATTEMPTS = "1";
     await s3.send(new CreateBucketCommand({ Bucket: bucket }));
-    env = {
-      ...Object.fromEntries(
-        Object.entries(Bun.env).filter(([key]) => !key.startsWith("AWS_")),
-      ),
-      AWS_ENDPOINT: endpoint,
-      AWS_BUCKET: bucket,
-      AWS_REGION: region,
-      AWS_ALLOW_HTTP: "true",
-      AWS_ACCESS_KEY_ID: credentials.accessKeyId,
-      AWS_SECRET_ACCESS_KEY: credentials.secretAccessKey,
-      AWS_EC2_METADATA_DISABLED: "true",
-      AWS_MAX_ATTEMPTS: "1",
-    };
+    scope = storageScope(s3, bucket, "e2e");
   }, 180_000);
 
   afterAll(async () => {
-    s3?.destroy();
-    await container?.stop({ remove: true, removeVolumes: true });
-  }, 30_000);
-
-  test("S3 publication faults, recovery, cleanup, and read counts", async () => {
-    await Bun.$`cargo test --locked -p limebase --lib tests::s3_ -- --ignored --test-threads=1`
-      .cwd(repo)
-      .env(env);
-  }, 1_200_000);
-
-  testCluster((name, databases) => clusterWorkspace(name, databases, env));
-
-  test("cold recovery isolates missing and corrupted checkpoints and resumes after repair", async () => {
-    const names = ["healthy", "missing", "damaged"];
-    const { start, startNode, store, prefix } = await clusterWorkspace(
-      "checkpoint-repair",
-      names,
-      env,
-    );
-    const seed = await start([
-      ...store,
-      ...names.flatMap((name) => ["--database", name]),
-    ]);
-    for (const name of names) {
-      await execute(
-        seed.url + "/databases/" + name,
-        `CREATE TABLE notes AS SELECT '${name}' AS body`,
-      );
+    try {
+      await scope?.clean();
+    } finally {
+      s3?.destroy();
+      await container?.stop({ remove: true, removeVolumes: true });
     }
-    await seed.stop();
+  }, 180_000);
 
-    const saved = new Map<string, Uint8Array>();
-    for (const name of ["missing", "damaged"]) {
-      const objects = await s3.send(
-        new ListObjectsV2Command({
-          Bucket: bucket,
-          Prefix: prefix + "/" + name + "/images/",
+  test("a failed storage run cleans its objects and preserves a neighboring prefix", async () => {
+    const neighbor = "limebase-bench/" + crypto.randomUUID() + "/control";
+    const control = { Bucket: bucket, Key: neighbor };
+    await s3.send(new PutObjectCommand({ ...control, Body: "untouched" }));
+    try {
+      for (const listVersions of [false, true]) {
+        const run = storageScope(s3, bucket, "bench", listVersions);
+        const fail = async () => {
+          try {
+            await s3.send(
+              new PutObjectCommand({
+                Bucket: bucket,
+                Key: run.prefix + "round-0/probe",
+                Body: "temporary",
+              }),
+            );
+            throw new Error("interrupted workload");
+          } finally {
+            await run.clean();
+          }
+        };
+        await expect(fail()).rejects.toThrow("interrupted workload");
+        const listing = await s3.send(
+          new ListObjectsV2Command({ Bucket: bucket, Prefix: run.prefix }),
+        );
+        expect(listing.KeyCount).toBe(0);
+      }
+      const saved = await s3.send(new GetObjectCommand(control));
+      expect(await saved.Body!.transformToString()).toBe("untouched");
+    } finally {
+      await s3.send(new DeleteObjectCommand(control));
+    }
+  });
+
+  test("S3 cleanup removes old versions, delete markers, and unfinished uploads", async () => {
+    const Bucket = "limebase-version-cleanup";
+    await s3.send(new CreateBucketCommand({ Bucket }));
+    await s3.send(
+      new PutBucketVersioningCommand({
+        Bucket,
+        VersioningConfiguration: { Status: "Enabled" },
+      }),
+    );
+    const run = storageScope(s3, Bucket, "e2e", true);
+    const target = { Bucket, Key: run.prefix + "database" };
+    try {
+      await s3.send(new PutObjectCommand({ ...target, Body: "original" }));
+      await s3.send(new PutObjectCommand({ ...target, Body: "updated" }));
+      await s3.send(new DeleteObjectCommand(target));
+      await s3.send(
+        new CreateMultipartUploadCommand({
+          Bucket,
+          Key: run.prefix + "upload",
         }),
       );
-      expect(objects.Contents).toHaveLength(1);
-      const key = objects.Contents![0].Key!;
-      const image = await s3.send(
-        new GetObjectCommand({ Bucket: bucket, Key: key }),
-      );
-      const bytes = await image.Body!.transformToByteArray();
-      expect(bytes.length).toBeGreaterThan(0);
-      saved.set(key, bytes);
-      if (name === "missing") {
-        await s3.send(new DeleteObjectCommand({ Bucket: bucket, Key: key }));
-      } else {
-        const damaged = Uint8Array.from(bytes);
-        damaged[damaged.length - 1] ^= 1;
-        await s3.send(
-          new PutObjectCommand({ Bucket: bucket, Key: key, Body: damaged }),
-        );
-      }
+      const before = await s3.send(new ListObjectVersionsCommand({ Bucket }));
+      expect(before.Versions).toHaveLength(2);
+      expect(before.DeleteMarkers).toHaveLength(1);
+    } finally {
+      await run.clean();
     }
+    const versions = await s3.send(new ListObjectVersionsCommand({ Bucket }));
+    expect(versions.Versions ?? []).toHaveLength(0);
+    expect(versions.DeleteMarkers ?? []).toHaveLength(0);
+    const uploads = await s3.send(new ListMultipartUploadsCommand({ Bucket }));
+    expect(uploads.Uploads ?? []).toHaveLength(0);
+    await s3.send(new DeleteBucketCommand({ Bucket }));
+  }, 30_000);
 
-    const [base] = nodeAddresses(1);
-    await startNode(base);
-    const healthy = base + "/databases/healthy";
-    await leaderOf([healthy]);
-    await execute(healthy, "INSERT INTO notes VALUES ('still writable')");
-    expect((await fetch(base + "/ready")).status).toBe(204);
-    for (const name of ["missing", "damaged"]) {
-      const url = base + "/databases/" + name;
-      for (const probe of ["/ready", "/ready/leader", "/ready/local"]) {
-        expect((await fetch(url + probe)).status).toBe(503);
-      }
-      await expect(
-        execute(url, selectNotes, { read: "replica" }),
-      ).rejects.toThrow(/^HTTP 503:/);
-      await expect(
-        execute(url, "INSERT INTO notes VALUES ('unverified')"),
-      ).rejects.toThrow(/^HTTP 503:/);
-    }
-    for (const [key, bytes] of saved) {
-      await s3.send(
-        new PutObjectCommand({ Bucket: bucket, Key: key, Body: bytes }),
-      );
-    }
-    for (const name of ["missing", "damaged"]) {
-      const url = base + "/databases/" + name;
-      await leaderOf([url]);
-      await eventually(() => expectNotes(url, [name], true));
-      await execute(url, "INSERT INTO notes VALUES ('repaired')");
-      await expectNotes(url, [name, "repaired"]);
-    }
-    await expectNotes(healthy, ["healthy", "still writable"]);
-  }, 90_000);
+  testStorage(() => ({ client: s3, env, bucket, scope }));
 
   test("one load-balanced SQL endpoint serves replica reads while RustFS is stopped", async () => {
     const docker = (await getContainerRuntimeClient()).container;
@@ -189,6 +161,7 @@ describe.serial("RustFS", () => {
       "cluster-bucket-outage",
       ["orders", "reports"],
       env,
+      scope.prefix,
     );
     const [ingressOrigin, ...members] = nodeAddresses(4);
     const urls = members.map((origin, i) => origin + `/members/${i}/db`);

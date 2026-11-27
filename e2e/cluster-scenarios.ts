@@ -21,8 +21,9 @@ export async function clusterWorkspace(
   name: string,
   databases: string[] = [],
   s3Env?: NodeJS.ProcessEnv,
+  parentPrefix = "",
 ) {
-  const prefix = name + "-" + crypto.randomUUID();
+  const prefix = parentPrefix + name + "-" + crypto.randomUUID();
   const env = s3Env ?? Bun.env;
   const { root, start } = await workspace(name, prefix, env);
   const store = s3Env ? ["--s3"] : ["--data-dir", join(root, "authoritative")];
@@ -72,7 +73,7 @@ export async function leaderOf(urls: string[]) {
     expect(urls).toContain(first);
     expect(new Set(leaders).size).toBe(1);
     return first;
-  });
+  }, 60_000);
 }
 
 export async function execute(
@@ -96,7 +97,7 @@ export async function execute(
       baton: options.baton,
       requests: [{ type: "execute", stmt: { sql } }],
     }),
-    signal: AbortSignal.timeout(3000),
+    signal: AbortSignal.timeout(30_000),
   });
   if (!response.ok)
     throw new Error(`HTTP ${response.status}: ${await response.text()}`);
@@ -187,7 +188,9 @@ export function testCluster(
       await expectNotes(url, ["replicated"]);
       await eventually(() => expectNotes(url, ["replicated"], true));
       await expect(
-        execute(url, "INSERT INTO notes VALUES ('illegal')", { read: "local" }),
+        execute(url, "INSERT INTO notes VALUES ('illegal')", {
+          read: "local",
+        }),
       ).rejects.toThrow(/readonly|read.only|read replica/i);
     }
 
@@ -238,7 +241,7 @@ export function testCluster(
     ).rejects.toThrow(/baton/);
     await eventually(() => expectNotes(leader, finalRows, true));
     await expectNotes(leader, finalRows);
-  }, 90_000);
+  }, 300_000);
 
   test(`peerless replacements recover one history after losing every server and its local disk`, async () => {
     const { startNode, nodeDir, start, store, prefix, env } =
@@ -313,7 +316,7 @@ export function testCluster(
     ).rejects.toThrow(/^HTTP 503/);
     await execute(winner.url, "INSERT INTO notes VALUES ('after takeover')");
     await expectNotes(winner.url, [...recovered, "after takeover"]);
-  }, 90_000);
+  }, 300_000);
 
   test("named databases keep concurrent transactions isolated across failover", async () => {
     const names = ["orders", "reports"];
@@ -369,7 +372,10 @@ export function testCluster(
     );
     expect(later.revision).toMatch(/^[1-9][0-9]*$/);
     await eventually(() =>
-      execute(orders, selectNotes, { read: "local", minimum: later.revision! }),
+      execute(orders, selectNotes, {
+        read: "local",
+        minimum: later.revision!,
+      }),
     );
     await expect(
       execute(remoteOrders, selectNotes, {
@@ -398,5 +404,5 @@ export function testCluster(
       await execute(url, "INSERT INTO notes VALUES ('recovered')");
       await eventually(() => expectNotes(url, [...durable, "recovered"], true));
     }
-  }, 75_000);
+  }, 300_000);
 }
