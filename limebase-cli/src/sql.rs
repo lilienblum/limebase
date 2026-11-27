@@ -20,6 +20,7 @@ pub struct Session {
     transaction: Option<Transaction>,
     writer: Option<OwnedSemaphorePermit>,
     dirty: bool,
+    pub committed_revision: Option<u64>,
     pub stored: HashMap<i32, String>,
 }
 
@@ -55,6 +56,12 @@ impl Engine {
 }
 
 impl Session {
+    pub fn snapshot_revision(&self) -> Option<u64> {
+        self.transaction
+            .as_ref()
+            .map(|tx| tx.receipt().revision - 1)
+    }
+
     pub fn autocommit(&self) -> bool {
         self.transaction.is_none()
     }
@@ -101,7 +108,7 @@ impl Session {
                 let _permit = self.writer.take();
                 let dirty = std::mem::take(&mut self.dirty);
                 if matches!(cmd, Cmd::Stmt(Stmt::Commit { .. })) && dirty {
-                    tx.commit().await?;
+                    self.committed_revision = Some(tx.commit().await?.revision);
                 } else {
                     tx.rollback().await?;
                 }
@@ -131,7 +138,7 @@ impl Session {
         let (_permit, tx) = engine.begin(write).await?;
         let result = run_statement(&tx, &sql, &cmd, params, want_rows).await?;
         if write {
-            tx.commit().await?;
+            self.committed_revision = Some(tx.commit().await?.revision);
         }
         Ok(result)
     }

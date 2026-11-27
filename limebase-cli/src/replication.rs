@@ -13,7 +13,7 @@ pub struct Follower {
 }
 
 impl Follower {
-    pub fn new(primary: Url, token: String, replica: ReadReplica) -> Result<Self> {
+    pub fn new(mut primary: Url, token: String, replica: ReadReplica) -> Result<Self> {
         ensure!(
             matches!(primary.scheme(), "http" | "https"),
             "expected an HTTP(S) primary"
@@ -22,7 +22,13 @@ impl Follower {
             primary.scheme() != "https" || cfg!(any(feature = "replication-tls", feature = "s3")),
             "HTTPS replication requires a build with TLS support"
         );
-        let endpoint = primary.join("/replication/v1/next")?;
+        primary
+            .path_segments_mut()
+            .expect("HTTP base URL")
+            .pop_if_empty()
+            .extend(["replication", "v1", "next"]);
+        primary.set_query(None);
+        primary.set_fragment(None);
         let client = Client::builder()
             .redirect(Policy::none())
             .connect_timeout(Duration::from_secs(10))
@@ -30,7 +36,7 @@ impl Follower {
             .build()?;
         Ok(Self {
             client,
-            endpoint,
+            endpoint: primary,
             token,
             replica,
         })

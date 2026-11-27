@@ -1,7 +1,5 @@
-mod http;
 mod ownership;
 mod replication;
-mod sql;
 
 use anyhow::{Context, Result, ensure};
 use base64::prelude::{BASE64_STANDARD, Engine as _};
@@ -44,6 +42,15 @@ struct Serve {
     listen: SocketAddr,
     #[command(flatten)]
     storage: Storage,
+    /// This node's directly reachable HTTP(S) base URL, including its mount path.
+    #[arg(long, requires = "cluster_local_dir", conflicts_with_all = ["replica_of", "promote_from", "primary_epoch", "handoff_on_shutdown"])]
+    node_url: Option<reqwest::Url>,
+    /// Base URL of another cluster member. Repeat once per other member.
+    #[arg(long, requires = "node_url")]
+    peer: Vec<reqwest::Url>,
+    /// Directory reserved for this node's local read replica.
+    #[arg(long, requires = "node_url")]
+    cluster_local_dir: Option<PathBuf>,
     /// Track uploaded payloads so cleanup can reclaim lost commit attempts.
     #[arg(long, conflicts_with = "replica_of")]
     track_uploads: bool,
@@ -112,6 +119,9 @@ async fn serve(args: Serve) -> Result<()> {
         ownership,
         listen,
         storage,
+        node_url,
+        peer,
+        cluster_local_dir,
         replica_of,
         incremental,
         track_uploads,
@@ -124,6 +134,14 @@ async fn serve(args: Serve) -> Result<()> {
         !token.is_empty() && token.bytes().all(|b| b.is_ascii_graphic()),
         "LIMEBASE_AUTH_TOKEN must be a nonempty token without whitespace"
     );
+    if let (Some(local), Some(shared)) = (&cluster_local_dir, storage.local_directory()?) {
+        std::fs::create_dir_all(local)?;
+        std::fs::create_dir_all(&shared)?;
+        ensure!(
+            local.canonicalize()? != shared.canonicalize()?,
+            "use separate directories for shared storage and the local replica"
+        );
+    }
     let mut db = storage.open()?;
     if track_uploads {
         db = db.with_cleanup_tracking();
@@ -151,6 +169,27 @@ async fn serve(args: Serve) -> Result<()> {
             "invalid LIMEBASE_REPLICATION_TOKEN"
         );
     }
+    if let Some(node_url) = node_url {
+        let listener = tokio::net::TcpListener::bind(listen).await?;
+        let cluster = limebase_server::cluster::Cluster::open(
+            db,
+            cluster_local_dir.context("set --cluster-local-dir")?,
+            node_url,
+            peer,
+            replication_token.context("set LIMEBASE_REPLICATION_TOKEN for cluster traffic")?,
+        )
+        .await?;
+        let router = cluster.router(token)?;
+        let mount = cluster.node_url().path();
+        let router = if mount == "/" {
+            router
+        } else {
+            axum::Router::new().without_v07_checks().nest(mount, router)
+        };
+        eprintln!("Serving limebase on http://{}", listener.local_addr()?);
+        axum::serve(listener, router).await?;
+        return Ok(());
+    }
     let follower = if let Some(primary) = replica_of {
         let secret = replication_token
             .clone()
@@ -171,7 +210,10 @@ async fn serve(args: Serve) -> Result<()> {
     if let Some(follower) = follower {
         tokio::spawn(follower.run());
     }
-    let server = axum::serve(listener, http::router(db.clone(), token, replication_token));
+    let server = axum::serve(
+        listener,
+        limebase_server::router(db.clone(), token, replication_token),
+    );
     if let Some(shutdown) = shutdown {
         let (send, received) = tokio::sync::oneshot::channel();
         server
@@ -192,6 +234,20 @@ async fn serve(args: Serve) -> Result<()> {
 }
 
 impl Storage {
+    fn local_directory(&self) -> Result<Option<PathBuf>> {
+        #[cfg(feature = "s3")]
+        if self.s3 {
+            return Ok(None);
+        }
+        let default = PathBuf::from("limebase-data");
+        let previous = PathBuf::from("clionedb-data");
+        Ok(Some(match &self.data_dir {
+            Some(dir) => dir.clone(),
+            None if !default.try_exists()? && previous.try_exists()? => previous,
+            None => default,
+        }))
+    }
+
     fn open(self) -> Result<limebase::Database> {
         let secret = env_setting("LIMEBASE_ENCRYPTION_KEY", "CLIONEDB_ENCRYPTION_KEY")?;
         let mut key = [0; 32];
@@ -204,22 +260,17 @@ impl Storage {
             valid_key,
             "LIMEBASE_ENCRYPTION_KEY must encode 32 bytes in standard padded Base64 or 64-digit hex"
         );
-        let prefix = Path::parse(self.prefix)?;
-        let store: Arc<dyn ObjectStore> = match self.data_dir {
+        let store: Arc<dyn ObjectStore> = match self.local_directory()? {
             #[cfg(feature = "s3")]
-            None if self.s3 => Arc::new(object_store::aws::AmazonS3Builder::from_env().build()?),
-            data_dir => {
-                let default = PathBuf::from("limebase-data");
-                let previous = PathBuf::from("clionedb-data");
-                let dir = match data_dir {
-                    Some(dir) => dir,
-                    None if !default.try_exists()? && previous.try_exists()? => previous,
-                    None => default,
-                };
+            None => Arc::new(object_store::aws::AmazonS3Builder::from_env().build()?),
+            #[cfg(not(feature = "s3"))]
+            None => unreachable!("only S3 uses a remote directory"),
+            Some(dir) => {
                 std::fs::create_dir_all(&dir)?;
                 Arc::new(LocalFileSystem::new_with_prefix(dir)?)
             }
         };
+        let prefix = Path::parse(self.prefix)?;
         Ok(limebase::Database::new(store, prefix, key))
     }
 }

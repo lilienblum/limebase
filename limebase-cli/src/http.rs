@@ -6,7 +6,7 @@ use std::{
 
 use anyhow::{Result, bail, ensure};
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     body::Body,
     extract::{Request, State},
     http::{HeaderMap, StatusCode, header},
@@ -23,36 +23,20 @@ use uuid::Uuid;
 use crate::sql::{Engine, Session};
 
 type Sessions = Mutex<HashMap<String, (Instant, Session)>>;
-struct Server {
+pub(crate) struct Server {
     engine: Engine,
     sessions: Sessions,
+    baton_prefix: String,
 }
-type App = Arc<Server>;
-type Failure = (StatusCode, String);
+pub(crate) type App = Arc<Server>;
+pub(crate) type Failure = (StatusCode, String);
+
+pub(crate) const COMMIT_REVISION: &str = "x-limebase-commit-revision";
 
 pub fn router(db: limebase::Database, token: String, replication_token: Option<String>) -> Router {
-    let app = Arc::new(Server {
-        engine: Engine {
-            db,
-            writer: Arc::new(Semaphore::new(1)),
-        },
-        sessions: Mutex::default(),
-    });
-    let weak = Arc::downgrade(&app);
-    tokio::spawn(async move {
-        loop {
-            tokio::time::sleep(Duration::from_secs(5)).await;
-            let Some(app) = weak.upgrade() else { break };
-            app.sessions
-                .lock()
-                .unwrap()
-                .retain(|_, (expiry, _)| *expiry > Instant::now());
-        }
-    });
-    let mut routes = Router::new()
-        .route("/v2/pipeline", post(pipeline))
-        .route("/v3/pipeline", post(pipeline))
-        .route("/v3/cursor", post(cursor))
+    let app = Server::new(db, String::new());
+    let mut routes = sql_routes()
+        .layer(Extension(app.clone()))
         .route_layer(middleware::from_fn_with_state(Arc::new(token), authorize));
     if !app.engine.db.is_read_only()
         && let Some(token) = replication_token
@@ -60,10 +44,18 @@ pub fn router(db: limebase::Database, token: String, replication_token: Option<S
         routes = routes.merge(
             Router::new()
                 .route("/replication/v1/next", post(next_change))
+                .with_state(app)
                 .route_layer(middleware::from_fn_with_state(Arc::new(token), authorize)),
         );
     }
-    routes.with_state(app)
+    routes
+}
+
+pub(crate) fn sql_routes() -> Router {
+    Router::new()
+        .route("/v2/pipeline", post(pipeline))
+        .route("/v3/pipeline", post(pipeline))
+        .route("/v3/cursor", post(cursor))
 }
 
 async fn next_change(
@@ -81,7 +73,7 @@ async fn next_change(
     }
 }
 
-async fn authorize(
+pub(crate) async fn authorize(
     State(token): State<Arc<String>>,
     headers: HeaderMap,
     req: Request,
@@ -104,6 +96,42 @@ async fn authorize(
 }
 
 impl Server {
+    pub(crate) fn new(db: limebase::Database, baton_prefix: String) -> App {
+        let app = Arc::new(Self {
+            engine: Engine {
+                db,
+                writer: Arc::new(Semaphore::new(1)),
+            },
+            sessions: Mutex::default(),
+            baton_prefix,
+        });
+        let weak = Arc::downgrade(&app);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                let Some(app) = weak.upgrade() else { break };
+                app.sessions
+                    .lock()
+                    .unwrap()
+                    .retain(|_, (expiry, _)| *expiry > Instant::now());
+            }
+        });
+        app
+    }
+
+    pub(crate) fn check_snapshot(&self, baton: &str, minimum: u64) -> Result<(), Failure> {
+        if let Some((expiry, session)) = self.sessions.lock().unwrap().get(baton)
+            && *expiry > Instant::now()
+            && session.snapshot_revision().is_some_and(|rev| rev < minimum)
+        {
+            return Err((
+                StatusCode::CONFLICT,
+                "open transaction predates the requested revision".into(),
+            ));
+        }
+        Ok(())
+    }
+
     fn take(&self, baton: Option<String>) -> Result<Session, Failure> {
         let Some(baton) = baton else {
             return Ok(Session::default());
@@ -121,7 +149,7 @@ impl Server {
         if session.autocommit() && session.stored.is_empty() {
             return None;
         }
-        let baton = Uuid::new_v4().to_string();
+        let baton = format!("{}{}", self.baton_prefix, Uuid::new_v4());
         self.sessions.lock().unwrap().insert(
             baton.clone(),
             (Instant::now() + Duration::from_secs(30), session),
@@ -146,9 +174,9 @@ fn sql_error(err: anyhow::Error) -> p::Error {
 }
 
 async fn pipeline(
-    State(app): State<App>,
+    Extension(app): Extension<App>,
     Json(body): Json<p::PipelineReqBody>,
-) -> Result<Json<p::PipelineRespBody>, Failure> {
+) -> Result<Response, Failure> {
     let close = matches!(body.requests.last(), Some(p::StreamRequest::Close(_)));
     if body
         .requests
@@ -172,12 +200,24 @@ async fn pipeline(
             },
         });
     }
+    let revision = session.committed_revision.take();
     let baton = if close { None } else { app.retain(session) };
-    Ok(Json(p::PipelineRespBody {
-        baton,
-        base_url: None,
-        results,
-    }))
+    Ok(with_revision(
+        Json(p::PipelineRespBody {
+            baton,
+            base_url: None,
+            results,
+        }),
+        revision,
+    ))
+}
+
+fn with_revision(reply: impl IntoResponse, revision: Option<u64>) -> Response {
+    let mut reply = reply.into_response();
+    if let Some(revision) = revision {
+        reply.headers_mut().insert(COMMIT_REVISION, revision.into());
+    }
+    reply
 }
 
 async fn dispatch(
@@ -294,7 +334,7 @@ async fn batch(engine: &Engine, session: &mut Session, batch: p::Batch) -> p::Ba
 }
 
 async fn cursor(
-    State(app): State<App>,
+    Extension(app): Extension<App>,
     Json(body): Json<p::CursorReqBody>,
 ) -> Result<Response, Failure> {
     validate_batch(&body.batch).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
@@ -305,6 +345,7 @@ async fn cursor(
         serde_json::to_writer(&mut body, &value).expect("writing JSON to Vec");
         body.push(b'\n');
     };
+    let revision = session.committed_revision.take();
     line(serde_json::json!({"baton":app.retain(session), "base_url":null}));
     for (step, (result, err)) in batch
         .step_results
@@ -324,9 +365,11 @@ async fn cursor(
             line(serde_json::json!({"type":"step_error","step":step,"error":error}));
         }
     }
-    Ok((
-        [(header::CONTENT_TYPE, "application/x-ndjson")],
-        Body::from(body),
-    )
-        .into_response())
+    Ok(with_revision(
+        (
+            [(header::CONTENT_TYPE, "application/x-ndjson")],
+            Body::from(body),
+        ),
+        revision,
+    ))
 }
