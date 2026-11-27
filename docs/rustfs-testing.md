@@ -1,6 +1,8 @@
-# Testing with RustFS
+# Storage testing and benchmarks
 
-RustFS 1.0.7 passed all six Limebase S3 tests on an Apple silicon Mac, using a single server, a fresh bucket, and a loopback endpoint. The suite covers competing publications, lost replies, paged reads, recovery, and cleanup. Use the same suite against each live backend when qualifying it for deployment. [RustFS release](https://github.com/rustfs/rustfs/releases/tag/1.0.7)
+The default test suite uses a disposable RustFS container to exercise real S3 calls. Separate targets run the storage scenarios against an existing Amazon S3 or Cloudflare R2 bucket. The performance benchmark runs on local RustFS or remote R2.
+
+## Testing with RustFS
 
 Start your local Docker engine and run the full suite from the repository root. Mise supplies the project toolchain.
 
@@ -8,10 +10,11 @@ Start your local Docker engine and run the full suite from the repository root. 
 mise run test
 ```
 
-Bun builds the CLI, runs the Rust workspace and SDK tests, and exercises the cluster against both filesystem storage and RustFS. The RustFS suite starts its own `rustfs/rustfs:1.0.7` container in `beforeAll`, creates credentials and a bucket, and removes the container and its volumes in `afterAll`. Each scenario uses a fresh object prefix. Docker startup or storage-test failures fail the run. To rerun only the RustFS cases, use `mise exec -- bun test e2e/rustfs.test.ts`.
+Bun builds the CLI, runs the Rust workspace and SDK tests, and exercises the cluster against both filesystem storage and RustFS. The RustFS suite starts its own `rustfs/rustfs:1.0.7` container in `beforeAll`, creates credentials and a bucket, and removes the container and its volumes in `afterAll`. Each scenario uses a fresh object prefix. Docker startup or storage-test failures fail the run. To rerun just the container-backed tests, use `mise run e2e rustfs`. The table includes scenarios from the full suite.
 
 | Failure exercised                                                    | What the tests verify                                                                                                                                                                            |
 | -------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Conflicting environment settings in an embedded host                 | Two embedded peers use the supplied bucket, credentials, key, tokens and transport to reopen committed data and forward SQL.                                                                     |
 | Competing replacements or an active writer lost during a transaction | A fresh leader recovers acknowledged rows, drops uncommitted changes, and rejects the previous transaction handle.                                                                               |
 | Concurrent commits and lagging replicas across named databases       | One commit consumes a transaction handle. A pinned read keeps its snapshot and reports a conflict if the client requires a newer revision.                                                       |
 | Missing or damaged checkpoints on cold startup                       | Affected databases reject reads and writes, a healthy sibling stays writable, and restoring the original objects lets recovery finish.                                                           |
@@ -29,13 +32,13 @@ Bun builds the CLI, runs the Rust workspace and SDK tests, and exercises the clu
 | Existing Amazon S3 bucket     | `mise run e2e s3`     | `AWS_BUCKET`, `AWS_REGION`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` | `AWS_SESSION_TOKEN`, `AWS_ENDPOINT` for a custom S3 endpoint |
 | Existing Cloudflare R2 bucket | `mise run e2e r2`     | `R2_BUCKET`, `R2_ENDPOINT`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`   | `R2_SESSION_TOKEN`                                           |
 
-Use an R2 account S3 endpoint such as `https://<account-id>.r2.cloudflarestorage.com`. The cloud suites launch local Limebase processes against the selected bucket. They exercise publication faults, writer failover, replica reads, cross-database transactions, recovery after losing every node, and recovery from a damaged checkpoint. The RustFS suite also stops its container to exercise a total storage outage. [S3 test entry point](../e2e/s3.ts) · [R2 test entry point](../e2e/r2.ts)
+Use an R2 account S3 endpoint such as `https://<account-id>.r2.cloudflarestorage.com`. The cloud suites launch local Limebase processes against the selected bucket. They exercise embedded configuration, publication faults, writer failover, replica reads, transaction isolation between named databases, recovery after losing every node, and recovery from a damaged checkpoint. The RustFS suite also stops its container to exercise a total storage outage. [S3 test entry point](../e2e/s3.ts) · [R2 test entry point](../e2e/r2.ts)
 
 Each suite prints its unique `limebase-e2e/<uuid>/` prefix. Teardown stops the test servers, aborts unfinished uploads in that prefix, and removes its objects. On S3 it also removes object versions and delete markers. Credentials need bucket listing, object reads and writes, deletes, and permission to list and abort multipart uploads. On S3, grant `s3:ListBucketVersions` and `s3:DeleteObjectVersion` for version cleanup. A cleanup error fails the suite. If the runner is forcibly killed, its printed prefix identifies the test data. [Amazon S3 version listing](https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListObjectVersions.html)
 
 ## Cluster benchmark
 
-Run `mise run bench s3` for a disposable local RustFS container. To run the same workload against an existing Cloudflare R2 test bucket, set `R2_ENDPOINT` to the account's HTTPS S3 endpoint, `R2_BUCKET` to the bucket name, and `R2_ACCESS_KEY_ID` and `R2_SECRET_ACCESS_KEY` to its S3 credentials. Temporary credentials also use `R2_SESSION_TOKEN`. Then run `mise run bench r2`. Use the same bucket permissions as the R2 end-to-end suite, including multipart cleanup. [Cloudflare R2 S3 credentials](https://developers.cloudflare.com/r2/api/tokens/)
+The `s3` benchmark target starts local RustFS. The `s3` end-to-end target uses your configured Amazon S3 bucket. To run the same workload against an existing Cloudflare R2 test bucket, set `R2_ENDPOINT` to the account's HTTPS S3 endpoint, `R2_BUCKET` to the bucket name, and `R2_ACCESS_KEY_ID` and `R2_SECRET_ACCESS_KEY` to its S3 credentials. Temporary credentials also use `R2_SESSION_TOKEN`. Then run `mise run bench r2`. Use the same bucket permissions as the R2 end-to-end suite, including multipart cleanup. [Cloudflare R2 S3 credentials](https://developers.cloudflare.com/r2/api/tokens/)
 
 Each run prints its unique `limebase-bench/<uuid>/` prefix. After stopping the servers, the benchmark deletes the objects under that prefix and checks that it is empty, including on assertion failures. If the runner is forcibly killed, the printed prefix identifies the objects to remove. The local run also removes the container and its volumes. The R2 run uses the existing bucket. The two benchmarks run separately from the regular test suite.
 

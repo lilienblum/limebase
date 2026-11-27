@@ -4,11 +4,13 @@
 
 Limebase is a self-hosted SQL database built on Turso that keeps your data in your S3 or Cloudflare R2 bucket. Run it as a standalone server and connect over HTTP, or embed the Rust library in your own server and bring your own API.
 
-The goal is to make servers replaceable. A new server can reopen the database from the same bucket and prefix with the original encryption key.
+In a cluster, clients use one load-balanced SQL endpoint. Any member can accept a request. One elected leader per database publishes commits to the bucket, and each member keeps a local read replica. If every server is lost, a new member can recover acknowledged writes from the bucket with the original prefix and encryption key.
+
+![One SQL endpoint routes to three peers. Followers forward leader requests, pull published changes and serve verified replica reads.](docs/replication.svg)
 
 ## Start a server
 
-From the repository root, start a server for a new local database with Cargo and OpenSSL. Save the encryption key and reuse it to reopen the database.
+From the repository root, start a single server backed by a local directory. Generate the encryption key once and save it for subsequent starts.
 
 ```sh
 export LIMEBASE_AUTH_TOKEN=local-dev-token
@@ -30,7 +32,7 @@ console.log((await db.execute("SELECT 1 AS ready")).rows);
 db.close();
 ```
 
-For bucket and replica options, run `cargo run -p limebase-server -- serve --help`.
+The commands below use the `limebase` binary. To install it from this checkout, run `cargo install --locked --path limebase-server`. For all storage and cluster options, run `limebase serve --help`.
 
 ## Serve multiple databases
 
@@ -50,13 +52,15 @@ For a manual read replica, declare the same names and pass the primary's base UR
 
 ## Run a peer cluster
 
-Point your load balancer at all members. Each member runs the same server and can accept SQL. Use a load balancer with locality-aware routing to send clients to a nearby node. Each node also needs its own directly reachable address for peer traffic.
+In the diagram, Tokyo holds the writer role for one database. Any member can become its next leader. The load balancer chooses the ingress member and can prefer one near the client. Each member also has a directly reachable URL for forwarding and replication.
+
+The leader uploads the encrypted payload and publishes its numbered commit record before acknowledging the write. An acknowledged write can survive the loss of every server even if no follower has applied it yet. Followers long-poll the leader for committed changes.
+
+On each CLI server, supply the same `LIMEBASE_ENCRYPTION_KEY`, `LIMEBASE_AUTH_TOKEN`, and a shared `LIMEBASE_REPLICATION_TOKEN` dedicated to peer traffic. Configure `AWS_BUCKET`, `AWS_REGION`, and credentials for the shared bucket. For R2, set `AWS_REGION=auto` and `AWS_ENDPOINT` to the account’s S3 endpoint.
 
 For example, run this on the first LAX node. On the Tokyo and second LAX nodes, change `--node-url` to that member’s address and list the other two with `--peer`.
 
 ```sh
-# Configure AWS_BUCKET, AWS_REGION and AWS credentials. All members share the
-# database encryption key, the client token, and a separate replication token.
 limebase serve --listen 0.0.0.0:8080 --s3 --prefix databases/main \
   --node-url https://lax-1.example.com \
   --peer https://tko.example.com --peer https://lax-2.example.com \
@@ -65,20 +69,20 @@ limebase serve --listen 0.0.0.0:8080 --s3 --prefix databases/main \
 
 All three members use the same bucket and storage prefix. Each has its own persistent replica directory. The example assumes HTTPS terminates at a proxy for each advertised address. `--node-url` and `--peer` also accept base URLs with paths. For example, `--node-url https://example.com/foobar` mounts the CLI server at `/foobar`. Configure a reverse proxy to forward that path intact.
 
-| Client request                       | Where it runs                                                                                                                                                        |
-| ------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Ordinary SQL, including writes       | The receiving node executes on the elected leader or forwards the request to it. The leader acknowledges a write once its encrypted commit is durable in the bucket. |
-| Read with `x-limebase-read: local`   | The receiving node serves its verified local snapshot. It returns HTTP 503 while warming.                                                                            |
-| Read with `x-limebase-read: replica` | Uses the local snapshot if ready, or forwards once to a responding peer with a ready replica. Both replica modes are read-only and can lag.                          |
-| Next request in a transaction        | Its Hrana baton routes it to the original node even when another member receives the request. If the executing node dies, open a new transaction.                    |
+| Client request                       | Where it runs                                                                                                                                     |
+| ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Default or `x-limebase-read: leader` | Runs on the elected leader. A follower forwards the request once, including ordinary SELECTs.                                                     |
+| Read with `x-limebase-read: local`   | The receiving node serves its verified local snapshot. It returns HTTP 503 while warming.                                                         |
+| Read with `x-limebase-read: replica` | Uses the local snapshot if ready, or forwards once to a responding peer with a ready replica. Both replica modes are read-only and can lag.       |
+| Next request in a transaction        | Its Hrana baton routes it to the original node even when another member receives the request. If the executing node dies, open a new transaction. |
 
-Successful HTTP commits return `x-limebase-commit-revision`. Send that value as `x-limebase-min-revision` on a replica read to observe at least that revision. If no eligible replica has applied it yet, the server returns HTTP 503. An already-open read transaction keeps its original snapshot.
+Successful HTTP commits return `x-limebase-commit-revision`. Send that value as `x-limebase-min-revision` on a replica read to observe at least that revision. If no eligible replica has applied it yet, the server returns HTTP 503. A pinned read transaction keeps its original snapshot and returns HTTP 409 if the requested revision is newer.
 
 Use **`GET /ready` as the health check for one load-balancer pool**. Send writes and replica reads to the same SQL URL. During a bucket outage, requests with `x-limebase-read: replica` can still read from a reachable verified copy. New leader requests, including writes, return HTTP 503 when the writer cannot verify ownership. Writes resume once the writer can commit to the bucket again.
 
 `/ready` returns HTTP 204 if a member can serve local replica reads, forward replica reads to a ready peer, or reach the writer. It returns HTTP 503 when all three paths are unavailable. Use `/ready/leader` to monitor the writer path and `/ready/local` to monitor this member’s replica. A joining member can forward requests while its local replica warms up.
 
-A sustained loss of the leader’s SQL path allows a majority of configured members to authorize a replacement. If the leader stops renewing its bucket heartbeat, one survivor can take over. A successful transfer fences the previous writer in the same durable history as SQL commits. If a connection breaks during a write, check the outcome before retrying. [Storage and failover](docs/storage-format.md#automatic-cluster-ownership)
+Members measure their own bucket latency. Lower latency gives a candidate priority during an election. A healthy leader keeps its role when another node measures a faster response. If the leader still reaches the bucket but a majority loses its SQL path, that majority can authorize a replacement that can reach the bucket. If the leader stops renewing its bucket heartbeat, a single survivor with bucket access can take over. A successful transfer fences the previous writer in the same durable history as SQL commits. If a connection breaks during a write, check the outcome before retrying. [Storage and failover](docs/storage-format.md#automatic-cluster-ownership)
 
 ### Recover after losing every server
 
@@ -89,11 +93,33 @@ limebase serve --listen 0.0.0.0:8080 --s3 --prefix databases/main \
   --node-url https://replacement.example.com --cluster-local-dir ./replica
 ```
 
-Point the load balancer at the replacement. Once it observes that the previous owner has stopped renewing, it restores the committed state, claims a new epoch and accepts writes. A still-active bucket owner keeps its epoch during a peerless recovery attempt. To rebuild a multi-node deployment, configure the new membership consistently on all participating nodes. Keep the database key outside the servers. A brand-new standalone deployment can use plain `limebase serve --s3` to run without cluster election or a replica directory.
+Point the load balancer at the replacement. Once it observes that the previous owner has stopped renewing, it restores the committed state, claims a new epoch and accepts writes. A still-active bucket owner keeps its epoch during a peerless recovery attempt. To rebuild a multi-node deployment, configure the new membership consistently on all participating nodes. Keep the database key outside the servers. For a new single-server deployment, `limebase serve --s3` runs without election or a replica directory. To recover a database previously owned by a cluster, use the replacement command above so the new member acquires a writer epoch.
 
-If only a member’s replica disk is lost, restart that member with an empty replica directory and its existing peer configuration. It can forward SQL to the healthy writer while it rebuilds local reads.
+If only a replica disk is lost, give the member an empty directory and its existing peer configuration. While it warms, it can forward leader requests and route replica reads to a ready peer. It installs the latest checkpoint and subsequent WAL for a selected revision, verifies them, then enables local reads. A restarted member with an existing replica checks its saved receipt against the bucket before serving that copy.
 
 ### Embed a member in another server
+
+Pass the object store, storage prefix, and 32-byte encryption key to `Database::new`. The host also supplies replica directories, member URLs, and authentication tokens. Each SQL connection uses in-memory temporary storage by default. For S3 or R2, `s3_store` accepts the host's credential provider and HTTP client.
+
+```rust,ignore
+use limebase::{Database, object_store::{StaticCredentialProvider, aws::AwsCredential, client::HttpClient}};
+use std::sync::Arc;
+
+let credentials = Arc::new(StaticCredentialProvider::new(AwsCredential {
+    key_id: access_key_id, secret_key: secret_access_key, token: session_token,
+}));
+let http = limebase_server::cluster::PeerTransport::direct_builder()
+    .timeout(std::time::Duration::from_secs(30))
+    .build()?;
+let store = Arc::new(limebase::s3_store(
+    &bucket, &region, endpoint.as_deref(), credentials, HttpClient::new(http),
+)?);
+let database = Database::new(store.clone(), prefix, encryption_key);
+```
+
+For Amazon S3, pass the bucket's region and `None` for the regional endpoint. For R2, pass `auto` and the account's HTTPS endpoint. The HTTP client controls bucket TLS, proxying and timeouts. Embedded peer connections use direct routing and bundled public CA roots by default. For a private CA or explicit proxy, customize `PeerTransport::direct_builder()` in `PeerTransport::from_builder` and pass the transport to `Cluster::open_with_transport` or `cluster_router_with_transport`.
+
+Limebase's environment-based deployment configuration lives in the standalone CLI. The embedded SQL engine, Turso 0.8.4, separately reads `TESTING` when sizing its buffer pool. [Turso database initialization](https://docs.rs/crate/turso_core/0.8.4/source/database.rs#742)
 
 The `limebase-server` package exports the `limebase_server` Rust library. Each member advertises the full base URL that reaches its own router. Members can share a hostname when their paths route to different members. Give `Cluster::open` the same authoritative `limebase::Database` configuration as the other members, then nest its routes in the existing Axum application.
 
@@ -116,7 +142,7 @@ use std::collections::BTreeMap;
 let mut databases = BTreeMap::new();
 for name in ["main", "reports"] {
     let name: DatabaseName = name.parse()?;
-    let db = limebase::Database::new(store.clone(), name.storage_prefix(&parent), key);
+    let db = limebase::Database::new(store.clone(), name.storage_prefix(&parent), encryption_key);
     databases.insert(name, db);
 }
 let routes = cluster_router(
@@ -127,7 +153,7 @@ let app = app.nest("/foobar", routes);
 
 A host with its own SQL API can mount `cluster.peer_router()`, use `cluster.local_database()` for replica reads, and call `cluster.route().await` for leader requests. The returned route contains the local fenced database or the address to forward to. With this setup, members probe the authenticated peer writer endpoint. Hosts that expose a separate SQL path should also check that path from the load balancer. Mounting `cluster.router(client_token)` enables end-to-end Hrana probes between members. [Embedded cluster API](limebase-server/src/cluster.rs)
 
-Single-server operation and manually configured read replicas (`--replica-of`) are also supported. [Manual writer ownership](docs/storage-format.md#format-3-and-writer-ownership)
+For a fixed primary with manually configured read replicas, use `--replica-of`. The operator manages promotion and handoff in that deployment. [Manual writer ownership](docs/storage-format.md#manual-writer-ownership)
 
 ## Performance
 
@@ -151,4 +177,4 @@ Run the storage end-to-end suite with `mise run e2e rustfs` locally, `mise run e
 
 Run `mise exec -- hk install --mise` once per clone to install the pre-commit hook. It runs `bun fmt` on supported files and rustfmt on Rust sources, stages formatting changes, and restores any unstaged edits. [Hook configuration](hk.pkl) · [hk setup](https://hk.jdx.dev/getting_started)
 
-[MIT license](https://github.com/lilienblum/limebase/blob/v0/LICENSE)
+[MIT license](LICENSE)

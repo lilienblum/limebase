@@ -1,76 +1,92 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="700" height="288" viewBox="0 0 700 288" role="img" aria-labelledby="title description">
-  <title id="title">Limebase with a primary and two read replicas</title>
-  <desc id="description">An app sends SQL to the primary. The primary saves encrypted commits to object storage and sends committed changes to two read replicas.</desc>
-  <style>
-    @media (prefers-reduced-motion: reduce) {
-      .pulse { display: none; }
-    }
-  </style>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 380" role="img" aria-labelledby="title description">
+  <title id="title">One SQL endpoint for three Limebase peers</title>
+  <desc id="description">The load balancer can send SQL to either LAX member or the Tokyo member. Tokyo is the elected leader for the database shown. Followers forward leader requests to Tokyo and long-poll its feed for committed data. Any member with a verified replica can serve replica reads. The leader publishes commits to the shared bucket before acknowledging them. Members probe storage and can recover from it.</desc>
   <defs>
-    <marker id="arrow" viewBox="0 0 8 8" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto" markerUnits="userSpaceOnUse">
-      <path d="M0 0L8 4L0 8Z" fill="#9baa9e"/>
+    <marker id="arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M0 0 8 4 0 8Z" fill="#adc0b1"/>
     </marker>
-    <marker id="commit-arrow" viewBox="0 0 8 8" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto" markerUnits="userSpaceOnUse">
-      <path d="M0 0L8 4L0 8Z" fill="#cbe58b"/>
+    <marker id="commit-arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M0 0 8 4 0 8Z" fill="#cbe58b"/>
     </marker>
   </defs>
+  <style>
+    text { font-family: system-ui, -apple-system, sans-serif; text-anchor: middle; }
+    .name { font-size: 21px; font-weight: 650; fill: #f4f3eb; }
+    .detail { font-size: 15px; fill: #c1cdc3; }
+    .label { font-size: 14px; font-weight: 550; fill: #c1cdc3; }
+    .wire, .commit { fill: none; stroke-width: 2; stroke-linejoin: round; }
+    .wire { stroke: #adc0b1; marker-end: url(#arrow); }
+    .commit { stroke: #cbe58b; marker-end: url(#commit-arrow); }
+    .box { fill: #1b231d; stroke: #536657; }
+    .accent { fill: #e0f2af; }
+    @media (prefers-reduced-motion: reduce) { .pulse { display: none; } }
+  </style>
+  <rect x="1" y="1" width="878" height="378" rx="18" fill="#111512" stroke="#354237"/>
 
-  <rect x="0.5" y="0.5" width="699" height="287" rx="19" fill="#111512" stroke="#2c372e"/>
+  <!-- A single pool selects an ingress member for each request. -->
+  <path id="client-sql" class="wire" d="M207 57H340"/>
+  <text class="label" x="274" y="47">SQL</text>
+  <path class="wire" d="M440 84V151"/>
+  <path id="to-ingress" class="wire" d="M440 84V108H131V151"/>
+  <path class="wire" d="M440 108H749V151"/>
+  <rect class="box" x="55" y="30" width="152" height="54" rx="11"/>
+  <text class="name" x="131" y="64">Your app</text>
+  <rect class="box" x="340" y="18" width="200" height="66" rx="11"/>
+  <text class="name" x="440" y="47">Load balancer</text>
+  <text class="detail" x="440" y="69">One SQL endpoint</text>
 
-  <g fill="none" stroke="#9baa9e" stroke-width="1.7" stroke-linecap="round" marker-end="url(#arrow)">
-    <path id="sql" d="M146 149H217"/>
-    <path id="feed" d="M374 154H508"/>
-    <path d="M433 154Q445 154 445 166V220Q445 232 457 232H508"/>
+  <!-- Upper arrows follow leader requests. Lower arrows follow long-poll replies. -->
+  <g class="wire">
+    <path id="forward" d="M223 184H344"/><path d="M657 184H536"/>
+    <path id="replicate" d="M344 211H223"/><path d="M536 211H657"/>
   </g>
-  <path id="publish" d="M374 127H407Q421 127 421 113V70Q421 56 435 56H508" fill="none" stroke="#cbe58b" stroke-width="1.7" stroke-linecap="round" marker-end="url(#commit-arrow)"/>
-  <path id="second-feed" d="M374 154H433Q445 154 445 166V220Q445 232 457 232H508" fill="none" stroke="none"/>
-
-  <g font-family="system-ui, -apple-system, sans-serif" font-size="13" font-weight="600">
-    <text x="182" y="138" text-anchor="middle" fill="#b5c1b7">SQL</text>
-    <text x="497" y="45" text-anchor="end" fill="#cbe58b">Encrypted commits</text>
-    <text x="441" y="144" text-anchor="middle" fill="#b5c1b7">Change feed</text>
-  </g>
-
-  <g fill="#1b231d" stroke="#465649">
-    <rect x="24" y="114" width="122" height="70" rx="12"/>
-    <rect x="512" y="24" width="164" height="64" rx="12"/>
-    <rect x="512" y="122" width="164" height="64" rx="12"/>
-    <rect x="512" y="200" width="164" height="64" rx="12"/>
-  </g>
-  <rect x="221" y="114" width="153" height="70" rx="12" fill="#293425" stroke="#a9c76e" stroke-width="1.2"/>
-
-  <g font-family="system-ui, -apple-system, sans-serif">
-    <g fill="#f4f3eb" font-size="17" font-weight="650">
-      <text x="85" y="155" text-anchor="middle">Your app</text>
-      <text x="238" y="145" fill="#e3f3b8">Primary</text>
-      <text x="528" y="52">Object storage</text>
-      <text x="528" y="150">Replica 1</text>
-      <text x="528" y="228">Replica 2</text>
-    </g>
-    <g fill="#b8c4b9" font-size="13" font-weight="500">
-      <text x="238" y="165">Reads and writes</text>
-      <text x="528" y="72">S3 or R2</text>
-      <text x="528" y="170">Read-only</text>
-      <text x="528" y="248">Read-only</text>
-    </g>
+  <g class="label">
+    <text x="284" y="176">Forward SQL</text><text x="596" y="176">Forward SQL</text>
+    <text x="284" y="232">Pulled changes</text><text x="596" y="232">Pulled changes</text>
   </g>
 
-  <g class="pulse" fill="#cbe58b" aria-hidden="true">
-    <circle r="3.2" opacity="0">
-      <animateMotion begin="0.2s" dur="0.7s"><mpath href="#sql"/></animateMotion>
-      <animate attributeName="opacity" values="0;1;1;0" keyTimes="0;0.15;0.85;1" begin="0.2s" dur="0.7s"/>
+  <rect class="box" x="39" y="152" width="184" height="90" rx="12"/>
+  <rect x="344" y="152" width="192" height="90" rx="12" fill="#293425" stroke="#b5d37b" stroke-width="1.5"/>
+  <rect class="box" x="657" y="152" width="184" height="90" rx="12"/>
+  <g class="name">
+    <text x="131" y="185">LAX 1</text><text class="accent" x="440" y="185">Tokyo</text><text x="749" y="185">LAX 2</text>
+  </g>
+  <g class="detail">
+    <text x="131" y="217">Local replica</text><text class="accent" x="440" y="217">Elected leader</text><text x="749" y="217">Local replica</text>
+  </g>
+
+  <path class="wire" stroke-dasharray="5 5" d="M131 242V330H323"/>
+  <path class="wire" stroke-dasharray="5 5" d="M749 242V330H557"/>
+  <path id="publish" class="commit" d="M440 242V296"/>
+  <g class="label">
+    <text x="226" y="319">Probe / recover</text><text x="654" y="319">Probe / recover</text>
+    <text class="accent" x="526" y="275">Publish before ack</text>
+  </g>
+  <rect class="box" x="324" y="297" width="232" height="66" rx="11"/>
+  <text class="name" x="440" y="326">Shared bucket</text>
+  <text class="detail" x="440" y="348">Amazon S3 or Cloudflare R2</text>
+
+  <!-- Follow one write through LAX 1, then its asynchronous replication. -->
+  <g class="pulse" fill="#e0f2af" aria-hidden="true">
+    <circle r="4" opacity="0">
+      <animateMotion begin="0.2s" dur="0.45s"><mpath href="#client-sql"/></animateMotion>
+      <animate attributeName="opacity" values="0;1;1;0" keyTimes="0;0.1;0.9;1" begin="0.2s" dur="0.45s"/>
     </circle>
-    <circle r="3.2" opacity="0">
-      <animateMotion begin="1s" dur="1.2s"><mpath href="#publish"/></animateMotion>
-      <animate attributeName="opacity" values="0;1;1;0" keyTimes="0;0.15;0.85;1" begin="1s" dur="1.2s"/>
+    <circle r="4" opacity="0">
+      <animateMotion begin="0.7s" dur="0.9s"><mpath href="#to-ingress"/></animateMotion>
+      <animate attributeName="opacity" values="0;1;1;0" keyTimes="0;0.1;0.9;1" begin="0.7s" dur="0.9s"/>
     </circle>
-    <circle r="3.2" opacity="0">
-      <animateMotion begin="2.35s" dur="1s"><mpath href="#feed"/></animateMotion>
-      <animate attributeName="opacity" values="0;1;1;0" keyTimes="0;0.15;0.85;1" begin="2.35s" dur="1s"/>
+    <circle r="4" opacity="0">
+      <animateMotion begin="1.7s" dur="0.5s"><mpath href="#forward"/></animateMotion>
+      <animate attributeName="opacity" values="0;1;1;0" keyTimes="0;0.1;0.9;1" begin="1.7s" dur="0.5s"/>
     </circle>
-    <circle r="3.2" opacity="0">
-      <animateMotion begin="2.75s" dur="1.45s"><mpath href="#second-feed"/></animateMotion>
-      <animate attributeName="opacity" values="0;1;1;0" keyTimes="0;0.15;0.85;1" begin="2.75s" dur="1.45s"/>
+    <circle r="4" opacity="0">
+      <animateMotion begin="2.3s" dur="0.55s"><mpath href="#publish"/></animateMotion>
+      <animate attributeName="opacity" values="0;1;1;0" keyTimes="0;0.1;0.9;1" begin="2.3s" dur="0.55s"/>
+    </circle>
+    <circle r="4" opacity="0">
+      <animateMotion begin="3.1s" dur="0.6s"><mpath href="#replicate"/></animateMotion>
+      <animate attributeName="opacity" values="0;1;1;0" keyTimes="0;0.1;0.9;1" begin="3.1s" dur="0.6s"/>
     </circle>
   </g>
 </svg>
