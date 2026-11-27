@@ -436,14 +436,14 @@ impl Baseline {
 // Turso's recovery stops at the last valid commit if a WAL is torn. A remote
 // publication must cover the complete advertised tail, including its last frame.
 #[derive(Default, Clone)]
-struct WalVerifier {
+pub(super) struct WalVerifier {
     state: Option<(WalHeader, (u32, u32))>,
 }
 
 impl WalVerifier {
     /// Each object must end on a valid commit frame. The first object also
     /// contains the native WAL header. Carry the rolling checksum across PUTs.
-    fn append(&mut self, mut bytes: &[u8]) -> bool {
+    pub(super) fn append(&mut self, mut bytes: &[u8]) -> bool {
         if self.state.is_none() {
             if bytes.len() < WAL_HEADER_SIZE {
                 return false;

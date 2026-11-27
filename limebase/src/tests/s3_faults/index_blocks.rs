@@ -55,7 +55,7 @@ async fn indexed_read(db: &Database, id: i64) -> Result<i64> {
 async fn s3_cold_indexed_read_fetches_only_its_checkpoint_index_blocks() -> Result<()> {
     // Only the cold SQL process uses the metered transport. The writer, test
     // inspections and scoped cleanup do not contribute to the access count.
-    let store = Arc::new(AmazonS3Builder::from_env().build()?);
+    let store = Arc::new(s3_test_builder().build()?);
     for rows in [64, 4096] {
         let prefix = s3_test_prefix();
         let writer = Database::new(store.clone(), prefix.clone(), KEY).with_paged_checkpoints();
@@ -91,7 +91,7 @@ async fn s3_cold_indexed_read_fetches_only_its_checkpoint_index_blocks() -> Resu
 
         let trace = Arc::new(Mutex::new(Reads::default()));
         let metered = Arc::new(
-            AmazonS3Builder::from_env()
+            s3_test_builder()
                 .with_http_connector(Faults {
                     checkpoint_reads: Some(trace.clone()),
                     ..Default::default()

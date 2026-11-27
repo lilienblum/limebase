@@ -4,16 +4,58 @@ use anyhow::Result;
 
 use libsql_hrana::proto as p;
 use object_store::{memory::InMemory, path::Path};
-use tokio::sync::Semaphore;
 
 use super::{Database, Engine, Session};
 
 fn engine() -> Engine {
-    Engine {
-        db: Database::new(Arc::new(InMemory::new()), Path::from("test"), [42; 32]),
-        writer: Arc::new(Semaphore::new(1)),
-        first_read: None,
+    Engine::new(Database::new(
+        Arc::new(InMemory::new()),
+        Path::from("test"),
+        [42; 32],
+    ))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn autocommit_can_update_another_row_while_a_concurrent_transaction_is_open() -> Result<()> {
+    let engine = engine();
+    let mut client = Session::default();
+    let mut active = Session::default();
+    for sql in [
+        "CREATE TABLE accounts(id INTEGER PRIMARY KEY, balance INTEGER)",
+        "INSERT INTO accounts VALUES (1, 10), (2, 20)",
+    ] {
+        client.execute(&engine, p::Stmt::new(sql, false)).await?;
     }
+    for sql in [
+        "BEGIN CONCURRENT",
+        "UPDATE accounts SET balance = 99 WHERE id = 1",
+    ] {
+        active.execute(&engine, p::Stmt::new(sql, false)).await?;
+    }
+    client
+        .execute(
+            &engine,
+            p::Stmt::new("UPDATE accounts SET balance = 21 WHERE id = 2", false),
+        )
+        .await?;
+    active
+        .execute(&engine, p::Stmt::new("ROLLBACK", false))
+        .await?;
+    let result = client
+        .execute(
+            &engine,
+            p::Stmt::new("SELECT balance FROM accounts ORDER BY id", true),
+        )
+        .await?;
+    assert!(matches!(
+        result.rows[0].values[0],
+        p::Value::Integer { value: 10 }
+    ));
+    assert!(matches!(
+        result.rows[1].values[0],
+        p::Value::Integer { value: 21 }
+    ));
+    Ok(())
 }
 
 #[tokio::test]

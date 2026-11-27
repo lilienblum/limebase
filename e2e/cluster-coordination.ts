@@ -88,11 +88,13 @@ export function testClusterCoordination(
         parentPrefix,
       );
       const members = nodeAddresses(2);
-      const observers = members.map(() => observeRustFS(env.AWS_ENDPOINT!));
+      const observers = members.map(() =>
+        observeRustFS(env.LIMEBASE_STORAGE_ENDPOINT!),
+      );
       const nodes = await Promise.all(
         members.map((url, i) =>
           startNode(url, {
-            env: { ...env, AWS_ENDPOINT: observers[i].endpoint },
+            env: { ...env, LIMEBASE_STORAGE_ENDPOINT: observers[i].endpoint },
           }),
         ),
       );

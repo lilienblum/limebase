@@ -1,4 +1,4 @@
-import { r2Settings } from "./storage";
+import { cloudSettings } from "./storage";
 import { cloudStorageSuite } from "./storage-scenarios";
 
-cloudStorageSuite(r2Settings());
+cloudStorageSuite(cloudSettings("Cloudflare R2"));

@@ -38,6 +38,7 @@ pub fn open(
         db: db.clone(),
         state: Mutex::new(PageState {
             preserved: sources.overlay.len,
+            patch_preserved: sources.overlay.len,
             ..Default::default()
         }),
         sources,
@@ -89,6 +90,7 @@ struct PageState {
     loaded: HashSet<u64>,
     dirty: BTreeSet<u64>,
     preserved: u64,
+    patch_preserved: u64,
 }
 
 pub(crate) struct PagedFile {
@@ -213,6 +215,15 @@ impl PagedFile {
         Ok(())
     }
 
+    // The file remains based on its original immutable image. Start a fresh
+    // write set for the next patch. A publication failure discards this image.
+    pub(crate) fn finish_patch(&self) -> Result<()> {
+        let mut state = self.state.lock().unwrap();
+        state.patch_preserved = self.inner.size()?;
+        state.dirty.clear();
+        Ok(())
+    }
+
     pub(crate) fn patch(
         &self,
         parent: crate::Receipt,
@@ -256,7 +267,7 @@ impl PagedFile {
         Ok((
             Patch {
                 parent,
-                preserved: state.preserved,
+                preserved: state.patch_preserved,
                 len,
                 indices,
                 hashes: Default::default(),
@@ -314,6 +325,7 @@ impl File for PagedFile {
                 )?;
             }
             state.preserved = state.preserved.min(len);
+            state.patch_preserved = state.patch_preserved.min(len);
             state.loaded.retain(|i| *i < len.div_ceil(RANGE));
             state.dirty.split_off(&len.div_ceil(RANGE));
         }

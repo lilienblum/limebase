@@ -24,6 +24,18 @@ pub fn s3_store(
     credentials: AwsCredentialProvider,
     http: HttpClient,
 ) -> Result<AmazonS3> {
+    s3_store_builder(bucket, region, endpoint, credentials, http).build()
+}
+
+/// Configure the S3 address and host-owned client before applying additional
+/// provider settings, such as virtual-hosted addressing.
+pub fn s3_store_builder(
+    bucket: &str,
+    region: &str,
+    endpoint: Option<&str>,
+    credentials: AwsCredentialProvider,
+    http: HttpClient,
+) -> AmazonS3Builder {
     let mut builder = AmazonS3Builder::new()
         .with_bucket_name(bucket)
         .with_region(region)
@@ -32,5 +44,5 @@ pub fn s3_store(
     if let Some(endpoint) = endpoint {
         builder = builder.with_endpoint(endpoint);
     }
-    builder.build()
+    builder
 }

@@ -11,6 +11,8 @@ import {
 export type StorageSettings = {
   backend: string;
   endpoint?: string;
+  allowHttp?: boolean;
+  virtualHostedStyle?: boolean;
   bucket: string;
   region: string;
   credentials: {
@@ -28,8 +30,8 @@ function required(name: string) {
   return value;
 }
 
-export function r2Settings(): StorageSettings {
-  const url = new URL(required("R2_ENDPOINT"));
+function r2Endpoint() {
+  const url = new URL(required("LIMEBASE_STORAGE_ENDPOINT"));
   if (
     url.protocol !== "https:" ||
     !url.hostname.endsWith(".r2.cloudflarestorage.com") ||
@@ -40,60 +42,70 @@ export function r2Settings(): StorageSettings {
     url.password
   ) {
     throw new Error(
-      "R2_ENDPOINT must be the HTTPS S3 endpoint for your R2 account",
+      "LIMEBASE_STORAGE_ENDPOINT must be the HTTPS S3 endpoint for your R2 account",
     );
   }
-  return {
-    backend: "Cloudflare R2",
-    endpoint: url.origin,
-    region: "auto",
-    bucket: required("R2_BUCKET"),
-    credentials: {
-      accessKeyId: required("R2_ACCESS_KEY_ID"),
-      secretAccessKey: required("R2_SECRET_ACCESS_KEY"),
-      sessionToken: Bun.env.R2_SESSION_TOKEN,
-    },
-  };
+  return url.origin;
 }
 
-export function s3Settings(): StorageSettings {
+function enabled(name: string) {
+  const value = Bun.env[name]?.toLowerCase();
+  if (value === undefined || ["0", "false", "off", "no", "n"].includes(value))
+    return false;
+  if (["1", "true", "on", "yes", "y"].includes(value)) return true;
+  throw new Error(`${name} must be a boolean`);
+}
+
+export function cloudSettings(
+  backend: "Amazon S3" | "Cloudflare R2",
+): StorageSettings {
+  const r2 = backend === "Cloudflare R2";
   return {
-    backend: "Amazon S3",
-    endpoint: Bun.env.AWS_ENDPOINT_URL ?? Bun.env.AWS_ENDPOINT,
-    region: required("AWS_REGION"),
-    bucket: required("AWS_BUCKET"),
+    backend,
+    endpoint: r2 ? r2Endpoint() : Bun.env.LIMEBASE_STORAGE_ENDPOINT,
+    allowHttp: enabled("LIMEBASE_STORAGE_ALLOW_HTTP"),
+    virtualHostedStyle: enabled(
+      "LIMEBASE_STORAGE_VIRTUAL_HOSTED_STYLE_REQUEST",
+    ),
+    region: Bun.env.LIMEBASE_STORAGE_REGION ?? (r2 ? "auto" : "us-east-1"),
+    bucket: required("LIMEBASE_STORAGE_BUCKET"),
     credentials: {
-      accessKeyId: required("AWS_ACCESS_KEY_ID"),
-      secretAccessKey: required("AWS_SECRET_ACCESS_KEY"),
-      sessionToken: Bun.env.AWS_SESSION_TOKEN,
+      accessKeyId: required("LIMEBASE_STORAGE_ACCESS_KEY_ID"),
+      secretAccessKey: required("LIMEBASE_STORAGE_SECRET_ACCESS_KEY"),
+      sessionToken: Bun.env.LIMEBASE_STORAGE_SESSION_TOKEN,
     },
-    listVersions: true,
+    listVersions: !r2,
   };
 }
 
 export function storageConnection({
   endpoint,
+  allowHttp = false,
+  virtualHostedStyle = false,
   region,
   bucket,
   credentials,
 }: StorageSettings) {
+  if (endpoint && new URL(endpoint).protocol === "http:" && !allowHttp) {
+    throw new Error(
+      "Set LIMEBASE_STORAGE_ALLOW_HTTP=true to use an HTTP endpoint",
+    );
+  }
   const env = Object.fromEntries(
     Object.entries(Bun.env).filter(
-      ([name]) => !name.startsWith("AWS_") && !name.startsWith("R2_"),
+      ([name]) => !name.startsWith("LIMEBASE_STORAGE_"),
     ),
   );
   Object.assign(env, {
-    AWS_BUCKET: bucket,
-    AWS_REGION: region,
-    AWS_EC2_METADATA_DISABLED: "true",
-    AWS_ACCESS_KEY_ID: credentials.accessKeyId,
-    AWS_SECRET_ACCESS_KEY: credentials.secretAccessKey,
-    ...(endpoint && {
-      AWS_ENDPOINT: endpoint,
-      AWS_ALLOW_HTTP: String(endpoint.startsWith("http://")),
-    }),
+    LIMEBASE_STORAGE_BUCKET: bucket,
+    LIMEBASE_STORAGE_REGION: region,
+    LIMEBASE_STORAGE_ACCESS_KEY_ID: credentials.accessKeyId,
+    LIMEBASE_STORAGE_SECRET_ACCESS_KEY: credentials.secretAccessKey,
+    LIMEBASE_STORAGE_ALLOW_HTTP: String(allowHttp),
+    LIMEBASE_STORAGE_VIRTUAL_HOSTED_STYLE_REQUEST: String(virtualHostedStyle),
+    ...(endpoint && { LIMEBASE_STORAGE_ENDPOINT: endpoint }),
     ...(credentials.sessionToken && {
-      AWS_SESSION_TOKEN: credentials.sessionToken,
+      LIMEBASE_STORAGE_SESSION_TOKEN: credentials.sessionToken,
     }),
   });
   const client = new S3Client({
@@ -102,7 +114,12 @@ export function storageConnection({
     ignoreConfiguredEndpointUrls: true,
     region,
     credentials,
-    forcePathStyle: true,
+    forcePathStyle: !virtualHostedStyle,
+    // A custom virtual-hosted endpoint already includes the bucket.
+    ...(endpoint &&
+      virtualHostedStyle && {
+        endpointProvider: () => ({ url: new URL(endpoint) }),
+      }),
   });
   return { client, env };
 }

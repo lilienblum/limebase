@@ -106,10 +106,10 @@ export function testTransferResume(
     const source = join(root, "source.db"),
       out = join(root, "debug.sqlite");
     const prefix = parentPrefix + "transfer-resume";
-    const proxy = await transferProxy(env.AWS_ENDPOINT!);
+    const proxy = await transferProxy(env.LIMEBASE_STORAGE_ENDPOINT!);
     const cliEnv = {
       ...env,
-      AWS_ENDPOINT: proxy.url,
+      LIMEBASE_STORAGE_ENDPOINT: proxy.url,
       LIMEBASE_ENCRYPTION_KEY: encryptionKey,
     };
     const storage = ["--s3", "--prefix", prefix];

@@ -6,41 +6,41 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::databases::DatabaseName;
-use anyhow::{Context, Result, ensure};
-use axum::{
-    Json, Router,
-    body::Body,
-    extract::{Query, State},
-    http::StatusCode,
-    middleware,
-    response::{IntoResponse, Response},
-    routing::{get, post},
-};
-use limebase::{
+use crate::{
     ClusterDirectory, ClusterElection, ClusterLeadership, ClusterMember, Database, ReadReplica,
     Receipt,
 };
+use anyhow::{Context, Result, ensure};
 use object_store::{ObjectStore, local::LocalFileSystem, prefix::PrefixStore};
-use reqwest::{Client, Url};
+use reqwest::{Client, StatusCode, Url};
 use serde::{Deserialize, Serialize};
 use tokio::{sync::watch, task::JoinHandle};
 use uuid::Uuid;
 
 mod coordinator;
+mod databases;
 mod discovery;
 mod election;
 mod feed_cache;
 mod maintenance;
 mod stream;
-use election::{BallotBox, Campaign, elect, monitor_writer, vote};
+#[cfg(feature = "http")]
+pub(crate) use databases::local_directory;
+pub use databases::{ClusterDatabases, DatabaseName};
+pub use discovery::{Arrival, Endorsement, PeerDirectory, Proposal};
+pub use election::{Vote, Writer};
+pub use maintenance::{Identity, Probe};
+
+pub const FORWARDED: &str = "x-limebase-forwarded";
+pub const WRITER_PROBE: &str = "x-limebase-writer-probe";
+
+use election::{BallotBox, Campaign, elect, monitor_writer};
 
 const TICK: Duration = Duration::from_secs(1);
 const FAILOVER: Duration = Duration::from_secs(6);
 const IDLE_INTERVAL: Duration = Duration::from_secs(5);
 
-/// Each member advertises its HTTP base URL, including its mount path, and is
-/// discovers members through their shared lease.
+/// A database on a cluster member. Members discover one another through their shared lease.
 #[derive(Clone)]
 pub struct Cluster(Arc<Runtime<Shared>>);
 
@@ -108,7 +108,7 @@ impl<S> Drop for Runtime<S> {
 }
 
 #[derive(Clone)]
-pub(crate) struct Coordinator(Arc<Runtime<Control>>);
+pub struct Coordinator(Arc<Runtime<Control>>);
 
 struct Control {
     maintenance: maintenance::Observations,
@@ -163,14 +163,8 @@ struct DatabaseRole {
     writer: Option<(Database, Receipt)>,
 }
 
-#[derive(Deserialize)]
-struct StatusQuery {
-    #[serde(default)]
-    brief: bool,
-}
-
 #[derive(Serialize, Deserialize)]
-struct PeerStatus {
+pub struct PeerStatus {
     deployment: String,
     id: Uuid,
     directory_version: Option<Receipt>,
@@ -197,9 +191,8 @@ pub enum Route {
 
 impl Cluster {
     /// Start election and replication. Supply a dedicated directory on this
-    /// node for its replica. Mount its router at the advertised base URL.
-    /// Members discover each other through the shared store.
-    /// Dropping the last cluster handle and router stops the background tasks.
+    /// node for its replica and serve peer requests at the advertised base URL.
+    /// Dropping the last cluster handle stops the background tasks.
     pub async fn open(
         authority: Database,
         local_dir: impl AsRef<Path>,
@@ -285,38 +278,28 @@ impl Cluster {
         Ok(Self(Arc::new(Runtime { state, tasks })))
     }
 
-    /// Return mount-relative routes for public Hrana SQL and peer traffic.
-    /// Use `Router::nest` for a member mounted below the host application's root.
-    pub fn router(&self, auth_token: String) -> Result<Router> {
-        validate_token(&auth_token)?;
+    /// Configure the public SQL probe used when endorsing a writer.
+    pub fn set_sql_token(&self, token: &str) -> Result<()> {
+        validate_token(token)?;
         self.0
             .state
             .control()
             .sql_token
-            .get_or_init(|| auth_token.clone());
-        Ok(crate::cluster_http::cluster_router(self.clone(), auth_token).merge(self.peer_router()))
+            .get_or_init(|| token.to_owned());
+        Ok(())
     }
 
-    /// Return mount-relative peer routes for a host that supplies its own SQL API.
-    pub fn peer_router(&self) -> Router {
-        let routes = Router::new()
-            .route("/cluster/v1/status", get(status))
-            .route("/cluster/v1/writer", get(database_writer))
-            .route("/cluster/v1/next", post(next_change))
-            .route("/cluster/v1/stream", post(stream::subscribe))
-            .route_layer(middleware::from_fn_with_state(
-                Arc::new(self.0.state.control().secret.clone()),
-                crate::http::authorize,
-            ))
-            .route("/ready", get(sql_readiness))
-            .route("/ready/leader", get(leader_readiness))
-            .route("/ready/local", get(local_readiness))
-            .with_state(self.clone());
-        if self.0.state.name.is_none() {
-            routes.merge(self.0.state.coordinator.control_routes(false))
-        } else {
-            routes
-        }
+    #[cfg(feature = "http")]
+    pub(crate) fn peer_token(&self) -> &str {
+        &self.0.state.control().secret
+    }
+
+    pub fn coordinator(&self) -> &Coordinator {
+        &self.0.state.coordinator
+    }
+
+    pub fn database_name(&self) -> Option<&DatabaseName> {
+        self.0.state.name.as_ref()
     }
 
     /// Open this node's latest replica. A cold replica fetches missing ranges on demand.
@@ -332,11 +315,11 @@ impl Cluster {
 
     /// Open a read-only snapshot on this member at or beyond a published revision.
     /// A cold or lagging mirror uses authoritative metadata and caches verified pages.
-    pub async fn begin_replica_read(&self, minimum: u64) -> Result<limebase::Transaction> {
+    pub async fn begin_replica_read(&self, minimum: u64) -> Result<crate::Transaction> {
         Ok(self.open_replica_read(minimum).await?.1)
     }
 
-    pub(crate) fn replica_reader(&self, minimum: u64) -> &Database {
+    pub fn replica_reader(&self, minimum: u64) -> &Database {
         if self.local_position().is_some_and(|p| p.revision >= minimum) {
             &self.0.state.local_reader
         } else {
@@ -344,10 +327,7 @@ impl Cluster {
         }
     }
 
-    pub(crate) async fn open_replica_read(
-        &self,
-        minimum: u64,
-    ) -> Result<(Database, limebase::Transaction)> {
+    pub async fn open_replica_read(&self, minimum: u64) -> Result<(Database, crate::Transaction)> {
         let state = &self.0.state;
         if self.local_position().is_some_and(|p| p.revision >= minimum)
             && let Ok(tx) = state.local_reader.begin().await
@@ -357,7 +337,7 @@ impl Cluster {
         }
         let tx = match tokio::time::timeout(FAILOVER, state.bucket_reader.begin()).await {
             Ok(Ok(tx)) => tx,
-            Ok(Err(limebase::Error::Storage(_))) | Err(_) => {
+            Ok(Err(crate::Error::Storage(_))) | Err(_) => {
                 let cached = state
                     .bucket_reader
                     .cached_replica_snapshot(minimum)
@@ -399,7 +379,7 @@ impl Cluster {
         Some(state.database_url(&state.control().address(id)?))
     }
 
-    pub(crate) async fn resolve_member(&self, id: Uuid) -> Option<Url> {
+    pub async fn resolve_member(&self, id: Uuid) -> Option<Url> {
         let state = &self.0.state;
         if id == self.node_id() {
             return Some(state.node.clone());
@@ -457,7 +437,7 @@ impl Cluster {
         }
     }
 
-    pub(crate) fn sql_client(&self) -> &Client {
+    pub fn sql_client(&self) -> &Client {
         &self.0.state.control().sql_client
     }
 
@@ -512,7 +492,7 @@ fn member_names(node: &Url, peers: &[Url]) -> Vec<String> {
     names
 }
 
-pub(crate) fn validate_token(token: &str) -> Result<()> {
+pub fn validate_token(token: &str) -> Result<()> {
     ensure!(
         !token.is_empty() && token.bytes().all(|byte| byte.is_ascii_graphic()),
         "expected a nonempty token without whitespace"
@@ -613,28 +593,21 @@ impl DatabaseRole {
     }
 }
 
-async fn status(
-    State(cluster): State<Cluster>,
-    Query(query): Query<StatusQuery>,
-) -> Json<PeerStatus> {
-    let state = &cluster.0.state;
-    Json(state.control().status(Some(state), query.brief))
-}
+impl Cluster {
+    pub fn status(&self, brief: bool) -> PeerStatus {
+        let state = &self.0.state;
+        state.control().status(Some(state), brief)
+    }
 
-async fn database_writer(
-    State(cluster): State<Cluster>,
-) -> Result<Json<election::Writer>, StatusCode> {
-    let state = &cluster.0.state;
-    let epoch = state
-        .local_writer()
-        .await
-        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-    Ok(Json(election::Writer {
-        node: state.node.to_string(),
-        id: state.control().id,
-        deployment: state.control().deployment.clone(),
-        epoch,
-    }))
+    pub async fn writer(&self) -> Option<Writer> {
+        let state = &self.0.state;
+        Some(Writer {
+            node: state.node.to_string(),
+            id: state.control().id,
+            deployment: state.control().deployment.clone(),
+            epoch: state.local_writer().await?,
+        })
+    }
 }
 
 // A slow database recovers in its own task. Changes of the node lease cancel
@@ -699,53 +672,24 @@ async fn adopt(state: Arc<Shared>, authority: Database) {
     }
 }
 
-async fn sql_readiness(State(cluster): State<Cluster>) -> StatusCode {
-    readiness(cluster.can_serve_sql().await)
-}
-
-async fn leader_readiness(State(cluster): State<Cluster>) -> StatusCode {
-    readiness(cluster.leader_ready().await)
-}
-
-async fn local_readiness(State(cluster): State<Cluster>) -> StatusCode {
-    readiness(cluster.local_position().is_some())
-}
-
-fn readiness(ready: bool) -> StatusCode {
-    if ready {
-        StatusCode::NO_CONTENT
-    } else {
-        StatusCode::SERVICE_UNAVAILABLE
-    }
-}
-
-// Compatibility feed for peers that predate the persistent stream.
-async fn next_change(
-    State(cluster): State<Cluster>,
-    Json(after): Json<Option<Receipt>>,
-) -> Result<Response, (StatusCode, String)> {
-    let state = &cluster.0.state;
-    let mut position = state.position.subscribe();
-    if cluster.local_position().is_none() {
-        return Err((StatusCode::SERVICE_UNAVAILABLE, "replica is warming".into()));
-    }
-    if *position.borrow_and_update() == after {
-        let _ = tokio::time::timeout(IDLE_INTERVAL, position.changed()).await;
-    }
-    if cluster.local_position().is_none() {
-        return Err((
-            StatusCode::SERVICE_UNAVAILABLE,
-            "local replica unavailable".into(),
-        ));
-    }
-    match state.local.change_after(after).await {
-        Ok(Some(change)) => {
-            let chunks = change.into_chunks().map(Ok::<_, std::convert::Infallible>);
-            Ok(Body::from_stream(futures_util::stream::iter(chunks)).into_response())
+impl Cluster {
+    /// Return the next publication, waiting one idle interval for a new revision.
+    pub async fn next_change(
+        &self,
+        after: Option<Receipt>,
+    ) -> crate::Result<Option<crate::PublishedChange>> {
+        let state = &self.0.state;
+        let mut position = state.position.subscribe();
+        if self.local_position().is_none() {
+            return Err(crate::Error::ReplicaWarming);
         }
-        Ok(None) => Ok(StatusCode::NO_CONTENT.into_response()),
-        Err(err @ limebase::Error::Conflict(_)) => Err((StatusCode::CONFLICT, err.to_string())),
-        Err(err) => Err((StatusCode::SERVICE_UNAVAILABLE, err.to_string())),
+        if *position.borrow_and_update() == after {
+            let _ = tokio::time::timeout(IDLE_INTERVAL, position.changed()).await;
+        }
+        if self.local_position().is_none() {
+            return Err(crate::Error::ReplicaWarming);
+        }
+        state.local.change_after(after).await
     }
 }
 
@@ -779,7 +723,7 @@ async fn warm_seed(state: Arc<Shared>) {
     // keep this same local replica, including through election and failover.
     tokio::time::sleep(TICK).await;
     let mut delay = TICK;
-    let mut progress = limebase::ReplicaWarmup::new(&state.local);
+    let mut progress = crate::ReplicaWarmup::new(&state.local);
     loop {
         let Ok(permit) = state.control().seed_download.acquire().await else {
             return;
@@ -813,7 +757,7 @@ async fn replicate(state: Arc<Shared>, authority: Database) {
             let result = replica.catch_up_from(&authority).await;
             state.position.send_replace(replica.position());
             result?;
-            limebase::Result::Ok(replica)
+            crate::Result::Ok(replica)
         };
         match open.await {
             Ok(replica) => break replica,
@@ -905,7 +849,7 @@ mod tests {
     async fn simultaneous_stream_failures_wake_the_shared_election_once() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let authority = Database::new(
-            Arc::new(limebase::object_store::memory::InMemory::new()),
+            Arc::new(crate::object_store::memory::InMemory::new()),
             "notes".into(),
             [7; 32],
         );

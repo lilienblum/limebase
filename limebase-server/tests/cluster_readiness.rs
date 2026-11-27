@@ -2,8 +2,10 @@
 use std::{sync::Arc, time::Duration};
 
 use anyhow::{Result, anyhow};
-use limebase::{Database, ReadReplica};
-use limebase_server::cluster::Cluster;
+use limebase::{
+    Database, ReadReplica,
+    cluster::{Cluster, Route},
+};
 use object_store::{
     ObjectStore,
     local::LocalFileSystem,
@@ -142,7 +144,7 @@ async fn local_disk_loss_withdraws_readiness_until_the_snapshot_verifies_again()
     let server = member(listener, &cluster).await?;
     let client = Client::new();
     wait_ready(&client, &url, "ready/leader").await?;
-    let limebase_server::cluster::Route::Local { epoch, .. } = cluster.route().await? else {
+    let Route::Local { epoch, .. } = cluster.route().await? else {
         unreachable!()
     };
     timeout(Duration::from_secs(10), async {
@@ -324,7 +326,7 @@ async fn follower_recovers_a_missing_historical_replay_payload_from_the_bucket()
     let writer_server = member(writer_listener, &writer).await?;
     let client = Client::new();
     wait_ready(&client, &writer_url, "ready/leader").await?;
-    let limebase_server::cluster::Route::Local { epoch, .. } = writer.route().await? else {
+    let Route::Local { epoch, .. } = writer.route().await? else {
         unreachable!()
     };
     timeout(Duration::from_secs(10), async {

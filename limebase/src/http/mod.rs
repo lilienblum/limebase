@@ -1,10 +1,20 @@
+//! Open a [`Limebase`] service once and share it with the host's HTTP listener.
+//! Use [`Limebase::hyper_service`] to forward Hyper requests or
+//! [`Limebase::router`] to mount the service in an Axum application.
+mod cluster;
+pub mod databases;
+mod peers;
+mod service;
+pub use service::{ClusterConfig, Limebase, LimebaseConfig};
+
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
-use anyhow::{Result, bail, ensure};
+use crate::sql::hrana::{Batch, dispatch, sql_error};
+use anyhow::Result;
 use axum::{
     Extension, Json, Router,
     body::Body,
@@ -16,8 +26,6 @@ use axum::{
 };
 use libsql_hrana::proto as p;
 use subtle::ConstantTimeEq;
-use tokio::sync::Semaphore;
-use turso_parser::parser::Parser;
 use uuid::Uuid;
 
 use crate::sql::{Engine, Session};
@@ -33,7 +41,7 @@ pub(crate) type Failure = (StatusCode, String);
 
 pub(crate) const COMMIT_REVISION: &str = "x-limebase-commit-revision";
 
-pub fn router(db: limebase::Database, token: String, replication_token: Option<String>) -> Router {
+pub fn router(db: crate::Database, token: String, replication_token: Option<String>) -> Router {
     let app = Server::new(db, String::new());
     let mut routes = sql_routes()
         .layer(Extension(app.clone()))
@@ -53,7 +61,7 @@ pub fn router(db: limebase::Database, token: String, replication_token: Option<S
 
 /// Serve SQL after the caller has recovered the local read replica. Until then
 /// authenticated SQL requests receive HTTP 503, independently of sibling routes.
-pub fn recovering_replica_router(token: String) -> (Router, impl FnOnce(&limebase::ReadReplica)) {
+pub fn recovering_replica_router(token: String) -> (Router, impl FnOnce(&crate::ReadReplica)) {
     let ready = Arc::new(OnceLock::<App>::new());
     let routes = sql_routes()
         .route_layer(middleware::from_fn_with_state(ready.clone(), replica_ready))
@@ -88,7 +96,7 @@ pub(crate) fn sql_routes() -> Router {
 
 async fn next_change(
     State(app): State<App>,
-    Json(position): Json<Option<limebase::Receipt>>,
+    Json(position): Json<Option<crate::Receipt>>,
 ) -> Result<Response, Failure> {
     match app.engine.db.change_after(position).await {
         Ok(Some(change)) => {
@@ -96,7 +104,7 @@ async fn next_change(
             Ok(Body::from_stream(futures_util::stream::iter(chunks)).into_response())
         }
         Ok(None) => Ok(StatusCode::NO_CONTENT.into_response()),
-        Err(err @ limebase::Error::Conflict(_)) => Err((StatusCode::CONFLICT, err.to_string())),
+        Err(err @ crate::Error::Conflict(_)) => Err((StatusCode::CONFLICT, err.to_string())),
         Err(err) => Err((StatusCode::INTERNAL_SERVER_ERROR, err.to_string())),
     }
 }
@@ -124,13 +132,9 @@ pub(crate) async fn authorize(
 }
 
 impl Server {
-    pub(crate) fn new(db: limebase::Database, baton_prefix: String) -> App {
+    pub(crate) fn new(db: crate::Database, baton_prefix: String) -> App {
         let app = Arc::new(Self {
-            engine: Engine {
-                db,
-                writer: Arc::new(Semaphore::new(1)),
-                first_read: None,
-            },
+            engine: Engine::new(db),
             sessions: Default::default(),
             baton_prefix,
         });
@@ -151,15 +155,11 @@ impl Server {
     /// Each request chooses its read source while all batons stay in one session table.
     pub(crate) fn replica_request(
         &self,
-        db: limebase::Database,
-        first: Option<limebase::Transaction>,
+        db: crate::Database,
+        first: Option<crate::Transaction>,
     ) -> App {
         Arc::new(Self {
-            engine: Engine {
-                db,
-                writer: self.engine.writer.clone(),
-                first_read: first.map(|tx| Mutex::new(Some(tx))),
-            },
+            engine: Engine::with_snapshot(db, first),
             sessions: self.sessions.clone(),
             baton_prefix: self.baton_prefix.clone(),
         })
@@ -198,21 +198,6 @@ impl Server {
             (Instant::now() + Duration::from_secs(30), session),
         );
         Some(baton)
-    }
-}
-
-fn sql_error(err: anyhow::Error) -> p::Error {
-    let code = match err.downcast_ref::<limebase::Error>() {
-        Some(limebase::Error::ReadOnly) => "SQLITE_READONLY",
-        Some(limebase::Error::Conflict(_)) => "SQLITE_BUSY",
-        Some(limebase::Error::Fenced { .. }) => "WRITER_FENCED",
-        Some(limebase::Error::OutcomeUnknown { .. }) => "COMMIT_OUTCOME_UNKNOWN",
-        _ if err.to_string() == "database is busy" => "SQLITE_BUSY",
-        _ => "SQL_ERROR",
-    };
-    p::Error {
-        code: code.into(),
-        message: err.to_string(),
     }
 }
 
@@ -263,126 +248,13 @@ fn with_revision(reply: impl IntoResponse, revision: Option<u64>) -> Response {
     reply
 }
 
-async fn dispatch(
-    engine: &Engine,
-    s: &mut Session,
-    request: p::StreamRequest,
-) -> Result<p::StreamResponse> {
-    use p::{StreamRequest as Q, StreamResponse as R};
-    Ok(match request {
-        Q::Close(_) => R::Close(Default::default()),
-        Q::GetAutocommit(_) => R::GetAutocommit(p::GetAutocommitStreamResp {
-            is_autocommit: s.autocommit(),
-        }),
-        Q::Execute(q) => R::Execute(p::ExecuteStreamResp {
-            result: s.execute(engine, q.stmt).await?,
-        }),
-        Q::Batch(q) => {
-            validate_batch(&q.batch)?;
-            R::Batch(p::BatchStreamResp {
-                result: batch(engine, s, q.batch).await,
-            })
-        }
-        Q::StoreSql(q) => {
-            ensure!(!s.stored.contains_key(&q.sql_id), "duplicate SQL ID");
-            s.stored.insert(q.sql_id, q.sql);
-            R::StoreSql(Default::default())
-        }
-        Q::CloseSql(q) => {
-            s.stored.remove(&q.sql_id);
-            R::CloseSql(Default::default())
-        }
-        Q::Describe(q) => {
-            let sql = s.sql(q.sql, q.sql_id)?;
-            R::Describe(p::DescribeStreamResp {
-                result: s.describe(engine, sql).await?,
-            })
-        }
-        Q::Sequence(q) => {
-            let sql = s.sql(q.sql, q.sql_id)?;
-            let mut parser = Parser::new(sql.as_bytes());
-            let mut start = 0;
-            while parser.next_cmd()?.is_some() {
-                let end = parser.offset();
-                s.execute(engine, p::Stmt::new(&sql[start..end], false))
-                    .await?;
-                start = end;
-            }
-            R::Sequence(Default::default())
-        }
-        Q::None => bail!("unknown request type"),
-    })
-}
-
-fn validate_batch(batch: &p::Batch) -> Result<()> {
-    // Validate every reference before any step can change the database.
-    fn validate(cond: &p::BatchCond, current: usize) -> Result<()> {
-        use p::BatchCond as C;
-        match cond {
-            C::Ok { step } | C::Error { step } => {
-                ensure!((*step as usize) < current, "invalid batch step");
-            }
-            C::Not { cond } => validate(cond, current)?,
-            C::And(list) | C::Or(list) => {
-                for cond in &list.conds {
-                    validate(cond, current)?;
-                }
-            }
-            C::IsAutocommit {} => {}
-            C::None => bail!("missing condition"),
-        }
-        Ok(())
-    }
-
-    for (index, step) in batch.steps.iter().enumerate() {
-        if let Some(cond) = &step.condition {
-            validate(cond, index)?;
-        }
-    }
-    Ok(())
-}
-
-fn condition(c: &p::BatchCond, result: &p::BatchResult, autocommit: bool) -> bool {
-    use p::BatchCond as C;
-    match c {
-        C::Ok { step } => result.step_results[*step as usize].is_some(),
-        C::Error { step } => result.step_errors[*step as usize].is_some(),
-        C::Not { cond } => !condition(cond, result, autocommit),
-        C::And(list) => list.conds.iter().all(|c| condition(c, result, autocommit)),
-        C::Or(list) => list.conds.iter().any(|c| condition(c, result, autocommit)),
-        C::IsAutocommit {} => autocommit,
-        C::None => unreachable!("validated batch condition"),
-    }
-}
-
-async fn batch(engine: &Engine, session: &mut Session, batch: p::Batch) -> p::BatchResult {
-    let mut result = p::BatchResult::default();
-    for step in batch.steps {
-        let run = match step.condition {
-            Some(c) => condition(&c, &result, session.autocommit()),
-            None => true,
-        };
-        let (value, error) = if run {
-            match session.execute(engine, step.stmt).await {
-                Ok(value) => (Some(value), None),
-                Err(e) => (None, Some(sql_error(e))),
-            }
-        } else {
-            (None, None)
-        };
-        result.step_results.push(value);
-        result.step_errors.push(error);
-    }
-    result
-}
-
 async fn cursor(
     Extension(app): Extension<App>,
     Json(body): Json<p::CursorReqBody>,
 ) -> Result<Response, Failure> {
-    validate_batch(&body.batch).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let batch = Batch::new(body.batch).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
     let mut session = app.take(body.baton)?;
-    let batch = batch(&app.engine, &mut session, body.batch).await;
+    let batch = batch.execute(&app.engine, &mut session).await;
     let mut body = Vec::new();
     let mut line = |value: serde_json::Value| {
         serde_json::to_writer(&mut body, &value).expect("writing JSON to Vec");

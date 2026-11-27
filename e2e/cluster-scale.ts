@@ -54,6 +54,7 @@ beforeAll(async () => {
     bucket,
     credentials,
     backend: "RustFS",
+    allowHttp: true,
     region: "us-east-1",
     endpoint: `http://127.0.0.1:${rustfs.getMappedPort(9000)}`,
   });

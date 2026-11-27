@@ -5,18 +5,16 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
-[lib]
-name = "limebase_server"
-
 [[bin]]
 name = "limebase"
 path = "src/main.rs"
+doc = false
 
 [features]
 default = ["s3", "replication-tls"]
 replication-tls = [
   "reqwest/rustls-tls-native-roots",
-  "dep:webpki-root-certs",
+  "limebase/replication-tls",
   "dep:rustls",
   "dep:rustls-platform-verifier",
 ]
@@ -29,19 +27,15 @@ async-trait = { version = "0.1", optional = true }
 axum = "0.8"
 base64.workspace = true
 clap = { version = "4", features = ["derive"] }
-limebase = { path = "../limebase", default-features = false }
-futures-util = "0.3"
-hex.workspace = true
+limebase = { path = "../limebase", default-features = false, features = [
+  "http",
+] }
 hmac = "0.12"
 sha2 = "0.10"
-same-file = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json"] }
 libsql-hrana = "0.10"
 object_store.workspace = true
 serde_json.workspace = true
-serde = { version = "1", features = ["derive"] }
-subtle = "2"
-tempfile = "3"
 tokio = { workspace = true, features = [
   "macros",
   "rt-multi-thread",
@@ -49,11 +43,11 @@ tokio = { workspace = true, features = [
   "time",
   "signal",
 ] }
-turso.workspace = true
-turso_parser = "=0.8.4"
-uuid = { workspace = true, features = ["v4"] }
-webpki-root-certs = { version = "1", optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 rustls = { version = "0.23", default-features = false, features = ["ring"], optional = true }
 rustls-platform-verifier = { version = "0.7", optional = true }
+
+[dev-dependencies]
+serde = { version = "1", features = ["derive"] }
+tempfile = "3"

@@ -80,33 +80,71 @@ test("CLI requires a 32-byte key in standard padded Base64", async () => {
 test("S3 is opt-in and takes its deployment settings from the environment", async () => {
   const { root } = await workspace("bucket-selection");
   const env = Object.fromEntries(
-    Object.entries(Bun.env).filter(([name]) => !name.startsWith("AWS_")),
+    Object.entries(Bun.env).filter(
+      ([name]) => !name.startsWith("LIMEBASE_STORAGE_"),
+    ),
   );
-  const run = (args: string[], aws: Record<string, string> = {}) =>
+  const run = (args: string[], storage: Record<string, string> = {}) =>
     Bun.$`${binary} ${args}`
       .cwd(root)
-      .env({ ...env, ...aws, LIMEBASE_ENCRYPTION_KEY: encryptionKey })
+      .env({ ...env, ...storage, LIMEBASE_ENCRYPTION_KEY: encryptionKey })
       .quiet()
       .nothrow();
   const query = ["query", "--s3", "SELECT 1"];
   const missing = await run(query);
   expect(missing.exitCode).toBe(1);
-  expect(missing.stderr.toString()).toContain("set AWS_BUCKET");
+  expect(missing.stderr.toString()).toContain("set LIMEBASE_STORAGE_BUCKET");
   for (const bucket of ["", "a/b", ".", ".."]) {
-    const invalid = await run(query, { AWS_BUCKET: bucket });
+    const invalid = await run(query, { LIMEBASE_STORAGE_BUCKET: bucket });
     expect(invalid.exitCode).toBe(1);
     expect(invalid.stderr.toString()).toContain(
-      "AWS_BUCKET must be a bucket name",
+      "LIMEBASE_STORAGE_BUCKET must be a bucket name",
     );
   }
-  for (const [name, endpoint] of [
-    ["AWS_ENDPOINT", "file:///tmp/store"],
-    ["AWS_ENDPOINT_URL", "https://user:pass@example.com"],
+  for (const endpoint of [
+    "file:///tmp/store",
+    "https://user:pass@example.com",
   ]) {
-    const invalid = await run(query, { AWS_BUCKET: "demo", [name]: endpoint });
+    const invalid = await run(query, {
+      LIMEBASE_STORAGE_BUCKET: "demo",
+      LIMEBASE_STORAGE_ENDPOINT: endpoint,
+    });
     expect(invalid.exitCode).toBe(1);
     expect(invalid.stderr.toString()).toContain("expected an HTTP(S) endpoint");
   }
+  const incompleteCredentials: Record<string, string>[] = [
+    { LIMEBASE_STORAGE_ACCESS_KEY_ID: "key" },
+    { LIMEBASE_STORAGE_SECRET_ACCESS_KEY: "secret" },
+    { LIMEBASE_STORAGE_SESSION_TOKEN: "token" },
+    {
+      LIMEBASE_STORAGE_ACCESS_KEY_ID: "",
+      LIMEBASE_STORAGE_SECRET_ACCESS_KEY: "secret",
+    },
+    {
+      LIMEBASE_STORAGE_ACCESS_KEY_ID: "key",
+      LIMEBASE_STORAGE_SECRET_ACCESS_KEY: "",
+    },
+  ];
+  for (const credentials of incompleteCredentials) {
+    const invalid = await run(query, {
+      LIMEBASE_STORAGE_BUCKET: "demo",
+      ...credentials,
+    });
+    expect(invalid.exitCode).toBe(1);
+    expect(invalid.stderr.toString()).toContain(
+      "set both LIMEBASE_STORAGE_ACCESS_KEY_ID and LIMEBASE_STORAGE_SECRET_ACCESS_KEY",
+    );
+  }
+  const emptyToken = await run(query, {
+    LIMEBASE_STORAGE_BUCKET: "demo",
+    LIMEBASE_STORAGE_ACCESS_KEY_ID: "key",
+    LIMEBASE_STORAGE_SECRET_ACCESS_KEY: "secret",
+    LIMEBASE_STORAGE_SESSION_TOKEN: "",
+  });
+  expect(emptyToken.exitCode).toBe(1);
+  expect(emptyToken.stderr.toString()).toContain(
+    "LIMEBASE_STORAGE_SESSION_TOKEN must be nonempty",
+  );
   for (const args of [
     [...query, "--data-dir", root],
     [...query, "--url", "http://localhost"],
@@ -114,8 +152,8 @@ test("S3 is opt-in and takes its deployment settings from the environment", asyn
     expect((await run(args)).exitCode).toBe(2);
   }
   const created = await run(["query", "CREATE TABLE notes(body TEXT)"], {
-    AWS_BUCKET: "ambient-bucket",
-    AWS_ENDPOINT_URL: "file:///unused",
+    LIMEBASE_STORAGE_BUCKET: "ambient-bucket",
+    LIMEBASE_STORAGE_ENDPOINT: "file:///unused",
   });
   expect(created.exitCode).toBe(0);
   expect(await readdir(join(root, "limebase-data", "commits"))).toEqual([
@@ -176,9 +214,9 @@ describe.serial("Hrana over HTTP", () => {
     ).toBe(404);
     await subset.stop();
     const reopened = await start(singleFlags);
-    const legacy = createClient({ url: reopened.url, authToken });
-    onTestFinished(() => legacy.close());
-    expect(await rows(legacy)).toEqual(["original"]);
+    const reopenedClient = createClient({ url: reopened.url, authToken });
+    onTestFinished(() => reopenedClient.close());
+    expect(await rows(reopenedClient)).toEqual(["original"]);
     for (const flags of [
       ["--database", "main", "--database", "main"],
       ["--database", "../main"],
@@ -211,10 +249,10 @@ describe.serial("Hrana over HTTP", () => {
 
   test("real SDKs can read v0, commit, roll back and recover after restart", async () => {
     const { root, start } = await workspace("sdk");
-    const dir = join(root, "clionedb-data");
+    const dir = join(root, "limebase-data");
     const index = join(root, "limebase-checkpoint-index");
     await cp(fixture, dir, { recursive: true });
-    const { url, stop } = await start(["--data-dir", dir]);
+    const { url, stop } = await start([]);
     for (const path of ["/v2/pipeline", "/v3/pipeline", "/v3/cursor"]) {
       for (const authorization of ["", "Bearer incorrect"]) {
         const response = await fetch(url + path, {
@@ -275,9 +313,7 @@ describe.serial("Hrana over HTTP", () => {
     await stop();
 
     expect((await readdir(index)).length).toBe(1);
-    const restarted = await start([], {
-      legacy: true,
-    });
+    const restarted = await start([]);
     const reader = createClient({ url: restarted.url, authToken });
     const result = await reader.execute(
       "SELECT body FROM notes ORDER BY rowid",

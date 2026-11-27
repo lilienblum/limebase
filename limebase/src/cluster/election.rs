@@ -71,13 +71,13 @@ impl BallotBox {
 }
 
 #[derive(Serialize, Deserialize)]
-pub(super) struct Vote {
+pub struct Vote {
     voter: Uuid,
     proposal: Proposal,
 }
 
 #[derive(Serialize, Deserialize)]
-pub(super) struct Writer {
+pub struct Writer {
     pub(super) node: String,
     pub(super) id: Uuid,
     pub(super) deployment: String,
@@ -342,11 +342,11 @@ impl Shared {
 }
 
 impl Cluster {
-    pub(crate) fn coordinator_epoch(&self) -> Option<Receipt> {
+    pub fn coordinator_epoch(&self) -> Option<Receipt> {
         self.0.state.control().owned_epoch()
     }
 
-    pub(crate) async fn leader_ready(&self) -> bool {
+    pub async fn leader_ready(&self) -> bool {
         let state = &self.0.state;
         let route = state.elected.borrow().route(&state.node);
         match route {
@@ -357,46 +357,42 @@ impl Cluster {
     }
 }
 
-pub(super) async fn coordinator_status(
-    State(member): State<Coordinator>,
-    Query(query): Query<StatusQuery>,
-) -> Json<PeerStatus> {
-    let control = &member.0.state;
-    Json(control.status(None, query.brief))
-}
+impl Coordinator {
+    pub fn status(&self, brief: bool) -> PeerStatus {
+        self.0.state.status(None, brief)
+    }
 
-pub(super) async fn coordinator_probe(
-    State(member): State<Coordinator>,
-) -> Result<Json<Writer>, StatusCode> {
-    let state = &member.0.state;
-    Ok(Json(Writer {
-        node: state.node.to_string(),
-        id: state.id,
-        deployment: state.deployment.clone(),
-        epoch: state.owned_epoch().ok_or(StatusCode::SERVICE_UNAVAILABLE)?,
-    }))
-}
+    pub fn writer(&self) -> Option<Writer> {
+        let state = &self.0.state;
+        Some(Writer {
+            node: state.node.to_string(),
+            id: state.id,
+            deployment: state.deployment.clone(),
+            epoch: state.owned_epoch()?,
+        })
+    }
 
-/// Peers are mutually trusted replication-token holders. Check the membership,
-/// voter identity, target generation and receiver-issued challenge. Replaying
-/// an accepted ballot cannot extend its life past the original challenge.
-pub(super) async fn vote(State(cluster): State<Coordinator>, Json(vote): Json<Vote>) -> StatusCode {
-    let state = &cluster.0.state;
-    let view = state.elected.borrow();
-    let mut ballots = state.ballots.lock().unwrap();
-    let Some(ballot) = ballots.as_mut().filter(|ballot| ballot.fresh(&view)) else {
-        return StatusCode::CONFLICT;
-    };
-    let Some(directory) = state.authoritative_directory() else {
-        return StatusCode::CONFLICT;
-    };
-    if state.is_active_voter(&directory)
-        && ballot.proposal.directory == directory.version
-        && ballot.record(vote, &directory)
-    {
-        StatusCode::NO_CONTENT
-    } else {
-        StatusCode::CONFLICT
+    /// Peers are mutually trusted replication-token holders. Check the membership,
+    /// voter identity, target generation and receiver-issued challenge. Replaying
+    /// an accepted ballot cannot extend its life past the original challenge.
+    pub fn vote(&self, vote: Vote) -> StatusCode {
+        let state = &self.0.state;
+        let view = state.elected.borrow();
+        let mut ballots = state.ballots.lock().unwrap();
+        let Some(ballot) = ballots.as_mut().filter(|ballot| ballot.fresh(&view)) else {
+            return StatusCode::CONFLICT;
+        };
+        let Some(directory) = state.authoritative_directory() else {
+            return StatusCode::CONFLICT;
+        };
+        if state.is_active_voter(&directory)
+            && ballot.proposal.directory == directory.version
+            && ballot.record(vote, &directory)
+        {
+            StatusCode::NO_CONTENT
+        } else {
+            StatusCode::CONFLICT
+        }
     }
 }
 

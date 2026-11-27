@@ -11,8 +11,9 @@ const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
 const CIPHER: CipherMode = CipherMode::Aes256Gcm;
 mod dump;
 mod import;
+mod transfer;
 
-fn page_size(header: &[u8]) -> Result<usize> {
+pub(super) fn page_size(header: &[u8]) -> Result<usize> {
     let raw = u16::from_be_bytes([header[16], header[17]]);
     let size = if raw == 1 { 65536 } else { usize::from(raw) };
     if !(512..=65536).contains(&size)

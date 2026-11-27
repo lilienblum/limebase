@@ -18,6 +18,7 @@ export async function withRustFS(
   try {
     await run({
       backend: "RustFS 1.0.7",
+      allowHttp: true,
       endpoint: `http://127.0.0.1:${container.getMappedPort(9000)}`,
       bucket: "limebase-benchmark",
       region: "us-east-1",

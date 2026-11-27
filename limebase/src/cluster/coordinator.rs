@@ -47,29 +47,6 @@ impl Coordinator {
         ];
         Ok(Self(Arc::new(Runtime { state, tasks })))
     }
-
-    pub(crate) fn peer_router(&self) -> Router {
-        self.control_routes(true)
-    }
-
-    pub(super) fn control_routes(&self, include_status: bool) -> Router {
-        let mut routes = maintenance::routes()
-            .route("/cluster/v1/coordinator", get(election::coordinator_probe))
-            .route("/cluster/v1/vote", post(vote))
-            .route("/cluster/v1/directory", get(discovery::get_directory))
-            .route("/cluster/v1/join", post(discovery::join))
-            .route("/cluster/v1/leave", post(discovery::depart))
-            .route("/cluster/v1/endorse", post(discovery::endorse));
-        if include_status {
-            routes = routes.route("/cluster/v1/status", get(election::coordinator_status));
-        }
-        routes
-            .route_layer(middleware::from_fn_with_state(
-                Arc::new(self.0.state.secret.clone()),
-                crate::http::authorize,
-            ))
-            .with_state(self.clone())
-    }
 }
 
 impl Control {
@@ -87,7 +64,7 @@ impl Control {
             .post(url.join("v3/pipeline").expect("validated HTTP base"))
             .bearer_auth(token)
             .timeout(TICK)
-            .header(crate::cluster_http::WRITER_PROBE, kind)
+            .header(WRITER_PROBE, kind)
             .json(&serde_json::json!({"requests":[]}))
             .send()
             .await
@@ -96,7 +73,7 @@ impl Control {
                 reply.status() == StatusCode::NO_CONTENT
                     && reply
                         .headers()
-                        .get(crate::cluster_http::WRITER_PROBE)
+                        .get(WRITER_PROBE)
                         .is_some_and(|value| value.as_bytes() == expected.as_bytes())
             })
     }
@@ -115,8 +92,8 @@ impl Control {
             .post(endpoint)
             .bearer_auth(token)
             .timeout(TICK)
-            .header(crate::cluster_http::FORWARDED, "1")
-            .header(crate::cluster_http::WRITER_PROBE, "1")
+            .header(FORWARDED, "1")
+            .header(WRITER_PROBE, "1")
             .json(&serde_json::json!({"requests":[{"type":"get_autocommit"}]}))
             .send()
             .await
@@ -126,7 +103,7 @@ impl Control {
         if !reply.status().is_success()
             || reply
                 .headers()
-                .get(crate::cluster_http::WRITER_PROBE)
+                .get(WRITER_PROBE)
                 .and_then(|v| v.to_str().ok())
                 != Some(epoch.id.to_string().as_str())
         {

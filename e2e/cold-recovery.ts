@@ -185,8 +185,10 @@ export function testColdRecovery(
         code: "ENOENT",
       });
     }
-    const meter = meteredBucket(env.AWS_ENDPOINT!, imageBytes);
-    const options = { env: { ...env, AWS_ENDPOINT: meter.endpoint } };
+    const meter = meteredBucket(env.LIMEBASE_STORAGE_ENDPOINT!, imageBytes);
+    const options = {
+      env: { ...env, LIMEBASE_STORAGE_ENDPOINT: meter.endpoint },
+    };
     const started = performance.now();
     const replacement = await startNode(c, options);
     const listeningMs = performance.now() - started;
@@ -261,11 +263,17 @@ export function testColdRecovery(
 
     const releaseDownload = Promise.withResolvers<void>();
     onTestFinished(() => releaseDownload.resolve());
-    const disk = meteredBucket(env.AWS_ENDPOINT!, imageBytes, async () => {
-      await releaseDownload.promise;
-      return true;
+    const disk = meteredBucket(
+      env.LIMEBASE_STORAGE_ENDPOINT!,
+      imageBytes,
+      async () => {
+        await releaseDownload.promise;
+        return true;
+      },
+    );
+    await startNode(d, {
+      env: { ...env, LIMEBASE_STORAGE_ENDPOINT: disk.endpoint },
     });
-    await startNode(d, { env: { ...env, AWS_ENDPOINT: disk.endpoint } });
     const recovered = async () => {
       const { result } = await execute(d, lookup, {
         read: "replica",
@@ -299,9 +307,12 @@ export function testColdRecovery(
     await eventually(() => execute(d, "SELECT 1"));
     expect(disk.checkpoint.bulkGets).toBeGreaterThan(0);
     // E joins a live writer, so it must warm its own disk as a follower.
-    const followerDisk = meteredBucket(env.AWS_ENDPOINT!, imageBytes);
+    const followerDisk = meteredBucket(
+      env.LIMEBASE_STORAGE_ENDPOINT!,
+      imageBytes,
+    );
     await startNode(e, {
-      env: { ...env, AWS_ENDPOINT: followerDisk.endpoint },
+      env: { ...env, LIMEBASE_STORAGE_ENDPOINT: followerDisk.endpoint },
     });
     await waitForDownload(e);
     expect(await leaderOf([d, e])).toBe(d);
@@ -346,7 +357,7 @@ export function testColdRecovery(
     let deny = true;
     const seen = new Set<string>();
     const meter = meteredBucket(
-      env.AWS_ENDPOINT!,
+      env.LIMEBASE_STORAGE_ENDPOINT!,
       3 * 1024 * 1024,
       async (path) => {
         const name = names.find((name) => path.includes("/" + name + "/"));
@@ -359,7 +370,9 @@ export function testColdRecovery(
       },
     );
     try {
-      await startNode(node, { env: { ...env, AWS_ENDPOINT: meter.endpoint } });
+      await startNode(node, {
+        env: { ...env, LIMEBASE_STORAGE_ENDPOINT: meter.endpoint },
+      });
       const slow = await eventually(async () => {
         if (!stalled) throw Error("waiting for the first bulk request");
         return stalled;

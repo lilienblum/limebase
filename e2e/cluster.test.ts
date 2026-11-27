@@ -17,6 +17,57 @@ describe.serial("Filesystem cluster", () => {
   buildTestServer();
   testCluster(clusterWorkspace);
 
+  test("concurrent writers commit different rows and an empty node recovers both", async () => {
+    const { startNode } = await clusterWorkspace("mvcc-recovery");
+    const [leader, replacement] = nodeAddresses(2);
+    const original = await startNode(leader);
+    await leaderOf([leader]);
+    await execute(
+      leader,
+      "CREATE TABLE accounts(id INTEGER PRIMARY KEY, balance INTEGER)",
+    );
+    await execute(leader, "INSERT INTO accounts VALUES (1, 10), (2, 20)");
+
+    const begin = () => execute(leader, "BEGIN CONCURRENT");
+    const [first, second, stale] = await Promise.all([
+      begin(),
+      begin(),
+      begin(),
+    ]);
+    const balances = "SELECT balance FROM accounts ORDER BY id";
+    const originalRows = [
+      [{ type: "integer", value: "10" }],
+      [{ type: "integer", value: "20" }],
+    ];
+    const observer = await execute(leader, balances, stale);
+    expect(observer.result.rows).toEqual(originalRows);
+    const [updatedFirst, updatedSecond] = await Promise.all([
+      execute(leader, "UPDATE accounts SET balance = 11 WHERE id = 1", first),
+      execute(leader, "UPDATE accounts SET balance = 22 WHERE id = 2", second),
+    ]);
+    const commits = await Promise.all([
+      execute(leader, "COMMIT", updatedFirst),
+      execute(leader, "COMMIT", updatedSecond),
+    ]);
+    expect(commits.every((commit) => commit.revision !== null)).toBe(true);
+    expect(new Set(commits.map((commit) => commit.revision)).size).toBe(2);
+
+    const pinned = await execute(leader, balances, observer);
+    expect(pinned.result.rows).toEqual(originalRows);
+    await expect(
+      execute(leader, "UPDATE accounts SET balance = 0 WHERE id = 1", pinned),
+    ).rejects.toThrow(/SQLITE_BUSY/);
+    await original.stop("SIGKILL");
+
+    await startNode(replacement);
+    await eventually(async () => {
+      expect((await execute(replacement, balances)).result.rows).toEqual([
+        [{ type: "integer", value: "11" }],
+        [{ type: "integer", value: "22" }],
+      ]);
+    }, 30_000);
+  }, 60_000);
+
   test("SDK connection URLs select read-only routing under a named database mount", async () => {
     const { startNode } = await clusterWorkspace("read-url", ["orders"]);
     const [origin] = nodeAddresses(1);

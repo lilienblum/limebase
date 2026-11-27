@@ -1,6 +1,6 @@
 use std::{collections::VecDeque, sync::Mutex};
 
-use limebase::{Database, PublishedChange, Receipt, Result};
+use crate::{Database, PublishedChange, Receipt, Result};
 
 const MAX_CHANGES: usize = 64;
 const MAX_BYTES: usize = 16 * 1024 * 1024;
@@ -61,7 +61,7 @@ impl FeedCache {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use limebase::object_store::{memory::InMemory, path::Path};
+    use crate::object_store::{memory::InMemory, path::Path};
     use std::sync::Arc;
 
     #[tokio::test]
@@ -88,7 +88,7 @@ mod tests {
         };
         assert!(matches!(
             cache.change_after(&db, Some(wrong)).await,
-            Err(limebase::Error::Conflict(_))
+            Err(crate::Error::Conflict(_))
         ));
         Ok(())
     }

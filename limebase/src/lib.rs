@@ -1,4 +1,37 @@
-#![doc = include_str!("../../README.md")]
+//! Turso SQL databases with encrypted object-store persistence.
+//!
+//! Open a [`Database`] with an object store, a prefix, and a 32-byte key.
+//! A transaction reads a pinned snapshot. [`Transaction::commit`] returns a
+//! [`Receipt`] once the numbered commit record is durable in the store.
+//!
+//! ```
+//! use std::sync::Arc;
+//! use limebase::{Database, object_store::{memory::InMemory, path::Path}};
+//!
+//! # #[tokio::main(flavor = "current_thread")]
+//! # async fn main() -> limebase::Result<()> {
+//! let db = Database::new(Arc::new(InMemory::new()), Path::from("notes"), [42; 32]);
+//! let tx = db.begin().await?;
+//! tx.execute("CREATE TABLE notes(body TEXT)", ()).await?;
+//! tx.execute("INSERT INTO notes VALUES (?)", ["first note"]).await?;
+//! let receipt = tx.commit().await?;
+//! assert_eq!(db.receipt_at(receipt.revision).await?, Some(receipt));
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! On native targets, use `Database::begin_concurrent` for overlapping writers.
+//! Enable `http` to serve SQL from a Hyper or Axum host, or `cluster` to use the
+//! cluster runtime with your own transport-facing API.
+
+#[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
+pub mod cluster;
+#[cfg(all(feature = "http", not(target_arch = "wasm32")))]
+pub mod http;
+#[cfg(all(feature = "http", not(target_arch = "wasm32")))]
+pub use http::{ClusterConfig, Limebase, LimebaseConfig};
+#[cfg(not(target_arch = "wasm32"))]
+pub mod sql;
 
 mod checkpoint_blocks;
 mod checkpoint_index;
@@ -30,7 +63,9 @@ mod s3;
 #[cfg(not(target_arch = "wasm32"))]
 mod sqlite_file;
 #[cfg(feature = "s3")]
-pub use s3::s3_store;
+pub use s3::{s3_store, s3_store_builder};
+#[cfg(not(target_arch = "wasm32"))]
+mod mvcc;
 mod storage;
 mod writer_cache;
 pub use replica::{PublishedChange, ReadReplica};
@@ -95,6 +130,11 @@ pub struct Receipt {
     pub id: Uuid,
 }
 
+struct PublicationProgress {
+    changed: tokio::sync::watch::Sender<()>,
+    attempted_revision: AtomicU64,
+}
+
 #[derive(Clone)]
 pub struct Database {
     store: Arc<dyn ObjectStore>,
@@ -103,9 +143,10 @@ pub struct Database {
     prefix: Path,
     key: [u8; 32],
     writer_epoch: Option<Receipt>,
+    #[cfg(not(target_arch = "wasm32"))]
+    mvcc: Arc<tokio::sync::Mutex<std::sync::Weak<mvcc::Writer>>>,
     cluster_leadership: Option<ClusterLeadership>,
-    publications: tokio::sync::watch::Sender<()>,
-    attempted_revision: Arc<AtomicU64>,
+    publications: Arc<PublicationProgress>,
     admission: Arc<tokio::sync::RwLock<()>>,
     read_only: bool,
     pinned_history: Option<Arc<History>>,
@@ -145,9 +186,13 @@ impl Database {
             prefix,
             key,
             writer_epoch: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            mvcc: Arc::default(),
             cluster_leadership: None,
-            publications: tokio::sync::watch::Sender::new(()),
-            attempted_revision: Arc::default(),
+            publications: Arc::new(PublicationProgress {
+                changed: tokio::sync::watch::Sender::new(()),
+                attempted_revision: AtomicU64::new(0),
+            }),
             admission: Arc::default(),
             read_only: false,
             pinned_history: None,
@@ -227,13 +272,13 @@ impl Database {
     /// Wake a replication worker after a publication attempt through this handle or its clones.
     /// Notifications can coalesce. The numbered slots remain the durable cursor.
     pub fn subscribe_publications(&self) -> tokio::sync::watch::Receiver<()> {
-        self.publications.subscribe()
+        self.publications.changed.subscribe()
     }
 
     /// Highest slot whose publication has finished or has an uncertain outcome
     /// through this handle. A mirror caught up to this slot can sleep until notified.
     pub fn attempted_revision(&self) -> u64 {
-        self.attempted_revision.load(Ordering::Acquire)
+        self.publications.attempted_revision.load(Ordering::Acquire)
     }
 
     async fn record_bytes(&self, revision: u64) -> Result<Option<bytes::Bytes>> {
@@ -437,32 +482,11 @@ impl Database {
             id: Uuid::new_v4(),
         };
         let name = receipt.id.to_string();
-        #[cfg(not(target_arch = "wasm32"))]
-        let image = if self.paged
-            && paged::supported()
-            && let Some(record) = history.checkpoint_record()
-            && let Some(map) = &record.ranges
-        {
-            paged::open(&name, self, record, map, history)?
-        } else {
-            image::WorkingImage::new(&name)?
-        };
-        #[cfg(target_arch = "wasm32")]
-        let image = image::WorkingImage::new(&name)?;
+        let image = self.working_image(&name, history)?;
         let observed_epoch = history.last().and_then(|r| r.epoch);
         let incremental = self.incremental || history.last().is_some_and(|r| r.format >= 2);
         let baseline = history.restore(self, &image).await?;
-        let db = turso::Builder::new_local(&name)
-            .read_only(self.read_only)
-            .with_io_impl(image.io.clone())
-            .experimental_encryption(true)
-            .with_encryption(turso::EncryptionOpts {
-                cipher: "aes256gcm".into(),
-                hexkey: hex::encode(self.key),
-            })
-            .build()
-            .await?;
-        let connection = db.connect()?;
+        let connection = self.open_engine(&name, &image, false).await?.connect()?;
         // Private SQL scratch data belongs to this connection, including temporary tables.
         connection.execute("PRAGMA temp_store = MEMORY", ()).await?;
         connection.execute("BEGIN", ()).await?;
@@ -471,6 +495,8 @@ impl Database {
             permit,
             observed_epoch,
             connection,
+            #[cfg(not(target_arch = "wasm32"))]
+            concurrent: None,
             image,
             incremental,
             baseline,
@@ -478,7 +504,46 @@ impl Database {
         })
     }
 
-    /// A single SQL statement with the same remote commit guarantee as a transaction.
+    fn working_image(&self, name: &str, history: &History) -> Result<image::WorkingImage> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.paged
+            && paged::supported()
+            && let Some(record) = history.checkpoint_record()
+            && let Some(map) = &record.ranges
+        {
+            return paged::open(name, self, record, map, history);
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = history;
+        image::WorkingImage::new(name)
+    }
+
+    async fn open_engine(
+        &self,
+        name: &str,
+        image: &image::WorkingImage,
+        passive_mvcc: bool,
+    ) -> Result<turso::Database> {
+        let db = turso::Builder::new_local(name)
+            .read_only(self.read_only)
+            .experimental_mvcc_passive_checkpoint(passive_mvcc)
+            .with_io_impl(image.io.clone())
+            .experimental_encryption(true)
+            .with_encryption(turso::EncryptionOpts {
+                cipher: "aes256gcm".into(),
+                hexkey: hex::encode(self.key),
+            })
+            .build()
+            .await?;
+        Ok(db)
+    }
+
+    /// Execute one statement in a private snapshot, with the same publication
+    /// semantics as [`Database::begin`].
+    #[cfg_attr(
+        not(target_arch = "wasm32"),
+        doc = "Use [`Database::begin_concurrent`] for overlapping embedded writes. The HTTP SQL service uses MVCC for ordinary autocommit INSERT, UPDATE and DELETE."
+    )]
     pub async fn execute(&self, sql: &str, params: impl IntoParams) -> Result<Receipt> {
         let tx = self.begin().await?;
         tx.execute(sql, params).await?;
@@ -486,12 +551,14 @@ impl Database {
     }
 }
 
-/// SQL statements run against a private snapshot. Dropping it discards the work.
+/// A stable SQL snapshot. Dropping a transaction discards its unpublished work.
 pub struct Transaction {
     permit: Option<tokio::sync::OwnedRwLockReadGuard<()>>,
     observed_epoch: Option<Receipt>,
     db: Database,
     connection: Connection,
+    #[cfg(not(target_arch = "wasm32"))]
+    concurrent: Option<Arc<mvcc::Writer>>,
     image: image::WorkingImage,
     incremental: bool,
     baseline: Option<Baseline>,
@@ -501,6 +568,8 @@ pub struct Transaction {
 impl Transaction {
     /// Execute one statement and collect its column metadata, rows and change count.
     pub async fn run(&self, sql: &str, params: impl IntoParams) -> Result<turso::BatchResult> {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.check_concurrent_statement(sql)?;
         let mut results = self.connection.batch([(sql, params)]).await?;
         results
             .pop()
@@ -512,18 +581,27 @@ impl Transaction {
     }
 
     pub async fn columns(&self, sql: &str) -> Result<Vec<turso::Column>> {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.check_concurrent_statement(sql)?;
         Ok(self.connection.prepare(sql).await?.columns())
     }
 
+    /// Candidate for the next publication when this transaction opened.
+    /// With concurrent transactions, the UUID stays fixed and the final revision
+    /// is assigned by [`Transaction::commit`] after preceding publications.
     pub fn receipt(&self) -> Receipt {
         self.receipt
     }
 
     pub async fn execute(&self, sql: &str, params: impl IntoParams) -> Result<u64> {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.check_concurrent_statement(sql)?;
         Ok(self.connection.execute(sql, params).await?)
     }
 
     pub async fn query(&self, sql: &str, params: impl IntoParams) -> Result<Rows<'_>> {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.check_concurrent_statement(sql)?;
         Ok(Rows {
             inner: self.connection.query(sql, params).await?,
             _transaction: self,
@@ -536,7 +614,17 @@ impl Transaction {
     }
 
     pub async fn commit(self) -> Result<Receipt> {
-        self.prepare().await?.publish().await
+        #[cfg(not(target_arch = "wasm32"))]
+        let tx = {
+            let mut tx = self;
+            if let Some(writer) = tx.concurrent.take() {
+                return writer.commit(tx).await;
+            }
+            tx
+        };
+        #[cfg(target_arch = "wasm32")]
+        let tx = self;
+        tx.prepare().await?.publish().await
     }
 
     async fn prepare(self) -> Result<PreparedCommit> {
@@ -592,6 +680,18 @@ impl Transaction {
                 }
             }
         };
+        self.prepare_payload(epoch, transfer, payload, bytes, patch_hashes)
+            .await
+    }
+
+    async fn prepare_payload(
+        self,
+        epoch: Option<Receipt>,
+        transfer: bool,
+        payload: Option<Payload>,
+        bytes: Vec<u8>,
+        patch_hashes: Option<Vec<u8>>,
+    ) -> Result<PreparedCommit> {
         let mut record = Record {
             cluster_epoch: if transfer {
                 self.db
@@ -702,9 +802,10 @@ struct PublicationAttempt<'a>(&'a PreparedCommit);
 impl Drop for PublicationAttempt<'_> {
     fn drop(&mut self) {
         let db = &self.0.db;
-        db.attempted_revision
+        db.publications
+            .attempted_revision
             .fetch_max(self.0.record.receipt.revision, Ordering::Release);
-        db.publications.send_replace(());
+        db.publications.changed.send_replace(());
     }
 }
 

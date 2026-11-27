@@ -67,12 +67,12 @@ describe.serial("RustFS", () => {
     const endpoint = `http://127.0.0.1:${container.getMappedPort(9000)}`;
     ({ client: s3, env } = storageConnection({
       backend: "RustFS",
+      allowHttp: true,
       bucket,
       region,
       endpoint,
       credentials,
     }));
-    env.AWS_MAX_ATTEMPTS = "1";
     await s3.send(new CreateBucketCommand({ Bucket: bucket }));
     scope = storageScope(s3, bucket, "e2e");
   }, 180_000);
@@ -100,12 +100,15 @@ describe.serial("RustFS", () => {
           await releaseSlot.promise;
         }
         // Preserve the original signed Host header while forwarding to RustFS.
-        return fetch(env.AWS_ENDPOINT + url.pathname + url.search, {
-          method: request.method,
-          headers: request.headers,
-          body: request.body,
-          redirect: "manual",
-        });
+        return fetch(
+          env.LIMEBASE_STORAGE_ENDPOINT + url.pathname + url.search,
+          {
+            method: request.method,
+            headers: request.headers,
+            body: request.body,
+            redirect: "manual",
+          },
+        );
       },
     });
     let write: ReturnType<typeof execute> | undefined;
@@ -113,7 +116,7 @@ describe.serial("RustFS", () => {
       const { startNode, prefix } = await clusterWorkspace(
         "stream-publication",
         [],
-        { ...env, AWS_ENDPOINT: gate.url.origin },
+        { ...env, LIMEBASE_STORAGE_ENDPOINT: gate.url.origin },
         scope.prefix,
       );
       const urls = nodeAddresses(2);

@@ -120,7 +120,10 @@ test(
             "/" + settings.bucket + "/" + prefix + "/",
             { key: packKey, size: packBytes },
           );
-          const childEnv = { ...env, AWS_ENDPOINT: trace.endpoint };
+          const childEnv = {
+            ...env,
+            LIMEBASE_STORAGE_ENDPOINT: trace.endpoint,
+          };
           let node: Awaited<ReturnType<typeof createNode>> | undefined;
           try {
             const launched = performance.now();

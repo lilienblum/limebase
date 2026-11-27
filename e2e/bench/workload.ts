@@ -11,7 +11,18 @@ import {
   nodeAddresses,
 } from "../cluster-scenarios";
 import { authToken, eventually, repo, workspace } from "../fixtures";
-import scenario from "./scenario.json";
+import {
+  addPoints,
+  batchUpdate,
+  checkTotals,
+  getPoints,
+  getUser,
+  getUserWithOrders,
+  placeOrder,
+  scenario,
+  setup,
+  updateUser,
+} from "./scenario";
 import {
   storageConnection,
   storageScope,
@@ -19,8 +30,7 @@ import {
 } from "../storage";
 
 export const benchmarkTimeout = 60 * 60 * 1000;
-const { rounds, workers, loadWindowMs, pointRead, update, check } = scenario;
-const hotRow = pointRead.replace("?1", "1");
+const { rounds, workers, loadWindowMs, userCount, ordersPerUser } = scenario;
 
 type Samples = Record<string, number[]>;
 
@@ -67,8 +77,15 @@ async function underLoad(operation: (worker: number) => Promise<void>) {
 async function query(
   url: string,
   sql: string,
-  local = false,
-  minimum?: string,
+  {
+    args = [],
+    local = false,
+    minimum,
+  }: {
+    args?: (string | number)[];
+    local?: boolean;
+    minimum?: string;
+  } = {},
 ) {
   const database = local ? url + "/replica" : url;
   const response = await fetch(database + "/v3/pipeline", {
@@ -80,7 +97,19 @@ async function query(
       ...(minimum && { "x-limebase-min-revision": minimum }),
     },
     body: JSON.stringify({
-      requests: [{ type: "execute", stmt: { sql } }, { type: "close" }],
+      requests: [
+        {
+          type: "execute",
+          stmt: {
+            sql,
+            args: args.map((arg) => ({
+              type: typeof arg === "number" ? "integer" : "text",
+              value: String(arg),
+            })),
+          },
+        },
+        { type: "close" },
+      ],
     }),
   });
   if (!response.ok)
@@ -92,18 +121,80 @@ async function query(
   if (error) throw new Error(error.error.code + ": " + error.error.message);
   const result = results[0].response.result;
   return {
-    rows: result.rows.map((row: { value: string }[]) =>
-      row.map((cell) => Number(cell.value)),
-    ) as number[][],
+    rows: result.rows.map((row: { type: string; value: string }[]) =>
+      row.map((cell) => {
+        if (cell.type === "text") return cell.value;
+        assert.equal(cell.type, "integer");
+        const value = Number(cell.value);
+        assert(Number.isSafeInteger(value));
+        return value;
+      }),
+    ) as (number | string)[][],
     changed: result.affected_row_count as number,
     revision: response.headers.get("x-limebase-commit-revision"),
   };
+}
+
+// Each iteration uses a different existing user, including the untimed warm-up.
+async function measureUserRequests(leader: string, samples: Samples) {
+  const profiles: [number, string][] = [];
+  const orders: [number, number, string][] = [];
+  const count = scenario.warmupRequests + scenario.requestsPerOperation;
+  for (let i = 0; i < count; i++) {
+    const id = 1 + ((i * 997) % userCount);
+    const profile = [id, `User ${id}`, `user${id}@example.test`];
+    const name = `Updated user ${id}`;
+    const cents = 2500 + id;
+    async function request(
+      label: string,
+      sql: string,
+      args: (number | string)[],
+    ) {
+      const start = performance.now();
+      const result = await query(leader, sql, { args });
+      if (i >= scenario.warmupRequests) sample(samples, label, start);
+      return result;
+    }
+
+    const reads = [
+      { label: "getUser", sql: getUser, expected: [profile] },
+      {
+        label: "getUserWithOrders",
+        sql: getUserWithOrders,
+        expected: Array.from({ length: 5 }, (_, index) => [
+          ...profile,
+          id * ordersPerUser - index,
+          1000 + id + ordersPerUser - index,
+          "paid",
+        ]),
+      },
+    ];
+    const writes = [
+      { label: "updateUser", sql: updateUser, args: [name, id] },
+      { label: "placeOrder", sql: placeOrder, args: [id, cents] },
+    ];
+    // Balance all four read/write orderings over each group of four users.
+    if (i % 2 === 1) reads.reverse();
+    if (i % 4 >= 2) writes.reverse();
+    for (const { label, sql, expected } of reads) {
+      assert.deepEqual((await request(label, sql, [id])).rows, expected);
+    }
+    for (const { label, sql, args } of writes) {
+      const result = await request(label, sql, args);
+      assert.equal(result.changed, 1);
+      assert(result.revision);
+    }
+    profiles.push([id, name]);
+    orders.push([id, cents, "pending"]);
+  }
+  return { profiles: profiles.sort(([a], [b]) => a - b), orders };
 }
 
 async function runRound(
   env: NodeJS.ProcessEnv,
   prefix: string,
   samples: Samples,
+  round: number,
 ) {
   const { start, root } = await workspace(
     "perf",
@@ -143,21 +234,29 @@ async function runRound(
       return first;
     }, 120_000);
     const replica = leader === a ? b : a;
-    await query(leader, scenario.schema);
-    await query(leader, scenario.seed);
+    for (const sql of setup) await query(leader, sql);
+    const seedOrders = userCount * ordersPerUser;
+    assert.deepEqual((await query(leader, checkTotals)).rows, [
+      [userCount, 0, seedOrders],
+    ]);
+    const appWrites = await measureUserRequests(leader, samples);
     let hotValue = 0;
     const write = async (url: string) => {
-      const result = await query(url, update);
+      const result = await query(url, addPoints, { args: [1] });
       assert.equal(result.changed, 1);
       assert(result.revision);
       hotValue++;
       return result.revision;
     };
     async function read(url: string, local: boolean, revision?: string) {
-      const result = await query(url, hotRow, local, revision);
-      assert.deepEqual(result.rows, [[hotValue, 512]]);
+      const result = await query(url, getPoints, {
+        args: [1],
+        local,
+        minimum: revision,
+      });
+      assert.deepEqual(result.rows, [[hotValue]]);
     }
-    for (let i = 0; i < scenario.warmupCommits; i++) await write(leader);
+    for (let i = 0; i < scenario.warmupRequests; i++) await write(leader);
     await eventually(() => read(replica, true), 120_000);
 
     // Alternate ingress order so checkpoints and time trends do not always hit the same route.
@@ -168,8 +267,7 @@ async function runRound(
         sample(samples, direct ? "leaderWrite" : "forwardedWrite", startTime);
         if (!direct && i % 2 === 0) {
           const ack = performance.now();
-          // A minimum-revision query can forward to a faster peer. Confirm that
-          // the measured follower itself applied the commit before reading it.
+          // A minimum-revision read can open the bucket snapshot. Wait for local application.
           await eventually(
             async () => {
               assert(
@@ -188,7 +286,7 @@ async function runRound(
     let lastBatchRevision: string | undefined;
     for (let i = 0; i < scenario.batchCommits; i++) {
       const time = performance.now();
-      const result = await query(replica, scenario.batchUpdate);
+      const result = await query(replica, batchUpdate);
       assert.equal(result.changed, 32);
       assert(result.revision);
       lastBatchRevision = result.revision;
@@ -205,70 +303,137 @@ async function runRound(
     let readOps = 0;
     const sequence = Array.from({ length: workers }, (_, i) => i);
     const readSeconds = await underLoad(async (worker) => {
-      const id = 1 + ((sequence[worker] * 997) % 2048);
+      const id = 1 + ((sequence[worker] * 997) % userCount);
       sequence[worker] += workers;
       const time = performance.now();
-      const result = await query(
-        replica,
-        pointRead.replace("?1", String(id)),
-        true,
-      );
+      const result = await query(replica, getPoints, {
+        args: [id],
+        local: true,
+      });
       assert.deepEqual(result.rows, [
-        [id === 1 ? hotValue : id <= 33 ? scenario.batchCommits : 0, 512],
+        [id === 1 ? hotValue : id <= 33 ? scenario.batchCommits : 0],
       ]);
       sample(samples, "concurrentRead", time);
       readOps++;
     });
-    let busy = 0;
-    const before = hotValue;
-    const writeSeconds = await underLoad(async () => {
-      const time = performance.now();
-      try {
-        await write(replica);
-        sample(samples, "concurrentWriteSuccess", time);
-      } catch (err) {
-        if (!(err instanceof Error) || !err.message.startsWith("SQLITE_BUSY:"))
-          throw err;
-        busy++;
-      }
-    });
-    const committed = hotValue - before;
-    assert(committed > 0);
+    // Keys above 33 are untouched by the hot-row and 32-row update phases.
+    const independentCounts = Array<number>(workers).fill(0);
+    async function measureWrites(independent: boolean) {
+      let busy = 0;
+      let committed = 0;
+      const retryStart: (number | undefined)[] = Array(workers);
+      const seconds = await underLoad(async (worker) => {
+        const id = independent ? 34 + worker : 1;
+        const time = performance.now();
+        const started = (retryStart[worker] ??= time);
+        try {
+          const result = await query(replica, addPoints, { args: [id] });
+          assert.equal(result.changed, 1);
+          assert(result.revision);
+          sample(
+            samples,
+            independent ? "independentWriteSuccess" : "concurrentWriteSuccess",
+            time,
+          );
+          // One client retries the same increment until it receives an acknowledgement.
+          sample(
+            samples,
+            independent ? "independentWriteWithRetries" : "hotWriteWithRetries",
+            started,
+          );
+          retryStart[worker] = undefined;
+          if (independent) independentCounts[worker]++;
+          else hotValue++;
+          committed++;
+        } catch (err) {
+          if (
+            !(err instanceof Error) ||
+            !err.message.startsWith("SQLITE_BUSY:")
+          )
+            throw err;
+          busy++;
+        }
+      });
+      assert(committed > 0);
+      return { committed, busy, seconds };
+    }
+    // Alternate order between rounds so neither phase consistently measures a colder writer.
+    const order = round % 2 ? [true, false] : [false, true];
+    const first = await measureWrites(order[0]);
+    const second = await measureWrites(order[1]);
+    const [independent, hot] = order[0] ? [first, second] : [second, first];
     assert.equal(await advertisedLeader(replica), leader);
     const expected = [
-      [2048, hotValue + 32 * scenario.batchCommits, 2048 * 512],
+      [
+        userCount,
+        hotValue + independent.committed + 32 * scenario.batchCommits,
+        seedOrders + appWrites.orders.length,
+      ],
     ];
-    assert.deepEqual((await query(leader, check)).rows, expected);
+    assert.deepEqual((await query(leader, checkTotals)).rows, expected);
     const failure = performance.now();
     await nodes.find((node) => node.url === leader)!.stop("SIGKILL");
     // The client stays on its original replica endpoint. Assigning a fixed
     // value makes it safe to retry if the write succeeded but its reply was lost.
     const nextValue = hotValue + 1;
     const result = await eventually(
-      () => query(replica, `UPDATE bench SET v=${nextValue} WHERE id=1`),
+      () =>
+        query(replica, "UPDATE users SET loyalty_points = ? WHERE id = 1", {
+          args: [nextValue],
+        }),
       120_000,
     );
     const failoverWriteMs = performance.now() - failure;
     assert.equal(result.changed, 1);
     assert(result.revision);
     expected[0][1]++;
-    assert.deepEqual((await query(replica, check)).rows, expected);
+    assert.deepEqual((await query(replica, checkTotals)).rows, expected);
     await stop();
     const boot = performance.now();
     await member(cold);
     const recovered = await eventually(async () => {
       assert.equal(await advertisedLeader(cold), cold);
-      return (await query(cold, check)).rows;
+      return (await query(cold, checkTotals)).rows;
     }, 180_000);
     assert.deepEqual(recovered, expected);
+    const coldRecoveryMs = performance.now() - boot;
+    const counters = await query(
+      cold,
+      "SELECT loyalty_points FROM users WHERE id BETWEEN 34 AND ? ORDER BY id",
+      { args: [33 + workers] },
+    );
+    assert.deepEqual(
+      counters.rows,
+      independentCounts.map((value) => [value]),
+    );
+    assert.deepEqual(
+      (
+        await query(
+          cold,
+          "SELECT id, display_name FROM users WHERE display_name LIKE 'Updated user %' ORDER BY id",
+        )
+      ).rows,
+      appWrites.profiles,
+    );
+    assert.deepEqual(
+      (
+        await query(
+          cold,
+          "SELECT user_id, total_cents, status FROM orders WHERE id > ? ORDER BY id",
+          { args: [seedOrders] },
+        )
+      ).rows,
+      appWrites.orders,
+    );
     return {
       readOps,
       readSeconds,
-      committed,
-      busy,
-      writeSeconds,
+      committed: hot.committed,
+      busy: hot.busy,
+      writeSeconds: hot.seconds,
+      independent,
       failoverWriteMs,
-      coldRecoveryMs: performance.now() - boot,
+      coldRecoveryMs,
     };
   } finally {
     await stop();
@@ -298,7 +463,12 @@ export async function benchmark(settings: StorageSettings) {
           assert.equal(head.ContentLength, 64);
           sample(samples, "objectHead", start);
         }
-        const result = await runRound(env, prefix + "round-" + round, samples);
+        const result = await runRound(
+          env,
+          prefix + "round-" + round,
+          samples,
+          round,
+        );
         runs.push(result);
         console.log("Round", round + 1, JSON.stringify(result));
       }
@@ -307,6 +477,14 @@ export async function benchmark(settings: StorageSettings) {
     }
     const committed = runs.reduce((sum, run) => sum + run.committed, 0);
     const busy = runs.reduce((sum, run) => sum + run.busy, 0);
+    const independentCommitted = runs.reduce(
+      (sum, run) => sum + run.independent.committed,
+      0,
+    );
+    const independentBusy = runs.reduce(
+      (sum, run) => sum + run.independent.busy,
+      0,
+    );
     const result = {
       backend: settings.backend,
       milliseconds: summarize(samples),
@@ -316,6 +494,11 @@ export async function benchmark(settings: StorageSettings) {
       forwardedCommitsPerSecond:
         committed / runs.reduce((sum, run) => sum + run.writeSeconds, 0),
       busyPercent: (100 * busy) / (committed + busy),
+      independentCommitsPerSecond:
+        independentCommitted /
+        runs.reduce((sum, run) => sum + run.independent.seconds, 0),
+      independentBusyPercent:
+        (100 * independentBusy) / (independentCommitted + independentBusy),
       runs,
     };
     console.log(JSON.stringify(result, null, 2));

@@ -3,9 +3,9 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+use crate::{Database, Transaction};
 use anyhow::{Result, anyhow, bail, ensure};
 use libsql_hrana::proto as p;
-use limebase::{Database, Transaction};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use turso::{Value, params::Params};
 use turso_parser::{
@@ -14,6 +14,8 @@ use turso_parser::{
     parser::Parser,
     token::TokenType,
 };
+
+pub mod hrana;
 
 #[cfg(test)]
 mod tests;
@@ -27,20 +29,26 @@ pub struct Session {
     pub stored: HashMap<i32, String>,
 }
 
+// BEGIN IMMEDIATE/EXCLUSIVE and schema changes reserve all writer permits.
+const WRITE_PERMITS: u32 = 1024;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Access {
+    Snapshot,
+    Concurrent,
+    Exclusive,
+}
+
 pub struct Engine {
     pub db: Database,
-    pub writer: Arc<Semaphore>,
-    pub(crate) first_read: Option<Mutex<Option<Transaction>>>,
+    writers: Arc<Semaphore>,
+    first_read: Option<Mutex<Option<Transaction>>>,
 }
 
 /// Execute one autocommit statement directly against storage with the same
 /// SQL rules, fencing and result types as the HTTP endpoint.
 pub async fn query_once(db: Database, sql: String) -> Result<p::StmtResult> {
-    let engine = Engine {
-        db,
-        writer: Arc::new(Semaphore::new(1)),
-        first_read: None,
-    };
+    let engine = Engine::new(db);
     let mut session = Session::default();
     let result = session.execute(&engine, p::Stmt::new(sql, true)).await?;
     ensure!(
@@ -51,18 +59,35 @@ pub async fn query_once(db: Database, sql: String) -> Result<p::StmtResult> {
 }
 
 impl Engine {
-    fn reserve(&self) -> Result<OwnedSemaphorePermit> {
-        if self.db.is_read_only() {
-            return Err(limebase::Error::ReadOnly.into());
+    pub fn new(db: Database) -> Self {
+        Self::with_snapshot(db, None)
+    }
+
+    pub fn with_snapshot(db: Database, first: Option<Transaction>) -> Self {
+        Self {
+            db,
+            writers: Arc::new(Semaphore::new(WRITE_PERMITS as usize)),
+            first_read: first.map(|tx| Mutex::new(Some(tx))),
         }
-        self.writer
+    }
+
+    fn reserve(&self, access: Access) -> Result<OwnedSemaphorePermit> {
+        if self.db.is_read_only() {
+            return Err(crate::Error::ReadOnly.into());
+        }
+        let permits = match access {
+            Access::Concurrent => 1,
+            Access::Exclusive => WRITE_PERMITS,
+            Access::Snapshot => unreachable!("readers do not reserve writer permits"),
+        };
+        self.writers
             .clone()
-            .try_acquire_owned()
+            .try_acquire_many_owned(permits)
             .map_err(|_| anyhow!("database is busy"))
     }
 
-    async fn begin(&self, write: bool) -> Result<(Option<OwnedSemaphorePermit>, Transaction)> {
-        if !write {
+    async fn begin(&self, access: Access) -> Result<(Option<OwnedSemaphorePermit>, Transaction)> {
+        if access == Access::Snapshot {
             if let Some(tx) = self
                 .first_read
                 .as_ref()
@@ -72,13 +97,14 @@ impl Engine {
             }
             return Ok((None, self.db.begin().await?));
         }
-        let writer = self.reserve()?;
+        let writer = self.reserve(access)?;
         // Waiting here would stop an admitted deferred transaction from reserving the writer.
-        let tx = self
-            .db
-            .try_begin()
-            .await?
-            .ok_or_else(|| anyhow!("database is busy"))?;
+        let tx = if access == Access::Concurrent {
+            self.db.try_begin_concurrent().await?
+        } else {
+            self.db.try_begin().await?
+        }
+        .ok_or_else(|| anyhow!("database is busy"))?;
         Ok((Some(writer), tx))
     }
 }
@@ -109,15 +135,19 @@ impl Session {
     pub async fn execute(&mut self, engine: &Engine, stmt: p::Stmt) -> Result<p::StmtResult> {
         let sql = self.sql(stmt.sql, stmt.sql_id)?;
         let cmd = parse_one(&sql)?;
-        let params = parameters(&sql, stmt.args, stmt.named_args)?;
+        let bind = || parameters(&sql, &stmt.args, &stmt.named_args);
+        let params = bind()?;
         match &cmd {
             Cmd::Stmt(Stmt::Begin { typ, .. }) => {
                 ensure!(self.autocommit(), "transaction already open");
-                let write = matches!(
-                    typ,
-                    Some(TransactionType::Immediate | TransactionType::Exclusive)
-                );
-                let (writer, tx) = engine.begin(write).await?;
+                let access = match typ {
+                    Some(TransactionType::Concurrent) => Access::Concurrent,
+                    Some(TransactionType::Immediate | TransactionType::Exclusive) => {
+                        Access::Exclusive
+                    }
+                    _ => Access::Snapshot,
+                };
+                let (writer, tx) = engine.begin(access).await?;
                 self.transaction = Some(tx);
                 self.writer = writer;
                 return Ok(p::StmtResult::default());
@@ -145,11 +175,12 @@ impl Session {
             _ => {}
         }
 
-        let write = writes_database(&cmd)?;
+        let access = statement_access(&cmd)?;
+        let write = access != Access::Snapshot;
         let want_rows = stmt.want_rows.unwrap_or(true);
         if let Some(tx) = &self.transaction {
             if write && self.writer.is_none() {
-                self.writer = Some(engine.reserve()?);
+                self.writer = Some(engine.reserve(Access::Exclusive)?);
             }
             let result = run_statement(tx, &sql, &cmd, params, want_rows).await;
             // SQLite conflict policies may roll back the whole transaction.
@@ -163,11 +194,24 @@ impl Session {
             return result;
         }
 
-        let (_permit, tx) = engine.begin(write).await?;
-        let result = run_statement(&tx, &sql, &cmd, params, want_rows).await?;
+        let (mut permit, mut tx) = engine.begin(access).await?;
+        let mut result = run_statement(&tx, &sql, &cmd, params, want_rows).await;
+        if access == Access::Concurrent && result.as_ref().is_err_and(missing_imported_sequence) {
+            // A table imported from SQLite can have only sqlite_sequence. Turso
+            // needs a backing sequence to prepare MVCC inserts on that table.
+            // Abort before changing modes, keeping a single public commit.
+            if tx.is_active()? {
+                tx.rollback().await?;
+            }
+            drop(permit);
+            (permit, tx) = engine.begin(Access::Exclusive).await?;
+            result = run_statement(&tx, &sql, &cmd, bind()?, want_rows).await;
+        }
+        let result = result?;
         if write {
             self.committed_revision = Some(tx.commit().await?.revision);
         }
+        drop(permit);
         Ok(result)
     }
 
@@ -177,7 +221,7 @@ impl Session {
         let tx = match &self.transaction {
             Some(tx) => tx,
             None => {
-                owned = engine.begin(false).await?.1;
+                owned = engine.begin(Access::Snapshot).await?.1;
                 &owned
             }
         };
@@ -196,7 +240,8 @@ impl Session {
                 .into_iter()
                 .map(|name| p::DescribeParam { name })
                 .collect(),
-            is_readonly: writes_database(&cmd).map_or_else(|_| cmd.readonly(), |write| !write),
+            is_readonly: statement_access(&cmd)
+                .map_or_else(|_| cmd.readonly(), |access| access == Access::Snapshot),
             is_explain: cmd.is_explain(),
         })
     }
@@ -214,12 +259,37 @@ fn parse_one(sql: &str) -> Result<Cmd> {
     Ok(cmd)
 }
 
-fn writes_database(cmd: &Cmd) -> Result<bool> {
+fn missing_imported_sequence(error: &anyhow::Error) -> bool {
+    let Some(crate::Error::Sql(error)) = error.downcast_ref::<crate::Error>() else {
+        return false;
+    };
+    let mut cause = error;
+    while let turso::Error::BatchStatementFailed { error, .. } = cause {
+        cause = error;
+    }
+    matches!(cause, turso::Error::Error(message) if message.starts_with(
+        "Internal error: missing backing table for sequence \"__turso_internal_autoincrement_"
+    ))
+}
+
+/// Turso 0.8.4 exposes its row conflict through the generic SQL error variant.
+pub(crate) fn is_write_conflict(error: &turso::Error) -> bool {
+    match error {
+        turso::Error::Busy(_) | turso::Error::BusySnapshot(_) => true,
+        turso::Error::Error(message) => {
+            message == &turso::core::LimboError::WriteWriteConflict.to_string()
+        }
+        turso::Error::BatchStatementFailed { error, .. } => is_write_conflict(error),
+        _ => false,
+    }
+}
+
+fn statement_access(cmd: &Cmd) -> Result<Access> {
     if cmd.is_explain() {
-        return Ok(false);
+        return Ok(Access::Snapshot);
     }
     match cmd.stmt() {
-        Stmt::Select(_) => Ok(false),
+        Stmt::Select(_) => Ok(Access::Snapshot),
         Stmt::Pragma { name, body }
             if !matches!(body, Some(PragmaBody::Equals(_)))
                 && matches!(
@@ -232,20 +302,22 @@ fn writes_database(cmd: &Cmd) -> Result<bool> {
                         | "integrity_check"
                 ) =>
         {
-            Ok(false)
+            Ok(Access::Snapshot)
         }
         Stmt::Pragma { name, body } if name.name.as_str().eq_ignore_ascii_case("user_version") => {
-            Ok(body.is_some())
+            Ok(if body.is_some() {
+                Access::Exclusive
+            } else {
+                Access::Snapshot
+            })
         }
         Stmt::Pragma { name, body: None }
             if name.name.as_str().eq_ignore_ascii_case("schema_version") =>
         {
-            Ok(false)
+            Ok(Access::Snapshot)
         }
-        Stmt::Insert { .. }
-        | Stmt::Update(_)
-        | Stmt::Delete { .. }
-        | Stmt::CreateTable {
+        Stmt::Insert { .. } | Stmt::Update(_) | Stmt::Delete { .. } => Ok(Access::Concurrent),
+        Stmt::CreateTable {
             temporary: false, ..
         }
         | Stmt::CreateView {
@@ -259,7 +331,7 @@ fn writes_database(cmd: &Cmd) -> Result<bool> {
         | Stmt::DropTable { .. }
         | Stmt::DropView { .. }
         | Stmt::DropIndex { .. }
-        | Stmt::DropTrigger { .. } => Ok(true),
+        | Stmt::DropTrigger { .. } => Ok(Access::Exclusive),
         _ => bail!("this statement is unsupported by the v0 HTTP server"),
     }
 }
@@ -289,14 +361,14 @@ fn slots(sql: &str) -> Result<Vec<Option<String>>> {
     Ok(slots)
 }
 
-fn parameters(sql: &str, args: Vec<p::Value>, named: Vec<p::NamedArg>) -> Result<Params> {
+fn parameters(sql: &str, args: &[p::Value], named: &[p::NamedArg]) -> Result<Params> {
     let slots = slots(sql)?;
     ensure!(
         args.len() + named.len() == slots.len(),
         "incorrect number of bound arguments"
     );
     let mut values: Vec<Option<Value>> = args
-        .into_iter()
+        .iter()
         .map(|v| value(v).map(Some))
         .collect::<Result<_>>()?;
     values.resize(slots.len(), None);
@@ -310,7 +382,7 @@ fn parameters(sql: &str, args: Vec<p::Value>, named: Vec<p::NamedArg>) -> Result
             })
             .ok_or_else(|| anyhow!("unknown named argument"))?;
         ensure!(values[i].is_none(), "duplicate bound argument");
-        values[i] = Some(value(arg.value)?);
+        values[i] = Some(value(&arg.value)?);
     }
     Ok(Params::Positional(
         values
@@ -320,11 +392,11 @@ fn parameters(sql: &str, args: Vec<p::Value>, named: Vec<p::NamedArg>) -> Result
     ))
 }
 
-fn value(value: p::Value) -> Result<Value> {
+fn value(value: &p::Value) -> Result<Value> {
     Ok(match value {
         p::Value::Null => Value::Null,
-        p::Value::Integer { value } => Value::Integer(value),
-        p::Value::Float { value } => Value::Real(value),
+        p::Value::Integer { value } => Value::Integer(*value),
+        p::Value::Float { value } => Value::Real(*value),
         p::Value::Text { value } => Value::Text(value.to_string()),
         p::Value::Blob { value } => Value::Blob(value.to_vec()),
         p::Value::None => bail!("missing value"),

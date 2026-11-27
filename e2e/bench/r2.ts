@@ -1,9 +1,9 @@
 import { test } from "bun:test";
-import { r2Settings } from "../storage";
+import { cloudSettings } from "../storage";
 import { benchmark, benchmarkTimeout } from "./workload";
 
 test(
   "release cluster benchmark on remote R2",
-  () => benchmark(r2Settings()),
+  () => benchmark(cloudSettings("Cloudflare R2")),
   benchmarkTimeout,
 );

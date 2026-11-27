@@ -11,6 +11,33 @@ use std::process::Command;
 const KEY: [u8; 32] = [0x5a; 32];
 
 #[cfg(feature = "s3")]
+fn s3_test_builder() -> AmazonS3Builder {
+    use object_store::aws::AmazonS3ConfigKey as Key;
+    let mut builder = AmazonS3Builder::new();
+    for (name, key) in [
+        ("LIMEBASE_STORAGE_BUCKET", Key::Bucket),
+        ("LIMEBASE_STORAGE_REGION", Key::Region),
+        ("LIMEBASE_STORAGE_ENDPOINT", Key::Endpoint),
+        ("LIMEBASE_STORAGE_ACCESS_KEY_ID", Key::AccessKeyId),
+        ("LIMEBASE_STORAGE_SECRET_ACCESS_KEY", Key::SecretAccessKey),
+        ("LIMEBASE_STORAGE_SESSION_TOKEN", Key::Token),
+        (
+            "LIMEBASE_STORAGE_VIRTUAL_HOSTED_STYLE_REQUEST",
+            Key::VirtualHostedStyleRequest,
+        ),
+        (
+            "LIMEBASE_STORAGE_ALLOW_HTTP",
+            Key::Client(object_store::ClientConfigKey::AllowHttp),
+        ),
+    ] {
+        if let Ok(value) = std::env::var(name) {
+            builder = builder.with_config(key, value);
+        }
+    }
+    builder
+}
+
+#[cfg(feature = "s3")]
 fn s3_test_prefix() -> Path {
     let root = std::env::var("LIMEBASE_S3_TEST_PREFIX").unwrap_or_default();
     Path::from(root)
@@ -381,7 +408,7 @@ async fn s3_round_trip() -> Result<()> {
     for incremental in [false, true] {
         let prefix = s3_test_prefix();
         let open = || -> Result<Database> {
-            let store = AmazonS3Builder::from_env().build()?;
+            let store = s3_test_builder().build()?;
             let db = Database::new(Arc::new(store), prefix.clone(), KEY);
             Ok(if incremental {
                 db.with_incremental_writes()
@@ -611,11 +638,7 @@ async fn local_set_can_delegate_paged_io_to_a_runtime_worker() -> Result<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "writes to the configured S3-compatible test bucket"]
 async fn s3_paged_checkpoint() -> Result<()> {
-    paged_checkpoint_round_trip(
-        Arc::new(AmazonS3Builder::from_env().build()?),
-        s3_test_prefix(),
-    )
-    .await
+    paged_checkpoint_round_trip(Arc::new(s3_test_builder().build()?), s3_test_prefix()).await
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -716,13 +739,11 @@ async fn group_commit_survives_loss_of_all_nodes_and_cleanup() -> Result<()> {
 async fn s3_cluster_loss_and_cleanup() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let prefix = s3_test_prefix();
     let open = || -> Result<Database> {
-        Ok(Database::new(
-            Arc::new(AmazonS3Builder::from_env().build()?),
-            prefix.clone(),
-            KEY,
+        Ok(
+            Database::new(Arc::new(s3_test_builder().build()?), prefix.clone(), KEY)
+                .with_incremental_writes()
+                .with_cleanup_tracking(),
         )
-        .with_incremental_writes()
-        .with_cleanup_tracking())
     };
     let fresh_replica = || {
         ReadReplica::open(Database::new(

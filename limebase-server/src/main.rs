@@ -1,3 +1,5 @@
+#[cfg(feature = "s3")]
+mod bucket;
 #[cfg(feature = "bench-s3-trace")]
 #[path = "../../e2e/bench/query_trace.rs"]
 mod query_trace;
@@ -9,10 +11,9 @@ use anyhow::{Context, Result, ensure};
 use axum::Router;
 use base64::prelude::{BASE64_STANDARD, Engine as _};
 use clap::{Parser, Subcommand};
-use limebase::Database;
-use limebase_server::{
-    cluster::{Cluster, PeerTransport},
-    databases::{self, DatabaseName},
+use limebase::{
+    ClusterConfig, Database, Limebase, LimebaseConfig,
+    cluster::{DatabaseName, PeerTransport},
 };
 use object_store::{local::LocalFileSystem, path::Path};
 use std::{env, net::SocketAddr, path::PathBuf, sync::Arc};
@@ -87,41 +88,13 @@ struct Storage {
     /// Local object directory (default: ./limebase-data).
     #[arg(long)]
     data_dir: Option<PathBuf>,
-    /// Use S3-compatible storage. Set AWS_BUCKET and configure AWS access in the environment.
+    /// Use S3-compatible storage configured with LIMEBASE_STORAGE_BUCKET.
     #[cfg(feature = "s3")]
     #[arg(long, conflicts_with = "data_dir")]
     s3: bool,
     /// Deployment storage prefix (default: storage root).
     #[arg(long)]
     prefix: Option<String>,
-}
-
-#[cfg(feature = "s3")]
-fn s3_bucket() -> Result<String> {
-    let name = env::var("AWS_BUCKET").context("set AWS_BUCKET when using --s3")?;
-    ensure!(
-        !matches!(name.as_str(), "" | "." | "..")
-            && name
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_')),
-        "AWS_BUCKET must be a bucket name without a path (use --prefix for the storage path)"
-    );
-    Ok(name)
-}
-
-#[cfg(feature = "s3")]
-fn parse_endpoint(value: &str) -> Result<reqwest::Url> {
-    let url = reqwest::Url::parse(value)?;
-    ensure!(
-        matches!(url.scheme(), "http" | "https")
-            && url.host().is_some()
-            && url.username().is_empty()
-            && url.password().is_none()
-            && url.query().is_none()
-            && url.fragment().is_none(),
-        "expected an HTTP(S) endpoint without credentials, query, or fragment"
-    );
-    Ok(url)
 }
 
 #[derive(clap::Args)]
@@ -147,12 +120,8 @@ impl DatabaseTarget {
     }
 }
 
-fn env_setting(primary: &str, previous: &str) -> Result<String> {
-    env::var_os(primary)
-        .or_else(|| env::var_os(previous))
-        .with_context(|| format!("set {primary}"))?
-        .into_string()
-        .map_err(|_| anyhow::anyhow!("{primary} must be valid UTF-8"))
+fn env_setting(name: &str) -> Result<String> {
+    env::var(name).with_context(|| format!("set {name} to a valid UTF-8 value"))
 }
 
 #[tokio::main]
@@ -174,128 +143,58 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-async fn serve(mut args: Serve) -> Result<()> {
-    args.databases.sort();
-    let names = &args.databases;
-    ensure!(
-        names.windows(2).all(|pair| pair[0] != pair[1]),
-        "each --database name must be unique"
-    );
-    let token = env_setting("LIMEBASE_AUTH_TOKEN", "CLIONEDB_AUTH_TOKEN")?;
-    ensure!(
-        !token.is_empty() && token.bytes().all(|b| b.is_ascii_graphic()),
-        "LIMEBASE_AUTH_TOKEN must be a nonempty token without whitespace"
-    );
-    let local = args
-        .cluster_local_dir
-        .as_deref()
-        .unwrap_or(std::path::Path::new("replica"));
-    if args.node_url.is_some()
-        && let Some(shared) = args.storage.local_directory()?
-    {
-        std::fs::create_dir_all(local)?;
-        std::fs::create_dir_all(&shared)?;
-        let shared = shared.canonicalize()?;
-        ensure!(
-            local.canonicalize()? != shared,
-            "use separate directories for shared storage and the local replica"
-        );
-        for name in names {
-            let replica = name.replica_directory(local);
-            ensure!(
-                !replica.try_exists()? || replica.canonicalize()? != shared,
-                "a named replica directory overlaps shared storage"
+impl Serve {
+    fn service_config(self) -> Result<LimebaseConfig> {
+        let connection = self.storage.connect()?;
+        let prefix = self.storage.prefix()?;
+        let token = env_setting("LIMEBASE_AUTH_TOKEN")?;
+        let mut config = LimebaseConfig::new(connection.open(prefix), token)
+            .with_database_names(self.databases)?;
+        if let Some(url) = self.node_url {
+            let secret = env::var("LIMEBASE_REPLICATION_TOKEN")
+                .context("set LIMEBASE_REPLICATION_TOKEN for cluster traffic")?;
+            let mut peer = ClusterConfig::new(
+                url,
+                self.cluster_local_dir.unwrap_or_else(|| "replica".into()),
+                secret,
             );
+            peer.transport = Some(cli_peer_transport()?);
+            config.cluster = Some(peer);
+        } else {
+            config.checkpoint_index = Some("limebase-checkpoint-index".into());
         }
+        Ok(config)
     }
-    let database = args.storage.connect()?;
-    let parent = args.storage.prefix()?;
-    let index = if args.node_url.is_some() {
-        local.join("checkpoint-index")
-    } else {
-        PathBuf::from("limebase-checkpoint-index")
-    };
-    let open = |prefix: Path| {
-        database
-            .open(prefix)
-            .with_incremental_writes()
-            .with_paged_checkpoints()
-            .with_cleanup_tracking()
-            .with_checkpoint_index(&index)
-    };
+}
+
+async fn serve(args: Serve) -> Result<()> {
     let listener = tokio::net::TcpListener::bind(args.listen).await?;
-    let mut active_member = None;
-    let app = if let Some(base) = &args.node_url {
-        let secret = env::var("LIMEBASE_REPLICATION_TOKEN")
-            .context("set LIMEBASE_REPLICATION_TOKEN for cluster traffic")?;
-        // The standalone server uses the deployment's proxy and native CA settings.
-        let transport = cli_peer_transport()?;
-        let (routes, member) = if names.is_empty() {
-            let member =
-                Cluster::open_with_transport(open(parent), local, base.clone(), secret, transport)
-                    .await?;
-            (member.router(token)?, member)
-        } else {
-            let databases = names
-                .iter()
-                .map(|name| (name.clone(), open(name.storage_prefix(&parent))))
-                .collect();
-            databases::cluster_router_with_handle(
-                databases::ClusterDatabases::new(open(parent), databases),
-                local,
-                base,
-                &token,
-                &secret,
-                transport,
-            )
-            .await?
-        };
-        active_member = Some(member);
-        let mount = base.path().trim_end_matches('/');
-        if mount.is_empty() {
-            routes
-        } else {
-            Router::new().without_v07_checks().nest(mount, routes)
-        }
+    let mount = args
+        .node_url
+        .as_ref()
+        .map(|url| url.path().trim_end_matches('/').to_owned())
+        .unwrap_or_default();
+    let service = Limebase::open(args.service_config()?).await?;
+    let routes = if mount.is_empty() {
+        service.router()
     } else {
-        let mut app = Router::new();
-        // With no declared names, mount at the root URL and use the prefix as supplied.
-        let entries = names
-            .iter()
-            .map(Some)
-            .chain(names.is_empty().then_some(None));
-        for name in entries {
-            let prefix = name.map_or_else(|| parent.clone(), |n| n.storage_prefix(&parent));
-            let db = open(prefix);
-            let routes = limebase_server::router(db, token.clone(), None);
-            app = match name {
-                Some(n) => app.nest(&n.mount_path(), routes),
-                None => app.merge(routes),
-            };
-        }
-        app
+        Router::new()
+            .without_v07_checks()
+            .nest(&mount, service.router())
     };
     #[cfg(feature = "bench-s3-trace")]
-    let app = app.layer(axum::middleware::from_fn(query_trace::scope));
+    let routes = routes.layer(axum::middleware::from_fn(query_trace::scope));
     eprintln!("Serving limebase on http://{}", listener.local_addr()?);
-    let server = axum::serve(listener, app);
-    if let Some(member) = active_member {
-        let stop = shutdown::signal()?;
-        // Keep the listener available while peers verify this member's leave.
-        tokio::select! {
-            result = server.into_future() => result?,
-            result = async {
-                stop.await?;
-                match tokio::time::timeout(std::time::Duration::from_secs(5), member.leave()).await {
-                    Ok(Ok(())) => (),
-                    Ok(Err(err)) => eprintln!("Could not publish cluster leave: {err}"),
-                    Err(_) => eprintln!("Cluster leave timed out"),
-                }
-                anyhow::Ok(())
-            } => result?,
-        }
-    } else {
-        server.await?;
+    let stop = shutdown::signal()?;
+    tokio::select! {
+        result = axum::serve(listener, routes).into_future() => result?,
+        result = async {
+            stop.await?;
+            if let Err(err) = service.shutdown().await {
+                eprintln!("Could not publish cluster leave: {err}");
+            }
+            std::io::Result::Ok(())
+        } => result?,
     }
     Ok(())
 }
@@ -324,72 +223,30 @@ fn cli_peer_transport() -> Result<PeerTransport> {
 }
 
 impl Storage {
-    fn local_directory(&self) -> Result<Option<PathBuf>> {
-        #[cfg(feature = "s3")]
-        if self.s3 {
-            return Ok(None);
-        }
-        let default = PathBuf::from("limebase-data");
-        let previous = PathBuf::from("clionedb-data");
-        Ok(Some(match &self.data_dir {
-            Some(dir) => dir.clone(),
-            None if !default.try_exists()? && previous.try_exists()? => previous,
-            None => default,
-        }))
-    }
-
     fn prefix(&self) -> Result<Path> {
         Ok(Path::parse(self.prefix.as_deref().unwrap_or_default())?)
     }
 
     fn connect(&self) -> Result<Connection> {
-        let secret = env_setting("LIMEBASE_ENCRYPTION_KEY", "CLIONEDB_ENCRYPTION_KEY")?;
+        let secret = env_setting("LIMEBASE_ENCRYPTION_KEY")?;
         let mut key = [0; 32];
         ensure!(
             BASE64_STANDARD.decode_slice(secret, &mut key) == Ok(key.len()),
             "LIMEBASE_ENCRYPTION_KEY must encode 32 bytes in standard padded Base64"
         );
-        let backend = match self.local_directory()? {
-            #[cfg(feature = "s3")]
-            None => {
-                use object_store::aws::AmazonS3ConfigKey as Key;
-                let bucket = s3_bucket()?;
-                let mut builder =
-                    object_store::aws::AmazonS3Builder::from_env().with_bucket_name(&bucket);
-                #[cfg(feature = "bench-s3-trace")]
-                {
-                    builder = builder.with_http_connector(query_trace::QueryConnector);
-                }
-                if let Some(endpoint) =
-                    env::var_os("AWS_ENDPOINT_URL").or_else(|| env::var_os("AWS_ENDPOINT"))
-                {
-                    let endpoint = parse_endpoint(
-                        endpoint
-                            .to_str()
-                            .context("S3 endpoint must be valid UTF-8")?,
-                    )?;
-                    builder = builder.with_endpoint(endpoint.as_str().trim_end_matches('/'));
-                }
-                let endpoint = builder.get_config_value(&Key::Endpoint).unwrap_or_default();
-                let region = builder
-                    .get_config_value(&Key::Region)
-                    .unwrap_or_else(|| "us-east-1".into());
-                ensure!(!region.is_empty(), "AWS region must be nonempty");
-                let virtual_host = builder
-                    .get_config_value(&Key::VirtualHostedStyleRequest)
-                    .unwrap_or_else(|| "false".into());
-                Backend::Bucket {
-                    store: Arc::new(builder.build()?),
-                    address: [bucket, endpoint, region, virtual_host],
-                }
-            }
-            #[cfg(not(feature = "s3"))]
-            None => unreachable!("only S3 uses a remote directory"),
-            Some(dir) => {
-                std::fs::create_dir_all(&dir)?;
-                Backend::Local(Arc::new(LocalFileSystem::new_with_prefix(dir)?))
-            }
-        };
+        #[cfg(feature = "s3")]
+        if self.s3 {
+            return Ok(Connection {
+                backend: bucket::from_env()?,
+                key,
+            });
+        }
+        let directory = self
+            .data_dir
+            .as_deref()
+            .unwrap_or(std::path::Path::new("limebase-data"));
+        std::fs::create_dir_all(directory)?;
+        let backend = Backend::Local(Arc::new(LocalFileSystem::new_with_prefix(directory)?));
         Ok(Connection { backend, key })
     }
 }

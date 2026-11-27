@@ -6,9 +6,9 @@ use std::{sync::Arc, time::Duration};
 use anyhow::{Result, ensure};
 use limebase::{
     Database,
+    cluster::{Cluster, PeerTransport, Route},
     object_store::{StaticCredentialProvider, aws::AwsCredential, client::HttpClient, path::Path},
 };
-use limebase_server::cluster::{Cluster, PeerTransport, Route};
 use reqwest::Url;
 use serde::Deserialize;
 use serde_json::json;
@@ -22,6 +22,7 @@ struct Settings {
     bucket: String,
     region: String,
     endpoint: Option<String>,
+    virtual_hosted_style_request: bool,
     access_key: String,
     secret_key: String,
     token: Option<String>,
@@ -35,17 +36,21 @@ async fn embedded_configuration() -> Result<()> {
     let client = PeerTransport::direct_builder()
         .timeout(Duration::from_secs(30))
         .build()?;
-    let store = Arc::new(limebase::s3_store(
-        &settings.bucket,
-        &settings.region,
-        settings.endpoint.as_deref(),
-        Arc::new(StaticCredentialProvider::new(AwsCredential {
-            key_id: settings.access_key,
-            secret_key: settings.secret_key,
-            token: settings.token,
-        })),
-        HttpClient::new(client.clone()),
-    )?);
+    let store = Arc::new(
+        limebase::s3_store_builder(
+            &settings.bucket,
+            &settings.region,
+            settings.endpoint.as_deref(),
+            Arc::new(StaticCredentialProvider::new(AwsCredential {
+                key_id: settings.access_key,
+                secret_key: settings.secret_key,
+                token: settings.token,
+            })),
+            HttpClient::new(client.clone()),
+        )
+        .with_virtual_hosted_style_request(settings.virtual_hosted_style_request)
+        .build()?,
+    );
     let open = || {
         Database::new(
             store.clone(),

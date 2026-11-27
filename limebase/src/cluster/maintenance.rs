@@ -55,52 +55,48 @@ impl Observations {
 }
 
 #[derive(Serialize, Deserialize)]
-struct Identity {
+pub struct Identity {
     id: Uuid,
     node: String,
 }
 
 #[derive(Serialize, Deserialize)]
-struct Probe {
+pub struct Probe {
     version: Receipt,
     member: Uuid,
 }
 
-pub(super) fn routes() -> Router<Coordinator> {
-    Router::new()
-        .route("/cluster/v1/identity", get(identity))
-        .route("/cluster/v1/observe", post(observe))
-}
+impl Coordinator {
+    pub fn identity(&self) -> Identity {
+        let state = &self.0.state;
+        Identity {
+            id: state.id,
+            node: state.node.to_string(),
+        }
+    }
 
-async fn identity(State(coordinator): State<Coordinator>) -> Json<Identity> {
-    let state = &coordinator.0.state;
-    Json(Identity {
-        id: state.id,
-        node: state.node.to_string(),
-    })
-}
-
-async fn observe(State(coordinator): State<Coordinator>, Json(probe): Json<Probe>) -> StatusCode {
-    let state = &coordinator.0.state;
-    let Some(directory) = state.directory().filter(|d| d.version == probe.version) else {
-        return StatusCode::CONFLICT;
-    };
-    let Some(address) = directory
-        .members
-        .get(&probe.member)
-        .and_then(|m| m.address.as_deref())
-    else {
-        return StatusCode::NOT_FOUND;
-    };
-    if state
-        .check_address(probe.member, directory.version, address)
-        .await
-    {
-        StatusCode::OK
-    } else if state.stale(probe.member, address) {
-        StatusCode::NO_CONTENT
-    } else {
-        StatusCode::ACCEPTED
+    pub async fn observe(&self, probe: Probe) -> StatusCode {
+        let state = &self.0.state;
+        let Some(directory) = state.directory().filter(|d| d.version == probe.version) else {
+            return StatusCode::CONFLICT;
+        };
+        let Some(address) = directory
+            .members
+            .get(&probe.member)
+            .and_then(|m| m.address.as_deref())
+        else {
+            return StatusCode::NOT_FOUND;
+        };
+        if state
+            .check_address(probe.member, directory.version, address)
+            .await
+        {
+            StatusCode::OK
+        } else if state.stale(probe.member, address) {
+            StatusCode::NO_CONTENT
+        } else {
+            StatusCode::ACCEPTED
+        }
     }
 }
 

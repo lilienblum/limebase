@@ -1,6 +1,7 @@
 //! Resolve the Hrana execution node before dispatching any part of a request.
 use std::sync::{Arc, Mutex};
 
+use crate::Receipt;
 use axum::{
     Router,
     body::{Body, Bytes},
@@ -9,7 +10,6 @@ use axum::{
     middleware::{self, Next},
     response::{IntoResponse, Response},
 };
-use limebase::Receipt;
 use reqwest::Url;
 use serde::Deserialize;
 use uuid::Uuid;
@@ -20,14 +20,13 @@ use crate::{
 };
 
 const READ: &str = "x-limebase-read";
-pub(crate) const FORWARDED: &str = "x-limebase-forwarded";
-pub(crate) const WRITER_PROBE: &str = "x-limebase-writer-probe";
+use crate::cluster::{FORWARDED, WRITER_PROBE};
 const MIN_REVISION: &str = "x-limebase-min-revision";
 
 /// Hrana routes for one cluster peer. A new stream defaults to the leader.
 /// The `/replica/` connection URL opens a read-only stream on a ready copy.
 /// Batons retain the stream's node and read mode.
-pub fn cluster_router(cluster: Cluster, token: String) -> Router {
+fn cluster_router(cluster: Cluster, token: String) -> Router {
     let node = cluster.node_id();
     let sql = Arc::new(ClusterSql {
         local: Server::new(cluster.local_database(), format!("{node}.replica.")),
@@ -46,6 +45,29 @@ pub fn cluster_router(cluster: Cluster, token: String) -> Router {
             Arc::new(token),
             http::authorize,
         ))
+}
+
+impl Cluster {
+    /// Mount public Hrana SQL and peer traffic at the member's advertised base URL.
+    pub fn router(&self, auth_token: String) -> anyhow::Result<Router> {
+        self.set_sql_token(&auth_token)?;
+        Ok(cluster_router(self.clone(), auth_token).merge(self.peer_router()))
+    }
+
+    /// Mount authenticated peer traffic when the host provides its own SQL interface.
+    pub fn peer_router(&self) -> Router {
+        let token = Arc::new(self.peer_token().to_owned());
+        let routes = super::peers::database_routes(self.clone(), token.clone());
+        if self.database_name().is_none() {
+            routes.merge(super::peers::control_routes(
+                self.coordinator().clone(),
+                token,
+                false,
+            ))
+        } else {
+            routes
+        }
+    }
 }
 
 struct ClusterSql {

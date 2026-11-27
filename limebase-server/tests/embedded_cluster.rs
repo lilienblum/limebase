@@ -2,10 +2,10 @@
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use anyhow::Result;
-use limebase::Database;
-use limebase_server::{
-    cluster::{Cluster, Route},
-    databases::{ClusterDatabases, DatabaseName, cluster_router},
+use limebase::{
+    Database,
+    cluster::{Cluster, ClusterDatabases, DatabaseName, Route},
+    http::databases::cluster_router,
 };
 use object_store::{
     memory::InMemory,

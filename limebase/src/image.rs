@@ -10,6 +10,7 @@ use crate::{Error, Result};
 
 const CHUNK: usize = 1024 * 1024;
 
+#[derive(Clone)]
 pub(crate) struct WorkingImage {
     pub io: Arc<dyn IO>,
     pub paged: bool,
@@ -108,7 +109,11 @@ impl WorkingImage {
     }
 
     fn read_file(&self, file: &Arc<dyn File>) -> Result<Vec<u8>> {
-        let size = usize::try_from(file.size()?)
+        self.read_range(file, 0, file.size()?)
+    }
+
+    pub(crate) fn read_range(&self, file: &Arc<dyn File>, start: u64, len: u64) -> Result<Vec<u8>> {
+        let size = usize::try_from(len)
             .map_err(|_| Error::Invalid("image exceeds the address space".into()))?;
         let mut image = Vec::new();
         image
@@ -116,7 +121,7 @@ impl WorkingImage {
             .map_err(std::io::Error::other)?;
         while image.len() < size {
             let len = CHUNK.min(size - image.len());
-            let buffer = self.read_chunk(file, image.len() as u64, len)?;
+            let buffer = self.read_chunk(file, start + image.len() as u64, len)?;
             image.extend_from_slice(buffer.as_slice());
         }
         Ok(image)

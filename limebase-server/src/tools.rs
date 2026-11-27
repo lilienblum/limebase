@@ -20,7 +20,7 @@ pub(super) async fn query(
             remote_query(url, sql).await?
         }
         None => {
-            limebase_server::query_once(
+            limebase::sql::query_once(
                 target
                     .open()?
                     .with_paged_checkpoints()
@@ -84,7 +84,7 @@ async fn remote_query(mut url: reqwest::Url, sql: String) -> Result<p::StmtResul
     ];
     let response = client
         .post(url)
-        .bearer_auth(env_setting("LIMEBASE_AUTH_TOKEN", "CLIONEDB_AUTH_TOKEN")?)
+        .bearer_auth(env_setting("LIMEBASE_AUTH_TOKEN")?)
         .json(&p::PipelineReqBody {
             baton: None,
             requests,

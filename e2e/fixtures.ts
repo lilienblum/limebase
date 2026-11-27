@@ -114,13 +114,11 @@ export async function workspace(
   async function start(
     flags: string[],
     {
-      legacy = false,
       replicationToken,
       listen = "127.0.0.1:0",
       cwd = root,
       env: childEnv = env,
     }: {
-      legacy?: boolean;
       replicationToken?: string;
       listen?: string;
       cwd?: string;
@@ -140,10 +138,8 @@ export async function workspace(
         env: {
           ...childEnv,
           LIMEBASE_REPLICATION_TOKEN: replicationToken,
-          LIMEBASE_AUTH_TOKEN: legacy ? undefined : authToken,
-          LIMEBASE_ENCRYPTION_KEY: legacy ? undefined : encryptionKey,
-          CLIONEDB_AUTH_TOKEN: legacy ? authToken : "old-token",
-          CLIONEDB_ENCRYPTION_KEY: legacy ? encryptionKey : "old-key",
+          LIMEBASE_AUTH_TOKEN: authToken,
+          LIMEBASE_ENCRYPTION_KEY: encryptionKey,
         },
         stdin: "ignore",
         stdout: "ignore",

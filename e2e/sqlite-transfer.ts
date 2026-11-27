@@ -32,10 +32,6 @@ export function testSqliteTransfer(
       Bun.$`${binary} ${flags}`
         .env({
           ...env,
-          ...(env.AWS_ENDPOINT && {
-            AWS_ENDPOINT_URL: env.AWS_ENDPOINT,
-            AWS_ENDPOINT: "http://127.0.0.1:1",
-          }),
           LIMEBASE_ENCRYPTION_KEY: key,
           LIMEBASE_AUTH_TOKEN: authToken,
         })

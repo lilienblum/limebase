@@ -21,7 +21,7 @@ pub(super) fn normalize(url: &mut Url) -> Result<()> {
         "cluster addresses must be HTTP(S) base URLs without credentials, queries or fragments"
     );
     ensure!(
-        url.scheme() != "https" || cfg!(any(feature = "replication-tls", feature = "s3")),
+        url.scheme() != "https" || cfg!(feature = "replication-tls"),
         "HTTPS peers require a build with TLS support"
     );
     if !url.path().ends_with('/') {
@@ -73,14 +73,14 @@ pub(super) struct DirectoryCache {
 }
 
 #[derive(Serialize, Deserialize)]
-pub(super) struct PeerDirectory {
+pub struct PeerDirectory {
     deployment: String,
     #[serde(flatten)]
     snapshot: ClusterDirectory,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
-pub(super) struct Arrival {
+pub struct Arrival {
     id: Uuid,
     address: String,
     deployment: String,
@@ -95,7 +95,7 @@ enum Edit {
 }
 
 #[derive(Serialize, Deserialize)]
-pub(super) struct Proposal {
+pub struct Proposal {
     leader: Uuid,
     epoch: Receipt,
     directory: Receipt,
@@ -104,7 +104,7 @@ pub(super) struct Proposal {
 }
 
 #[derive(Serialize, Deserialize)]
-pub(super) struct Endorsement {
+pub struct Endorsement {
     voter: Uuid,
     challenge: Uuid,
     directory: Receipt,
@@ -565,70 +565,61 @@ impl Control {
     }
 }
 
-pub(super) async fn get_directory(
-    State(node): State<Coordinator>,
-) -> Result<Json<PeerDirectory>, StatusCode> {
-    let state = &node.0.state;
-    Ok(Json(PeerDirectory {
-        deployment: state.deployment.clone(),
-        snapshot: (*state.directory().ok_or(StatusCode::SERVICE_UNAVAILABLE)?).clone(),
-    }))
-}
+impl Coordinator {
+    pub fn directory(&self) -> Result<PeerDirectory, StatusCode> {
+        let state = &self.0.state;
+        Ok(PeerDirectory {
+            deployment: state.deployment.clone(),
+            snapshot: (*state.directory().ok_or(StatusCode::SERVICE_UNAVAILABLE)?).clone(),
+        })
+    }
 
-pub(super) async fn join(
-    State(node): State<Coordinator>,
-    Json(arrival): Json<Arrival>,
-) -> Result<Json<PeerDirectory>, StatusCode> {
-    let state = &node.0.state;
-    if arrival.deployment != state.deployment {
-        return Err(StatusCode::CONFLICT);
+    pub async fn join(&self, arrival: Arrival) -> Result<PeerDirectory, StatusCode> {
+        let state = &self.0.state;
+        if arrival.deployment != state.deployment {
+            return Err(StatusCode::CONFLICT);
+        }
+        state
+            .admit(&arrival)
+            .await
+            .map_err(|_| StatusCode::CONFLICT)?;
+        self.directory()
     }
-    state
-        .admit(&arrival)
-        .await
-        .map_err(|_| StatusCode::CONFLICT)?;
-    get_directory(State(node)).await
-}
 
-pub(super) async fn depart(
-    State(node): State<Coordinator>,
-    Json(arrival): Json<Arrival>,
-) -> StatusCode {
-    if arrival.deployment != node.0.state.deployment {
-        return StatusCode::CONFLICT;
+    pub async fn depart(&self, arrival: Arrival) -> StatusCode {
+        if arrival.deployment != self.0.state.deployment {
+            return StatusCode::CONFLICT;
+        }
+        match self.0.state.depart(&arrival).await {
+            Ok(()) => StatusCode::NO_CONTENT,
+            Err(_) => StatusCode::CONFLICT,
+        }
     }
-    match node.0.state.depart(&arrival).await {
-        Ok(()) => StatusCode::NO_CONTENT,
-        Err(_) => StatusCode::CONFLICT,
-    }
-}
 
-pub(super) async fn endorse(
-    State(node): State<Coordinator>,
-    Json(request): Json<Proposal>,
-) -> Result<Json<Endorsement>, StatusCode> {
-    let state = &node.0.state;
-    let directory = state
-        .authoritative_directory()
-        .ok_or(StatusCode::CONFLICT)?;
-    let (epoch, leader) = {
-        let elected = state.elected.borrow();
-        (elected.epoch, elected.leader.clone())
-    };
-    if epoch != Some(request.epoch)
-        || leader.is_none()
-        || state.address(request.leader) != leader
-        || directory.version != request.directory
-        || (!matches!(request.edit, Edit::Prune(_)) && !state.is_active_voter(&directory))
-        || !state.agrees(&directory, &request.edit).await
-    {
-        return Err(StatusCode::CONFLICT);
+    pub async fn endorse(&self, request: Proposal) -> Result<Endorsement, StatusCode> {
+        let state = &self.0.state;
+        let directory = state
+            .authoritative_directory()
+            .ok_or(StatusCode::CONFLICT)?;
+        let (epoch, leader) = {
+            let elected = state.elected.borrow();
+            (elected.epoch, elected.leader.clone())
+        };
+        if epoch != Some(request.epoch)
+            || leader.is_none()
+            || state.address(request.leader) != leader
+            || directory.version != request.directory
+            || (!matches!(request.edit, Edit::Prune(_)) && !state.is_active_voter(&directory))
+            || !state.agrees(&directory, &request.edit).await
+        {
+            return Err(StatusCode::CONFLICT);
+        }
+        Ok(Endorsement {
+            voter: state.id,
+            challenge: request.challenge,
+            directory: request.directory,
+        })
     }
-    Ok(Json(Endorsement {
-        voter: state.id,
-        challenge: request.challenge,
-        directory: request.directory,
-    }))
 }
 
 pub(super) async fn discover(state: Arc<Control>) {
@@ -685,6 +676,7 @@ pub(super) async fn discover(state: Arc<Control>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::{Json, Router, routing::get};
     use object_store::{
         memory::InMemory,
         throttle::{ThrottleConfig, ThrottledStore},

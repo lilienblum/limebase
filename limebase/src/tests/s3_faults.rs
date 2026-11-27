@@ -132,7 +132,7 @@ async fn s3_commit_faults() -> Result<()> {
         let prefix = s3_test_prefix();
         let faults = Faults::default();
         let open = || -> Result<Database> {
-            let store = AmazonS3Builder::from_env()
+            let store = s3_test_builder()
                 .with_http_connector(faults.clone())
                 .with_retry(RetryConfig {
                     max_retries: 1,
@@ -218,7 +218,7 @@ async fn s3_commit_faults() -> Result<()> {
 async fn lost_cluster_lease_and_database_transfer_replies() -> Result<()> {
     let prefix = s3_test_prefix();
     let faults = Faults::default();
-    let store = AmazonS3Builder::from_env()
+    let store = s3_test_builder()
         .with_http_connector(faults.clone())
         .with_retry(RetryConfig {
             max_retries: 0,
@@ -290,7 +290,7 @@ async fn warm_read_request_counts() -> Result<()> {
     let prefix = s3_test_prefix();
     let faults = Faults::default();
     let store = Arc::new(
-        AmazonS3Builder::from_env()
+        s3_test_builder()
             .with_http_connector(faults.clone())
             .with_retry(RetryConfig {
                 max_retries: 0,
@@ -353,7 +353,7 @@ async fn checkpoint_index_restart_request_counts() -> Result<()> {
     let prefix = s3_test_prefix();
     let faults = Faults::default();
     let store = Arc::new(
-        AmazonS3Builder::from_env()
+        s3_test_builder()
             .with_http_connector(faults.clone())
             .with_retry(RetryConfig {
                 max_retries: 0,

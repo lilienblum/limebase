@@ -1491,19 +1491,27 @@ dependencies = [
 name = "limebase"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "async-trait",
+ "axum",
  "base64 0.22.1",
  "bytes",
  "futures-util",
  "hex",
  "hmac",
+ "hyper",
+ "hyper-util",
+ "libsql-hrana",
  "object_store",
  "prost 0.14.6",
+ "reqwest",
  "rmp-serde",
+ "same-file",
  "serde",
  "serde_bytes",
  "serde_json",
  "sha2",
+ "subtle",
  "tempfile",
  "thiserror",
  "tokio",
@@ -1511,6 +1519,7 @@ dependencies = [
  "turso_parser",
  "url",
  "uuid",
+ "webpki-root-certs",
 ]
 
 [[package]]
@@ -1522,8 +1531,6 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "clap",
- "futures-util",
- "hex",
  "hmac",
  "libsql-hrana",
  "limebase",
@@ -1531,17 +1538,11 @@ dependencies = [
  "reqwest",
  "rustls",
  "rustls-platform-verifier",
- "same-file",
  "serde",
  "serde_json",
  "sha2",
- "subtle",
  "tempfile",
  "tokio",
- "turso",
- "turso_parser",
- "uuid",
- "webpki-root-certs",
 ]
 
 [[package]]
