@@ -12,6 +12,7 @@ fn engine() -> Engine {
     Engine {
         db: Database::new(Arc::new(InMemory::new()), Path::from("test"), [42; 32]),
         writer: Arc::new(Semaphore::new(1)),
+        first_read: None,
     }
 }
 

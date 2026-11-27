@@ -1,7 +1,9 @@
 //! Immutable commit records and recovery of the checkpoint and its WAL tail.
 
-use base64::prelude::{BASE64_STANDARD, Engine as _};
+mod codec;
 use bytes::Bytes;
+pub(crate) use codec::ProtoReceipt;
+pub(crate) use codec::range_bytes;
 use object_store::path::Path;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -15,131 +17,86 @@ use crate::{Database, Error, Receipt, Result, image::WorkingImage};
 // Writer policy. Readers also accept longer, contiguous histories.
 const MAX_WAL_SEGMENTS: usize = 15;
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Record {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cluster_epoch: Option<Receipt>,
+    #[serde(rename = "ranges_v1", skip_serializing_if = "Option::is_none")]
     pub ranges: Option<RangeMap>,
     pub format: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub epoch: Option<Receipt>,
     pub receipt: Receipt,
+    #[serde(with = "serde_bytes")]
     pub sha256: [u8; 32],
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub payload: Option<Payload>,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct RangeMap {
     pub len: u64,
-    pub hashes: String,
-    pub mac: String,
+    #[serde(deserialize_with = "range_bytes")]
+    pub hashes: Bytes,
+    #[serde(
+        default,
+        skip_serializing_if = "Bytes::is_empty",
+        deserialize_with = "range_bytes"
+    )]
+    pub blocks: Bytes,
+    #[serde(deserialize_with = "range_bytes")]
+    pub mac: Bytes,
 }
 
-#[derive(Serialize, Deserialize)]
-struct WireRecord<P, E> {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    ranges_v1: Option<RangeMap>,
-    format: u8,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    epoch: Option<E>,
-    receipt: Receipt,
-    sha256: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    payload: Option<P>,
-}
-
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum Payload {
     Checkpoint,
+    Patch(crate::patch::Patch),
     Wal { parent: Receipt, offset: u64 },
 }
 
 impl Record {
     pub fn is_checkpoint(&self) -> bool {
-        !matches!(self.payload, Some(Payload::Wal { .. }))
+        matches!(self.payload, None | Some(Payload::Checkpoint))
     }
 
-    pub fn encode(&self) -> Result<Vec<u8>> {
-        let wire = WireRecord {
-            ranges_v1: self.ranges.clone(),
-            format: self.format,
-            epoch: self.epoch,
-            receipt: self.receipt,
-            sha256: if self.format == 1 {
-                hex::encode(self.sha256)
-            } else {
-                BASE64_STANDARD.encode(self.sha256)
-            },
-            payload: self.payload.as_ref(),
-        };
-        serde_json::to_vec(&wire).map_err(|err| Error::Invalid(err.to_string()))
+    pub fn is_patch(&self) -> bool {
+        matches!(self.payload, Some(Payload::Patch(_)))
     }
 
-    pub fn decode(bytes: &[u8], revision: u64) -> Result<Self> {
-        let wire: WireRecord<serde_json::Value, serde_json::Value> = serde_json::from_slice(bytes)
-            .map_err(|err| Error::Invalid(format!("commit {revision}: {err}")))?;
-        if wire.receipt.revision != revision {
-            return Err(Error::Invalid(format!("unexpected record at {revision}")));
+    pub fn payload_len_hint(&self) -> Option<u64> {
+        if let Some(Payload::Patch(patch)) = &self.payload {
+            return (patch.indices.len() as u64).checked_mul(crate::patch::RANGE);
         }
-        let payload = match wire.format {
-            // Format 1 readers ignore all additional JSON fields.
-            1 => None,
-            2 | 3 => Some(
-                serde_json::from_value(wire.payload.unwrap_or_default())
-                    .map_err(|err| Error::Invalid(format!("commit {revision}: {err}")))?,
-            ),
-            version => {
-                return Err(Error::Invalid(format!(
-                    "unsupported format {version} at revision {revision}"
-                )));
-            }
-        };
-        let epoch: Option<Receipt> = if wire.format == 3 {
-            let epoch: Receipt = serde_json::from_value(wire.epoch.unwrap_or_default())
-                .map_err(|err| Error::Invalid(format!("commit {revision}: {err}")))?;
-            let valid = epoch.revision > 0
-                && (epoch.revision < revision
-                    || (epoch == wire.receipt && matches!(payload, Some(Payload::Checkpoint))));
-            if !valid {
-                return Err(Error::Invalid(format!(
-                    "invalid writer epoch at revision {revision}"
-                )));
-            }
-            Some(epoch)
-        } else {
-            None
-        };
-        let mut sha256 = [0; 32];
-        // Early format-2 experiments also used a 64-digit hex digest.
-        let valid = if wire.format == 1 || wire.sha256.len() == 64 {
-            hex::decode_to_slice(wire.sha256, &mut sha256).is_ok()
-        } else {
-            BASE64_STANDARD.decode_slice(wire.sha256, &mut sha256) == Ok(32)
-        };
-        if !valid {
-            return Err(Error::Invalid(format!(
-                "invalid SHA-256 at revision {revision}"
-            )));
+        self.ranges.as_ref().map(|ranges| ranges.len)
+    }
+
+    pub fn payload_directory(&self) -> &'static str {
+        match self.payload {
+            Some(Payload::Patch(_)) => "patches",
+            Some(Payload::Wal { .. }) => "wal",
+            _ => "images",
         }
-        Ok(Self {
-            ranges: wire.ranges_v1,
-            format: wire.format,
-            epoch,
-            receipt: wire.receipt,
-            sha256,
-            payload,
-        })
     }
 
     pub fn path(&self, prefix: &Path) -> Path {
-        let dir = if self.is_checkpoint() {
-            "images"
-        } else {
-            "wal"
-        };
-        prefix.child(dir).child(self.receipt.id.to_string())
+        prefix
+            .child(self.payload_directory())
+            .child(self.receipt.id.to_string())
     }
 
     pub async fn read_verified(&self, db: &Database) -> Result<Bytes> {
-        let bytes = db.store.get(&self.path(&db.prefix)).await?.bytes().await?;
+        self.read_verified_from(db.payload_store(self), &db.prefix)
+            .await
+    }
+
+    pub(crate) async fn read_verified_from(
+        &self,
+        store: &dyn object_store::ObjectStore,
+        prefix: &object_store::path::Path,
+    ) -> Result<Bytes> {
+        let bytes = store.get(&self.path(prefix)).await?.bytes().await?;
         if Sha256::digest(&bytes)[..] != self.sha256 {
             return Err(Error::Invalid(format!(
                 "payload checksum at revision {}",
@@ -160,7 +117,7 @@ impl HistoryEntry {
     async fn load(&mut self, db: &Database, remaining: &mut usize) -> Result<Bytes> {
         let bytes = match self.payload.take() {
             Some(verified) => verified,
-            None => self.record.read_verified(db).await?,
+            None => db.read_snapshot_payload(&self.record).await?,
         };
         if bytes.len() <= *remaining {
             *remaining -= bytes.len();
@@ -174,17 +131,112 @@ impl HistoryEntry {
 pub(crate) struct History {
     checkpoint: Option<HistoryEntry>,
     tail: Vec<HistoryEntry>,
+    indexed: Option<(Record, std::sync::Arc<crate::patch::Overlay>)>,
 }
 
 impl History {
+    pub(crate) fn indexed_extent_for_probe(
+        &self,
+        cursor: u64,
+    ) -> Option<(u64, Option<&crate::patch::Extent>)> {
+        let patched = &self.indexed.as_ref()?.1.patched;
+        let (&index, extent) = patched
+            .range(cursor..)
+            .next()
+            .or_else(|| patched.first_key_value())?;
+        Some((
+            index,
+            (self.range_owner(index) == Some(extent.receipt)).then_some(extent),
+        ))
+    }
+
+    pub(crate) fn range_owner(&self, index: u64) -> Option<Receipt> {
+        self.known_range_owner(index).flatten()
+    }
+
+    pub(crate) fn range_may_belong_to(&self, index: u64, receipt: Receipt) -> bool {
+        self.known_range_owner(index)
+            .is_none_or(|owner| owner == Some(receipt))
+    }
+
+    // Outer None means the inherited index block has not been read.
+    fn known_range_owner(&self, index: u64) -> Option<Option<Receipt>> {
+        let start = index * crate::patch::RANGE;
+        for entry in self.tail.iter().rev() {
+            if let Some(Payload::Patch(patch)) = &entry.record.payload {
+                if patch.indices.binary_search(&index).is_ok() {
+                    return Some(Some(entry.record.receipt));
+                }
+                if start >= patch.preserved {
+                    return Some(None);
+                }
+            }
+        }
+        if let Some((_, overlay)) = &self.indexed {
+            if let Some(owner) = overlay.cached_owner(index)? {
+                return Some(Some(owner));
+            }
+            if start >= overlay.preserved {
+                return Some(None);
+            }
+        }
+        Some(self.checkpoint_record().and_then(|checkpoint| {
+            (start < checkpoint.ranges.as_ref()?.len).then_some(checkpoint.receipt)
+        }))
+    }
+
+    /// Fold obsolete patch descriptors out of a warm cursor at the same
+    /// interval as the shared recovery index. Existing SQL snapshots retain
+    /// their own immutable view while this cursor advances.
+    pub(crate) fn compact(&mut self, db: &Database) -> Result<()> {
+        if self.tail.len() < 32 {
+            return Ok(());
+        }
+        let Some(tip) = self.last().filter(|r| r.is_patch()).cloned() else {
+            return Ok(());
+        };
+        let len = self
+            .checkpoint_record()
+            .and_then(|r| r.ranges.as_ref())
+            .ok_or_else(|| Error::Invalid("missing range base for checkpoint patch".into()))?
+            .len;
+        let overlay = self.overlay(db, len)?;
+        self.indexed = Some((tip, std::sync::Arc::new(overlay)));
+        self.tail.clear();
+        Ok(())
+    }
+    pub(crate) fn indexed(
+        checkpoint: Record,
+        tip: Record,
+        overlay: crate::patch::Overlay,
+    ) -> Result<Self> {
+        let mut history = Self::default();
+        history.push(checkpoint)?;
+        history.indexed = Some((tip, std::sync::Arc::new(overlay)));
+        Ok(history)
+    }
+
+    pub(crate) fn overlay(&self, db: &Database, base_len: u64) -> Result<crate::patch::Overlay> {
+        let mut overlay = self.indexed.as_ref().map_or_else(
+            || crate::patch::Overlay::new(base_len),
+            |(_, overlay)| (**overlay).clone(),
+        );
+        for entry in &self.tail {
+            if let Some(Payload::Patch(patch)) = &entry.record.payload {
+                overlay.install(db, &entry.record, patch)?;
+            }
+        }
+        Ok(overlay)
+    }
+
     pub(crate) fn records(&self) -> impl Iterator<Item = &Record> {
         self.checkpoint
             .iter()
-            .chain(&self.tail)
             .map(|entry| &entry.record)
+            .chain(self.indexed.iter().map(|(tip, _)| tip))
+            .chain(self.tail.iter().map(|entry| &entry.record))
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     pub fn checkpoint_record(&self) -> Option<&Record> {
         self.checkpoint.as_ref().map(|entry| &entry.record)
     }
@@ -196,8 +248,9 @@ impl History {
     pub fn last(&self) -> Option<&Record> {
         self.tail
             .last()
-            .or(self.checkpoint.as_ref())
             .map(|entry| &entry.record)
+            .or_else(|| self.indexed.as_ref().map(|(tip, _)| tip))
+            .or_else(|| self.checkpoint_record())
     }
 
     pub fn revision(&self) -> u64 {
@@ -207,15 +260,18 @@ impl History {
     /// Concurrent opens may finish in any order. Keep only the latest verified
     /// history and bound retained metadata even for other writers' longer tails.
     pub fn remember(&mut self, newer: Self) {
-        if newer.revision() > self.revision() && newer.tail.len() <= MAX_WAL_SEGMENTS {
+        if newer.revision() > self.revision()
+            && (newer.tail.len() <= MAX_WAL_SEGMENTS
+                || newer.tail.iter().any(|e| e.record.is_patch()))
+        {
             *self = newer;
         }
     }
 
-    pub fn push(&mut self, record: Record) -> Result<()> {
-        // An epoch can change only at its own full checkpoint. A verified local
-        // checkpoint index can start recovery in the middle of an existing epoch.
-        if let Some(previous) = self.last()
+    pub(crate) fn check_successor(previous: Option<&Record>, record: &Record) -> Result<()> {
+        // A new epoch starts at its own ownership record. A verified checkpoint
+        // or range index can start recovery in the middle of an existing epoch.
+        if let Some(previous) = previous
             && record.epoch != previous.epoch
             && record.epoch != Some(record.receipt)
         {
@@ -224,20 +280,33 @@ impl History {
                 record.receipt.revision
             )));
         }
+        let parent = match &record.payload {
+            Some(Payload::Wal { parent, .. }) => Some(*parent),
+            Some(Payload::Patch(patch)) => Some(patch.parent),
+            _ => None,
+        };
+        if let Some(parent) = parent
+            && previous.map(|r| r.receipt) != Some(parent)
+        {
+            return Err(Error::Invalid(format!(
+                "wrong WAL parent at revision {}",
+                record.receipt.revision
+            )));
+        }
+        Ok(())
+    }
+
+    pub fn push(&mut self, record: Record) -> Result<()> {
+        Self::check_successor(self.last(), &record)?;
         let entry = HistoryEntry {
             record,
             payload: None,
         };
-        if let Some(Payload::Wal { parent, .. }) = &entry.record.payload {
-            if self.last().map(|r| r.receipt) != Some(*parent) {
-                return Err(Error::Invalid(format!(
-                    "wrong WAL parent at revision {}",
-                    entry.record.receipt.revision
-                )));
-            }
+        if !entry.record.is_checkpoint() {
             self.tail.push(entry);
         } else {
             self.checkpoint = Some(entry);
+            self.indexed = None;
             self.tail.clear();
         }
         Ok(())
@@ -253,14 +322,40 @@ impl History {
         };
         let mut remaining = db.read_cache_bytes;
         if image.paged {
-            remaining -= checkpoint.payload.as_ref().map_or(0, Bytes::len);
+            remaining = remaining.saturating_sub(checkpoint.payload.as_ref().map_or(0, Bytes::len));
         } else {
             image.load(&checkpoint.load(db, &mut remaining).await?)?;
         }
 
+        let wal_start = self
+            .tail
+            .iter()
+            .rposition(|entry| entry.record.is_patch())
+            .map_or(0, |i| i + 1);
+        if !image.paged {
+            if let Some((_, overlay)) = &self.indexed {
+                image.resize(overlay.preserved)?;
+                image.resize(overlay.len)?;
+                for (index, extent) in overlay.materialized(db).await? {
+                    let source = extent.source();
+                    let bytes = db.read_checkpoint_range(index, &source).await?;
+                    image.write_range(
+                        index * crate::patch::RANGE,
+                        &bytes[..source.visible as usize],
+                    )?;
+                }
+            }
+            for entry in &self.tail[..wal_start] {
+                if let Some(Payload::Patch(patch)) = &entry.record.payload {
+                    patch.verify(db, &entry.record)?;
+                    let payload = db.read_snapshot_payload(&entry.record).await?;
+                    image.apply_patch(patch, &payload)?;
+                }
+            }
+        }
         let mut wal = Vec::new();
         let mut verifier = WalVerifier::default();
-        for segment in &mut self.tail {
+        for segment in &mut self.tail[wal_start..] {
             let Some(Payload::Wal { offset, .. }) = segment.record.payload else {
                 unreachable!()
             };
@@ -281,11 +376,16 @@ impl History {
                 .map_err(std::io::Error::other)?;
             wal.extend_from_slice(&bytes);
         }
-        if !self.tail.is_empty() {
+        if !wal.is_empty() {
             image.load_wal(&wal)?;
         }
         Ok(Some(Baseline {
-            receipt: self.tail.last().unwrap_or(checkpoint).record.receipt,
+            receipt: self
+                .tail
+                .last()
+                .map(|e| e.record.receipt)
+                .or_else(|| self.indexed.as_ref().map(|(r, _)| r.receipt))
+                .unwrap_or(checkpoint.record.receipt),
             image_sha256: checkpoint.record.sha256,
             wal_sha256: Sha256::digest(&wal).into(),
             wal_len: wal.len(),
@@ -296,7 +396,7 @@ impl History {
 }
 
 pub(crate) struct Baseline {
-    receipt: Receipt,
+    pub(crate) receipt: Receipt,
     image_sha256: [u8; 32],
     wal_sha256: [u8; 32],
     wal_len: usize,

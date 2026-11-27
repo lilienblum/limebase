@@ -70,12 +70,11 @@ async fn embedded_configuration() -> Result<()> {
     let (a, b) = (url(&first)?, url(&second)?);
     let dir = tempfile::tempdir()?;
     let mut members = Vec::new();
-    for (listener, address, peer) in [(first, &a, &b), (second, &b, &a)] {
+    for (listener, address) in [(first, &a), (second, &b)] {
         let node = Cluster::open(
             open(),
             dir.path().join(address.port().unwrap().to_string()),
             address.clone(),
-            vec![peer.clone()],
             "embedded-peers".into(),
         )
         .await?;

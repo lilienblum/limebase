@@ -59,7 +59,7 @@ export function r2Settings(): StorageSettings {
 export function s3Settings(): StorageSettings {
   return {
     backend: "Amazon S3",
-    endpoint: Bun.env.AWS_ENDPOINT,
+    endpoint: Bun.env.AWS_ENDPOINT_URL ?? Bun.env.AWS_ENDPOINT,
     region: required("AWS_REGION"),
     bucket: required("AWS_BUCKET"),
     credentials: {

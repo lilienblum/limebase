@@ -5,7 +5,7 @@ use hmac::{Hmac, Mac};
 use object_store::{PutMode, path::Path};
 use sha2::Sha256;
 
-use crate::{Database, Error, Record, Result, Uuid};
+use crate::{Database, Error, Receipt, Record, Result, Uuid, checkpoint_blocks::pack_path};
 
 #[derive(Default, Debug)]
 pub struct CleanupReport {
@@ -28,17 +28,16 @@ impl Database {
         mac
     }
 
-    pub(crate) async fn track_upload(&self, record: &Record) -> Result<()> {
-        let kind = if record.is_checkpoint() {
-            "images"
-        } else {
-            "wal"
-        };
-        let key = self.prefix.child("upload-intents").child(format!(
+    fn intent_path(&self, receipt: Receipt, kind: &str) -> Path {
+        self.prefix.child("upload-intents").child(format!(
             "{}-{}-{kind}",
-            record.receipt.revision,
-            record.receipt.id.simple()
-        ));
+            receipt.revision,
+            receipt.id.simple()
+        ))
+    }
+
+    pub(crate) async fn track_upload(&self, record: &Record) -> Result<()> {
+        let key = self.intent_path(record.receipt, record.payload_directory());
         let tag = self.intent_mac(&key).finalize().into_bytes();
         self.store
             .put_opts(&key, tag.to_vec().into(), PutMode::Create.into())
@@ -46,8 +45,69 @@ impl Database {
         Ok(())
     }
 
-    /// Report tracked attempts. With apply enabled, delete losing payloads
-    /// and the intents of published uploads. A vacant slot may still publish and is retained.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) async fn ensure_import_intent(&self, record: &Record) -> Result<()> {
+        match self.track_upload(record).await {
+            Err(Error::Storage(
+                object_store::Error::AlreadyExists { .. }
+                | object_store::Error::Precondition { .. },
+            )) => {
+                let path = self.intent_path(record.receipt, record.payload_directory());
+                if self.valid_import_intent(&path).await? {
+                    Ok(())
+                } else {
+                    Err(Error::Invalid("invalid import intent".into()))
+                }
+            }
+            result => result,
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn valid_import_intent(&self, path: &Path) -> Result<bool> {
+        let object = match self.store.get(path).await {
+            Err(object_store::Error::NotFound { .. }) => return Ok(false),
+            other => other?,
+        };
+        Ok(object.meta.size == 32
+            && self
+                .intent_mac(path)
+                .verify_slice(&object.bytes().await?)
+                .is_ok())
+    }
+
+    /// Check whether an import can attempt to initialize the destination.
+    /// A previous attempt may have left an authenticated intent, image and index.
+    /// The first commit slot still decides between concurrent initializers.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub async fn check_import_destination(&self) -> Result<()> {
+        let occupied = || Error::Invalid("import requires an empty destination database".into());
+        let mut entries = self.store.list(Some(&self.prefix));
+        while let Some(entry) = entries.try_next().await? {
+            let name = entry.location.filename().ok_or_else(occupied)?;
+            let raw = name
+                .strip_prefix("1-")
+                .and_then(|s| s.strip_suffix("-images"))
+                .unwrap_or(name);
+            let id = Uuid::parse_str(raw).map_err(|_| occupied())?;
+            let receipt = Receipt { revision: 1, id };
+            let intent = self.intent_path(receipt, "images");
+            if entry.location != intent
+                && entry.location != self.prefix.child("images").child(id.to_string())
+                && entry.location != pack_path(self, receipt)
+            {
+                return Err(occupied());
+            }
+            if !self.valid_import_intent(&intent).await? {
+                return Err(occupied());
+            }
+        }
+        Ok(())
+    }
+
+    /// Report tracked attempts. With apply enabled, delete losing payloads, their
+    /// companion index objects and the intents of published uploads.
+    /// A vacant slot may still publish and is retained.
     /// Callers may retry a partially completed sweep.
     pub async fn cleanup_uploads(&self, apply: bool) -> Result<CleanupReport> {
         if apply && self.is_read_only() {
@@ -68,7 +128,7 @@ impl Database {
             let id = Uuid::parse_str(parts.next().ok_or_else(invalid)?).map_err(|_| invalid())?;
             let kind = parts.next().ok_or_else(invalid)?;
             if revision == 0
-                || !matches!(kind, "images" | "wal")
+                || !matches!(kind, "images" | "wal" | "patches")
                 || parts.next().is_some()
                 || entry.size != 32
             {
@@ -93,16 +153,20 @@ impl Database {
                     }
                 }
                 Some(_) => {
-                    let path = self.prefix.child(kind).child(id.to_string());
-                    match self.store.head(&path).await {
-                        Ok(_) => {
-                            report.unreachable += 1;
-                            if apply {
-                                self.delete_if_present(&path).await?;
+                    let payload = self.prefix.child(kind).child(id.to_string());
+                    let index =
+                        (kind == "images").then(|| pack_path(self, Receipt { revision, id }));
+                    for path in std::iter::once(payload).chain(index) {
+                        match self.store.head(&path).await {
+                            Ok(_) => {
+                                report.unreachable += 1;
+                                if apply {
+                                    self.delete_if_present(&path).await?;
+                                }
                             }
+                            Err(object_store::Error::NotFound { .. }) => {}
+                            Err(error) => return Err(error.into()),
                         }
-                        Err(object_store::Error::NotFound { .. }) => {}
-                        Err(error) => return Err(error.into()),
                     }
                     // Retain the intent: an earlier PUT may still arrive after this sweep.
                 }
@@ -116,5 +180,62 @@ impl Database {
             Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
             Err(error) => Err(error.into()),
         }
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use object_store::{ObjectStore, memory::InMemory};
+    use std::sync::Arc;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn checkpoint_index_uploads_follow_their_authenticated_image_intent() -> Result<()> {
+        let store = Arc::new(InMemory::new());
+        let db = Database::new(store.clone(), Path::from("catalog"), [5; 32])
+            .with_cleanup_tracking()
+            .with_paged_checkpoints();
+        let tx = db.begin().await?;
+        tx.execute("CREATE TABLE notes(body BLOB)", ()).await?;
+        tx.execute("INSERT INTO notes VALUES (zeroblob(9437184))", ())
+            .await?;
+        let candidate = tx.prepare().await?;
+        let receipt = candidate.record.receipt;
+        let pack = pack_path(&db, receipt);
+        // Stop after the real index PUT and before the create-only commit slot.
+        assert!(db.external_checkpoint(&candidate.record).await?.is_some());
+        let original = store.get(&pack).await?.bytes().await?;
+        db.check_import_destination().await?;
+        let foreign = pack_path(
+            &db,
+            Receipt {
+                id: Uuid::new_v4(),
+                ..receipt
+            },
+        );
+        store.put(&foreign, original.clone().into()).await?;
+        assert!(db.check_import_destination().await.is_err());
+        store.delete(&foreign).await?;
+        assert_eq!(db.cleanup_uploads(true).await?.unresolved, 1);
+        assert_eq!(store.get(&pack).await?.bytes().await?, original);
+
+        let tx = db.begin().await?;
+        tx.execute("CREATE TABLE winner(body BLOB)", ()).await?;
+        tx.execute("INSERT INTO winner VALUES (zeroblob(9437184))", ())
+            .await?;
+        let winner = tx.commit().await?;
+        assert!(matches!(candidate.publish().await, Err(Error::Conflict(1))));
+        assert_eq!(db.cleanup_uploads(false).await?.unreachable, 2);
+        assert_eq!(db.cleanup_uploads(true).await?.unreachable, 2);
+        assert!(matches!(
+            store.head(&pack).await,
+            Err(object_store::Error::NotFound { .. })
+        ));
+        assert!(store.head(&pack_path(&db, winner)).await.is_ok());
+        // A delayed companion PUT can arrive after the losing image was deleted.
+        store.put(&pack, original.into()).await?;
+        assert_eq!(db.cleanup_uploads(true).await?.unreachable, 1);
+        assert_eq!(db.cleanup_uploads(true).await?.unreachable, 0);
+        Ok(())
     }
 }

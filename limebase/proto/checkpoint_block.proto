@@ -1,0 +1,8 @@
+syntax = "proto3";
+package limebase.storage.v1;
+
+// A pack concatenates these messages with no outer framing. Full blocks contain
+// 128 SHA-256 digests and occupy 4099 bytes. The final block can be shorter.
+message CheckpointBlock {
+  bytes hashes = 1;
+}

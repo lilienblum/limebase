@@ -16,6 +16,7 @@ import {
   testCluster,
 } from "./cluster-scenarios";
 import { buildTestServer, eventually, repo } from "./fixtures";
+import { testSqliteTransfer } from "./sqlite-transfer";
 import {
   storageConnection,
   storageScope,
@@ -51,6 +52,7 @@ export function cloudStorageSuite(settings: StorageSettings) {
 }
 
 export function testStorage(fixture: () => Fixture) {
+  testSqliteTransfer(fixture);
   test("embedded members use only the host's database and peer settings", async () => {
     const { env, bucket, scope } = fixture();
     const build =
@@ -201,8 +203,12 @@ export function testStorage(fixture: () => Fixture) {
     }
     for (const name of ["missing", "damaged"]) {
       const url = base + "/databases/" + name;
-      await leaderOf([url]);
       await eventually(() => expectNotes(url, [name], true));
+      // Repair can restore the local snapshot before the leader has fenced
+      // this database. Only writer readiness admits the next mutation.
+      await eventually(async () =>
+        expect((await fetch(url + "/ready/leader")).status).toBe(204),
+      );
       await execute(url, "INSERT INTO notes VALUES ('repaired')");
       await expectNotes(url, [name, "repaired"]);
     }

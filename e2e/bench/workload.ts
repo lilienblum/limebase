@@ -5,8 +5,13 @@ import {
   HeadObjectCommand,
   PutObjectCommand,
 } from "@aws-sdk/client-s3";
-import { advertisedLeader, nodeAddresses } from "../cluster-scenarios";
+import {
+  advertisedLeader,
+  appliedRevision,
+  nodeAddresses,
+} from "../cluster-scenarios";
 import { authToken, eventually, repo, workspace } from "../fixtures";
+import scenario from "./scenario.json";
 import {
   storageConnection,
   storageScope,
@@ -14,12 +19,8 @@ import {
 } from "../storage";
 
 export const benchmarkTimeout = 60 * 60 * 1000;
-const rounds = 3;
-const workers = 8;
-const loadWindowMs = 10_000;
-const hotRow = "SELECT v, length(payload) FROM bench WHERE id=1";
-const update = "UPDATE bench SET v=v+1 WHERE id=1";
-const coldCheck = "SELECT count(*), sum(v), sum(length(payload)) FROM bench";
+const { rounds, workers, loadWindowMs, pointRead, update, check } = scenario;
+const hotRow = pointRead.replace("?1", "1");
 
 type Samples = Record<string, number[]>;
 
@@ -69,13 +70,13 @@ async function query(
   local = false,
   minimum?: string,
 ) {
-  const response = await fetch(url + "/v3/pipeline", {
+  const database = local ? url + "/replica" : url;
+  const response = await fetch(database + "/v3/pipeline", {
     method: "POST",
     signal: AbortSignal.timeout(60_000),
     headers: {
       authorization: "Bearer " + authToken,
       "content-type": "application/json",
-      ...(local && { "x-limebase-read": "local" }),
       ...(minimum && { "x-limebase-min-revision": minimum }),
     },
     body: JSON.stringify({
@@ -112,16 +113,14 @@ async function runRound(
   );
   const nodes: Awaited<ReturnType<typeof start>>[] = [];
   const [a, b, cold] = nodeAddresses(3);
-  async function member(url: string, peer?: string) {
+  async function member(url: string) {
     const node = await start(
       [
         "--s3",
-        "--incremental",
         "--node-url",
         url,
         "--cluster-local-dir",
         join(root, new URL(url).port),
-        ...(peer ? ["--peer", peer] : []),
       ],
       {
         listen: new URL(url).host,
@@ -136,22 +135,16 @@ async function runRound(
   }
 
   try {
-    await member(a, b);
-    await member(b, a);
+    await member(a);
+    await member(b);
     const leader = await eventually(async () => {
       const [first, second] = await Promise.all([a, b].map(advertisedLeader));
       assert(first && first === second && [a, b].includes(first));
       return first;
     }, 120_000);
     const replica = leader === a ? b : a;
-    await query(
-      leader,
-      "CREATE TABLE bench(id INTEGER PRIMARY KEY, v INTEGER, payload BLOB)",
-    );
-    await query(
-      leader,
-      "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<2048) INSERT INTO bench SELECT i,0,randomblob(512) FROM n",
-    );
+    await query(leader, scenario.schema);
+    await query(leader, scenario.seed);
     let hotValue = 0;
     const write = async (url: string) => {
       const result = await query(url, update);
@@ -164,49 +157,45 @@ async function runRound(
       const result = await query(url, hotRow, local, revision);
       assert.deepEqual(result.rows, [[hotValue, 512]]);
     }
-    for (let i = 0; i < 5; i++) await write(leader);
+    for (let i = 0; i < scenario.warmupCommits; i++) await write(leader);
     await eventually(() => read(replica, true), 120_000);
 
     // Alternate ingress order so checkpoints and time trends do not always hit the same route.
-    for (let i = 0; i < 24; i++) {
+    for (let i = 0; i < scenario.writesPerRoute; i++) {
       for (const direct of i % 2 ? [true, false] : [false, true]) {
         const startTime = performance.now();
         const revision = await write(direct ? leader : replica);
         sample(samples, direct ? "leaderWrite" : "forwardedWrite", startTime);
         if (!direct && i % 2 === 0) {
           const ack = performance.now();
-          for (;;) {
-            try {
-              await read(replica, true, revision);
-              break;
-            } catch (err) {
-              if (
-                !(err instanceof Error) ||
-                !err.message.startsWith("HTTP 503:") ||
-                performance.now() - ack >= 60_000
-              )
-                throw err;
-              await Bun.sleep(10);
-            }
-          }
+          // A minimum-revision query can forward to a faster peer. Confirm that
+          // the measured follower itself applied the commit before reading it.
+          await eventually(
+            async () => {
+              assert(
+                BigInt((await appliedRevision(replica)) ?? 0) >=
+                  BigInt(revision),
+              );
+            },
+            60_000,
+            10,
+          );
+          await read(replica, true, revision);
           sample(samples, "ackToReplicaRead", ack);
         }
       }
     }
     let lastBatchRevision: string | undefined;
-    for (let i = 0; i < 16; i++) {
+    for (let i = 0; i < scenario.batchCommits; i++) {
       const time = performance.now();
-      const result = await query(
-        replica,
-        "UPDATE bench SET v=v+1 WHERE id BETWEEN 2 AND 33",
-      );
+      const result = await query(replica, scenario.batchUpdate);
       assert.equal(result.changed, 32);
       assert(result.revision);
       lastBatchRevision = result.revision;
       sample(samples, "forwarded32RowWrite", time);
     }
     await eventually(() => read(replica, true, lastBatchRevision), 120_000);
-    for (let i = 0; i < 64; i++) {
+    for (let i = 0; i < scenario.readsPerRoute; i++) {
       for (const direct of i % 2 ? [true, false] : [false, true]) {
         const time = performance.now();
         await read(direct ? leader : replica, !direct);
@@ -221,11 +210,11 @@ async function runRound(
       const time = performance.now();
       const result = await query(
         replica,
-        `SELECT v, length(payload) FROM bench WHERE id=${id}`,
+        pointRead.replace("?1", String(id)),
         true,
       );
       assert.deepEqual(result.rows, [
-        [id === 1 ? hotValue : id <= 33 ? 16 : 0, 512],
+        [id === 1 ? hotValue : id <= 33 ? scenario.batchCommits : 0, 512],
       ]);
       sample(samples, "concurrentRead", time);
       readOps++;
@@ -246,14 +235,30 @@ async function runRound(
     const committed = hotValue - before;
     assert(committed > 0);
     assert.equal(await advertisedLeader(replica), leader);
-    const expected = [[2048, hotValue + 32 * 16, 2048 * 512]];
-    assert.deepEqual((await query(leader, coldCheck)).rows, expected);
+    const expected = [
+      [2048, hotValue + 32 * scenario.batchCommits, 2048 * 512],
+    ];
+    assert.deepEqual((await query(leader, check)).rows, expected);
+    const failure = performance.now();
+    await nodes.find((node) => node.url === leader)!.stop("SIGKILL");
+    // The client stays on its original replica endpoint. Assigning a fixed
+    // value makes it safe to retry if the write succeeded but its reply was lost.
+    const nextValue = hotValue + 1;
+    const result = await eventually(
+      () => query(replica, `UPDATE bench SET v=${nextValue} WHERE id=1`),
+      120_000,
+    );
+    const failoverWriteMs = performance.now() - failure;
+    assert.equal(result.changed, 1);
+    assert(result.revision);
+    expected[0][1]++;
+    assert.deepEqual((await query(replica, check)).rows, expected);
     await stop();
     const boot = performance.now();
     await member(cold);
     const recovered = await eventually(async () => {
       assert.equal(await advertisedLeader(cold), cold);
-      return (await query(cold, coldCheck)).rows;
+      return (await query(cold, check)).rows;
     }, 180_000);
     assert.deepEqual(recovered, expected);
     return {
@@ -262,6 +267,7 @@ async function runRound(
       committed,
       busy,
       writeSeconds,
+      failoverWriteMs,
       coldRecoveryMs: performance.now() - boot,
     };
   } finally {

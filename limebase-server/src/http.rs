@@ -25,7 +25,7 @@ use crate::sql::{Engine, Session};
 type Sessions = Mutex<HashMap<String, (Instant, Session)>>;
 pub(crate) struct Server {
     engine: Engine,
-    sessions: Sessions,
+    sessions: Arc<Sessions>,
     baton_prefix: String,
 }
 pub(crate) type App = Arc<Server>;
@@ -129,8 +129,9 @@ impl Server {
             engine: Engine {
                 db,
                 writer: Arc::new(Semaphore::new(1)),
+                first_read: None,
             },
-            sessions: Mutex::default(),
+            sessions: Default::default(),
             baton_prefix,
         });
         let weak = Arc::downgrade(&app);
@@ -147,17 +148,31 @@ impl Server {
         app
     }
 
-    pub(crate) fn check_snapshot(&self, baton: &str, minimum: u64) -> Result<(), Failure> {
-        if let Some((expiry, session)) = self.sessions.lock().unwrap().get(baton)
-            && *expiry > Instant::now()
-            && session.snapshot_revision().is_some_and(|rev| rev < minimum)
-        {
-            return Err((
-                StatusCode::CONFLICT,
-                "open transaction predates the requested revision".into(),
-            ));
-        }
-        Ok(())
+    /// Each request chooses its read source while all batons stay in one session table.
+    pub(crate) fn replica_request(
+        &self,
+        db: limebase::Database,
+        first: Option<limebase::Transaction>,
+    ) -> App {
+        Arc::new(Self {
+            engine: Engine {
+                db,
+                writer: self.engine.writer.clone(),
+                first_read: first.map(|tx| Mutex::new(Some(tx))),
+            },
+            sessions: self.sessions.clone(),
+            baton_prefix: self.baton_prefix.clone(),
+        })
+    }
+
+    pub(crate) fn pinned_revision(&self, baton: &str) -> Result<Option<u64>, Failure> {
+        self.sessions
+            .lock()
+            .unwrap()
+            .get(baton)
+            .filter(|(expiry, _)| *expiry > Instant::now())
+            .map(|(_, session)| session.snapshot_revision())
+            .ok_or((StatusCode::BAD_REQUEST, "invalid or expired baton".into()))
     }
 
     fn take(&self, baton: Option<String>) -> Result<Session, Failure> {

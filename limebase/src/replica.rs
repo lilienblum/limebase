@@ -1,10 +1,13 @@
 //! Ship immutable committed objects in revision order. The local slot PUT
 //! doubles as the durable replication cursor and the point of reader visibility.
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{
+    Mutex,
+    atomic::{AtomicBool, AtomicU64, Ordering},
+};
 
 use bytes::Bytes;
 use hmac::{Hmac, Mac};
-use object_store::{PutMode, path::Path};
+use object_store::{ObjectStore, PutMode, path::Path};
 use sha2::{Digest, Sha256};
 
 use crate::{Database, Error, History, Receipt, Record, Result};
@@ -12,29 +15,82 @@ use crate::{Database, Error, History, Receipt, Record, Result};
 // Wire format v1: big-endian u64 record length, 32-byte HMAC, exact slot bytes,
 // then the encrypted payload. The SQL-facing API never exposes a plaintext key.
 const HEADER: usize = 40;
+const RECORD_DOMAIN: &[u8] = b"limebase/replication/v1\0";
+const LENGTH_DOMAIN: &[u8] = b"limebase/cluster/stream-length/v1\0";
+
+const MAX_FAILED_RANGES: usize = 16;
+
+#[derive(Clone, Default)]
+struct Failures {
+    generation: u64,
+    metadata: bool,
+    ranges: Vec<u64>,
+    // Bound memory if readers encounter many damaged ranges before a probe.
+    audit_all_ranges: bool,
+}
+
+impl Failures {
+    fn is_empty(&self) -> bool {
+        !self.metadata && self.ranges.is_empty() && !self.audit_all_ranges
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct ReplicaReadiness {
     pub(crate) installed: AtomicBool,
-    failures: AtomicU64,
+    next_probe: AtomicU64,
+    failures: Mutex<Failures>,
 }
 
 impl ReplicaReadiness {
     pub(crate) fn record_failure(&self) {
-        self.failures.fetch_add(1, Ordering::AcqRel);
+        let mut failures = self.failures.lock().unwrap();
+        failures.generation += 1;
+        failures.metadata = true;
+    }
+
+    pub(crate) fn record_range_failure(&self, range: u64) {
+        let mut failures = self.failures.lock().unwrap();
+        failures.generation += 1;
+        if failures.ranges.contains(&range) {
+            return;
+        }
+        if failures.ranges.len() < MAX_FAILED_RANGES {
+            failures.ranges.push(range);
+        } else {
+            failures.audit_all_ranges = true;
+        }
     }
 }
 
 /// One published revision, ready to send over a trusted transport.
+#[derive(Clone)]
 pub struct PublishedChange {
+    receipt: Receipt,
+    stream_header: Bytes,
     header_and_record: Bytes,
     payload: Bytes,
 }
 
 impl PublishedChange {
+    pub fn receipt(&self) -> Receipt {
+        self.receipt
+    }
+
+    /// Length of the raw authenticated frame returned by `into_chunks`.
+    pub fn encoded_len(&self) -> usize {
+        self.header_and_record.len() + self.payload.len()
+    }
+
     /// Send both chunks in order. The checkpoint need not be copied to frame it.
     pub fn into_chunks(self) -> [Bytes; 2] {
         [self.header_and_record, self.payload]
+    }
+
+    /// The length and its authentication tag prefix the unchanged raw frame.
+    /// All three buffers can be shared across subscribers.
+    pub fn into_stream_chunks(self) -> [Bytes; 3] {
+        [self.stream_header, self.header_and_record, self.payload]
     }
 }
 
@@ -45,9 +101,14 @@ fn next(after: Option<Receipt>) -> Result<u64> {
         .ok_or_else(|| Error::Invalid("replication revision overflow".into()))
 }
 
-fn authenticator(db: &Database, after: Option<Receipt>, record: &[u8]) -> Hmac<Sha256> {
+fn authenticator(
+    db: &Database,
+    after: Option<Receipt>,
+    domain: &[u8],
+    signed: &[u8],
+) -> Hmac<Sha256> {
     let mut mac = Hmac::new_from_slice(&db.key).expect("32-byte key");
-    mac.update(b"limebase/replication/v1\0");
+    mac.update(domain);
     let prefix = db.prefix.as_ref().as_bytes();
     mac.update(&(prefix.len() as u64).to_be_bytes());
     mac.update(prefix);
@@ -55,7 +116,7 @@ fn authenticator(db: &Database, after: Option<Receipt>, record: &[u8]) -> Hmac<S
     if let Some(previous) = after {
         mac.update(previous.id.as_bytes());
     }
-    mac.update(record);
+    mac.update(signed);
     mac
 }
 
@@ -65,9 +126,14 @@ impl Database {
         self.read_only
     }
 
-    /// Fetch the next complete publication after the replica's last receipt.
-    /// A mismatched receipt indicates divergent histories and fails closed.
-    pub async fn change_after(&self, after: Option<Receipt>) -> Result<Option<PublishedChange>> {
+    async fn next_record_after(&self, after: Option<Receipt>) -> Result<Option<(Bytes, Record)>> {
+        if self
+            .replica_base
+            .get()
+            .is_some_and(|base| after.map_or(0, |r| r.revision) < base.floor())
+        {
+            return Err(Error::Conflict(after.map_or(0, |r| r.revision)));
+        }
         if let Some(previous) = after
             && self.receipt_at(previous.revision).await? != after
         {
@@ -88,12 +154,54 @@ impl Database {
         if let Some(base) = self.replica_base.get() {
             base.check_record(&record)?;
         }
+        Ok(Some((slot, record)))
+    }
+
+    /// Check the size of a replication frame against committed metadata without
+    /// downloading its encrypted payload. This lets a receiver admit large
+    /// checkpoints without trusting an unverified network length.
+    pub async fn change_len_after(&self, after: Option<Receipt>) -> Result<Option<u64>> {
+        let Some((slot, record)) = self.next_record_after(after).await? else {
+            return Ok(None);
+        };
+        let payload = self
+            .payload_store(&record)
+            .head(&record.path(&self.prefix))
+            .await?;
+        let len = payload
+            .size
+            .checked_add(slot.len() as u64)
+            .and_then(|len| len.checked_add(HEADER as u64))
+            .ok_or_else(|| Error::Invalid("replication frame length overflow".into()))?;
+        Ok(Some(len))
+    }
+
+    /// Fetch the next complete publication after the replica's last receipt.
+    /// A mismatched receipt indicates divergent histories and fails closed.
+    pub async fn change_after(&self, after: Option<Receipt>) -> Result<Option<PublishedChange>> {
+        let Some((slot, record)) = self.next_record_after(after).await? else {
+            return Ok(None);
+        };
         let payload = record.read_verified(self).await?;
         let mut header = Vec::with_capacity(HEADER + slot.len());
         header.extend_from_slice(&(slot.len() as u64).to_be_bytes());
-        header.extend_from_slice(&authenticator(self, after, &slot).finalize().into_bytes());
+        header.extend_from_slice(
+            &authenticator(self, after, RECORD_DOMAIN, &slot)
+                .finalize()
+                .into_bytes(),
+        );
         header.extend_from_slice(&slot);
+        let length = ((header.len() + payload.len()) as u64).to_be_bytes();
+        let mut stream_header = Vec::with_capacity(40);
+        stream_header.extend_from_slice(&length);
+        stream_header.extend_from_slice(
+            &authenticator(self, after, LENGTH_DOMAIN, &length)
+                .finalize()
+                .into_bytes(),
+        );
         Ok(Some(PublishedChange {
+            receipt: record.receipt,
+            stream_header: stream_header.into(),
             header_and_record: header.into(),
             payload,
         }))
@@ -118,6 +226,18 @@ impl ReadReplica {
             .with_read_cache_bytes(authority.read_cache_bytes);
         db.read_only = true;
         db.replica_ready = Some(Default::default());
+        db
+    }
+
+    /// Serve missing encrypted ranges from the authority and persist verified
+    /// ranges on this node. Complete local replicas use `local_handle`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn on_demand_handle(
+        authority: &Database,
+        local: std::sync::Arc<dyn object_store::ObjectStore>,
+    ) -> Database {
+        let mut db = Self::local_handle(authority, local).with_paged_checkpoints();
+        db.replica_source = Some(authority.store.clone());
         db
     }
 
@@ -184,6 +304,19 @@ impl ReadReplica {
         self.history.last().map(|record| record.receipt)
     }
 
+    /// Verify the stream's frame length before buffering its payload. The
+    /// database key, prefix and current durable predecessor bind the proof.
+    pub fn verify_stream_length(&self, length: u64, tag: &[u8]) -> Result<()> {
+        authenticator(
+            &self.db,
+            self.position(),
+            LENGTH_DOMAIN,
+            &length.to_be_bytes(),
+        )
+        .verify_slice(tag)
+        .map_err(|_| Error::Invalid("unauthenticated replication frame length".into()))
+    }
+
     pub(crate) async fn verified_position(&self, authority: &Database) -> Result<Option<Receipt>> {
         let position = self.position();
         if let Some(last) = position
@@ -232,7 +365,7 @@ impl ReadReplica {
 
     async fn apply_parts(&mut self, header_and_record: Bytes, payload: Bytes) -> Result<Receipt> {
         let slot = header_and_record.slice(HEADER..);
-        authenticator(&self.db, self.position(), &slot)
+        authenticator(&self.db, self.position(), RECORD_DOMAIN, &slot)
             .verify_slice(&header_and_record[8..HEADER])
             .map_err(|_| {
                 Error::Invalid("replication key, prefix, predecessor or record mismatch".into())
@@ -247,11 +380,13 @@ impl ReadReplica {
         let receipt = record.receipt;
         let mut candidate = self.history.clone();
         let path = record.path(&self.db.prefix);
+        self.db.install_replica_index(&record, &payload).await?;
         candidate.push(record)?;
         self.put_immutable(&path, payload).await?;
         // A primary may have a damaged bucket with a valid digest but a broken
         // WAL chain. Exercise normal recovery before readers can see the slot.
         self.db.verify_replica_snapshot(&mut candidate).await?;
+        candidate.compact(&self.db)?;
         self.put_immutable(&self.db.record_path(revision), slot)
             .await?;
         self.history = candidate;
@@ -284,30 +419,84 @@ impl Database {
     /// has passed verification since its most recent read failure.
     pub fn replica_available(&self) -> bool {
         self.replica_ready.as_ref().is_some_and(|ready| {
-            ready.installed.load(Ordering::Acquire) && ready.failures.load(Ordering::Acquire) == 0
+            ready.installed.load(Ordering::Acquire) && ready.failures.lock().unwrap().is_empty()
         })
     }
 
     /// Check the local files required by the published snapshot. Healthy
-    /// probes use metadata. After a failed read, fully verify the on-disk
-    /// checkpoint and WAL before advertising the replica again.
+    /// probes check local metadata and rotate across compacted patch ranges.
+    /// A reported failure must pass verification before readiness is restored.
     pub async fn check_replica_storage(&self, position: Receipt) -> Result<()> {
         let ready = self.replica_ready.as_ref().ok_or(Error::ReplicaWarming)?;
-        let failures = ready.failures.load(Ordering::Acquire);
-        let result = self.inspect_replica_storage(position, failures != 0).await;
-        if result.is_err() {
-            ready.record_failure();
-        } else if failures != 0 {
-            // A read may have discovered another failure during verification.
-            let _ =
-                ready
-                    .failures
-                    .compare_exchange(failures, 0, Ordering::AcqRel, Ordering::Acquire);
+        let failures = ready.failures.lock().unwrap().clone();
+        let history = match self
+            .inspect_replica_storage(position, failures.metadata)
+            .await
+        {
+            Ok(history) => history,
+            Err(err) => {
+                ready.record_failure();
+                return Err(err);
+            }
+        };
+        // The replay tail omits compacted patch records. Exercise one live
+        // extent per check without fetching anything from the sparse seed.
+        let cursor = ready.next_probe.load(Ordering::Relaxed);
+        if let Some((index, extent)) = history.indexed_extent_for_probe(cursor) {
+            ready.next_probe.store(index + 1, Ordering::Relaxed);
+            if let Some(extent) = extent {
+                self.verify_local_range(index, &extent.source()).await?;
+            }
         }
-        result
+        if (!failures.ranges.is_empty() || failures.audit_all_ranges)
+            && let Some(checkpoint) = history.checkpoint_record()
+            && let Some(map) = &checkpoint.ranges
+        {
+            // Resolve the actual source for each logical range at this tip.
+            // A newer patch can replace the sole reference to a missing file.
+            let sources = crate::patch::Sources::new(self, checkpoint, map, &history)?;
+            if failures.audit_all_ranges {
+                for index in 0..sources.overlay.len.div_ceil(crate::patch::RANGE) {
+                    if let Some(source) = sources.extent(self, index).await? {
+                        self.verify_local_range(index, &source).await?;
+                    }
+                }
+            } else {
+                for &index in &failures.ranges {
+                    if let Some(source) = sources.extent(self, index).await? {
+                        self.verify_local_range(index, &source).await?;
+                    }
+                }
+            }
+        }
+        if !failures.is_empty() {
+            let mut current = ready.failures.lock().unwrap();
+            // Concurrent reads or probes can discover new damage during the audit.
+            if current.generation == failures.generation {
+                current.metadata = false;
+                current.ranges.clear();
+                current.audit_all_ranges = false;
+            }
+        }
+        Ok(())
     }
 
-    async fn inspect_replica_storage(&self, position: Receipt, verify: bool) -> Result<()> {
+    async fn verify_local_range(
+        &self,
+        index: u64,
+        source: &crate::patch::SourceRange,
+    ) -> Result<()> {
+        if !self
+            .replica_base
+            .get()
+            .is_some_and(|base| base.is_sparse() && base.contains(source.receipt.revision))
+        {
+            self.read_checkpoint_range(index, source).await?;
+        }
+        Ok(())
+    }
+
+    async fn inspect_replica_storage(&self, position: Receipt, verify: bool) -> Result<History> {
         let mut history = self.read_cache.lock().unwrap().clone();
         if history.revision() < position.revision {
             (_, history) = self.scan_history(&self.read_cache).await?;
@@ -315,29 +504,60 @@ impl Database {
         if history.revision() < position.revision {
             return Err(Error::Invalid("missing local replica history".into()));
         }
-        let mut recovered = History::default();
         for record in history.records() {
-            let revision = record.receipt.revision;
-            if verify {
-                let actual = self
-                    .record(revision)
-                    .await?
-                    .filter(|actual| actual.receipt == record.receipt)
-                    .ok_or_else(|| {
-                        Error::Invalid(format!("missing or mismatched replica slot {revision}"))
-                    })?;
-                recovered.push(actual)?;
-            } else {
-                self.store.head(&self.record_path(revision)).await?;
-                self.store.head(&record.path(&self.prefix)).await?;
+            self.store
+                .head(&self.record_path(record.receipt.revision))
+                .await?;
+            if !self.is_remote_replica_payload(record)
+                && let Err(err) = self.store.head(&record.path(&self.prefix)).await
+                && self.report_missing_payload(&history, record)
+            {
+                return Err(err.into());
             }
         }
         if verify {
-            let mut verifier = self.clone();
-            verifier.paged = false;
-            verifier.verify_replica_snapshot(&mut recovered).await?;
+            // A cached history may have compacted many patches into one range
+            // map. Reopen the durable metadata to check the exact published tip.
+            let (_, mut recovered) = self.scan_history(&Default::default()).await?;
+            if recovered.revision() < position.revision
+                || self.receipt_at(position.revision).await? != Some(position)
+            {
+                return Err(Error::Invalid(
+                    "missing or mismatched local replica slot".into(),
+                ));
+            }
+            self.verify_replica_snapshot(&mut recovered).await?;
         }
-        Ok(())
+        Ok(history)
+    }
+
+    fn report_missing_payload(&self, history: &History, record: &Record) -> bool {
+        // Keep the ordinary HEAD path cheap. Only consult the range map when a
+        // local object is missing: a recent patch can still appear in the tail
+        // after every one of its ranges has been replaced.
+        #[cfg(not(target_arch = "wasm32"))]
+        let paged = self.paged && crate::paged::supported();
+        #[cfg(target_arch = "wasm32")]
+        let paged = false;
+        if paged && let Some(map) = history.checkpoint_record().and_then(|r| r.ranges.as_ref()) {
+            let indices: Box<dyn Iterator<Item = u64> + '_> = match &record.payload {
+                Some(crate::Payload::Patch(patch)) => Box::new(patch.indices.iter().copied()),
+                _ if record.is_checkpoint() => Box::new(0..map.len.div_ceil(crate::patch::RANGE)),
+                _ => return true,
+            };
+            let mut missing = false;
+            for index in indices
+                .filter(|&i| history.range_owner(i) == Some(record.receipt))
+                .take(MAX_FAILED_RANGES + 1)
+            {
+                if let Some(ready) = &self.replica_ready {
+                    ready.record_range_failure(index);
+                }
+                missing = true;
+            }
+            return missing;
+        }
+        true
     }
 
     pub(crate) async fn verify_replica_snapshot(&self, history: &mut History) -> Result<()> {
@@ -404,13 +624,12 @@ mod tests {
         // A signed frame must pass the same WAL validation as cold recovery.
         let slot = source.record_path(2);
         let valid = source.store.get(&slot).await?.bytes().await?;
-        let mut invalid: serde_json::Value = serde_json::from_slice(&valid).unwrap();
-        assert_eq!(invalid["payload"]["kind"], "wal");
-        invalid["payload"]["offset"] = 8.into();
-        source
-            .store
-            .put(&slot, serde_json::to_vec(&invalid).unwrap().into())
-            .await?;
+        let mut invalid = Record::decode(&valid, 2)?;
+        let Some(crate::storage::Payload::Wal { offset, .. }) = &mut invalid.payload else {
+            panic!("expected WAL segment");
+        };
+        *offset = 8;
+        source.store.put(&slot, invalid.encode()?.into()).await?;
         let invalid = frame(&source, Some(first)).await?;
         assert!(follower.apply(invalid).await.is_err());
         assert_eq!(destination.receipt_at(2).await?, None);

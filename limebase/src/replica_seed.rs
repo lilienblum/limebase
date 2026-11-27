@@ -4,16 +4,45 @@
 use bytes::Bytes;
 use futures_util::TryStreamExt;
 use hmac::{Hmac, Mac};
-use object_store::{WriteMultipart, path::Path};
+use object_store::{ObjectStore, WriteMultipart, path::Path};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::{Database, Error, History, ReadReplica, Receipt, Record, Result, Uuid};
+use crate::{
+    Database, Error, History, ReadReplica, Receipt, Record, Result, Uuid, patch::SourceRange,
+};
+
+pub(crate) fn range_cache_key(prefix: &Path, source: &SourceRange) -> Path {
+    prefix
+        .child("replica-ranges-v1")
+        .child(source.receipt.id.to_string())
+        .child(source.offset.to_string())
+}
+
+/// Recovery can repair a damaged local entry from its immutable source.
+pub(crate) async fn cached_range(
+    store: &dyn ObjectStore,
+    key: &Path,
+    source: &SourceRange,
+) -> Result<Option<Bytes>> {
+    match store.get(key).await {
+        Ok(object) if source.end.checked_sub(source.offset) == Some(object.meta.size) => {
+            let bytes = object.bytes().await?;
+            Ok(source.verifies(&bytes).then_some(bytes))
+        }
+        Ok(_) | Err(object_store::Error::NotFound { .. }) => Ok(None),
+        Err(err) => Err(err.into()),
+    }
+}
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
 pub(crate) struct ReplicaBase {
     pub checkpoint: Receipt,
     tip: Receipt,
+    #[serde(default)]
+    sparse: bool,
+    #[serde(default)]
+    pub indexed: bool,
 }
 
 impl ReplicaBase {
@@ -25,6 +54,24 @@ impl ReplicaBase {
         Self::root(db)
             .child("commits")
             .child(format!("{revision:020}"))
+    }
+
+    pub(crate) fn index_path(&self, db: &Database) -> Path {
+        Self::root(db)
+            .child("indexes")
+            .child(self.tip.id.to_string())
+    }
+
+    pub(crate) fn is_sparse(&self) -> bool {
+        self.sparse
+    }
+
+    pub(crate) fn floor(&self) -> u64 {
+        if self.indexed {
+            self.tip.revision
+        } else {
+            self.checkpoint.revision.saturating_sub(1)
+        }
     }
 
     pub fn contains(&self, revision: u64) -> bool {
@@ -77,10 +124,100 @@ impl ReplicaBase {
         mac.update(body);
         mac.verify_slice(tag).map_err(|_| invalid())?;
         let base: Self = serde_json::from_slice(body).map_err(|_| invalid())?;
-        if base.checkpoint.revision == 0 || base.checkpoint.revision > base.tip.revision {
+        if base.checkpoint.revision == 0
+            || base.checkpoint.revision > base.tip.revision
+            || (base.indexed && (!base.sparse || base.tip == base.checkpoint))
+        {
             return Err(invalid());
         }
         Ok(Some(base))
+    }
+}
+
+impl Database {
+    // The history already pins this immutable record. Fetch its exact wire
+    // bytes for the mirror and check its payload is present in one round trip.
+    async fn ranged_seed_slot(&self, record: &Record) -> Result<(u64, Bytes)> {
+        let rev = record.receipt.revision;
+        let path = record.path(&self.prefix);
+        let (slot, object) = tokio::try_join!(self.record_bytes(rev), async {
+            Ok(self.store.head(&path).await?)
+        })?;
+        let slot =
+            slot.ok_or_else(|| Error::Invalid(format!("missing source slot at revision {rev}")))?;
+        if Record::decode(&slot, rev)? != *record || record.payload_len_hint() != Some(object.size)
+        {
+            return Err(Error::Invalid(format!(
+                "ranged seed disagrees with its source at revision {rev}"
+            )));
+        }
+        Ok((rev, slot))
+    }
+
+    pub(crate) fn is_remote_replica_payload(&self, record: &Record) -> bool {
+        self.replica_base.get().is_some_and(|base| {
+            base.sparse
+                && base.contains(record.receipt.revision)
+                && (record.ranges.is_some() || record.is_patch())
+        })
+    }
+
+    pub(crate) fn payload_store(&self, record: &Record) -> &dyn ObjectStore {
+        if self.is_remote_replica_payload(record)
+            && let Some(source) = &self.replica_source
+        {
+            return source.as_ref();
+        }
+        self.store.as_ref()
+    }
+
+    pub(crate) async fn read_checkpoint_range(
+        &self,
+        index: u64,
+        source: &crate::patch::SourceRange,
+    ) -> Result<Bytes> {
+        if self.writer_cache.is_some() {
+            return self.read_payload_range(source).await;
+        }
+        let receipt = source.receipt;
+        let start = source.offset;
+        let end = source.end;
+        // Only immutable ranges from the sparse seed belong in the disk cache.
+        // A live stream installs later publications as complete local objects.
+        let sparse = self
+            .replica_base
+            .get()
+            .is_some_and(|base| base.sparse && base.contains(receipt.revision));
+        if !sparse {
+            let result = self.read_payload_range(source).await;
+            if result.is_err()
+                && let Some(ready) = &self.replica_ready
+                && self.read_cache.lock().unwrap().range_owner(index) == Some(receipt)
+            {
+                ready.record_range_failure(index);
+            }
+            return result;
+        }
+        // Sparse range files are disposable. A local read or write error
+        // cannot invalidate bytes authenticated against the committed map.
+        let key = range_cache_key(&self.prefix, source);
+        if let Ok(Some(bytes)) = cached_range(self.store.as_ref(), &key, source).await {
+            return Ok(bytes);
+        }
+        let store = self
+            .replica_source
+            .as_ref()
+            .ok_or_else(|| Error::Invalid("sparse replica requires its authority".into()))?;
+        let bytes = store
+            .get_range(&source.path(&self.prefix), start..end)
+            .await?;
+        if !source.verifies(&bytes) {
+            return Err(Error::Invalid(format!(
+                "checkpoint range checksum mismatch at byte {start}"
+            )));
+        }
+        let _ = self.store.put(&key, bytes.clone().into()).await;
+        Ok(bytes)
     }
 }
 
@@ -113,24 +250,75 @@ impl ReadReplica {
             return Ok(None);
         };
         let tip = history.last().unwrap().receipt;
-        authority.epoch_cache.lock().unwrap().remember(history);
-        let base = ReplicaBase { checkpoint, tip };
+        #[cfg(not(target_arch = "wasm32"))]
+        let sparse = self.db.replica_source.is_some()
+            && crate::paged::supported()
+            && history
+                .checkpoint_record()
+                .is_some_and(|r| r.ranges.is_some());
+        #[cfg(target_arch = "wasm32")]
+        let sparse = false;
+        let index = if sparse {
+            history.encode_recovery_index(authority, &self.db).await?
+        } else {
+            None
+        };
+        let base = ReplicaBase {
+            checkpoint,
+            tip,
+            sparse,
+            indexed: index.is_some(),
+        };
         let mut candidate = History::default();
         let mut slots = Vec::new();
-        for revision in checkpoint.revision..=tip.revision {
-            let slot = authority.record_bytes(revision).await?.ok_or_else(|| {
-                Error::Invalid(format!("missing source slot at revision {revision}"))
-            })?;
-            let record = Record::decode(&slot, revision)?;
-            base.check_record(&record)?;
-            self.copy_seed_payload(authority, &record).await?;
-            candidate.push(record)?;
-            slots.push((revision, slot));
+        if let Some(bytes) = index {
+            // An indexed seed installs exactly two canonical slots. Both slot
+            // reads and both payload size checks can run concurrently.
+            let first = history.checkpoint_record().unwrap();
+            let last = history.last().unwrap();
+            let (base_slot, tip_slot) = tokio::try_join!(
+                authority.ranged_seed_slot(first),
+                authority.ranged_seed_slot(last)
+            )?;
+            slots.extend([base_slot, tip_slot]);
+            candidate = crate::patch::RecoveryIndex::decode(bytes.clone(), authority)?
+                .into_history(last, first.clone(), authority)?;
+            self.db
+                .store
+                .put(&base.index_path(&self.db), bytes.into())
+                .await?;
+        } else if sparse && checkpoint == tip {
+            let only = history.checkpoint_record().unwrap();
+            slots.push(authority.ranged_seed_slot(only).await?);
+            candidate.push(only.clone())?;
+        } else {
+            for revision in checkpoint.revision..=tip.revision {
+                let slot = authority.record_bytes(revision).await?.ok_or_else(|| {
+                    Error::Invalid(format!("missing source slot at revision {revision}"))
+                })?;
+                let record = Record::decode(&slot, revision)?;
+                base.check_record(&record)?;
+                if sparse && (record.ranges.is_some() || record.is_patch()) {
+                    let object = authority
+                        .store
+                        .head(&record.path(&authority.prefix))
+                        .await?;
+                    if record.payload_len_hint() != Some(object.size) {
+                        return Err(Error::Invalid("invalid ranged replica payload size".into()));
+                    }
+                } else {
+                    self.copy_seed_payload(authority, &record).await?;
+                }
+                candidate.push(record)?;
+                slots.push((revision, slot));
+            }
         }
-        // Hash the entire local checkpoint, including bytes left by an
-        // interrupted attempt, even if this reader uses paged SQL snapshots.
+        authority.epoch_cache.lock().unwrap().remember(history);
+        // Exercise the real SQL open before publishing the seed. Every later
+        // sparse range is independently verified before it reaches SQL.
         let mut verifier = self.db.clone();
-        verifier.paged = false;
+        verifier.paged = sparse;
+        verifier.replica_base = std::sync::Arc::new(std::sync::OnceLock::from(base));
         verifier.verify_replica_snapshot(&mut candidate).await?;
         // A previous crash may have left damaged staging metadata. Each
         // revision has one canonical byte string in this authority's log.
@@ -149,6 +337,32 @@ impl ReadReplica {
         Ok(Some(tip))
     }
 
+    /// Recover missed publications directly from storage. Pin a finite target
+    /// so continuous writes cannot postpone the handoff to the live stream.
+    /// Every successfully installed revision is a durable restart point.
+    pub async fn catch_up_from(&mut self, authority: &Database) -> Result<Option<Receipt>> {
+        let resumed = self.position().is_some();
+        let Some(mut position) = self.seed_from(authority).await? else {
+            return Ok(None);
+        };
+        if resumed {
+            let target = authority.published_tip_after(position.revision).await?;
+            while position.revision < target {
+                let change = authority
+                    .change_after(Some(position))
+                    .await?
+                    .ok_or_else(|| {
+                        Error::Invalid(format!(
+                            "missing committed revision {}",
+                            position.revision + 1
+                        ))
+                    })?;
+                position = self.apply_change(change).await?;
+            }
+        }
+        Ok(Some(position))
+    }
+
     fn install_base(&mut self, base: ReplicaBase, history: History) {
         self.db.replica_base.get_or_init(|| base);
         self.history = history;
@@ -156,6 +370,7 @@ impl ReadReplica {
     }
 
     async fn copy_seed_payload(&self, source: &Database, record: &Record) -> Result<()> {
+        self.db.copy_seed_index(source, record).await?;
         let path = record.path(&self.db.prefix);
         let replace_damaged = match self.db.store.get(&path).await {
             Ok(existing) => {
@@ -231,6 +446,233 @@ mod tests {
         let tx = db.begin().await?;
         let mut rows = tx.query("SELECT n FROM counter", ()).await?;
         Ok(rows.next().await?.unwrap().get(0)?)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn compacted_range_readiness_tracks_disk_repairs_and_replacements() -> Result<()> {
+        let writer = authority()
+            .with_incremental_writes()
+            .with_paged_checkpoints();
+        let tx = writer.begin().await?;
+        tx.execute("CREATE TABLE counter AS SELECT 0 AS n", ())
+            .await?;
+        tx.execute("CREATE TABLE padding(data BLOB)", ()).await?;
+        tx.execute("INSERT INTO padding VALUES (randomblob(1245184))", ())
+            .await?;
+        let base = tx.commit().await?;
+        let disk = Arc::new(InMemory::new());
+        let local = ReadReplica::on_demand_handle(&writer, disk.clone());
+        let mut replica = ReadReplica::resume_for(&writer, local.clone()).await?;
+        replica.seed_from(&writer).await?;
+        assert!(local.replica_available());
+        assert_eq!(count(&local).await?, 0);
+
+        async fn last_byte(db: &Database) -> Result<String> {
+            last_byte_in(&db.begin().await?).await
+        }
+        async fn last_byte_in(tx: &crate::Transaction) -> Result<String> {
+            let mut rows = tx
+                .query("SELECT hex(substr(data,-1)) FROM padding", ())
+                .await?;
+            Ok(rows.next().await?.unwrap().get(0)?)
+        }
+
+        // A cache miss against a temporarily unavailable sparse seed must leave
+        // the installed snapshot available to queries hitting its cached ranges.
+        let base_path = writer
+            .record(base.revision)
+            .await?
+            .unwrap()
+            .path(&writer.prefix);
+        let image = writer.store.get(&base_path).await?.bytes().await?;
+        writer.store.delete(&base_path).await?;
+        assert!(last_byte(&local).await.is_err());
+        assert!(local.replica_available());
+        assert_eq!(count(&local).await?, 0);
+        writer.store.put(&base_path, image.into()).await?;
+
+        let touched = writer
+            .execute("UPDATE padding SET data=zeroblob(1245184)", ())
+            .await?;
+        let change = writer.change_after(replica.position()).await?.unwrap();
+        replica.apply_change(change).await?;
+        for _ in 0..33 {
+            writer.execute("UPDATE counter SET n=n+1", ()).await?;
+            let change = writer.change_after(replica.position()).await?.unwrap();
+            replica.apply_change(change).await?;
+        }
+        let position = replica.position().unwrap();
+        assert!(replica.history.records().all(|r| r.receipt != touched));
+        assert_eq!(last_byte(&local).await?, "00");
+        let path = writer
+            .record(touched.revision)
+            .await?
+            .unwrap()
+            .path(&writer.prefix);
+        let correct = disk.get(&path).await?.bytes().await?;
+        let mut damaged = correct.to_vec();
+        // Preserve the first range so the schema, counter and HEADs still pass.
+        for byte in damaged[crate::patch::RANGE as usize..]
+            .iter_mut()
+            .step_by(crate::patch::RANGE as usize)
+        {
+            *byte ^= 1;
+        }
+        disk.put(&path, damaged.into()).await?;
+        assert!(last_byte(&local).await.is_err());
+        assert!(!local.replica_available());
+        for _ in 0..8 {
+            assert!(local.check_replica_storage(position).await.is_err());
+            assert!(!local.replica_available());
+        }
+        disk.put(&path, correct.clone().into()).await?;
+        local.check_replica_storage(position).await?;
+        assert!(local.replica_available());
+        assert_eq!(last_byte(&local).await?, "00");
+
+        // Idle health checks rotate over the compacted index, so deleting the
+        // same intermediate payload is detected without a foreground request.
+        disk.delete(&path).await?;
+        for _ in 0..16 {
+            if local.check_replica_storage(position).await.is_err() {
+                break;
+            }
+        }
+        assert!(!local.replica_available());
+        assert!(local.check_replica_storage(position).await.is_err());
+        disk.put(&path, correct.into()).await?;
+        local.check_replica_storage(position).await?;
+        assert!(local.replica_available());
+        // Saturate the bounded failure set while an older transaction is
+        // pinned, then overwrite the missing ranges with a new publication.
+        let pinned = local.begin().await?;
+        disk.delete(&path).await?;
+        let checkpoint = replica.history.checkpoint_record().unwrap();
+        let sources = crate::patch::Sources::new(
+            &local,
+            checkpoint,
+            checkpoint.ranges.as_ref().unwrap(),
+            &replica.history,
+        )?;
+        let mut failed = 0;
+        for index in 0..sources.overlay.len.div_ceil(crate::patch::RANGE) {
+            if let Some(source) = sources.extent(&local, index).await?
+                && source.receipt == touched
+            {
+                assert!(local.read_checkpoint_range(index, &source).await.is_err());
+                failed += 1;
+            }
+        }
+        assert!(failed > 16);
+        assert!(local.check_replica_storage(position).await.is_err());
+        writer
+            .execute("UPDATE padding SET data=randomblob(1245184)", ())
+            .await?;
+        let change = writer.change_after(replica.position()).await?.unwrap();
+        let partial = replica.apply_change(change).await?;
+        // Turso reuses the first allocation while this older extent is on
+        // its freelist. The second replacement overwrites that extent too.
+        assert!(local.check_replica_storage(partial).await.is_err());
+        writer
+            .execute("UPDATE padding SET data=randomblob(1245184)", ())
+            .await?;
+        let change = writer.change_after(replica.position()).await?.unwrap();
+        let replacement = replica.apply_change(change).await?;
+        let retained: Vec<_> = (0..sources.overlay.len.div_ceil(crate::patch::RANGE))
+            .filter(|index| replica.history.range_owner(*index) == Some(touched))
+            .collect();
+        assert!(
+            retained.is_empty(),
+            "obsolete extent still live at {retained:?}"
+        );
+        local
+            .check_replica_storage(replacement)
+            .await
+            .expect("probe latest replacements");
+        assert_eq!(last_byte(&local).await?, last_byte(&writer).await?);
+        assert!(local.replica_available());
+        assert!(last_byte_in(&pinned).await.is_err());
+        assert!(local.replica_available());
+
+        // A superseded patch can also still be described by the replay tail.
+        let first = writer.execute("UPDATE counter SET n=n+1", ()).await?;
+        let change = writer.change_after(replica.position()).await?.unwrap();
+        replica.apply_change(change).await?;
+        writer.execute("UPDATE counter SET n=n+1", ()).await?;
+        let change = writer.change_after(replica.position()).await?.unwrap();
+        let current = replica.apply_change(change).await?;
+        assert!(replica.history.records().any(|r| r.receipt == first));
+        let path = writer
+            .record(first.revision)
+            .await?
+            .unwrap()
+            .path(&writer.prefix);
+        disk.delete(&path).await?;
+        local.check_replica_storage(current).await?;
+        assert!(local.replica_available());
+        assert_eq!(count(&local).await?, 35);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn indexed_sparse_replica_resumes_after_many_range_updates() -> Result<()> {
+        let store = Arc::new(InMemory::new());
+        let empty_handle = || {
+            Database::new(store.clone(), "notes".into(), [41; 32])
+                .with_incremental_writes()
+                .with_paged_checkpoints()
+        };
+        let writer = empty_handle();
+        writer
+            .execute("CREATE TABLE counter(n INTEGER)", ())
+            .await?;
+        writer.execute("INSERT INTO counter VALUES (0)", ()).await?;
+        writer
+            .execute("CREATE TABLE padding(data BLOB)", ())
+            .await?;
+        writer
+            .execute("INSERT INTO padding VALUES (randomblob(262144))", ())
+            .await?;
+        let mut last = None;
+        for _ in 0..36 {
+            last = Some(writer.execute("UPDATE counter SET n=n+1", ()).await?);
+        }
+        let fresh = empty_handle();
+        let index = fresh
+            .shared_recovery_index()
+            .await
+            .expect("periodic index published");
+        assert!(last.unwrap().revision - index.revision() < 32);
+        assert_eq!(count(&fresh).await?, 36);
+
+        let disk = Arc::new(InMemory::new());
+        let local = || ReadReplica::on_demand_handle(&fresh, disk.clone());
+        let mut replica = ReadReplica::resume_for(&fresh, local()).await?;
+        assert_eq!(replica.seed_from(&fresh).await?, last);
+        assert!(replica.db.replica_base.get().unwrap().indexed);
+        assert_eq!(count(&replica.db).await?, 36);
+        let staged = ReplicaBase::root(&replica.db).child("commits");
+        assert_eq!(
+            disk.list(Some(&staged))
+                .try_collect::<Vec<_>>()
+                .await?
+                .len(),
+            2
+        );
+        drop(replica);
+        let resumed = ReadReplica::resume_for(&fresh, local()).await?;
+        assert_eq!(resumed.position(), last);
+        assert_eq!(count(&resumed.db).await?, 36);
+
+        // Corrupting a disposable shared index falls back to the canonical log.
+        store
+            .put(
+                &fresh.prefix.child("recovery-index-v1"),
+                Bytes::from_static(b"torn").into(),
+            )
+            .await?;
+        assert_eq!(count(&empty_handle()).await?, 36);
+        Ok(())
     }
 
     #[tokio::test]
@@ -407,13 +849,12 @@ mod tests {
         let tip = source.execute("UPDATE counter SET n=2", ()).await?;
         let slot = source.record_path(tip.revision);
         let valid = source.store.get(&slot).await?.bytes().await?;
-        let mut broken: serde_json::Value = serde_json::from_slice(&valid).unwrap();
-        assert_eq!(broken["payload"]["kind"], "wal");
-        broken["payload"]["offset"] = 8.into();
-        source
-            .store
-            .put(&slot, serde_json::to_vec(&broken).unwrap().into())
-            .await?;
+        let mut broken = Record::decode(&valid, tip.revision)?;
+        let Some(crate::storage::Payload::Wal { offset, .. }) = &mut broken.payload else {
+            panic!("expected WAL segment");
+        };
+        *offset = 8;
+        source.store.put(&slot, broken.encode()?.into()).await?;
         assert!(matches!(
             mirror.seed_from(&source).await,
             Err(Error::Invalid(_))

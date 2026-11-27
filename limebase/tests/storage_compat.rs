@@ -67,8 +67,7 @@ async fn future_format_stops_existing_writers() -> Result<(), Box<dyn std::error
 
 #[tokio::test]
 async fn frozen_mixed_history_reopens_and_extends() -> Result<(), Box<dyn std::error::Error>> {
-    const WAL_RECORD: &[u8] =
-        include_bytes!("fixtures/format-2/notes/commits/00000000000000000002");
+    const WAL_RECORD: &[u8] = include_bytes!("fixtures/msgpack/notes/commits/00000000000000000002");
     const WAL_PATH: &str = "notes/wal/ff0f960c-334c-472d-8572-7121b9af4716";
     const WAL: &[u8] =
         include_bytes!("fixtures/format-2/notes/wal/ff0f960c-334c-472d-8572-7121b9af4716");
@@ -100,22 +99,42 @@ async fn frozen_mixed_history_reopens_and_extends() -> Result<(), Box<dyn std::e
     tx.execute("INSERT INTO notes VALUES ('still readable')", ())
         .await?;
     tx.commit().await?;
-    let third: serde_json::Value = serde_json::from_slice(
-        &store
+    // Decode the independently named WAL fields without Limebase's domain decoder.
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct Published {
+        #[prost(uint32, tag = "1")]
+        format: u32,
+        #[prost(bytes, tag = "3")]
+        sha256: Vec<u8>,
+        #[prost(message, optional, tag = "5")]
+        wal: Option<Wal>,
+    }
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct Wal {
+        #[prost(uint64, optional, tag = "2")]
+        offset: Option<u64>,
+    }
+    let third: Published = prost::Message::decode(
+        store
             .get(&Path::from("notes/commits/00000000000000000003"))
             .await?
             .bytes()
             .await?,
     )?;
-    assert_eq!(third["format"], 2);
+    assert_eq!(third.format, 2);
+    assert_eq!(third.sha256.len(), 32);
+    assert_eq!(third.wal.unwrap().offset, Some(WAL.len() as u64));
+    let reopened = open([0x42; 32]);
+    let tx = reopened.begin().await?;
     assert_eq!(
-        BASE64_STANDARD
-            .decode(third["sha256"].as_str().unwrap())?
-            .len(),
-        32
+        tx.query("SELECT count(*) FROM notes", ())
+            .await?
+            .next()
+            .await?
+            .unwrap()
+            .get::<i64>(0)?,
+        3
     );
-    assert_eq!(third["payload"]["kind"], "wal");
-    assert_eq!(third["payload"]["offset"].as_u64(), Some(WAL.len() as u64));
     for (path, bytes) in objects {
         assert_eq!(
             store.get(&Path::from(path)).await?.bytes().await?.as_ref(),

@@ -13,6 +13,8 @@ const CHUNK: usize = 1024 * 1024;
 pub(crate) struct WorkingImage {
     pub io: Arc<dyn IO>,
     pub paged: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub patch_file: Option<Arc<crate::paged::PagedFile>>,
     pub(crate) file: Arc<dyn File>,
     pub(crate) wal_name: String,
 }
@@ -23,6 +25,8 @@ impl WorkingImage {
         let file = io.open_file(name, OpenFlags::Create, false)?;
         Ok(Self {
             paged: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            patch_file: None,
             io,
             file,
             wal_name: format!("{name}-wal"),
@@ -54,6 +58,44 @@ impl WorkingImage {
         Ok(())
     }
 
+    pub fn resize(&self, len: u64) -> Result<()> {
+        if len < self.file.size()? && !len.is_multiple_of(crate::patch::RANGE) {
+            self.write_range(
+                len,
+                &vec![0; (crate::patch::RANGE - len % crate::patch::RANGE) as usize],
+            )?;
+        }
+        self.io
+            .wait_for_completion(self.file.truncate(len, Completion::new_trunc(|_| {}))?)?;
+        Ok(())
+    }
+
+    pub fn write_range(&self, offset: u64, bytes: &[u8]) -> Result<()> {
+        self.io.wait_for_completion(self.file.pwrite(
+            offset,
+            Arc::new(Buffer::new(bytes.to_vec())),
+            Completion::new_write(|_| {}),
+        )?)?;
+        Ok(())
+    }
+
+    pub fn apply_patch(&self, patch: &crate::patch::Patch, bytes: &[u8]) -> Result<()> {
+        use crate::patch::RANGE;
+        if patch.indices.len().checked_mul(RANGE as usize) != Some(bytes.len())
+            || patch.preserved > self.file.size()?
+        {
+            return Err(Error::Invalid("invalid checkpoint patch payload".into()));
+        }
+        self.resize(patch.preserved)?;
+        self.resize(patch.len)?;
+        for (&index, chunk) in patch.indices.iter().zip(bytes.chunks_exact(RANGE as usize)) {
+            let offset = index * RANGE;
+            let len = RANGE.min(patch.len - offset) as usize;
+            self.write_range(offset, &chunk[..len])?;
+        }
+        Ok(())
+    }
+
     pub fn bytes(&self) -> Result<Vec<u8>> {
         self.read_file(&self.file)
     }
@@ -74,19 +116,28 @@ impl WorkingImage {
             .map_err(std::io::Error::other)?;
         while image.len() < size {
             let len = CHUNK.min(size - image.len());
-            let buffer = Arc::new(Buffer::new_temporary(len));
-            let read = Completion::new_read(buffer.clone(), move |res| match res {
-                Ok((_, n)) if n == len as i32 => None,
-                Ok(_) => Some(CompletionError::IOError(
-                    ErrorKind::UnexpectedEof,
-                    "image export",
-                )),
-                Err(err) => Some(err),
-            });
-            self.io
-                .wait_for_completion(file.pread(image.len() as u64, read)?)?;
+            let buffer = self.read_chunk(file, image.len() as u64, len)?;
             image.extend_from_slice(buffer.as_slice());
         }
         Ok(image)
+    }
+
+    pub(crate) fn read_chunk(
+        &self,
+        file: &Arc<dyn File>,
+        offset: u64,
+        len: usize,
+    ) -> Result<Arc<Buffer>> {
+        let buffer = Arc::new(Buffer::new_temporary(len));
+        let read = Completion::new_read(buffer.clone(), move |res| match res {
+            Ok((_, n)) if n == len as i32 => None,
+            Ok(_) => Some(CompletionError::IOError(
+                ErrorKind::UnexpectedEof,
+                "image export",
+            )),
+            Err(err) => Some(err),
+        });
+        self.io.wait_for_completion(file.pread(offset, read)?)?;
+        Ok(buffer)
     }
 }

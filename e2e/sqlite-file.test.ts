@@ -1,0 +1,131 @@
+import { expect, test } from "bun:test";
+import { Database as SQLite } from "bun:sqlite";
+import { mkdir, readdir, rm } from "node:fs/promises";
+import { join } from "node:path";
+import { binary, buildTestServer, encryptionKey, workspace } from "./fixtures";
+
+buildTestServer();
+
+test("dump opens historical checkpoints and folds committed WAL segments into a standalone file", async () => {
+  const { root } = await workspace("historical-dump");
+  const fixtures = join(import.meta.dir, "../limebase/tests/fixtures");
+  const cases: [string, string[][]][] = [
+    ["format-1/notes", [["written by v0"]]],
+    [
+      "format-2/checkpoints-and-wal",
+      [["second WAL segment"], ["first WAL segment"]],
+    ],
+  ];
+  for (const [fixture, expected] of cases) {
+    const file = join(root, fixture.split("/")[0] + ".sqlite");
+    await Bun.$`${binary} dump --data-dir ${join(fixtures, fixture)} ${file}`
+      .env({ ...Bun.env, LIMEBASE_ENCRYPTION_KEY: encryptionKey })
+      .quiet();
+    const db = new SQLite(file, { readonly: true });
+    try {
+      expect(
+        db.query("SELECT body FROM notes ORDER BY rowid").values(),
+      ).toEqual(expected);
+      expect(db.query("PRAGMA integrity_check").values()).toEqual([["ok"]]);
+    } finally {
+      db.close();
+    }
+  }
+});
+
+test("competing and interrupted imports preserve the winning first revision", async () => {
+  const { root } = await workspace("competing-import");
+  const store = join(root, "bucket");
+  const prefix = "new";
+  const paths = ["alpha", "beta"].map((name) => join(root, name + ".sqlite"));
+  for (const [index, path] of paths.entries()) {
+    const db = new SQLite(path, { create: true });
+    db.exec("CREATE TABLE notes(value)");
+    db.query("INSERT INTO notes VALUES(?)").run(index);
+    db.close();
+  }
+  const cli = (...args: string[]) =>
+    Bun.$`${binary} ${args} --data-dir ${store} --prefix ${prefix}`
+      .env({ ...Bun.env, LIMEBASE_ENCRYPTION_KEY: encryptionKey })
+      .quiet()
+      .nothrow();
+  const results = await Promise.all(paths.map((path) => cli("import", path)));
+  expect(results.filter((result) => result.exitCode === 0)).toHaveLength(1);
+  const winner = results.findIndex((result) => result.exitCode === 0);
+  const read = async () =>
+    JSON.parse((await cli("query", "SELECT value FROM notes")).text()).rows;
+  expect(await read()).toEqual([[winner]]);
+  const slots = join(store, prefix, "commits");
+  const [slot] = await readdir(slots);
+  expect(slot).toBe("00000000000000000001");
+  // Recreate the visible state of an import killed between payload and slot PUT.
+  await rm(join(slots, slot));
+  expect((await cli("import", paths[1 - winner])).exitCode).toBe(0);
+  expect(await read()).toEqual([[1 - winner]]);
+}, 30_000);
+
+test("a foreign object, invalid source or late corrupt page cannot replace a database file", async () => {
+  const { root } = await workspace("refuse-import");
+  const store = join(root, "store");
+  const prefix = join(store, "used");
+  await mkdir(prefix, { recursive: true });
+  await Bun.write(join(prefix, "keep"), "untouched");
+  const cli = (...args: string[]) =>
+    Bun.$`${binary} ${args} --data-dir ${store}`
+      .env({ ...Bun.env, LIMEBASE_ENCRYPTION_KEY: encryptionKey })
+      .quiet()
+      .nothrow();
+  const source = join(root, "source.db");
+  const db = new SQLite(source, { create: true });
+  db.exec(
+    "CREATE TABLE docs(payload); INSERT INTO docs VALUES (randomblob(262144))",
+  );
+  db.close();
+  expect(
+    (await cli("import", source, "--prefix", "used")).stderr.toString(),
+  ).toContain("empty destination database");
+  expect(await readdir(prefix)).toEqual(["keep"]);
+  expect(await Bun.file(join(prefix, "keep")).text()).toBe("untouched");
+  const invalid = join(root, "bad.db");
+  await Bun.write(invalid, "invalid database");
+  expect((await cli("import", invalid, "--prefix", "new")).exitCode).not.toBe(
+    0,
+  );
+  expect((await cli("import", source, "--prefix", "new")).exitCode).toBe(0);
+  const dir = join(store, "new", "images");
+  const image = join(dir, (await readdir(dir))[0]);
+  const bytes = new Uint8Array(await Bun.file(image).arrayBuffer());
+  bytes[bytes.length - 100] ^= 1;
+  await Bun.write(image, bytes);
+  const out = join(root, "local.db");
+  expect((await cli("dump", out, "--prefix", "new")).exitCode).not.toBe(0);
+  expect(await Bun.file(out).exists()).toBe(false);
+  await Bun.write(out + "-wal", "prior");
+  expect(
+    (await cli("dump", out, "--prefix", "new")).stderr.toString(),
+  ).toContain("already exists");
+  expect(await Bun.file(out + "-wal").text()).toBe("prior");
+}, 30_000);
+
+test("an empty SQLite source can be imported, dumped and queried", async () => {
+  const { root } = await workspace("empty-import");
+  const file = join(root, "empty.sqlite"),
+    output = join(root, "read.sqlite");
+  await Bun.write(file, new Uint8Array());
+  const cli = (...args: string[]) =>
+    Bun.$`${binary} ${args} --data-dir ${join(root, "store")}`
+      .env({ ...Bun.env, LIMEBASE_ENCRYPTION_KEY: encryptionKey })
+      .quiet();
+  await cli("import", file);
+  await cli("dump", output);
+  const db = new SQLite(output, { readonly: true });
+  try {
+    expect(db.query("SELECT count(*) FROM sqlite_schema").values()).toEqual([
+      [0],
+    ]);
+  } finally {
+    db.close();
+  }
+  const result = await cli("query", "CREATE TABLE data(x)");
+  expect(JSON.parse(result.text()).affected_rows).toBe(0);
+});

@@ -26,6 +26,10 @@ struct Heartbeat {
     nonce: Uuid,
 }
 
+/// The original single-database election protocol. For a deployment serving
+/// one or more databases with one shared lease, use [`crate::ClusterElection`].
+/// Stop existing election drivers before switching protocols.
+///
 /// Drive this once per heartbeat interval on every node, including followers.
 /// Give `preferred` to the reachable candidate with the best recent bucket latency.
 /// Conflicting preferences are safe: both candidates contend for the same fenced epoch.

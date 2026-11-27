@@ -2,7 +2,7 @@ import { expect, onTestFinished, test } from "bun:test";
 import { createClient } from "@libsql/client";
 import { mkdir, rm } from "node:fs/promises";
 import { join } from "node:path";
-import { authToken, binary, eventually, key, workspace } from "./fixtures";
+import { authToken, binary, eventually, workspace } from "./fixtures";
 
 const replicationToken = "cluster-integration-test";
 export const selectNotes = "SELECT body FROM notes ORDER BY rowid";
@@ -22,47 +22,88 @@ export async function clusterWorkspace(
   databases: string[] = [],
   s3Env?: NodeJS.ProcessEnv,
   parentPrefix = "",
+  executable = binary,
 ) {
   const prefix = parentPrefix + name + "-" + crypto.randomUUID();
   const env = s3Env ?? Bun.env;
-  const { root, start } = await workspace(name, prefix, env);
+  const { root, start } = await workspace(name, prefix, env, executable);
   const store = s3Env ? ["--s3"] : ["--data-dir", join(root, "authoritative")];
   const nodeDir = (url: string) => join(root, new URL(url).port);
   const startNode = async (
     url: string,
-    peers: string[] = [],
-    listen = new URL(url).host,
+    options: { listen?: string; env?: NodeJS.ProcessEnv; cwd?: string } = {},
   ) => {
-    const cwd = nodeDir(url);
+    const cwd = options.cwd ?? nodeDir(url);
     await mkdir(cwd, { recursive: true });
     const node = await start(
       [
         ...store,
         ...databases.flatMap((name) => ["--database", name]),
-        "--cluster-local-dir",
-        join(cwd, "replica"),
         "--node-url",
         url,
-        ...peers
-          .filter((peer) => peer !== url)
-          .flatMap((peer) => ["--peer", peer]),
       ],
-      { cwd, listen, replicationToken },
+      {
+        cwd,
+        listen: options.listen ?? new URL(url).host,
+        replicationToken,
+        env: options.env ?? env,
+      },
     );
     return { ...node, url };
   };
   return { start, startNode, store, prefix, nodeDir, env };
 }
 
-export async function advertisedLeader(url: string): Promise<string | null> {
-  const response = await fetch(url + "/cluster/v1/status", {
+async function peerGet(url: string, route: string) {
+  const response = await fetch(url + "/cluster/v1/" + route, {
     headers: { authorization: "Bearer " + replicationToken },
     signal: AbortSignal.timeout(2000),
   });
   expect(response.status).toBe(200);
-  const status = await response.json();
+  return response.json();
+}
+
+export async function advertisedLeader(url: string): Promise<string | null> {
+  const status = await peerGet(url, "status");
   expect(status.node).toBe(url + "/");
   return status.leader && status.leader.replace(/\/$/, "");
+}
+
+export async function appliedRevision(url: string): Promise<number | null> {
+  const status = await peerGet(url, "status?brief=true");
+  expect(status.node).toBe(url + "/");
+  return status.applied_revision;
+}
+
+export async function directoryAt(url: string): Promise<{
+  version: { revision: number; id: string };
+  members: Record<string, { address: string | null; voter: boolean }>;
+}> {
+  return peerGet(url, "directory");
+}
+
+export async function waitForMembers(
+  url: string,
+  active: string[],
+  allVoters = false,
+) {
+  const expected = active.map((member) => member + "/").sort();
+  return eventually(async () => {
+    const directory = await directoryAt(url);
+    const addresses = Object.values(directory.members)
+      .map((member) => member.address)
+      .filter((address) => address !== null)
+      .sort();
+    expect(addresses).toEqual(expected);
+    if (allVoters) {
+      const voters = Object.values(directory.members)
+        .filter((member) => member.voter)
+        .map((member) => member.address)
+        .sort();
+      expect(voters).toEqual(expected);
+    }
+    return directory;
+  }, 90_000);
 }
 
 export async function leaderOf(urls: string[]) {
@@ -80,17 +121,17 @@ export async function execute(
   url: string,
   sql: string,
   options: {
-    read?: "local" | "replica";
+    read?: "replica";
     minimum?: string;
     baton?: string;
   } = {},
 ) {
-  const response = await fetch(url + "/v3/pipeline", {
+  const database = options.read ? `${url}/${options.read}` : url;
+  const response = await fetch(database + "/v3/pipeline", {
     method: "POST",
     headers: {
       authorization: "Bearer " + authToken,
       "content-type": "application/json",
-      ...(options.read && { "x-limebase-read": options.read }),
       ...(options.minimum && { "x-limebase-min-revision": options.minimum }),
     },
     body: JSON.stringify({
@@ -119,8 +160,13 @@ export async function expectNotes(
   expected: string[],
   local = false,
 ) {
+  if (local) {
+    const ready = await fetch(url + "/ready/local");
+    if (ready.status !== 204)
+      throw new Error(`HTTP ${ready.status}: local replica unavailable`);
+  }
   const { result } = await execute(url, selectNotes, {
-    read: local ? "local" : undefined,
+    read: local ? "replica" : undefined,
   });
   expect(result.rows).toEqual(
     expected.map((value) => [{ type: "text", value }]),
@@ -133,11 +179,52 @@ export function testCluster(
     databases?: string[],
   ) => ReturnType<typeof clusterWorkspace>,
 ) {
+  test("a saved member can change its address while other nodes keep routing existing batons", async () => {
+    const { startNode, nodeDir } = await createCluster("moving-member");
+    const [joiner, moved, original, writer] = nodeAddresses(4).sort();
+    await startNode(writer);
+    await leaderOf([writer]);
+    const replica = await startNode(original);
+    const before = await waitForMembers(writer, [writer, original]);
+    const originalId = Object.keys(before.members).find(
+      (id) => before.members[id].address === original + "/",
+    )!;
+    expect(originalId).toMatch(/^[0-9a-f-]{36}$/);
+    await execute(writer, "CREATE TABLE notes (body TEXT)");
+    await eventually(() => expectNotes(original, [], true));
+
+    // The writer's position in a URL-sorted membership changes during this
+    // transaction. The new ingress must still route the baton to its owner.
+    const tx = await execute(original, "BEGIN IMMEDIATE");
+    await startNode(joiner);
+    await waitForMembers(joiner, [writer, original, joiner]);
+    const inserted = await execute(
+      joiner,
+      "INSERT INTO notes VALUES ('held')",
+      {
+        baton: tx.baton,
+      },
+    );
+    const lost = await execute(original, "BEGIN", { read: "replica" });
+    await replica.stop("SIGKILL");
+    await startNode(moved, { cwd: nodeDir(original) });
+    const after = await waitForMembers(joiner, [writer, moved, joiner]);
+    expect(after.members[originalId].address).toBe(moved + "/");
+    expect(after.version.revision).toBeGreaterThan(before.version.revision);
+    await waitForMembers(moved, [writer, moved, joiner]);
+    await execute(moved, "COMMIT", { baton: inserted.baton });
+    await eventually(() => expectNotes(moved, ["held"], true));
+    await expect(
+      execute(joiner, selectNotes, { baton: lost.baton }),
+    ).rejects.toThrow(/baton/i);
+    await expectNotes(writer, ["held"]);
+  }, 240_000);
+
   test(`any node accepts SQL, serves replica reads, and survives loss of the writer`, async () => {
     const { startNode } = await createCluster("cluster");
     const paths = ["/apps/lax/db", "/foobar", ""];
     const urls = nodeAddresses(3).map((origin, i) => origin + paths[i]);
-    const nodes = await Promise.all(urls.map((url) => startNode(url, urls)));
+    const nodes = await Promise.all(urls.map((url) => startNode(url)));
     const leader = await leaderOf(urls);
     const writer = nodes.find((node) => node.url === leader)!;
     const followers = nodes.filter((node) => node.url !== leader);
@@ -173,7 +260,7 @@ export function testCluster(
       ).status,
     ).toBe(503);
 
-    await client.execute("CREATE TABLE notes (body TEXT)");
+    await client.execute("CREATE TABLE notes (body TEXT PRIMARY KEY)");
     // A non-sticky load balancer can land each step of a transaction on a different node.
     const begin = await execute(ingress.url, "BEGIN IMMEDIATE");
     expect(begin.baton).toBeTruthy();
@@ -189,14 +276,14 @@ export function testCluster(
       await eventually(() => expectNotes(url, ["replicated"], true));
       await expect(
         execute(url, "INSERT INTO notes VALUES ('illegal')", {
-          read: "local",
+          read: "replica",
         }),
       ).rejects.toThrow(/readonly|read.only|read replica/i);
     }
 
     // A local read transaction keeps its node and mode even when the next
     // request reaches another region without a read preference.
-    const localTx = await execute(ingress.url, "BEGIN", { read: "local" });
+    const localTx = await execute(ingress.url, "BEGIN", { read: "replica" });
     const read = await execute(other.url, selectNotes, {
       baton: localTx.baton,
     });
@@ -224,9 +311,14 @@ export function testCluster(
       for (const follower of followers) follower.signal("SIGCONT");
     }
 
+    // Begin at the same client endpoint immediately, including time before an
+    // election is visible. Repeating this mutation cannot duplicate a row.
+    await eventually(
+      () =>
+        client.execute("INSERT OR IGNORE INTO notes VALUES ('after failover')"),
+      60_000,
+    );
     const nextLeader = await leaderOf(followers.map((node) => node.url));
-    await expectNotes(ingress.url, ["replicated", "acknowledged"]);
-    await client.execute("INSERT INTO notes VALUES ('after failover')");
     const finalRows = ["replicated", "acknowledged", "after failover"];
     expect(
       (await client.execute(selectNotes)).rows.map((row) => row.body),
@@ -234,7 +326,7 @@ export function testCluster(
     await eventually(() => expectNotes(other.url, finalRows, true));
 
     // The old writer rejoins from its own saved replica directory under its original address.
-    await startNode(leader, urls);
+    await startNode(leader);
     expect(await leaderOf(urls)).toBe(nextLeader);
     await expect(
       execute(ingress.url, "COMMIT", { baton: oldBaton }),
@@ -244,26 +336,24 @@ export function testCluster(
   }, 300_000);
 
   test(`peerless replacements recover one history after losing every server and its local disk`, async () => {
-    const { startNode, nodeDir, start, store, prefix, env } =
-      await createCluster("cold-cluster");
-    const urls = nodeAddresses(5);
+    const { startNode, nodeDir } = await createCluster("cold-cluster");
+    const urls = nodeAddresses(4);
     const originalUrls = urls.slice(0, 2);
-    const replacementUrl = urls[2];
-    const contenderUrls = urls.slice(3);
+    const contenderUrls = urls.slice(2);
     const original = await Promise.all(
-      originalUrls.map((url) => startNode(url, originalUrls)),
+      originalUrls.map((url) => startNode(url)),
     );
     const leader = await leaderOf(originalUrls);
+    const before = await waitForMembers(leader, originalUrls, true);
+    const originalId = (await peerGet(leader, "status")).id;
+    expect(before.members[originalId]).toEqual({
+      address: leader + "/",
+      voter: true,
+    });
     const follower = original.find((node) => node.url !== leader)!;
     await execute(follower.url, "CREATE TABLE notes (body TEXT)");
     await execute(leader, "INSERT INTO notes VALUES ('before loss')");
     await eventually(() => expectNotes(follower.url, ["before loss"], true));
-    const oldEpoch = (
-      await Bun.$`${binary} epoch --prefix ${prefix} ${store}`
-        .env({ ...env, LIMEBASE_ENCRYPTION_KEY: key.toHex() })
-        .text()
-    ).trim();
-
     // The last acknowledged write reaches the bucket while its only follower is paused.
     follower.signal("SIGSTOP");
     await execute(leader, "INSERT INTO notes VALUES ('acknowledged at crash')");
@@ -272,14 +362,25 @@ export function testCluster(
       originalUrls.map((url) => rm(nodeDir(url), { recursive: true })),
     );
 
-    // A lone node has no live peer or local SQL state to recover from.
+    // The replacement retains the advertised URL but has neither a surviving
+    // peer nor any local state, including the former writer's identity.
     const acknowledged = ["before loss", "acknowledged at crash"];
-    const replacement = await startNode(replacementUrl);
+    const replacement = await startNode(leader);
     try {
       await expectNotes(replacement.url, acknowledged, true);
     } catch (err) {
       if (!(err instanceof Error && /^HTTP 503/.test(err.message))) throw err;
     }
+    const newId = (await peerGet(leader, "status")).id;
+    expect(newId).not.toBe(originalId);
+    await eventually(async () => {
+      const after = await directoryAt(leader);
+      expect(after.members[originalId]).toEqual({ address: null, voter: true });
+      expect(after.members[newId]).toEqual({
+        address: leader + "/",
+        voter: false,
+      });
+    }, 60_000);
     expect(await leaderOf([replacement.url])).toBe(replacement.url);
     await expectNotes(replacement.url, acknowledged);
     await execute(
@@ -288,34 +389,23 @@ export function testCluster(
     );
     const recovered = [...acknowledged, "after recovery"];
     await eventually(() => expectNotes(replacement.url, recovered, true));
-    await expect(
-      start([...store, "--primary-epoch", oldEpoch]),
-    ).rejects.toThrow(/epoch is no longer current/);
     await replacement.stop("SIGKILL");
     await rm(nodeDir(replacement.url), { recursive: true });
 
     // Two peerless nodes now race to replace it, both starting from the same bucket.
     const cold = await Promise.all(contenderUrls.map((url) => startNode(url)));
-    const winner = await eventually(async () => {
-      const leaders = await Promise.all(
-        cold.map((node) => advertisedLeader(node.url)),
-      );
-      const elected = cold.filter((node, i) => node.url === leaders[i]);
-      expect(elected).toHaveLength(1);
-      return elected[0];
-    });
-    const contender = cold.find((node) => node !== winner)!;
-    await expectNotes(winner.url, recovered);
+    const winner = await leaderOf(contenderUrls);
+    const contender = cold.find((node) => node.url !== winner)!;
+    await expectNotes(winner, recovered);
     await Promise.all(
       cold.map((node) =>
         eventually(() => expectNotes(node.url, recovered, true)),
       ),
     );
-    await expect(
-      execute(contender.url, "INSERT INTO notes VALUES ('fork')"),
-    ).rejects.toThrow(/^HTTP 503/);
-    await execute(winner.url, "INSERT INTO notes VALUES ('after takeover')");
-    await expectNotes(winner.url, [...recovered, "after takeover"]);
+    // The losing candidate discovers the winner from the same bucket and
+    // forwards to it using membership recovered from storage.
+    await execute(contender.url, "INSERT INTO notes VALUES ('after takeover')");
+    await expectNotes(winner, [...recovered, "after takeover"]);
   }, 300_000);
 
   test("named databases keep concurrent transactions isolated across failover", async () => {
@@ -325,7 +415,7 @@ export function testCluster(
       (base, i) => base + `/apps/${i}/db`,
     );
     const peers = [west, east];
-    const nodes = await Promise.all(peers.map((url) => startNode(url, peers)));
+    const nodes = await Promise.all([startNode(west), startNode(east)]);
     const db = (member: string, name: string) => member + "/databases/" + name;
     for (const name of names) {
       const urls = peers.map((member) => db(member, name));
@@ -365,7 +455,7 @@ export function testCluster(
     expect(rejected?.reason.message).toMatch(/^HTTP 400: .*baton/i);
 
     await eventually(() => expectNotes(orders, ["orders", "placed"], true));
-    const pinned = await execute(orders, "BEGIN", { read: "local" });
+    const pinned = await execute(orders, "BEGIN", { read: "replica" });
     const later = await execute(
       remoteOrders,
       "INSERT INTO notes VALUES ('later')",
@@ -373,7 +463,7 @@ export function testCluster(
     expect(later.revision).toMatch(/^[1-9][0-9]*$/);
     await eventually(() =>
       execute(orders, selectNotes, {
-        read: "local",
+        read: "replica",
         minimum: later.revision!,
       }),
     );

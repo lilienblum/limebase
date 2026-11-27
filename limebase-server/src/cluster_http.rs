@@ -5,13 +5,14 @@ use axum::{
     Router,
     body::{Body, Bytes},
     extract::{FromRequest, Request, State},
-    http::{HeaderMap, StatusCode, header},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
 };
 use limebase::Receipt;
 use reqwest::Url;
 use serde::Deserialize;
+use uuid::Uuid;
 
 use crate::{
     cluster::{Cluster, Route},
@@ -24,25 +25,23 @@ pub(crate) const WRITER_PROBE: &str = "x-limebase-writer-probe";
 const MIN_REVISION: &str = "x-limebase-min-revision";
 
 /// Hrana routes for one cluster peer. A new stream defaults to the leader.
-/// The first request can select a read-only local snapshot with
-/// `x-limebase-read: local`. Batons retain the stream's node and read mode.
+/// The `/replica/` connection URL opens a read-only stream on a ready copy.
+/// Batons retain the stream's node and read mode.
 pub fn cluster_router(cluster: Cluster, token: String) -> Router {
-    let mut members = cluster.peers().to_vec();
-    members.push(cluster.node_url().clone());
-    members.sort_by(|a, b| a.as_str().cmp(b.as_str()));
-    let node = members
-        .iter()
-        .position(|u| u == cluster.node_url())
-        .unwrap();
+    let node = cluster.node_id();
     let sql = Arc::new(ClusterSql {
-        local: Server::new(cluster.local_database(), format!("{node}.local.")),
+        local: Server::new(cluster.local_database(), format!("{node}.replica.")),
         leader: Mutex::new(None),
         cluster,
-        members,
-        node,
     });
-    http::sql_routes()
-        .route_layer(middleware::from_fn_with_state(sql, route_query))
+    let routes = |mode: Option<&'static str>| {
+        http::sql_routes().route_layer(middleware::from_fn_with_state(
+            (sql.clone(), mode),
+            route_query,
+        ))
+    };
+    routes(None)
+        .nest("/replica", routes(Some("replica")))
         .route_layer(middleware::from_fn_with_state(
             Arc::new(token),
             http::authorize,
@@ -51,10 +50,6 @@ pub fn cluster_router(cluster: Cluster, token: String) -> Router {
 
 struct ClusterSql {
     cluster: Cluster,
-    // Every peer uses the same sorted, configured membership. A baton can only
-    // select a configured peer; it never supplies a URL for forwarding.
-    members: Vec<Url>,
-    node: usize,
     local: App,
     leader: Mutex<Option<(Receipt, App)>>,
 }
@@ -66,7 +61,6 @@ enum Destination {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ReadMode {
-    Local,
     Replica,
     Leader,
 }
@@ -74,12 +68,11 @@ enum ReadMode {
 impl ReadMode {
     fn parse(value: &[u8]) -> Result<Self, Failure> {
         match value {
-            b"local" => Ok(Self::Local),
             b"replica" => Ok(Self::Replica),
             b"leader" => Ok(Self::Leader),
             _ => Err((
                 StatusCode::BAD_REQUEST,
-                "expected local, replica or leader read mode".into(),
+                "expected replica or leader read mode".into(),
             )),
         }
     }
@@ -109,20 +102,17 @@ impl ClusterSql {
             .transpose()?;
         let (mode, owner) = if let Some(baton) = baton {
             let mut fields = baton.splitn(3, '.');
+            // Resolve the issuing node in today's directory. Joining, moving or
+            // retiring another member cannot change which server owns a session.
             let node = fields
                 .next()
-                .and_then(|s| s.parse::<usize>().ok())
-                .and_then(|i| self.members.get(i))
+                .and_then(|s| s.parse::<Uuid>().ok())
                 .ok_or_else(invalid_baton)?;
             let mode = fields
                 .next()
                 .and_then(|s| ReadMode::parse(s.as_bytes()).ok())
                 .ok_or_else(invalid_baton)?;
-            if fields.next().is_none()
-                || requested.is_some_and(|read| {
-                    read != mode && !(mode == ReadMode::Local && read == ReadMode::Replica)
-                })
-            {
+            if fields.next().is_none() || requested.is_some_and(|read| read != mode) {
                 return Err(invalid_baton());
             }
             (mode, Some(node))
@@ -130,30 +120,39 @@ impl ClusterSql {
             (requested.unwrap_or(ReadMode::Leader), None)
         };
         if mode != ReadMode::Leader {
-            if let Some(node) = owner.filter(|&node| node != self.cluster.node_url()) {
-                return Ok(Destination::Peer(node.clone()));
+            if let Some(id) = owner.filter(|id| *id != self.cluster.node_id()) {
+                let node = self
+                    .cluster
+                    .resolve_member(id)
+                    .await
+                    .ok_or_else(invalid_baton)?;
+                return Ok(Destination::Peer(node));
             }
             if let Some(baton) = baton
-                && minimum > 0
+                && let Some(revision) = self.local.pinned_revision(baton)?
             {
-                self.local.check_snapshot(baton, minimum)?;
+                if revision < minimum {
+                    return Err((
+                        StatusCode::CONFLICT,
+                        "open transaction predates the requested revision".into(),
+                    ));
+                }
+                // Continuing or closing a pinned transaction needs no fresh bucket admission.
+                let db = self.cluster.replica_reader(minimum);
+                return Ok(Destination::Here(
+                    self.local.replica_request(db.clone(), None),
+                    None,
+                ));
             }
-            if self
-                .cluster
-                .local_position()
-                .is_some_and(|p| p.revision >= minimum)
-            {
-                return Ok(Destination::Here(self.local.clone(), None));
-            }
-            if mode == ReadMode::Replica
-                && !headers.contains_key(FORWARDED)
-                && let Some(peer) = self.cluster.ready_replica(minimum).await
-            {
-                return Ok(Destination::Peer(peer));
-            }
-            return Err((
-                StatusCode::SERVICE_UNAVAILABLE,
-                "replica is warming or has not applied the requested revision".into(),
+            let (db, snapshot) = self.cluster.open_replica_read(minimum).await.map_err(|_| {
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "no readable snapshot at the requested revision".into(),
+                )
+            })?;
+            return Ok(Destination::Here(
+                self.local.replica_request(db, Some(snapshot)),
+                None,
             ));
         }
         if headers.contains_key(MIN_REVISION) {
@@ -164,7 +163,7 @@ impl ClusterSql {
         }
         match self.cluster.route().await.map_err(|_| unavailable())? {
             Route::Local { db, epoch } => {
-                if owner.is_some_and(|node| node != self.cluster.node_url()) {
+                if owner.is_some_and(|id| id != self.cluster.node_id()) {
                     return Err(invalid_baton());
                 }
                 let mut leader = self.leader.lock().unwrap();
@@ -177,17 +176,13 @@ impl ClusterSql {
                         return Err(unavailable());
                     }
                 }
-                let app = Server::new(db, format!("{}.leader.", self.node));
+                let app = Server::new(db, format!("{}.leader.", self.cluster.node_id()));
                 *leader = Some((epoch, app.clone()));
                 Ok(Destination::Here(app, Some(epoch)))
             }
-            // The transaction and its prepared statements live on its original
-            // leader. A successor cannot resume that stream.
-            Route::Remote(ref peer) if owner.is_some_and(|node| node != peer) => {
-                Err(invalid_baton())
-            }
-            Route::Remote(peer) if self.members.contains(&peer) => Ok(Destination::Peer(peer)),
-            Route::Remote(_) => Err(unavailable()),
+            // The fenced leader validates its own UUID and session on receipt.
+            // A replica can forward a new baton before its directory catches up.
+            Route::Remote(peer) => Ok(Destination::Peer(peer)),
         }
     }
 
@@ -247,13 +242,28 @@ impl ClusterSql {
 }
 
 async fn route_query(
-    State(sql): State<Arc<ClusterSql>>,
+    State((sql, url_mode)): State<(Arc<ClusterSql>, Option<&'static str>)>,
     request: Request,
     next: Next,
 ) -> Result<Response, Failure> {
     // Preserve the original body when proxying (including int64s and blobs).
     // Use Axum's size-limited extractor on both local and forwarded requests.
     let (mut parts, body) = request.into_parts();
+    if let Some(mode) = url_mode {
+        if parts
+            .headers
+            .get_all(READ)
+            .iter()
+            .any(|value| value != mode)
+        {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "read mode conflicts with connection URL".into(),
+            ));
+        }
+        // Carry the connection's mode through the existing peer forwarding protocol.
+        parts.headers.insert(READ, HeaderValue::from_static(mode));
+    }
     let body = match Bytes::from_request(Request::from_parts(parts.clone(), body), &()).await {
         Ok(body) => body,
         Err(err) => return Ok(err.into_response()),
@@ -264,6 +274,19 @@ async fn route_query(
     }
     let envelope: Envelope = serde_json::from_slice(&body)
         .map_err(|_| (StatusCode::BAD_REQUEST, "invalid Hrana request".into()))?;
+    if parts
+        .headers
+        .get(WRITER_PROBE)
+        .is_some_and(|value| value == "coordinator")
+    {
+        let epoch = sql.cluster.coordinator_epoch().ok_or_else(unavailable)?;
+        let mut response = StatusCode::NO_CONTENT.into_response();
+        response.headers_mut().insert(
+            WRITER_PROBE,
+            epoch.id.to_string().parse().expect("UUID header"),
+        );
+        return Ok(response);
+    }
     if parts
         .headers
         .get(WRITER_PROBE)

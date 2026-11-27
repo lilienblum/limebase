@@ -1,4 +1,7 @@
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
 
 use anyhow::{Result, anyhow, bail, ensure};
 use libsql_hrana::proto as p;
@@ -27,6 +30,24 @@ pub struct Session {
 pub struct Engine {
     pub db: Database,
     pub writer: Arc<Semaphore>,
+    pub(crate) first_read: Option<Mutex<Option<Transaction>>>,
+}
+
+/// Execute one autocommit statement directly against storage with the same
+/// SQL rules, fencing and result types as the HTTP endpoint.
+pub async fn query_once(db: Database, sql: String) -> Result<p::StmtResult> {
+    let engine = Engine {
+        db,
+        writer: Arc::new(Semaphore::new(1)),
+        first_read: None,
+    };
+    let mut session = Session::default();
+    let result = session.execute(&engine, p::Stmt::new(sql, true)).await?;
+    ensure!(
+        session.autocommit(),
+        "query expects one autocommit statement"
+    );
+    Ok(result)
 }
 
 impl Engine {
@@ -42,6 +63,13 @@ impl Engine {
 
     async fn begin(&self, write: bool) -> Result<(Option<OwnedSemaphorePermit>, Transaction)> {
         if !write {
+            if let Some(tx) = self
+                .first_read
+                .as_ref()
+                .and_then(|slot| slot.lock().unwrap().take())
+            {
+                return Ok((None, tx));
+            }
             return Ok((None, self.db.begin().await?));
         }
         let writer = self.reserve()?;
@@ -149,7 +177,7 @@ impl Session {
         let tx = match &self.transaction {
             Some(tx) => tx,
             None => {
-                owned = engine.db.begin().await?;
+                owned = engine.begin(false).await?.1;
                 &owned
             }
         };

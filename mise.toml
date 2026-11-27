@@ -1,6 +1,7 @@
 [tools]
 bun = "1.4.4"
 hk = "2.14.0"
+sqlite = "3.54.0"
 rust = { version = "1.95.0", profile = "minimal", components = "rustfmt,clippy" }
 
 [tasks.test]
@@ -14,22 +15,31 @@ run = [
 ]
 
 [tasks.bench]
-description = "Benchmark the release cluster against RustFS or R2"
-usage = 'arg "[backend]" default="s3" { choices "s3" "r2" }'
-run = [
-  "cargo build --release --locked -p limebase-server --target-dir target",
-  "bun install --cwd e2e --frozen-lockfile",
-  'bun test "./e2e/bench/${usage_backend?}.ts"',
-]
+description = "Benchmark cold recovery on RustFS, local Turso, or a release cluster on RustFS or R2"
+usage = 'arg "[backend]" default="s3" { choices "s3" "r2" "turso" "cold" }'
+run = '''
+set -eu
+if [ "${usage_backend?}" = turso ]; then
+  exec cargo bench --locked -p limebase --bench turso
+fi
+if [ "${usage_backend?}" = cold ]; then
+  cargo build --release --locked -p limebase-server --features bench-s3-trace --target-dir target
+else
+  cargo build --release --locked -p limebase-server --target-dir target
+fi
+bun install --cwd e2e --frozen-lockfile
+exec bun test "./e2e/bench/${usage_backend?}.ts"
+'''
 
 [tasks.e2e]
-description = "Run storage correctness and recovery tests on RustFS, Amazon S3, or Cloudflare R2"
-usage = 'arg "[backend]" default="rustfs" { choices "rustfs" "s3" "r2" }'
+description = "Run storage correctness, recovery, or 100-node streaming tests"
+usage = 'arg "[backend]" default="rustfs" { choices "rustfs" "s3" "r2" "scale" }'
 run = [
   "bun install --cwd e2e --frozen-lockfile",
   '''
   suite="${usage_backend?}"
   if [ "$suite" = rustfs ]; then suite=rustfs.test; fi
+  if [ "$suite" = scale ]; then suite=cluster-scale; fi
   exec bun test "./e2e/$suite.ts"
   ''',
 ]

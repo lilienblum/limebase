@@ -6,3 +6,4 @@ mod http;
 mod sql;
 
 pub use http::{recovering_replica_router, router};
+pub use sql::query_once;

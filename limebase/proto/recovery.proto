@@ -1,0 +1,38 @@
+syntax = "proto3";
+package limebase.storage.v1;
+import "commit.proto";
+
+// The MAC authenticates the exact encoded body before decoding it. A recovery
+// root carries RecoveryRoot; the shared or local checkpoint hint carries Receipt.
+message SignedIndex {
+  uint32 version = 1;
+  bytes body = 2;
+  bytes mac = 3;
+}
+message RecoveryRoot {
+  Receipt checkpoint = 1;
+  Receipt tip = 2;
+  uint64 preserved = 3;
+  uint64 len = 4;
+  RecoveryExtents inline_extents = 5;
+  repeated RecoveryBlock blocks = 6;
+}
+// Parallel columns in ascending logical range order. UUIDs and SHA-256s
+// are concatenated at widths of 16 and 32 bytes, respectively.
+message RecoveryExtents {
+  repeated uint64 index = 1;
+  repeated uint64 revision = 2;
+  bytes uuids = 3;
+  repeated uint64 offset = 4;
+  repeated uint64 visible = 5;
+  bytes hashes = 6;
+}
+// A block contains extents for group * 512 through group * 512 + 511.
+message RecoveryBlock {
+  uint64 group = 1;
+  uint32 count = 2;
+  bytes pack_digest = 3;
+  uint64 offset = 4;
+  uint32 size = 5;
+  bytes block_digest = 6;
+}

@@ -1,72 +1,46 @@
 //! Verified range reads for immutable encrypted checkpoints. WAL files stay private.
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::{Arc, Mutex};
 
-use base64::prelude::{BASE64_STANDARD, Engine as _};
 use core::io::{
     Clock, FileId, FileSyncType,
     clock::{MonotonicInstant, WallClockInstant},
 };
-use hmac::{Hmac, Mac};
-use object_store::{ObjectStore, path::Path};
 use sha2::{Digest, Sha256};
 use turso::core::{self, Buffer, Completion, File, IO, MemoryIO, OpenFlags};
 
-use crate::{Database, Error, Record, Result, image::WorkingImage, storage::RangeMap};
-
-const RANGE: u64 = 64 * 1024;
-
-fn signer(db: &Database, record: &Record, len: u64, hashes: &[u8]) -> Hmac<Sha256> {
-    let mut mac = Hmac::new_from_slice(&db.key).expect("32-byte key");
-    mac.update(b"limebase/checkpoint-ranges/v1\0");
-    mac.update(&record.sha256);
-    mac.update(&len.to_be_bytes());
-    mac.update(hashes);
-    mac
-}
-
-pub fn manifest(db: &Database, record: &Record, bytes: &[u8]) -> Option<RangeMap> {
-    let len = bytes.len() as u64;
-    if len <= RANGE {
-        return None;
-    }
-    let hashes: Vec<u8> = bytes
-        .chunks(RANGE as usize)
-        .flat_map(Sha256::digest)
-        .collect();
-    let mac = signer(db, record, len, &hashes).finalize().into_bytes();
-    Some(RangeMap {
-        len,
-        hashes: BASE64_STANDARD.encode(hashes),
-        mac: BASE64_STANDARD.encode(mac),
-    })
-}
+use crate::{
+    Database, Error, History, Record, Result,
+    image::WorkingImage,
+    patch::{Patch, RANGE, Sources},
+    storage::RangeMap,
+};
 
 pub fn supported() -> bool {
     tokio::runtime::Handle::try_current()
         .is_ok_and(|rt| rt.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
 }
 
-pub fn open(name: &str, db: &Database, record: &Record, map: &RangeMap) -> Result<WorkingImage> {
-    let invalid = || Error::Invalid("invalid checkpoint range map".into());
-    let hashes = BASE64_STANDARD.decode(&map.hashes).map_err(|_| invalid())?;
-    let mac = BASE64_STANDARD.decode(&map.mac).map_err(|_| invalid())?;
-    if hashes.len() as u64 != map.len.div_ceil(RANGE) * 32 {
-        return Err(invalid());
-    }
-    signer(db, record, map.len, &hashes)
-        .verify_slice(&mac)
-        .map_err(|_| invalid())?;
+pub fn open(
+    name: &str,
+    db: &Database,
+    record: &Record,
+    map: &RangeMap,
+    history: &History,
+) -> Result<WorkingImage> {
+    let sources = Sources::new(db, record, map, history)?;
     let memory = MemoryIO::new();
     let inner = memory.open_file(name, OpenFlags::Create, false)?;
-    memory.wait_for_completion(inner.truncate(map.len, Completion::new_trunc(|_| {}))?)?;
+    memory
+        .wait_for_completion(inner.truncate(sources.overlay.len, Completion::new_trunc(|_| {}))?)?;
     let file = Arc::new(PagedFile {
         inner,
-        store: db.store.clone(),
-        path: record.path(&db.prefix),
-        len: map.len,
-        hashes,
-        loaded: Mutex::new(HashSet::new()),
+        db: db.clone(),
+        state: Mutex::new(PageState {
+            preserved: sources.overlay.len,
+            ..Default::default()
+        }),
+        sources,
     });
     Ok(WorkingImage {
         io: Arc::new(PagedIo {
@@ -74,6 +48,7 @@ pub fn open(name: &str, db: &Database, record: &Record, map: &RangeMap) -> Resul
             file: file.clone(),
             memory,
         }),
+        patch_file: Some(file.clone()),
         file,
         paged: true,
         wal_name: format!("{name}-wal"),
@@ -109,27 +84,111 @@ impl IO for PagedIo {
     }
 }
 
-struct PagedFile {
+#[derive(Default)]
+struct PageState {
+    loaded: HashSet<u64>,
+    dirty: BTreeSet<u64>,
+    preserved: u64,
+}
+
+pub(crate) struct PagedFile {
     inner: Arc<dyn File>,
-    store: Arc<dyn ObjectStore>,
-    path: Path,
-    len: u64,
-    hashes: Vec<u8>,
-    loaded: Mutex<HashSet<u64>>,
+    db: Database,
+    sources: Sources,
+    state: Mutex<PageState>,
 }
 
 impl PagedFile {
-    fn hydrate(&self, pos: u64, end: u64) -> core::Result<()> {
-        let mut loaded = self.loaded.lock().unwrap();
-        if loaded.len() == self.hashes.len() / 32 {
-            return Ok(());
+    async fn source_bytes(&self, index: u64, preserved: u64) -> Result<Option<bytes::Bytes>> {
+        let start = index * RANGE;
+        if start >= preserved {
+            return Ok(None);
         }
-        for index in pos / RANGE..end.min(self.len).div_ceil(RANGE) {
-            if loaded.contains(&index) {
+        let Some(source) = self.sources.extent(&self.db, index).await? else {
+            return Ok(None);
+        };
+        let bytes = self.db.read_checkpoint_range(index, &source).await?;
+        let visible = source.visible.min(preserved - start) as usize;
+        Ok(Some(bytes.slice(..visible)))
+    }
+
+    /// Return the next chunk of a sequential dump without retaining it in
+    /// MemoryIO. Coalesce adjacent extents of an immutable object in one GET.
+    pub(crate) async fn export_chunk(
+        &self,
+        image: &WorkingImage,
+        pos: u64,
+        limit: usize,
+    ) -> Result<Vec<u8>> {
+        let index = pos / RANGE;
+        let len = limit.min(RANGE as usize);
+        let (preserved, next_dirty) = {
+            let state = self.state.lock().unwrap();
+            if state.loaded.contains(&index) || state.dirty.contains(&index) {
+                return Ok(image.read_chunk(&self.inner, pos, len)?.as_slice().to_vec());
+            }
+            (state.preserved, state.dirty.range(index..).next().copied())
+        };
+        // Replicas can have verified ranges locally while the bucket is offline.
+        // Keep their normal local-first path. For direct storage, group whole
+        // ranges, stopping before a truncation, WAL write, or change of object.
+        if self.db.replica_source.is_none()
+            && self.db.writer_cache.is_none()
+            && let Some(first) = self.sources.extent(&self.db, index).await?
+        {
+            let end = (pos + limit as u64).min(preserved) / RANGE;
+            let end = next_dirty.map_or(end, |dirty| end.min(dirty));
+            let mut hashes = Vec::new();
+            for i in index..end {
+                let Some(extent) = self.sources.extent(&self.db, i).await? else {
+                    break;
+                };
+                if extent.receipt != first.receipt
+                    || extent.patch != first.patch
+                    || extent.visible != RANGE
+                    || extent.end - extent.offset != RANGE
+                    || extent.offset != first.offset + (i - index) * RANGE
+                {
+                    break;
+                }
+                hashes.push(extent.hash);
+            }
+            if hashes.len() > 1 {
+                let length = hashes.len() * RANGE as usize;
+                let bytes = self
+                    .db
+                    .store
+                    .get_range(
+                        &first.path(&self.db.prefix),
+                        first.offset..first.offset + length as u64,
+                    )
+                    .await?;
+                if bytes.len() != length
+                    || bytes
+                        .chunks_exact(RANGE as usize)
+                        .zip(hashes)
+                        .any(|(part, hash)| Sha256::digest(part).as_slice() != hash)
+                {
+                    return Err(Error::Invalid(format!(
+                        "checkpoint range checksum mismatch at byte {pos}"
+                    )));
+                }
+                return Ok(bytes.to_vec());
+            }
+        }
+        let mut out = vec![0; len];
+        if let Some(bytes) = self.source_bytes(index, preserved).await? {
+            let n = bytes.len().min(len);
+            out[..n].copy_from_slice(&bytes[..n]);
+        }
+        Ok(out)
+    }
+
+    fn hydrate(&self, state: &mut PageState, pos: u64, end: u64) -> core::Result<()> {
+        for index in pos / RANGE..end.min(state.preserved).div_ceil(RANGE) {
+            if state.loaded.contains(&index) {
                 continue;
             }
-            let start = index * RANGE;
-            let end = start.saturating_add(RANGE).min(self.len);
             let runtime = tokio::runtime::Handle::try_current()
                 .map_err(|err| core::LimboError::InternalError(err.to_string()))?;
             if runtime.runtime_flavor() != tokio::runtime::RuntimeFlavor::MultiThread {
@@ -137,28 +196,75 @@ impl PagedFile {
                     "paged reads require a multithreaded Tokio runtime".into(),
                 ));
             }
-            // Turso can request a page synchronously during open. Let Tokio move
-            // other tasks (including the HTTP connection driver) to another worker.
             let bytes = tokio::task::block_in_place(|| {
-                runtime.block_on(self.store.get_range(&self.path, start..end))
+                runtime.block_on(self.source_bytes(index, state.preserved))
             })
             .map_err(|err| core::LimboError::InternalError(err.to_string()))?;
-            let offset = index as usize * 32;
-            if bytes.len() as u64 != end - start
-                || Sha256::digest(&bytes)[..] != self.hashes[offset..offset + 32]
-            {
-                return Err(core::LimboError::InternalError(
-                    "checkpoint range checksum mismatch".into(),
-                ));
+            if let Some(bytes) = bytes {
+                let start = index * RANGE;
+                let _completed = self.inner.pwrite(
+                    start,
+                    Arc::new(Buffer::new(bytes.to_vec())),
+                    Completion::new_write(|_| {}),
+                )?;
             }
-            let _completed_memory_write = self.inner.pwrite(
-                start,
-                Arc::new(Buffer::new(bytes.to_vec())),
-                Completion::new_write(|_| {}),
-            )?;
-            loaded.insert(index);
+            state.loaded.insert(index);
         }
         Ok(())
+    }
+
+    pub(crate) fn patch(
+        &self,
+        parent: crate::Receipt,
+        io: &dyn IO,
+    ) -> Result<(Patch, Vec<u8>, Vec<u8>)> {
+        let state = self.state.lock().unwrap();
+        let len = self.inner.size()?;
+        let count = state.dirty.range(..len.div_ceil(RANGE)).count();
+        let mut indices = Vec::with_capacity(count);
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(
+                count
+                    .checked_mul(RANGE as usize)
+                    .ok_or_else(|| Error::Invalid("patch size overflow".into()))?,
+            )
+            .map_err(std::io::Error::other)?;
+        let mut hashes = Vec::with_capacity(count * 32);
+        for &index in state.dirty.range(..len.div_ceil(RANGE)) {
+            let start = index * RANGE;
+            let extent_len = RANGE.min(len - start) as usize;
+            let buffer = Arc::new(Buffer::new_temporary(extent_len));
+            let read = self.inner.pread(
+                start,
+                Completion::new_read(buffer.clone(), |res| match res {
+                    Ok((buf, n)) if n == buf.len() as i32 => None,
+                    Ok(_) => Some(core::CompletionError::IOError(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "patch export",
+                    )),
+                    Err(e) => Some(e),
+                }),
+            )?;
+            io.wait_for_completion(read)?;
+            indices.push(index);
+            let offset = bytes.len();
+            bytes.extend_from_slice(buffer.as_slice());
+            bytes.resize(offset + RANGE as usize, 0);
+            hashes.extend_from_slice(&Sha256::digest(&bytes[offset..]));
+        }
+        Ok((
+            Patch {
+                parent,
+                preserved: state.preserved,
+                len,
+                indices,
+                hashes: Default::default(),
+                mac: Default::default(),
+            },
+            bytes,
+            hashes,
+        ))
     }
 }
 
@@ -176,15 +282,41 @@ impl File for PagedFile {
         self.inner.sync(c, ty)
     }
     fn pread(&self, pos: u64, c: Completion) -> core::Result<Completion> {
-        self.hydrate(pos, pos.saturating_add(c.as_read().buf().len() as u64))?;
+        let mut state = self.state.lock().unwrap();
+        self.hydrate(
+            &mut state,
+            pos,
+            pos.saturating_add(c.as_read().buf().len() as u64),
+        )?;
         self.inner.pread(pos, c)
     }
     fn pwrite(&self, pos: u64, buf: Arc<Buffer>, c: Completion) -> core::Result<Completion> {
-        self.hydrate(pos, pos.saturating_add(buf.len() as u64))?;
+        let mut state = self.state.lock().unwrap();
+        let end = pos.saturating_add(buf.len() as u64);
+        self.hydrate(&mut state, pos, end)?;
+        state.dirty.extend(pos / RANGE..end.div_ceil(RANGE));
         self.inner.pwrite(pos, buf, c)
     }
     fn truncate(&self, len: u64, c: Completion) -> core::Result<Completion> {
-        self.hydrate(0, self.len)?;
+        let mut state = self.state.lock().unwrap();
+        if len < self.inner.size()? {
+            // MemoryIO retains the tail of its last allocated page on truncate.
+            // Clear it so shrinking and extending a dirty range cannot reveal
+            // bytes from an older snapshot.
+            if !len.is_multiple_of(RANGE)
+                && (state.loaded.contains(&(len / RANGE)) || state.dirty.contains(&(len / RANGE)))
+            {
+                let zeros = vec![0; (RANGE - len % RANGE) as usize];
+                let _completed_memory_write = self.inner.pwrite(
+                    len,
+                    Arc::new(Buffer::new(zeros)),
+                    Completion::new_write(|_| {}),
+                )?;
+            }
+            state.preserved = state.preserved.min(len);
+            state.loaded.retain(|i| *i < len.div_ceil(RANGE));
+            state.dirty.split_off(&len.div_ceil(RANGE));
+        }
         self.inner.truncate(len, c)
     }
 }

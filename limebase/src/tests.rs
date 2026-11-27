@@ -80,6 +80,32 @@ async fn round_trip_rollback_and_key() -> Result<()> {
 }
 
 #[tokio::test]
+async fn cancelled_slot_put_wakes_the_replica_for_that_revision() -> Result<()> {
+    use object_store::throttle::{ThrottleConfig, ThrottledStore};
+    use std::time::Duration;
+
+    let store = Arc::new(ThrottledStore::new(
+        InMemory::new(),
+        ThrottleConfig::default(),
+    ));
+    let db = database(store.clone());
+    let tx = db.begin().await?;
+    tx.execute("CREATE TABLE docs(id INTEGER)", ()).await?;
+    let revision = tx.receipt().revision;
+    let prepared = tx.prepare().await?;
+    let publications = db.subscribe_publications();
+    store.config_mut(|cfg| cfg.wait_put_per_call = Duration::from_secs(60));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), prepared.publish())
+            .await
+            .is_err()
+    );
+    assert!(publications.has_changed().unwrap());
+    assert_eq!(db.attempted_revision(), revision);
+    Ok(())
+}
+
+#[tokio::test]
 async fn repeating_publication_recovers_the_same_receipt() -> Result<()> {
     let db = database(Arc::new(InMemory::new()));
     let blob = vec![42_u8; 1024 * 1024 + 17];
@@ -277,13 +303,10 @@ async fn indexed_restart_rejects_unreadable_history_and_wrong_key() -> Result<()
         Database::new(store.clone(), db.prefix.clone(), [0; 32]).with_checkpoint_index(dir.path());
     assert!(balance(&wrong_key).await.is_err());
     let slot = db.record_path(2);
-    let mut future: serde_json::Value =
-        serde_json::from_slice(&db.record(1).await?.unwrap().encode()?).unwrap();
-    future["format"] = 3.into();
-    future["receipt"]["revision"] = 2.into();
-    store
-        .put(&slot, serde_json::to_vec(&future).unwrap().into())
-        .await?;
+    let mut future = db.record(1).await?.unwrap();
+    future.format = 3;
+    future.receipt.revision = 2;
+    store.put(&slot, future.encode()?.into()).await?;
     assert!(matches!(reopen().begin().await, Err(Error::Invalid(_))));
     store.delete(&slot).await?;
     let path = db.prefix.child("images").child(receipt.id.to_string());
@@ -530,14 +553,13 @@ async fn paged_checkpoint_round_trip(store: Arc<dyn ObjectStore>, prefix: Path) 
     tx.commit().await?;
     let record = writer.record(1).await?.unwrap();
     let path = record.path(&prefix);
-    use base64::Engine as _;
     let mut forged = record
         .ranges
         .clone()
         .expect("large checkpoint has a range map");
-    forged.mac = base64::prelude::BASE64_STANDARD.encode([0; 32]);
+    forged.mac = bytes::Bytes::from_static(&[0; 32]);
     assert!(matches!(
-        crate::paged::open("tampered", &writer, &record, &forged),
+        crate::paged::open("tampered", &writer, &record, &forged, &History::default()),
         Err(Error::Invalid(_))
     ));
     let original = store.get(&path).await?.bytes().await?;
@@ -752,6 +774,109 @@ async fn s3_cluster_loss_and_cleanup() -> std::result::Result<(), Box<dyn std::e
     assert_eq!(
         rebuilt.database().receipt_at(receipt.revision).await?,
         Some(receipt)
+    );
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sparse_writes_and_takeovers_do_not_read_cold_ranges_or_rewrite_the_base() -> Result<()> {
+    let store = Arc::new(InMemory::new());
+    let fresh = || {
+        database(store.clone())
+            .with_paged_checkpoints()
+            .with_incremental_writes()
+    };
+    let tx = fresh().begin().await?;
+    tx.execute(
+        "CREATE TABLE accounts(id INTEGER PRIMARY KEY, balance INTEGER)",
+        (),
+    )
+    .await?;
+    tx.execute("INSERT INTO accounts VALUES(7,0)", ()).await?;
+    tx.execute("CREATE TABLE padding(payload BLOB)", ()).await?;
+    tx.execute("INSERT INTO padding VALUES(zeroblob(4194304))", ())
+        .await?;
+    let checkpoint = tx.commit().await?;
+    let base = fresh().record(checkpoint.revision).await?.unwrap();
+    let path = base.path(&fresh().prefix);
+    let good = store.get(&path).await?.bytes().await?;
+    let mut damaged = good.to_vec();
+    *damaged.last_mut().unwrap() ^= 1;
+    store.put(&path, damaged.into()).await?;
+    let old = fresh().promote(None).await?;
+    let writer = fresh().with_primary_epoch(old);
+    for _ in 0..21 {
+        let update = writer
+            .execute("UPDATE accounts SET balance=balance+1 WHERE id=7", ())
+            .await?;
+        let record = writer.record(update.revision).await?.unwrap();
+        assert!(record.is_patch());
+        assert!(record.payload_len_hint().unwrap() < 256 * 1024);
+    }
+    let pending = writer.begin().await?;
+    pending
+        .execute("UPDATE accounts SET balance=-10 WHERE id=7", ())
+        .await?;
+    let successor = fresh().promote(Some(old)).await?;
+    assert!(matches!(pending.commit().await, Err(Error::Conflict(_))));
+    assert!(matches!(
+        writer.execute("UPDATE accounts SET balance=-2", ()).await,
+        Err(Error::Fenced { .. })
+    ));
+    let correct = fresh().with_primary_epoch(successor);
+    assert_eq!(balance(&correct).await?, 21);
+    assert!(
+        correct
+            .begin()
+            .await?
+            .run("SELECT hex(substr(payload,-8)) FROM padding", ())
+            .await
+            .is_err()
+    );
+    store.put(&path, good.into()).await?;
+    // Eager readers can independently restore the same history and data.
+    let eager = database(store.clone()).with_primary_epoch(successor);
+    assert_eq!(balance(&eager).await?, 21);
+
+    let (_, history) = correct.scan_history(&correct.read_cache).await?;
+    let tip = history.last().unwrap();
+    let bytes = history
+        .encode_recovery_index(&correct, &correct)
+        .await?
+        .unwrap();
+    assert_eq!(
+        crate::patch::RecoveryIndex::decode(bytes.clone(), &correct)?.receipts(),
+        (checkpoint, successor)
+    );
+    let restore =
+        |bytes: &[u8], db: &Database| {
+            crate::patch::RecoveryIndex::decode(bytes::Bytes::copy_from_slice(bytes), db)?
+                .into_history(tip, base.clone(), db)
+        };
+    let mut indexed = restore(&bytes, &correct)?;
+    let tx = eager.restore_transaction(&mut indexed, None).await?;
+    assert_eq!(
+        tx.query("SELECT balance FROM accounts WHERE id=7", ())
+            .await?
+            .next()
+            .await?
+            .unwrap()
+            .get::<i64>(0)?,
+        21
+    );
+    let mut wrong_tag = bytes.to_vec();
+    *wrong_tag.last_mut().unwrap() ^= 1;
+    assert!(restore(&wrong_tag, &correct).is_err());
+    let mut wrong_offset = bytes.to_vec();
+    wrong_offset[72 + 32] ^= 1;
+    assert!(restore(&wrong_offset, &correct).is_err());
+    let other = Database::new(store.clone(), Path::from("other"), KEY);
+    assert!(restore(&bytes, &other).is_err());
+    assert!(
+        crate::patch::RecoveryIndex::decode(bytes, &correct)?
+            .into_history(&writer.record(old.revision).await?.unwrap(), base, &correct)
+            .is_err()
     );
     Ok(())
 }

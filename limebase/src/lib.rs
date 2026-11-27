@@ -1,32 +1,48 @@
 #![doc = include_str!("../../README.md")]
 
+mod checkpoint_blocks;
 mod checkpoint_index;
 mod cleanup;
 mod cluster_election;
+mod cluster_lease;
 #[cfg(not(target_arch = "wasm32"))]
 mod group_commit;
 pub use cleanup::CleanupReport;
 pub use cluster_election::{ElectionStatus, LeaderElection};
+pub use cluster_lease::{
+    ClusterDirectory, ClusterElection, ClusterElectionStatus, ClusterLeadership, ClusterMember,
+};
 #[cfg(not(target_arch = "wasm32"))]
 pub use group_commit::GroupWriter;
 mod image;
 mod ownership;
 #[cfg(not(target_arch = "wasm32"))]
 mod paged;
+mod patch;
 mod replica;
 mod replica_seed;
+#[cfg(not(target_arch = "wasm32"))]
+mod replica_warm;
+#[cfg(not(target_arch = "wasm32"))]
+pub use replica_warm::ReplicaWarmup;
 #[cfg(feature = "s3")]
 mod s3;
+#[cfg(not(target_arch = "wasm32"))]
+mod sqlite_file;
 #[cfg(feature = "s3")]
 pub use s3::s3_store;
 mod storage;
+mod writer_cache;
 pub use replica::{PublishedChange, ReadReplica};
 
 use checkpoint_index::CheckpointIndex;
 use storage::{Baseline, History, Payload, Record};
 
 use replica_seed::ReplicaBase;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{
+    Arc, Mutex, OnceLock,
+    atomic::{AtomicU64, Ordering},
+};
 
 /// Object store types accepted by [`Database::new`].
 pub use object_store;
@@ -82,20 +98,28 @@ pub struct Receipt {
 #[derive(Clone)]
 pub struct Database {
     store: Arc<dyn ObjectStore>,
+    #[cfg(not(target_arch = "wasm32"))]
+    local_store: Option<Arc<object_store::local::LocalFileSystem>>,
     prefix: Path,
     key: [u8; 32],
     writer_epoch: Option<Receipt>,
+    cluster_leadership: Option<ClusterLeadership>,
     publications: tokio::sync::watch::Sender<()>,
+    attempted_revision: Arc<AtomicU64>,
     admission: Arc<tokio::sync::RwLock<()>>,
     read_only: bool,
+    pinned_history: Option<Arc<History>>,
     replica_ready: Option<Arc<replica::ReplicaReadiness>>,
     replica_base: Arc<OnceLock<ReplicaBase>>,
+    replica_source: Option<Arc<dyn ObjectStore>>,
+    writer_cache: Option<Arc<writer_cache::WriterCache>>,
     track_uploads: bool,
     paged: bool,
     incremental: bool,
     read_cache: Arc<Mutex<History>>,
     epoch_cache: Arc<Mutex<History>>,
     read_cache_bytes: usize,
+    index_blocks: Arc<Mutex<checkpoint_blocks::BlockCache>>,
     checkpoint_index: Option<Arc<CheckpointIndex>>,
 }
 
@@ -105,28 +129,54 @@ impl Database {
         &self.prefix
     }
 
+    /// Whether both handles use the same configured object-store instance.
+    pub fn shares_store_with(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.store, &other.store)
+    }
+
     /// Use one stable object prefix and one externally held key per database.
     /// The caller supplies the configured store and encryption key for this handle.
     /// The store must support strongly consistent reads and atomic create-only PUTs.
     pub fn new(store: Arc<dyn ObjectStore>, prefix: Path, key: [u8; 32]) -> Self {
         Self {
             store,
+            #[cfg(not(target_arch = "wasm32"))]
+            local_store: None,
             prefix,
             key,
             writer_epoch: None,
+            cluster_leadership: None,
             publications: tokio::sync::watch::Sender::new(()),
+            attempted_revision: Arc::default(),
             admission: Arc::default(),
             read_only: false,
+            pinned_history: None,
             replica_ready: None,
             replica_base: Arc::default(),
+            replica_source: None,
+            writer_cache: None,
             track_uploads: false,
             paged: false,
             incremental: false,
             read_cache: Arc::default(),
             epoch_cache: Arc::default(),
             read_cache_bytes: 16 * 1024 * 1024,
+            index_blocks: Arc::default(),
             checkpoint_index: None,
         }
+    }
+
+    /// Use an authoritative local directory. Shared cluster elections implement
+    /// conditional lease updates with process-shared file locks and atomic rename.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn new_local(
+        store: Arc<object_store::local::LocalFileSystem>,
+        prefix: Path,
+        key: [u8; 32],
+    ) -> Self {
+        let mut db = Self::new(store.clone(), prefix, key);
+        db.local_store = Some(store);
+        db
     }
 
     /// Set the maximum encrypted payload bytes retained between transactions
@@ -174,10 +224,16 @@ impl Database {
         self
     }
 
-    /// Wake a replication worker after a commit through this handle or its clones.
+    /// Wake a replication worker after a publication attempt through this handle or its clones.
     /// Notifications can coalesce. The numbered slots remain the durable cursor.
     pub fn subscribe_publications(&self) -> tokio::sync::watch::Receiver<()> {
         self.publications.subscribe()
+    }
+
+    /// Highest slot whose publication has finished or has an uncertain outcome
+    /// through this handle. A mirror caught up to this slot can sleep until notified.
+    pub fn attempted_revision(&self) -> u64 {
+        self.attempted_revision.load(Ordering::Acquire)
     }
 
     async fn record_bytes(&self, revision: u64) -> Result<Option<bytes::Bytes>> {
@@ -254,6 +310,11 @@ impl Database {
         &self,
         permit: Option<tokio::sync::OwnedRwLockReadGuard<()>>,
     ) -> Result<Transaction> {
+        if let Some(pinned) = &self.pinned_history {
+            return self
+                .restore_transaction(&mut (**pinned).clone(), permit)
+                .await;
+        }
         let (starting_checkpoint, mut history) = self.scan_history(&self.read_cache).await?;
         if self.replica_ready.is_some() && history.last().is_none() {
             return Err(Error::ReplicaWarming);
@@ -272,14 +333,28 @@ impl Database {
     async fn scan_history(&self, cursor: &Mutex<History>) -> Result<(Option<Receipt>, History)> {
         let mut history = cursor.lock().unwrap().clone();
         if history.last().is_none() {
-            if let Some(base) = self.replica_base.get() {
+            if let Some(base) = self.replica_base.get().filter(|b| b.indexed) {
+                history = self.read_recovery_index(&base.index_path(self)).await?;
+            } else if let Some(base) = self.replica_base.get() {
                 let checkpoint = self
                     .record(base.checkpoint.revision)
                     .await?
                     .ok_or_else(|| Error::Invalid("missing replica checkpoint".into()))?;
                 history.push(checkpoint)?;
+            } else if self.paged
+                && (!self.read_only
+                    || (self.writer_cache.is_some() && self.replica_ready.is_none()))
+                && let Some(indexed) = self.shared_recovery_index().await
+            {
+                history = indexed;
             } else if let Some(index) = &self.checkpoint_index
                 && let Some(record) = index.checkpoint(self).await
+            {
+                history.push(record)?;
+            } else if self.paged
+                && self.replica_ready.is_none()
+                && self.replica_source.is_none()
+                && let Some(record) = CheckpointIndex::shared(self).checkpoint(self).await
             {
                 history.push(record)?;
             }
@@ -303,6 +378,7 @@ impl Database {
                 break;
             };
             history.push(record)?;
+            history.compact(self)?;
         }
         Ok(())
     }
@@ -367,7 +443,7 @@ impl Database {
             && let Some(record) = history.checkpoint_record()
             && let Some(map) = &record.ranges
         {
-            paged::open(&name, self, record, map)?
+            paged::open(&name, self, record, map, history)?
         } else {
             image::WorkingImage::new(&name)?
         };
@@ -485,19 +561,49 @@ impl Transaction {
     async fn prepare_for(self, epoch: Option<Receipt>, transfer: bool) -> Result<PreparedCommit> {
         // Turso's COMMIT is private. The public commit point is the slot PUT below.
         self.connection.execute("COMMIT", ()).await?;
-        let delta = match &self.baseline {
-            Some(base) if self.incremental && !transfer => base.appended_wal(&self.image)?,
-            _ => None,
+        #[cfg(not(target_arch = "wasm32"))]
+        let patch = if let (Some(file), Some(base)) = (&self.image.patch_file, &self.baseline) {
+            self.checkpoint_wal().await?;
+            Some(file.patch(base.receipt, self.image.io.as_ref())?)
+        } else {
+            None
         };
-        let (payload, bytes) = match delta {
-            Some((wal, bytes)) => (Some(wal), bytes),
-            None => (
-                (self.incremental || transfer).then_some(Payload::Checkpoint),
-                self.checkpoint().await?,
-            ),
+        #[cfg(target_arch = "wasm32")]
+        let patch: Option<(patch::Patch, Vec<u8>, Vec<u8>)> = None;
+        let (payload, bytes, patch_hashes) = match patch {
+            Some((patch, bytes, hashes)) => (Some(Payload::Patch(patch)), bytes, Some(hashes)),
+            None => {
+                let delta = match &self.baseline {
+                    Some(base) if self.incremental && !transfer => {
+                        base.appended_wal(&self.image)?
+                    }
+                    _ => None,
+                };
+                match delta {
+                    Some((wal, bytes)) => (Some(wal), bytes, None),
+                    None => {
+                        self.checkpoint_wal().await?;
+                        (
+                            (self.incremental || transfer).then_some(Payload::Checkpoint),
+                            self.image.bytes()?,
+                            None,
+                        )
+                    }
+                }
+            }
         };
-        let record = Record {
-            format: if epoch.is_some() {
+        let mut record = Record {
+            cluster_epoch: if transfer {
+                self.db
+                    .cluster_leadership
+                    .as_ref()
+                    .map(ClusterLeadership::epoch)
+            } else {
+                None
+            },
+            format: if patch_hashes.is_some() {
+                4
+            } else if epoch.is_some() {
                 3
             } else if self.incremental {
                 2
@@ -510,10 +616,17 @@ impl Transaction {
             receipt: self.receipt,
             sha256: Sha256::digest(&bytes).into(),
         };
+        if let Some(hashes) = patch_hashes {
+            let Some(Payload::Patch(mut patch)) = record.payload.take() else {
+                unreachable!()
+            };
+            patch.sign(&self.db, &record, &hashes);
+            record.payload = Some(Payload::Patch(patch));
+        }
         #[cfg(not(target_arch = "wasm32"))]
         let record = if self.db.paged && record.is_checkpoint() {
             Record {
-                ranges: paged::manifest(&self.db, &record, &bytes),
+                ranges: patch::manifest(&self.db, &record, &bytes),
                 ..record
             }
         } else {
@@ -547,7 +660,7 @@ impl Transaction {
         })
     }
 
-    async fn checkpoint(&self) -> Result<Vec<u8>> {
+    async fn checkpoint_wal(&self) -> Result<()> {
         let mut rows = self
             .connection
             .query("PRAGMA wal_checkpoint(TRUNCATE)", ())
@@ -560,7 +673,7 @@ impl Transaction {
             return Err(Error::Invalid("incomplete WAL checkpoint".into()));
         }
         drop(rows);
-        self.image.bytes()
+        Ok(())
     }
 }
 
@@ -582,10 +695,34 @@ struct PreparedCommit {
     record: Record,
 }
 
+// A cancelled PUT can still reach storage. Wake the mirror even if the
+// publication future is dropped or its confirmation read fails.
+struct PublicationAttempt<'a>(&'a PreparedCommit);
+
+impl Drop for PublicationAttempt<'_> {
+    fn drop(&mut self) {
+        let db = &self.0.db;
+        db.attempted_revision
+            .fetch_max(self.0.record.receipt.revision, Ordering::Release);
+        db.publications.send_replace(());
+    }
+}
+
 impl PreparedCommit {
     async fn publish(&self) -> Result<Receipt> {
         let receipt = self.record.receipt;
-        let bytes = self.record.encode()?;
+        // Publish the immutable index blocks before exposing their signed root.
+        let bytes = match self.db.external_checkpoint(&self.record).await? {
+            Some(record) => record.encode()?,
+            None => self.record.encode()?,
+        };
+        // A cached writer can outlive its cluster role, including while the
+        // successor is still restoring this database. Check immediately before
+        // the slot PUT. A racing takeover is ordered by the immutable slot.
+        if let Some(grant) = &self.db.cluster_leadership {
+            grant.verify().await?;
+        }
+        let _attempt = PublicationAttempt(self);
         match self
             .db
             .store
@@ -605,7 +742,10 @@ impl PreparedCommit {
                 _ => return Err(Error::OutcomeUnknown { receipt, source }),
             },
         }
-        self.db.publications.send_replace(());
+        if self.db.paged && self.record.ranges.is_some() && self.record.is_checkpoint() {
+            CheckpointIndex::shared(&self.db).save(receipt).await;
+        }
+        self.db.index_published_patch(&self.record).await;
         Ok(receipt)
     }
 }

@@ -2,10 +2,11 @@
 use std::{sync::Arc, time::Duration};
 
 use anyhow::{Result, anyhow};
-use limebase::Database;
+use limebase::{Database, ReadReplica};
 use limebase_server::cluster::Cluster;
 use object_store::{
     ObjectStore,
+    local::LocalFileSystem,
     memory::InMemory,
     path::Path,
     throttle::{ThrottleConfig, ThrottledStore},
@@ -33,10 +34,14 @@ async fn sql(
     min: Option<u64>,
     baton: Option<&str>,
 ) -> Result<Response> {
+    let endpoint = if mode == "leader" {
+        url.join("v3/pipeline")?
+    } else {
+        url.join(&format!("{mode}/v3/pipeline"))?
+    };
     let mut req = client
-        .post(url.join("/v3/pipeline")?)
+        .post(endpoint)
         .bearer_auth("client")
-        .header("x-limebase-read", mode)
         .json(&json!({"baton":baton, "requests":[{"type":"execute","stmt":{"sql":stmt}}]}));
     if let Some(min) = min {
         req = req.header("x-limebase-min-revision", min);
@@ -68,7 +73,7 @@ async fn stalled_epoch_check_rejects_sql_before_dispatch() -> Result<()> {
     db.execute("CREATE TABLE notes (id INTEGER)", ()).await?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let url = Url::parse(&format!("http://{}", listener.local_addr()?))?;
-    let cluster = Cluster::open(db, root.path(), url.clone(), vec![], "peers".into()).await?;
+    let cluster = Cluster::open(db, root.path(), url.clone(), "peers".into()).await?;
     let server = member(listener, &cluster).await?;
     let client = Client::new();
     wait_ready(&client, &url, "ready/leader").await?;
@@ -133,7 +138,7 @@ async fn local_disk_loss_withdraws_readiness_until_the_snapshot_verifies_again()
         .await?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let url = Url::parse(&format!("http://{}", listener.local_addr()?))?;
-    let cluster = Cluster::open(db, root.path(), url.clone(), vec![], "peers".into()).await?;
+    let cluster = Cluster::open(db, root.path(), url.clone(), "peers".into()).await?;
     let server = member(listener, &cluster).await?;
     let client = Client::new();
     wait_ready(&client, &url, "ready/leader").await?;
@@ -175,11 +180,14 @@ async fn local_disk_loss_withdraws_readiness_until_the_snapshot_verifies_again()
         .await?;
     assert_eq!(status["local_ready"], false);
     assert!(status["applied_revision"].is_null());
+    let read: Value = sql(&client, &url, "SELECT n FROM notes", "replica", None, None)
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
     assert_eq!(
-        sql(&client, &url, "SELECT n FROM notes", "local", None, None)
-            .await?
-            .status(),
-        StatusCode::SERVICE_UNAVAILABLE
+        read["results"][0]["response"]["result"]["rows"][0][0]["value"],
+        "1"
     );
     assert_eq!(
         client.get(url.join("ready/leader")?).send().await?.status(),
@@ -191,7 +199,7 @@ async fn local_disk_loss_withdraws_readiness_until_the_snapshot_verifies_again()
     );
 
     // Restoring the filenames alone must not re-advertise damaged bytes.
-    std::fs::create_dir(&images)?;
+    std::fs::create_dir_all(&images)?;
     let checkpoint = epoch.id.to_string();
     let valid = std::fs::read(saved.join(&checkpoint))?;
     std::fs::write(images.join(&checkpoint), vec![0; valid.len()])?;
@@ -215,7 +223,173 @@ async fn local_disk_loss_withdraws_readiness_until_the_snapshot_verifies_again()
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn cold_node_proxies_and_reports_its_replica_separately() -> Result<()> {
+async fn restarted_member_recovers_missed_epochs_without_sql_or_a_peer_stream() -> Result<()> {
+    let store = Arc::new(InMemory::new());
+    let authority = Database::new(store.clone(), Path::from("notes"), [42; 32]);
+    let first = authority
+        .execute("CREATE TABLE notes(n INTEGER PRIMARY KEY)", ())
+        .await?;
+    let root = tempfile::tempdir()?;
+    let disk = Arc::new(LocalFileSystem::new_with_prefix(root.path())?);
+    let mut replica = ReadReplica::open_for(&authority, disk.clone()).await?;
+    replica
+        .apply_change(authority.change_after(None).await?.unwrap())
+        .await?;
+    assert_eq!(replica.position(), Some(first));
+    drop(replica);
+
+    let missed = authority
+        .execute("INSERT INTO notes VALUES (1)", ())
+        .await?;
+    let epoch = authority.promote(None).await?;
+    let writer = authority.clone().with_primary_epoch(epoch);
+    writer.execute("INSERT INTO notes VALUES (2)", ()).await?;
+    let next_epoch = writer.handoff().await?;
+    let tip = authority
+        .clone()
+        .with_primary_epoch(next_epoch)
+        .execute("INSERT INTO notes VALUES (3)", ())
+        .await?;
+
+    // Later complete checkpoints exist. A missing intermediate payload still
+    // cannot advance the durable cursor past the last verified revision.
+    let missing = Path::from(format!("notes/images/{}", missed.id));
+    let valid = store.get(&missing).await?.bytes().await?;
+    store.delete(&missing).await?;
+    let mut replica = ReadReplica::open_for(&authority, disk).await?;
+    assert!(replica.catch_up_from(&authority).await.is_err());
+    assert_eq!(replica.position(), Some(first));
+    drop(replica);
+    store.put(&missing, valid.into()).await?;
+
+    // Start only the background tasks: no HTTP listener, SQL requests or live peers.
+    let node = Cluster::open(
+        authority,
+        root.path(),
+        Url::parse("http://127.0.0.1:1")?,
+        "peers".into(),
+    )
+    .await?;
+    timeout(Duration::from_secs(12), async {
+        while node
+            .local_position()
+            .is_none_or(|p| p.revision < tip.revision)
+        {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await?;
+    let tx = node.local_database().begin().await?;
+    let mut rows = tx.query("SELECT n FROM notes ORDER BY n", ()).await?;
+    for expected in 1..=3 {
+        assert_eq!(rows.next().await?.unwrap().get::<i64>(0)?, expected);
+    }
+    assert!(rows.next().await?.is_none());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn follower_recovers_a_missing_historical_replay_payload_from_the_bucket() -> Result<()> {
+    let store = Arc::new(InMemory::new());
+    let database = || Database::new(store.clone(), Path::from("notes"), [42; 32]);
+    let source = database();
+    let cursor = source
+        .execute("CREATE TABLE notes AS SELECT 1 AS n", ())
+        .await?;
+    let missing = source.execute("INSERT INTO notes VALUES (2)", ()).await?;
+
+    // Persist different cursors before either process starts. The historical
+    // change on the writer can only be replayed from disk, outside its feed cache.
+    let writer_dir = tempfile::tempdir()?;
+    let follower_dir = tempfile::tempdir()?;
+    for (dir, tip) in [(&writer_dir, missing), (&follower_dir, cursor)] {
+        let disk = Arc::new(LocalFileSystem::new_with_prefix(dir.path())?);
+        let mut replica = ReadReplica::open_for(&source, disk).await?;
+        while replica.position() != Some(tip) {
+            let change = source.change_after(replica.position()).await?.unwrap();
+            replica.apply_change(change).await?;
+        }
+    }
+    let writer_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let follower_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let writer_url = Url::parse(&format!("http://{}", writer_listener.local_addr()?))?;
+    let follower_url = Url::parse(&format!("http://{}", follower_listener.local_addr()?))?;
+    let writer = Cluster::open(
+        source,
+        writer_dir.path(),
+        writer_url.clone(),
+        "peers".into(),
+    )
+    .await?;
+    let writer_server = member(writer_listener, &writer).await?;
+    let client = Client::new();
+    wait_ready(&client, &writer_url, "ready/leader").await?;
+    let limebase_server::cluster::Route::Local { epoch, .. } = writer.route().await? else {
+        unreachable!()
+    };
+    timeout(Duration::from_secs(10), async {
+        while writer.local_position() != Some(epoch) {
+            sleep(Duration::from_millis(40)).await;
+        }
+    })
+    .await?;
+
+    // The newer ownership checkpoint still serves the writer's current state.
+    // Only a reader replaying the change after `cursor` encounters the gap.
+    let payload = format!("notes/images/{}", missing.id);
+    let bytes = std::fs::read(writer_dir.path().join(&payload))?;
+    std::fs::remove_file(writer_dir.path().join(&payload))?;
+    writer.local_database().check_replica_storage(epoch).await?;
+    for path in ["cluster/v1/stream", "cluster/v1/next"] {
+        let response = client
+            .post(writer_url.join(path)?)
+            .bearer_auth("peers")
+            .json(&cursor)
+            .send()
+            .await?;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE, "{path}");
+    }
+
+    let follower = Cluster::open(
+        database(),
+        follower_dir.path(),
+        follower_url.clone(),
+        "peers".into(),
+    )
+    .await?;
+    let follower_server = member(follower_listener, &follower).await?;
+    timeout(Duration::from_secs(15), async {
+        while follower.local_position() != Some(epoch) {
+            sleep(Duration::from_millis(40)).await;
+        }
+    })
+    .await?;
+    assert_eq!(std::fs::read(follower_dir.path().join(payload))?, bytes);
+    let rows: Value = sql(
+        &client,
+        &follower_url,
+        "SELECT n FROM notes ORDER BY n",
+        "replica",
+        Some(epoch.revision),
+        None,
+    )
+    .await?
+    .error_for_status()?
+    .json()
+    .await?;
+    assert_eq!(
+        rows["results"][0]["response"]["result"]["rows"],
+        json!([
+            [{"type":"integer","value":"1"}], [{"type":"integer","value":"2"}]
+        ])
+    );
+    follower_server.abort();
+    writer_server.abort();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cold_node_reads_from_storage_and_keeps_batons_on_their_owner() -> Result<()> {
     let root = tempfile::tempdir()?;
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let db = |store| Database::new(store, Path::from("notes"), [42; 32]);
@@ -225,28 +399,14 @@ async fn cold_node_proxies_and_reports_its_replica_separately() -> Result<()> {
         .await?;
     let fast_listener = TcpListener::bind("127.0.0.1:0").await?;
     let slow_listener = TcpListener::bind("127.0.0.1:0").await?;
-    let blocked_listener = TcpListener::bind("127.0.0.1:0").await?;
     let url = |listener: &TcpListener| -> Result<Url> {
         Ok(Url::parse(&format!("http://{}", listener.local_addr()?))?)
     };
     let (fast_url, slow_url) = (url(&fast_listener)?, url(&slow_listener)?);
-    let blocked_url = url(&blocked_listener)?;
-    // The control path still responds on this peer, but its SQL route is gone.
-    // Its advertised revision would otherwise qualify it for every replica read.
-    let mut members = [fast_url.as_str(), slow_url.as_str(), blocked_url.as_str()];
-    members.sort();
-    let status = json!({"members": members, "node": blocked_url.as_str(),
-                        "local_ready": true, "applied_revision": u64::MAX});
-    let blocked_router = axum::Router::new().route(
-        "/cluster/v1/status",
-        axum::routing::get(move || async move { axum::Json(status) }),
-    );
-    let blocked_task = tokio::spawn(axum::serve(blocked_listener, blocked_router).into_future());
     let fast = Cluster::open(
         source,
         root.path().join("fast"),
         fast_url.clone(),
-        vec![slow_url.clone(), blocked_url.clone()],
         "peers".into(),
     )
     .await?;
@@ -255,18 +415,17 @@ async fn cold_node_proxies_and_reports_its_replica_separately() -> Result<()> {
     wait_ready(&client, &fast_url, "ready/leader").await?;
     wait_ready(&client, &fast_url, "ready/local").await?;
 
-    let delayed = Arc::new(ThrottledStore::new(
-        store,
-        ThrottleConfig {
-            wait_get_per_byte: Duration::from_micros(200),
-            ..Default::default()
-        },
-    ));
+    // A damaged local marker keeps the mirror unavailable while S3 is healthy.
+    // The fresh read must execute on this member, even with a healthy writer elsewhere.
+    let slow_dir = root.path().join("slow");
+    let seed_dir = slow_dir.join("notes/replica-seed-v1");
+    std::fs::create_dir_all(&seed_dir)?;
+    std::fs::write(seed_dir.join("base"), b"incomplete local state")?;
+    let connection = Arc::new(ThrottledStore::new(store, ThrottleConfig::default()));
     let slow = Cluster::open(
-        db(delayed),
-        root.path().join("slow"),
+        db(connection.clone()),
+        &slow_dir,
         slow_url.clone(),
-        vec![fast_url.clone(), blocked_url],
         "peers".into(),
     )
     .await?;
@@ -280,13 +439,8 @@ async fn cold_node_proxies_and_reports_its_replica_separately() -> Result<()> {
             .status(),
         StatusCode::SERVICE_UNAVAILABLE
     );
-    assert_eq!(
-        sql(&client, &slow_url, query, "local", None, None)
-            .await?
-            .status(),
-        StatusCode::SERVICE_UNAVAILABLE
-    );
     assert!(slow.local_database().begin().await.is_err());
+    wait_ready(&client, &slow_url, "ready").await?;
     let read: Value = sql(&client, &slow_url, query, "replica", None, None)
         .await?
         .error_for_status()?
@@ -298,7 +452,21 @@ async fn cold_node_proxies_and_reports_its_replica_separately() -> Result<()> {
     );
     wait_ready(&client, &slow_url, "ready/leader").await?;
 
-    let begin: Value = sql(&client, &fast_url, "BEGIN", "local", None, None)
+    let rejected: Value = sql(
+        &client,
+        &slow_url,
+        "INSERT INTO notes VALUES (NULL)",
+        "replica",
+        None,
+        None,
+    )
+    .await?
+    .error_for_status()?
+    .json()
+    .await?;
+    assert_eq!(rejected["results"][0]["error"]["code"], "SQLITE_READONLY");
+
+    let begin: Value = sql(&client, &slow_url, "BEGIN", "replica", None, None)
         .await?
         .error_for_status()?
         .json()
@@ -306,6 +474,7 @@ async fn cold_node_proxies_and_reports_its_replica_separately() -> Result<()> {
     let baton = begin["baton"]
         .as_str()
         .ok_or_else(|| anyhow!("missing transaction baton"))?;
+    assert!(baton.starts_with(&format!("{}.replica.", slow.node_id())));
     assert_eq!(
         sql(
             &client,
@@ -366,8 +535,31 @@ async fn cold_node_proxies_and_reports_its_replica_separately() -> Result<()> {
             .status(),
         StatusCode::SERVICE_UNAVAILABLE
     );
+    // With no usable mirror, a prior bucket-backed snapshot and its cached
+    // pages can serve another read through a metadata outage on this member.
+    connection.config_mut(|cfg| cfg.wait_get_per_call = Duration::from_secs(60));
+    let offline_client = Client::builder().timeout(Duration::from_secs(12)).build()?;
+    let cached: Value = sql(
+        &offline_client,
+        &slow_url,
+        query,
+        "replica",
+        Some(commit),
+        None,
+    )
+    .await?
+    .error_for_status()?
+    .json()
+    .await?;
+    assert_eq!(
+        cached["results"][0]["response"]["result"]["rows"][0][0]["value"],
+        "2"
+    );
+    assert_eq!(
+        client.get(slow_url.join("ready")?).send().await?.status(),
+        StatusCode::NO_CONTENT
+    );
     fast_task.abort();
     slow_task.abort();
-    blocked_task.abort();
     Ok(())
 }

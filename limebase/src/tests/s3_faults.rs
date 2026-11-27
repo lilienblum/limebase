@@ -1,5 +1,8 @@
 //! Inject failures into the S3 client's HTTP transport, including after real
 //! successful PUTs. The client still signs requests and the store enforces conditional writes.
+#[cfg(not(target_arch = "wasm32"))]
+mod index_blocks;
+
 use super::*;
 use object_store::{
     ClientOptions, RetryConfig,
@@ -35,6 +38,8 @@ struct Step {
 struct Faults {
     steps: Arc<Mutex<VecDeque<Step>>>,
     gets: Arc<AtomicUsize>,
+    #[cfg(not(target_arch = "wasm32"))]
+    checkpoint_reads: Option<Arc<Mutex<index_blocks::Reads>>>,
 }
 
 impl Faults {
@@ -83,6 +88,10 @@ struct FaultyClient {
 #[async_trait::async_trait]
 impl HttpService for FaultyClient {
     async fn call(&self, req: HttpRequest) -> std::result::Result<HttpResponse, HttpError> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(reads) = &self.faults.checkpoint_reads {
+            reads.lock().unwrap().observe(&req);
+        }
         if req.method() == "GET" && req.uri().path().contains("/limebase-tests/") {
             self.faults.gets.fetch_add(1, Ordering::Relaxed);
         }
@@ -201,6 +210,77 @@ async fn s3_commit_faults() -> Result<()> {
             );
         }
     }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "writes to the configured S3-compatible test bucket"]
+async fn lost_cluster_lease_and_database_transfer_replies() -> Result<()> {
+    let prefix = s3_test_prefix();
+    let faults = Faults::default();
+    let store = AmazonS3Builder::from_env()
+        .with_http_connector(faults.clone())
+        .with_retry(RetryConfig {
+            max_retries: 0,
+            ..Default::default()
+        })
+        .build()?;
+    let db = Database::new(Arc::new(store), prefix.child("notes"), KEY);
+    let open = || {
+        ClusterElection::new(
+            &db,
+            prefix.clone(),
+            "same-address".into(),
+            std::time::Duration::from_secs(30),
+        )
+    };
+    let mut election = open()?;
+    let lease = "/cluster/v2/lease";
+    faults.inject("PUT", lease, Fault::LosePutReply);
+    faults.inject("GET", lease, Fault::Unavailable);
+    assert!(matches!(election.tick(true).await, Err(Error::Storage(_))));
+    faults.assert_consumed();
+    // A restart at this address does not inherit the ambiguous claim. Its
+    // original process recognizes the exact campaign once the store recovers.
+    let status = open()?.tick(true).await?;
+    assert!(status.leadership.is_none());
+    let grant = election.tick(false).await?.leadership.unwrap();
+    assert_eq!(status.epoch, Some(grant.epoch()));
+    faults.inject("PUT", lease, Fault::LosePutReply);
+    assert_eq!(
+        election.tick(false).await?.leadership.unwrap().epoch(),
+        grant.epoch()
+    );
+    faults.assert_consumed();
+
+    // A lost directory publication reply resolves through its unique pointer.
+    // Reading the same directory again costs only the ordinary lease probe.
+    let members = std::collections::BTreeMap::from([(
+        Uuid::new_v4(),
+        ClusterMember {
+            address: Some("https://one.example/tenant/".into()),
+            voter: true,
+        },
+    )]);
+    faults.inject("PUT", lease, Fault::LosePutReply);
+    let directory = grant.update_directory(None, members).await?;
+    faults.assert_consumed();
+    let mut follower = open()?;
+    let reads = faults.gets.load(Ordering::Relaxed);
+    assert_eq!(follower.tick(false).await?.directory.unwrap(), directory);
+    assert_eq!(faults.gets.load(Ordering::Relaxed) - reads, 2);
+    assert_eq!(follower.tick(false).await?.directory.unwrap(), directory);
+    assert_eq!(faults.gets.load(Ordering::Relaxed) - reads, 3);
+
+    let slot = "/commits/00000000000000000001";
+    faults.inject("PUT", slot, Fault::LosePutReply);
+    faults.inject("GET", slot, Fault::Unavailable);
+    let Err(Error::OutcomeUnknown { receipt, .. }) = grant.adopt(&db).await else {
+        panic!("lost transfer receipt should be uncertain");
+    };
+    faults.assert_consumed();
+    assert_eq!(grant.adopt(&db).await?.1, receipt);
+    assert!(db.receipt_at(2).await?.is_none());
     Ok(())
 }
 

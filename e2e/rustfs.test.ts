@@ -32,11 +32,15 @@ import {
   leaderOf,
   nodeAddresses,
   selectNotes,
+  waitForMembers,
 } from "./cluster-scenarios";
-import { buildTestServer, eventually } from "./fixtures";
+import { buildTestServer, decodeCommit, eventually } from "./fixtures";
+import { testClusterCoordination } from "./cluster-coordination";
+import { testColdRecovery } from "./cold-recovery";
 import { RustFSContainer } from "./rustfs-container";
 import { storageScope, storageConnection } from "./storage";
 import { testStorage } from "./storage-scenarios";
+import { testTransferResume } from "./transfer-resume";
 
 describe.serial("RustFS", () => {
   buildTestServer();
@@ -81,6 +85,89 @@ describe.serial("RustFS", () => {
       await container?.stop({ remove: true, removeVolumes: true });
     }
   }, 180_000);
+
+  test("a replica exposes a streamed change only after RustFS publishes its commit slot", async () => {
+    const reachedSlot = Promise.withResolvers<void>();
+    const releaseSlot = Promise.withResolvers<void>();
+    let blockedPath: string | undefined;
+    const gate = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(request) {
+        const url = new URL(request.url);
+        if (request.method === "PUT" && url.pathname === blockedPath) {
+          reachedSlot.resolve();
+          await releaseSlot.promise;
+        }
+        // Preserve the original signed Host header while forwarding to RustFS.
+        return fetch(env.AWS_ENDPOINT + url.pathname + url.search, {
+          method: request.method,
+          headers: request.headers,
+          body: request.body,
+          redirect: "manual",
+        });
+      },
+    });
+    let write: ReturnType<typeof execute> | undefined;
+    try {
+      const { startNode, prefix } = await clusterWorkspace(
+        "stream-publication",
+        [],
+        { ...env, AWS_ENDPOINT: gate.url.origin },
+        scope.prefix,
+      );
+      const urls = nodeAddresses(2);
+      await Promise.all(urls.map((url) => startNode(url)));
+      const leader = await leaderOf(urls);
+      const replica = urls.find((url) => url !== leader)!;
+      const before = await execute(
+        leader,
+        "CREATE TABLE notes AS SELECT 'first' AS body",
+      );
+      await eventually(() => expectNotes(replica, ["first"], true));
+      const next = BigInt(before.revision!) + 1n;
+      const slot = prefix + "/commits/" + next.toString().padStart(20, "0");
+      blockedPath = "/" + bucket + "/" + slot;
+      write = execute(leader, "INSERT INTO notes VALUES ('second')");
+      await Promise.race([
+        reachedSlot.promise,
+        write.then(() => {
+          throw new Error("write finished before its slot PUT was released");
+        }),
+        Bun.sleep(10_000).then(() => {
+          throw new Error("commit slot PUT never arrived");
+        }),
+      ]);
+      const slots = await s3.send(
+        new ListObjectsV2Command({ Bucket: bucket, Prefix: slot }),
+      );
+      expect(slots.KeyCount).toBe(0);
+      await expectNotes(replica, ["first"], true);
+      await expect(
+        execute(replica, selectNotes, {
+          read: "replica",
+          minimum: String(next),
+        }),
+      ).rejects.toThrow(/^HTTP 503:/);
+      releaseSlot.resolve();
+      expect((await write).revision).toBe(String(next));
+      const committed = await s3.send(
+        new GetObjectCommand({ Bucket: bucket, Key: slot }),
+      );
+      expect(
+        decodeCommit(await committed.Body!.transformToByteArray()).receipt
+          .revision,
+      ).toBe(Number(next));
+      await eventually(() => expectNotes(replica, ["first", "second"], true));
+    } finally {
+      releaseSlot.resolve();
+      try {
+        await write;
+      } finally {
+        await gate.stop(true);
+      }
+    }
+  }, 90_000);
 
   test("a failed storage run cleans its objects and preserves a neighboring prefix", async () => {
     const neighbor = "limebase-bench/" + crypto.randomUUID() + "/control";
@@ -152,6 +239,14 @@ describe.serial("RustFS", () => {
   }, 30_000);
 
   testStorage(() => ({ client: s3, env, bucket, scope }));
+  testTransferResume(() => ({ s3, env, bucket, parentPrefix: scope.prefix }));
+  testColdRecovery(() => ({ s3, env, bucket, parentPrefix: scope.prefix }));
+  testClusterCoordination(() => ({
+    s3,
+    env,
+    bucket,
+    parentPrefix: scope.prefix,
+  }));
 
   test("one load-balanced SQL endpoint serves replica reads while RustFS is stopped", async () => {
     const docker = (await getContainerRuntimeClient()).container;
@@ -167,7 +262,8 @@ describe.serial("RustFS", () => {
     const urls = members.map((origin, i) => origin + `/members/${i}/db`);
     const warm = urls.slice(0, 2);
     const cold = urls[2];
-    await Promise.all(warm.map((url) => startNode(url, urls)));
+    await Promise.all(warm.map((url) => startNode(url)));
+    await Promise.all(warm.map((url) => waitForMembers(url, warm)));
     const orderUrls = warm.map((url) => url + "/databases/orders");
     await leaderOf(orderUrls);
     const reportUrls = warm.map((url) => url + "/databases/reports");
@@ -238,23 +334,18 @@ describe.serial("RustFS", () => {
         }
       }, 30_000);
 
-      // The third configured member has never had a local disk or a bucket connection.
-      await startNode(cold, urls);
-      await eventually(async () =>
-        expect((await fetch(cold + "/ready")).status).toBe(204),
-      );
+      // A fresh process cannot learn its peers while the bucket is down. The
+      // ingress must keep sending replica reads to an already-ready member.
+      await startNode(cold);
       const coldOrders = cold + "/databases/orders";
+      expect((await fetch(cold + "/ready")).status).toBe(503);
       expect((await fetch(coldOrders + "/ready/local")).status).toBe(503);
       await expect(
-        execute(coldOrders, selectNotes, { read: "local" }),
+        execute(coldOrders, selectNotes, {
+          read: "replica",
+          minimum: revision!,
+        }),
       ).rejects.toThrow(/^HTTP 503:/);
-      const forwarded = await execute(coldOrders, selectNotes, {
-        read: "replica",
-        minimum: revision!,
-      });
-      expect(forwarded.result.rows).toEqual([
-        [{ type: "text", value: "durable" }],
-      ]);
       await expect(
         execute(coldOrders, "INSERT INTO notes VALUES ('cold offline')"),
       ).rejects.toThrow(/^HTTP 503:/);
@@ -266,7 +357,7 @@ describe.serial("RustFS", () => {
         });
         expect(result.rows).toEqual([[{ type: "text", value: "durable" }]]);
       }
-      expect(routed).toEqual(new Set(urls));
+      expect(routed).toEqual(new Set(warm));
       const report = await execute(reports, selectNotes, { read: "replica" });
       expect(report.result.rows).toEqual([[{ type: "text", value: "report" }]]);
       await expect(

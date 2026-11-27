@@ -5,7 +5,7 @@ use anyhow::Result;
 use limebase::Database;
 use limebase_server::{
     cluster::{Cluster, Route},
-    databases::{DatabaseName, cluster_router},
+    databases::{ClusterDatabases, DatabaseName, cluster_router},
 };
 use object_store::{
     memory::InMemory,
@@ -45,8 +45,7 @@ async fn named_clusters_reject_overlapping_histories_before_opening_members() ->
                 Database::new(store.clone(), Path::from(second), [42; 32]),
             ),
         ]);
-        let result =
-            cluster_router(databases, &replica_dir, &member, &[], "clients", "peers").await;
+        let result = cluster_router(databases, &replica_dir, &member, "clients", "peers").await;
         assert!(matches!(result, Err(err) if err.to_string().contains("overlap")));
         assert!(!replica_dir.exists());
     }
@@ -73,7 +72,15 @@ async fn case_distinct_store_prefixes_have_independent_local_replicas() -> Resul
         .await?;
         databases.insert(name.parse()?, db);
     }
-    let routes = cluster_router(databases, dir.path(), &base, &[], "clients", "peers").await?;
+    let coordination = Database::new(store.clone(), Path::from("deployment"), [42; 32]);
+    let routes = cluster_router(
+        ClusterDatabases::new(coordination, databases),
+        dir.path(),
+        &base,
+        "clients",
+        "peers",
+    )
+    .await?;
     let server = tokio::spawn(axum::serve(listener, routes).into_future());
     let client = reqwest::Client::new();
     for (name, prefix, value) in cases {
@@ -89,9 +96,8 @@ async fn case_distinct_store_prefixes_have_independent_local_replicas() -> Resul
             "requests": [{"type": "execute", "stmt": {"sql": "SELECT value FROM notes"}}]
         });
         let result = client
-            .post(url.join("v3/pipeline")?)
+            .post(url.join("replica/v3/pipeline")?)
             .bearer_auth("clients")
-            .header("x-limebase-read", "local")
             .json(&query)
             .send()
             .await?
@@ -108,6 +114,33 @@ async fn case_distinct_store_prefixes_have_independent_local_replicas() -> Resul
     Ok(())
 }
 
+#[tokio::test]
+async fn implicit_coordination_requires_a_stable_store_and_parent() -> Result<()> {
+    let store = Arc::new(InMemory::new());
+    let base = Url::parse("https://example.test/db/")?;
+    let temp = tempfile::tempdir()?;
+    let local = temp.path().join("replica");
+    for (other_store, other_prefix) in [
+        (Arc::new(InMemory::new()), "tenant/reports"),
+        (store.clone(), "elsewhere/reports"),
+    ] {
+        let databases = BTreeMap::from([
+            (
+                "orders".parse()?,
+                Database::new(store.clone(), Path::from("tenant/orders"), [42; 32]),
+            ),
+            (
+                "reports".parse()?,
+                Database::new(other_store, Path::from(other_prefix), [42; 32]),
+            ),
+        ]);
+        let router = cluster_router(databases, &local, &base, "clients", "peers").await;
+        assert!(matches!(router, Err(e) if e.to_string().contains("shared coordination location")));
+        assert!(!local.exists());
+    }
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_warming_database_keeps_its_own_readiness_on_a_shared_mount() -> Result<()> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -120,17 +153,26 @@ async fn a_warming_database_keeps_its_own_readiness_on_a_shared_mount() -> Resul
             ..Default::default()
         },
     );
+    let coordination_store = Arc::new(InMemory::new());
     let databases = BTreeMap::from([
         (
             "orders".parse()?,
-            Database::new(Arc::new(InMemory::new()), Path::from("orders"), [42; 32]),
+            Database::new(coordination_store.clone(), Path::from("orders"), [42; 32]),
         ),
         (
             "reports".parse()?,
             Database::new(Arc::new(stalled), Path::from("reports"), [42; 32]),
         ),
     ]);
-    let routes = cluster_router(databases, dir.path(), &base, &[], "clients", "peers").await?;
+    let coordination = Database::new(coordination_store, Path::default(), [42; 32]);
+    let routes = cluster_router(
+        ClusterDatabases::new(coordination, databases),
+        dir.path(),
+        &base,
+        "clients",
+        "peers",
+    )
+    .await?;
     let app = axum::Router::new().nest("/foobar", routes);
     let server = tokio::spawn(axum::serve(listener, app).into_future());
     let client = reqwest::Client::builder()
@@ -157,25 +199,34 @@ async fn a_warming_database_keeps_its_own_readiness_on_a_shared_mount() -> Resul
     Ok(())
 }
 
-#[tokio::test]
-async fn trailing_slash_aliases_cannot_count_as_separate_members() -> Result<()> {
-    let node = Url::parse("http://example.test/nodes/west/")?;
-    let peer = Url::parse("http://example.test/nodes/east")?;
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unusable_replica_directory_only_withdraws_that_databases_local_reads() -> Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let base = Url::parse(&format!("http://{}", listener.local_addr()?))?;
     let dir = tempfile::tempdir()?;
-    for peers in [
-        vec![Url::parse("http://example.test/nodes/west")?],
-        vec![peer, Url::parse("http://example.test/nodes/east/")?],
-    ] {
-        let result = Cluster::open(
-            Database::new(Arc::new(InMemory::new()), Path::from("notes"), [42; 32]),
-            dir.path(),
-            node.clone(),
-            peers,
-            "peers".into(),
+    std::fs::write(dir.path().join("damaged"), b"no directory here")?;
+    let store = Arc::new(InMemory::new());
+    let databases = BTreeMap::from(["damaged", "healthy"].map(|name| {
+        (
+            name.parse::<DatabaseName>().unwrap(),
+            Database::new(store.clone(), Path::from(name), [42; 32]),
         )
-        .await;
-        assert!(matches!(result, Err(err) if err.to_string().contains("different member")));
-    }
+    }));
+    let routes = cluster_router(databases, dir.path(), &base, "clients", "peers").await?;
+    let server = tokio::spawn(axum::serve(listener, routes).into_future());
+    let client = reqwest::Client::new();
+    let healthy = base.join("databases/healthy/ready/local")?;
+    let damaged = base.join("databases/damaged/ready/local")?;
+    timeout(Duration::from_secs(15), async {
+        while client.get(healthy.clone()).send().await?.status() != 204 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        anyhow::Ok(())
+    })
+    .await??;
+    assert_eq!(client.get(damaged).send().await?.status(), 503);
+    assert_eq!(client.get(base.join("ready")?).send().await?.status(), 204);
+    server.abort();
     Ok(())
 }
 
@@ -203,7 +254,6 @@ async fn embedded_peers_prefer_fast_storage_and_serve_reads_during_an_outage() -
         Database::new(fast_store.clone(), Path::from("notes"), [42; 32]),
         dir.path().join("fast"),
         fast_url.clone(),
-        vec![slow_url.clone()],
         "peers".into(),
     )
     .await?;
@@ -211,7 +261,6 @@ async fn embedded_peers_prefer_fast_storage_and_serve_reads_during_an_outage() -
         Database::new(slow_store.clone(), Path::from("notes"), [42; 32]),
         dir.path().join("slow"),
         slow_url,
-        vec![fast_url.clone()],
         "peers".into(),
     )
     .await?;
@@ -244,10 +293,7 @@ async fn embedded_peers_prefer_fast_storage_and_serve_reads_during_an_outage() -
         }
     })
     .await?;
-    let heartbeat = Path::from(format!(
-        "notes/cluster/v1/{}",
-        writer.cluster_epoch().await?.unwrap().id
-    ));
+    let heartbeat = Path::from("notes/cluster/v2/lease");
     drop(fast);
     // Only the mounted router now owns the fast member. Observe two fresh
     // renewals to exclude a final heartbeat already in flight when we dropped it.
@@ -267,7 +313,10 @@ async fn embedded_peers_prefer_fast_storage_and_serve_reads_during_an_outage() -
     })
     .await??;
     assert!(matches!(slow.route().await?, Route::Remote(url) if url == fast_url));
-    fast_store.config_mut(|cfg| cfg.wait_get_per_call = Duration::from_secs(30));
+    fast_store.config_mut(|cfg| {
+        cfg.wait_get_per_call = Duration::from_secs(30);
+        cfg.wait_put_per_call = Duration::from_secs(30);
+    });
     slow_store.config_mut(|cfg| cfg.wait_get_per_call = Duration::from_secs(2));
     timeout(Duration::from_secs(1), read_local()).await??;
     // The former favorite still responds to peer HTTP, but its bucket probe
