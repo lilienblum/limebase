@@ -125,10 +125,10 @@ impl HttpService for FaultyClient {
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "writes to the configured S3-compatible test bucket"]
 async fn s3_commit_faults() -> Result<()> {
-    for incremental in [false, true] {
+    for paged in [false, true] {
         let prefix = s3_test_prefix();
         let faults = Faults::default();
         let open = || -> Result<Database> {
@@ -142,13 +142,13 @@ async fn s3_commit_faults() -> Result<()> {
             Ok(Database::new(Arc::new(store), prefix.clone(), KEY))
         };
         let db = open()?;
-        let db = if incremental {
-            db.with_incremental_writes()
+        let db = if paged {
+            db.with_paged_checkpoints()
         } else {
             db
         };
-        let payload_dir = if incremental { "wal" } else { "images" };
-        seed(&db).await?;
+        let payload_dir = if paged { "patches" } else { "images" };
+        seed_accounts(&db, paged).await?;
 
         // One provider throttle before upload, then both successful PUTs lose
         // their replies. Confirming the objects must acknowledge exactly once.
@@ -235,7 +235,7 @@ async fn lost_cluster_lease_and_database_transfer_replies() -> Result<()> {
         )
     };
     let mut election = open()?;
-    let lease = "/cluster/v2/lease";
+    let lease = "/cluster/v1/lease";
     faults.inject("PUT", lease, Fault::LosePutReply);
     faults.inject("GET", lease, Fault::Unavailable);
     assert!(matches!(election.tick(true).await, Err(Error::Storage(_))));
@@ -299,33 +299,22 @@ async fn warm_read_request_counts() -> Result<()> {
             .build()?,
     );
     let open = || Database::new(store.clone(), prefix.clone(), KEY);
-    let writer = open().with_incremental_writes();
-    let first = seed(&writer).await?;
+    let writer = open();
+    seed(&writer).await?;
     let second = writer
         .execute("UPDATE accounts SET balance = 11", ())
         .await?;
     let image = store
-        .head(&prefix.child("images").child(first.id.to_string()))
+        .head(&prefix.child("images").child(second.id.to_string()))
         .await?
         .size as usize;
-    let wal = store
-        .head(&prefix.child("wal").child(second.id.to_string()))
-        .await?
-        .size as usize;
-    assert!(wal < image);
 
-    for (budget, warm_gets) in [
-        (0, 3),
-        (wal, 2),
-        (image, 2),
-        (image + wal - 1, 2),
-        (image + wal, 1),
-    ] {
+    for (budget, warm_gets) in [(0, 2), (image - 1, 2), (image, 1)] {
         let reader = open().with_read_cache_bytes(budget);
         let before = faults.gets.load(Ordering::Relaxed);
         assert_eq!(balance(&reader).await?, 11);
         let after = faults.gets.load(Ordering::Relaxed);
-        assert_eq!(after - before, 5); // Two records, one absent slot and two payloads.
+        assert_eq!(after - before, 4); // Two records, one absent slot and one payload.
         assert_eq!(balance(&reader.clone()).await?, 11);
         assert_eq!(faults.gets.load(Ordering::Relaxed) - after, warm_gets);
     }
@@ -346,7 +335,7 @@ async fn warm_read_request_counts() -> Result<()> {
     Ok(())
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "writes to the configured S3-compatible test bucket"]
 async fn checkpoint_index_restart_request_counts() -> Result<()> {
     let dir = tempfile::tempdir()?;
@@ -363,18 +352,21 @@ async fn checkpoint_index_restart_request_counts() -> Result<()> {
     );
     let open = || Database::new(store.clone(), prefix.clone(), KEY);
     let writer = open();
-    seed(&writer).await?;
-    for _ in 2..=32 {
+    seed_accounts(&writer, true).await?;
+    for _ in 2..32 {
         writer
             .execute("UPDATE accounts SET balance = balance + 1", ())
             .await?;
     }
+    let paged = writer.with_paged_checkpoints();
+    paged
+        .execute("UPDATE accounts SET balance = balance + 1", ())
+        .await?;
     assert_eq!(
         balance(&open().with_checkpoint_index(dir.path())).await?,
         41
     );
-    writer
-        .with_incremental_writes()
+    paged
         .execute("UPDATE accounts SET balance = 42", ())
         .await?;
 

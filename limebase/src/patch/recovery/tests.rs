@@ -8,13 +8,12 @@ fn receipt(revision: u64) -> Receipt {
         id: uuid::Uuid::from_u128(u128::from(revision)),
     }
 }
-fn record(n: u64, format: u8, payload: Payload) -> Record {
+fn record(n: u64, payload: Payload) -> Record {
     Record {
         receipt: receipt(n),
         epoch: None,
         cluster_epoch: None,
-        format,
-        payload: Some(payload),
+        payload,
         ranges: None,
         sha256: [n as u8; 32],
     }
@@ -32,9 +31,9 @@ fn patch(db: &Database, n: u64, indices: Vec<u64>, preserved: u64, len: u64) -> 
         hashes: Bytes::new(),
         mac: Bytes::new(),
     };
-    let mut rec = record(n, 4, Payload::Checkpoint);
+    let mut rec = record(n, Payload::Checkpoint);
     p.sign(db, &rec, &hashes);
-    rec.payload = Some(Payload::Patch(p));
+    rec.payload = Payload::Patch(p);
     rec
 }
 async fn put(db: &Database, history: &mut History, record: Record) -> Result<()> {
@@ -55,7 +54,7 @@ async fn cold_overlay_reads_only_selected_groups_and_rebuilds_lost_packs_at_the_
     let db = fresh();
     let len = (3 * GROUP + 2) * RANGE;
     let mut history = History::default();
-    let mut base = record(1, 2, Payload::Checkpoint);
+    let mut base = record(1, Payload::Checkpoint);
     base.ranges = Some(crate::patch::manifest_from_hashes(
         &db,
         &base,
@@ -63,15 +62,8 @@ async fn cold_overlay_reads_only_selected_groups_and_rebuilds_lost_packs_at_the_
         &vec![1; 32 * (len / RANGE) as usize],
     ));
     put(&db, &mut history, base.clone()).await?;
-    let wal = record(
-        2,
-        2,
-        Payload::Wal {
-            parent: receipt(1),
-            offset: 0,
-        },
-    );
-    put(&db, &mut history, wal).await?;
+    let prior = patch(&db, 2, vec![], len, len);
+    put(&db, &mut history, prior.clone()).await?;
     let indices = (0..128)
         .chain(GROUP..GROUP + 129)
         .chain(3 * GROUP..3 * GROUP + 2)
@@ -106,18 +98,12 @@ async fn cold_overlay_reads_only_selected_groups_and_rebuilds_lost_packs_at_the_
     assert!(shown.extent(&db, GROUP).await.is_err());
     assert!(inherited.blocks[&1].loaded.get().is_none());
 
-    let wal = record(
-        2,
-        2,
-        Payload::Wal {
-            parent: receipt(1),
-            offset: 0,
-        },
-    );
-    store.put(&db.record_path(2), wal.encode()?.into()).await?;
+    store
+        .put(&db.record_path(2), prior.encode()?.into())
+        .await?;
     store.delete(&pack).await?;
     // Restart with no decoded blocks and no pack. Recover one group through
-    // checkpoint -> WAL -> patch while the other missing groups remain cold.
+    // the checkpoint and patches while the other missing groups remain cold.
     let db = fresh();
     let restored = RecoveryIndex::decode(root, &db)?.into_history(&tip, base.clone(), &db)?;
     let roundtrip = restored.overlay(&db, len)?;
@@ -186,22 +172,9 @@ async fn inline_boundary_and_authentication() -> Result<()> {
         }
         .encode_to_vec()
     };
-    assert!(RecoveryIndex::decode(make(2, &raw).into(), &db).is_ok());
-    assert!(RecoveryIndex::decode(make(3, &raw).into(), &db).is_err());
-    assert!(RecoveryIndex::decode(make(2, &raw[..raw.len() - 1]).into(), &db).is_err());
-    Ok(())
-}
-
-#[test]
-fn frozen_legacy_root_remains_readable() -> Result<()> {
-    let db = Database::new(Arc::new(InMemory::new()), Path::from("test"), [42; 32]);
-    let bytes = include_bytes!("../../../tests/fixtures/recovery-index-v1");
-    let root = RecoveryIndex::decode(Bytes::from_static(bytes), &db)?;
-    assert_eq!(root.receipts(), (receipt(1), receipt(2)));
-    assert_eq!(root.overlay.patched[&3].hash, [9; 32]);
-    let mut damaged = bytes.to_vec();
-    damaged[75] ^= 1;
-    assert!(RecoveryIndex::decode(damaged.into(), &db).is_err());
+    assert!(RecoveryIndex::decode(make(1, &raw).into(), &db).is_ok());
+    assert!(RecoveryIndex::decode(make(2, &raw).into(), &db).is_err());
+    assert!(RecoveryIndex::decode(make(1, &raw[..raw.len() - 1]).into(), &db).is_err());
     Ok(())
 }
 
@@ -209,7 +182,7 @@ fn frozen_legacy_root_remains_readable() -> Result<()> {
 async fn replacing_recovery_root_retires_only_superseded_packs() -> Result<()> {
     let db = Database::new(Arc::new(InMemory::new()), "history".into(), [9; 32]);
     let len = 300 * RANGE;
-    let mut base = record(1, 2, Payload::Checkpoint);
+    let mut base = record(1, Payload::Checkpoint);
     base.ranges = Some(crate::patch::manifest_from_hashes(
         &db,
         &base,

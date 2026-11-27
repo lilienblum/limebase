@@ -1,5 +1,4 @@
 import { expect, onTestFinished, test } from "bun:test";
-import { createClient } from "@libsql/client";
 import { authToken, workspace, buildTestServer } from "./fixtures";
 
 buildTestServer();
@@ -18,9 +17,9 @@ function hrana(url: string) {
 
   return {
     pipeline: (requests: unknown[], baton: string | null = null) =>
-      post("/v3/pipeline", { baton, requests }),
+      post("/v1/pipeline", { baton, requests }),
     cursor: (steps: unknown[], baton: string | null = null) =>
-      post("/v3/cursor", { baton, batch: { steps } }),
+      post("/v1/cursor", { baton, batch: { steps } }),
   };
 }
 
@@ -32,29 +31,42 @@ function execute(sql: string, wantRows?: boolean) {
   return { type: "execute", stmt: statement(sql, wantRows) };
 }
 
-test("SDK bindings preserve int64 values, NULL and literal parameter markers", async () => {
+test("v1 bindings preserve int64 values, NULL and literal parameter markers", async () => {
   const { start } = await workspace("bindings");
   const { url } = await start([]);
-  const client = createClient({ url, authToken, intMode: "bigint" });
-  onTestFinished(() => client.close());
-
-  const exact = 9_223_372_036_854_775_807n;
-  const positional = await client.execute({
-    sql: "SELECT ?2 AS exact, ?1 AS absent, '@literal' AS text /* ?3 */",
-    args: [null, exact],
-  });
-  expect(positional.rows[0]).toMatchObject({
-    exact,
-    absent: null,
-    text: "@literal",
-  });
-
-  const named = await client.execute({
-    sql: "SELECT :word || :word AS value",
-    args: { word: "ab" },
-  });
-  expect(named.rows[0].value).toBe("abab");
-  expect(client.execute("SELECT ?")).rejects.toThrow(/bound arguments/);
+  const { pipeline } = hrana(url);
+  const exact = "9223372036854775807";
+  const response = await pipeline([
+    {
+      type: "execute",
+      stmt: {
+        sql: "SELECT ?2 AS exact, ?1 AS absent, '@literal' AS text /* ?3 */",
+        args: [{ type: "null" }, { type: "integer", value: exact }],
+      },
+    },
+    {
+      type: "execute",
+      stmt: {
+        sql: "SELECT :word || :word AS value",
+        named_args: [{ name: "word", value: { type: "text", value: "ab" } }],
+      },
+    },
+    execute("SELECT ?"),
+  ]);
+  expect(response.status).toBe(200);
+  const { results } = await response.json();
+  expect(results[0].response.result.rows).toEqual([
+    [
+      { type: "integer", value: exact },
+      { type: "null" },
+      { type: "text", value: "@literal" },
+    ],
+  ]);
+  expect(results[1].response.result.rows).toEqual([
+    [{ type: "text", value: "abab" }],
+  ]);
+  expect(results[2].type).toBe("error");
+  expect(results[2].error.message).toMatch(/bound arguments/);
 });
 
 test("stored SQL belongs to its baton and closes independently of the stream", async () => {

@@ -128,7 +128,7 @@ impl Database {
             let id = Uuid::parse_str(parts.next().ok_or_else(invalid)?).map_err(|_| invalid())?;
             let kind = parts.next().ok_or_else(invalid)?;
             if revision == 0
-                || !matches!(kind, "images" | "wal" | "patches")
+                || !matches!(kind, "images" | "patches")
                 || parts.next().is_some()
                 || entry.size != 32
             {

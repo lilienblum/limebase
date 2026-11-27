@@ -53,7 +53,6 @@ export function decodeCommit(bytes: Uint8Array) {
         mac: Uint8Array;
       };
     };
-    wal?: { parent: StoredReceipt; offset: number };
     patch?: { parent: StoredReceipt; indices: number[] };
   };
 }

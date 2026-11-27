@@ -10,7 +10,7 @@ use turso_parser::{
     parser::Parser,
 };
 
-use crate::{Database, Error, Payload, Receipt, Result, Transaction, image::WorkingImage};
+use crate::{Database, Error, Receipt, Result, Transaction, image::WorkingImage};
 
 pub(super) struct Writer {
     engine: turso::Database,
@@ -22,7 +22,6 @@ pub(super) struct Writer {
 
 struct Published {
     tip: Option<Receipt>,
-    incremental: bool,
     image: WorkingImage,
     wal: WalCursor,
 }
@@ -103,7 +102,6 @@ impl Database {
         }
         let published = Published {
             tip,
-            incremental: history.last().is_some_and(|r| r.format >= 2),
             image: output,
             wal: WalCursor::default(),
         };
@@ -164,8 +162,7 @@ impl Writer {
             concurrent: Some(self.clone()),
             connection,
             image: self.image.clone(),
-            incremental: db.incremental,
-            baseline: None,
+            parent: None,
         })
     }
 
@@ -201,20 +198,15 @@ impl Writer {
         }
         state.wal.apply(&self.image, &state.image, frames)?;
         state.image.set_wal_header(&tx.db.key)?;
-        state.incremental |= tx.incremental;
-        tx.incremental = state.incremental;
-        let (payload, bytes, hashes) =
+        let (bytes, patch) =
             if let (Some(file), Some(parent)) = (&state.image.patch_file, state.tip) {
                 let (patch, bytes, hashes) = file.patch(parent, state.image.io.as_ref())?;
                 file.finish_patch()?;
-                (Some(Payload::Patch(patch)), bytes, Some(hashes))
+                (bytes, Some((patch, hashes)))
             } else {
-                let kind = (tx.incremental || self.epoch.is_some()).then_some(Payload::Checkpoint);
-                (kind, state.image.bytes()?, None)
+                (state.image.bytes()?, None)
             };
-        let prepared = tx
-            .prepare_payload(self.epoch, false, payload, bytes, hashes)
-            .await?;
+        let prepared = tx.prepare_payload(self.epoch, false, bytes, patch).await?;
         let receipt = prepared.publish().await?;
         state.tip = Some(receipt);
         *guard = Some(state);

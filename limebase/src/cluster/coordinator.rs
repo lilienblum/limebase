@@ -61,7 +61,7 @@ impl Control {
             return false;
         };
         self.client
-            .post(url.join("v3/pipeline").expect("validated HTTP base"))
+            .post(url.join("v1/pipeline").expect("validated HTTP base"))
             .bearer_auth(token)
             .timeout(TICK)
             .header(WRITER_PROBE, kind)
@@ -84,7 +84,7 @@ impl Control {
         let Some(token) = self.sql_token.get() else {
             return false;
         };
-        let Ok(endpoint) = url.join("v3/pipeline") else {
+        let Ok(endpoint) = url.join("v1/pipeline") else {
             return false;
         };
         let Ok(reply) = self

@@ -11,6 +11,10 @@ pub(crate) struct SignedIndex {
     pub mac: Bytes,
 }
 
+impl SignedIndex {
+    pub(crate) const VERSION: u32 = 1;
+}
+
 #[derive(Clone, PartialEq, prost::Message)]
 pub(super) struct Root {
     #[prost(message, optional, tag = "1")]

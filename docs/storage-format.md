@@ -14,16 +14,14 @@ Keep every published slot and its referenced objects. A scan treats the first ab
 
 ## Commit records
 
-Current writers encode each record as Protobuf. The format number describes what the payload means, independently of its wire encoding. Readers also accept MessagePack and JSON records in existing histories. Receipts use unsigned 64-bit revisions and 16-byte UUIDs. The payload digest is SHA-256 over the exact stored bytes. [Commit schema](../limebase/proto/commit.proto) · [Compatibility tests and frozen fixtures](../limebase/tests/storage_compat.rs)
+Each numbered slot contains a Protobuf commit record. The checkpoint and patch field tags identify v1. Receipts use unsigned 64-bit revisions and 16-byte UUIDs. The payload digest is SHA-256 over the exact stored bytes. [Commit schema](../limebase/proto/commit.proto)
 
-| Format | Payload                                                | Recovery rule                                                                                                                                                                                                 |
-| ------ | ------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 1      | A full encrypted Turso checkpoint in `images/<uuid>`   | Verify the digest and open the image with the database key.                                                                                                                                                   |
-| 2      | A checkpoint or a committed WAL suffix in `wal/<uuid>` | Start at the latest checkpoint. A WAL segment must match the previous receipt and the byte offset where it continues the WAL.                                                                                 |
-| 3      | A checkpoint or WAL suffix with a writer epoch         | Apply the format-2 rules and track the receipt that granted writer ownership.                                                                                                                                 |
-| 4      | Changed encrypted ranges in `patches/<uuid>`           | Verify the signed map and parent receipt. Retain the specified prefix of the previous image, apply the changed ranges, and use the recorded logical length. An ownership transfer can publish an empty patch. |
+| Payload                                      | Recovery rule                                                                                                                                                                                                 |
+| -------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Encrypted checkpoint at `images/<uuid>`      | Verify the digest or the signed range index and open with the database key.                                                                                                                                   |
+| Changed encrypted ranges at `patches/<uuid>` | Verify the signed map and parent receipt. Retain the specified prefix of the previous image, apply the changed ranges, and use the recorded logical length. An ownership transfer can publish an empty patch. |
 
-A WAL sequence starts with the native WAL header. Each segment finishes on a commit frame. Recovery verifies the header, frame boundaries, salts, rolling checksums, and commit marker before exposing a snapshot. An invalid published tail fails the open. Use `limebase dump` for a plaintext SQLite file suitable for the `sqlite3` shell. [WAL recovery](../limebase/src/storage.rs)
+Prefixes written by older builds need a migration. Stop existing writers, then export each database with `limebase dump` from the previous build. Run `limebase import` with the new build and a fresh prefix. The import starts a new history at revision 1. Use a fresh cluster namespace and replica directories for the new deployment.
 
 ## Concurrent writers
 
@@ -39,7 +37,7 @@ The shared `checkpoint-hint-v1` locates a checkpoint. The signed `recovery-index
 
 ## Cluster ownership and replicas
 
-One leader conditionally renews `cluster/v2/lease` for the deployment. The lease points to an immutable membership snapshot in `cluster/v2/directories/`. On takeover the successor publishes a writer epoch in each database’s own history. This fences the former writer and allows healthy databases to resume independently if another database is damaged. The cluster can replace a silent owner after observing six seconds without a renewed heartbeat. Replacing an owner that continues renewing during a network partition requires a majority of recorded voters. [Cluster state schema](../limebase/proto/cluster.proto) · [Election implementation](../limebase/src/cluster/election.rs)
+One leader conditionally renews `cluster/v1/lease` for the deployment. The lease points to an immutable membership snapshot in `cluster/v1/directories/`. On takeover the successor publishes a writer epoch in each database’s own history. This fences the former writer and allows healthy databases to resume independently if another database is damaged. The cluster can replace a silent owner after observing six seconds without a renewed heartbeat. Replacing an owner that continues renewing during a network partition requires a majority of recorded voters. [Cluster state schema](../limebase/proto/cluster.proto) · [Election implementation](../limebase/src/cluster/election.rs)
 
 Replicas restore a verified snapshot, then stream published changes in order from the leader. A broken stream resumes from the last locally verified receipt after catching up from storage. A new member can serve an indexed replica read before its background download finishes. The database status route `GET /cluster/v1/status` reports `seed_download_complete`. Configure peer proxies to stream responses without buffering and allow idle intervals longer than the five-second heartbeat. [Deployment and client routing](../README.md#serve-a-cluster)
 

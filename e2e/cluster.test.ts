@@ -1,6 +1,4 @@
 import { describe, expect, onTestFinished, test } from "bun:test";
-import { createClient } from "@libsql/client";
-import { connect as connectTurso } from "@tursodatabase/serverless";
 import { connect, createServer, type Socket } from "node:net";
 import { join } from "node:path";
 import {
@@ -11,7 +9,7 @@ import {
   nodeAddresses,
   testCluster,
 } from "./cluster-scenarios";
-import { authToken, buildTestServer, eventually, workspace } from "./fixtures";
+import { buildTestServer, eventually, workspace } from "./fixtures";
 
 describe.serial("Filesystem cluster", () => {
   buildTestServer();
@@ -68,35 +66,31 @@ describe.serial("Filesystem cluster", () => {
     }, 30_000);
   }, 60_000);
 
-  test("SDK connection URLs select read-only routing under a named database mount", async () => {
+  test("replica URLs select read-only routing under a named database mount", async () => {
     const { startNode } = await clusterWorkspace("read-url", ["orders"]);
     const [origin] = nodeAddresses(1);
     const member = origin + "/foobar";
     await startNode(member);
     const database = member + "/databases/orders";
     await leaderOf([database]);
-    const write = createClient({ url: database + "/", authToken });
-    const replica = createClient({
-      url: database + "/replica/",
-      authToken,
-    });
-    const turso = connectTurso({ url: database + "/replica/", authToken });
-    onTestFinished(async () => {
-      write.close();
-      replica.close();
-      await turso.close();
-    });
-    await write.execute("CREATE TABLE items AS SELECT 7 AS id");
+    await execute(database, "CREATE TABLE items AS SELECT 7 AS id");
+    const replica = database + "/replica";
     const select = "SELECT id FROM items";
-    await eventually(async () => expect((await turso.get(select)).id).toBe(7));
-    const tx = await replica.transaction("read");
-    expect((await tx.execute(select)).rows[0].id).toBe(7);
-    await tx.commit();
+    const rows = [[{ type: "integer", value: "7" }]];
+    await eventually(async () =>
+      expect((await execute(replica, select)).result.rows).toEqual(rows),
+    );
+    const tx = await execute(replica, "BEGIN");
+    await expect(
+      execute(database, select, { baton: tx.baton }),
+    ).rejects.toThrow(/^HTTP 400: .*baton/);
+    const read = await execute(replica, select, { baton: tx.baton });
+    expect(read.result.rows).toEqual(rows);
+    await execute(replica, "COMMIT", { baton: read.baton });
 
     const insert = "INSERT INTO items VALUES (8)";
     const readOnly = /readonly|read.only|read replica/i;
-    await expect(replica.execute(insert)).rejects.toThrow(readOnly);
-    await expect(turso.run(insert)).rejects.toThrow(readOnly);
+    await expect(execute(replica, insert)).rejects.toThrow(readOnly);
 
     const pending = await execute(database, "BEGIN IMMEDIATE");
     await expect(
@@ -104,35 +98,23 @@ describe.serial("Filesystem cluster", () => {
     ).rejects.toThrow(/^HTTP 400: .*baton/);
     await execute(database, "ROLLBACK", { baton: pending.baton });
 
-    for (const suffix of ["/local/", "/read/local/", "/read/replica/"]) {
-      const obsolete = createClient({ url: database + suffix, authToken });
-      try {
-        await expect(obsolete.execute(insert)).rejects.toThrow(/404/);
-      } finally {
-        obsolete.close();
-      }
+    for (const suffix of ["/local", "/read/local", "/read/replica"]) {
+      await expect(execute(database + suffix, insert)).rejects.toThrow(
+        /^HTTP 404:/,
+      );
     }
-    for (const [path, token, mode, status] of [
-      ["/replica", "invalid", "replica", 401],
-      ["/replica", authToken, "leader", 400],
-      ["", authToken, "local", 400],
-    ] as const) {
-      const response = await fetch(database + path + "/v3/pipeline", {
-        method: "POST",
-        headers: {
-          authorization: "Bearer " + token,
-          "content-type": "application/json",
-          "x-limebase-read": mode,
-        },
-        body: JSON.stringify({
-          requests: [{ type: "execute", stmt: { sql: insert } }],
-        }),
-      });
-      expect(response.status).toBe(status);
-    }
-    expect((await write.execute(select)).rows.map((row) => row.id)).toEqual([
-      7,
-    ]);
+    const unauthorized = await fetch(replica + "/v1/pipeline", {
+      method: "POST",
+      headers: {
+        authorization: "Bearer invalid",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        requests: [{ type: "execute", stmt: { sql: select } }],
+      }),
+    });
+    expect(unauthorized.status).toBe(401);
+    expect((await execute(database, select)).result.rows).toEqual(rows);
   }, 60_000);
 
   test("a named replica cannot use its authoritative directory for its local copy", async () => {

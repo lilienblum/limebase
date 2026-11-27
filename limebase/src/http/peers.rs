@@ -114,7 +114,6 @@ pub(crate) fn database_routes(db: Cluster, token: Arc<String>) -> Router {
                     .ok_or(StatusCode::SERVICE_UNAVAILABLE)
             }),
         )
-        .route("/cluster/v1/next", post(next_change))
         .route("/cluster/v1/stream", post(subscribe))
         .route_layer(middleware::from_fn_with_state(
             token,
@@ -142,21 +141,6 @@ fn readiness(ready: bool) -> StatusCode {
         StatusCode::NO_CONTENT
     } else {
         StatusCode::SERVICE_UNAVAILABLE
-    }
-}
-
-async fn next_change(
-    State(db): State<Cluster>,
-    Json(after): Json<Option<Receipt>>,
-) -> Result<Response, (StatusCode, String)> {
-    match db.next_change(after).await {
-        Ok(Some(change)) => {
-            let chunks = change.into_chunks().map(Ok::<_, std::convert::Infallible>);
-            Ok(Body::from_stream(futures_util::stream::iter(chunks)).into_response())
-        }
-        Ok(None) => Ok(StatusCode::NO_CONTENT.into_response()),
-        Err(err @ crate::Error::Conflict(_)) => Err((StatusCode::CONFLICT, err.to_string())),
-        Err(err) => Err((StatusCode::SERVICE_UNAVAILABLE, err.to_string())),
     }
 }
 

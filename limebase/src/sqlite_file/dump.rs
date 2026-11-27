@@ -95,11 +95,9 @@ struct Dump {
 impl Dump {
     async fn open(tx: Transaction) -> Result<Self> {
         let receipt = tx
-            .baseline
-            .as_ref()
-            .ok_or_else(|| Error::Invalid("database has no committed revision".into()))?
-            .receipt;
-        // Fold committed WAL pages into the private image, leaving the bucket untouched.
+            .parent
+            .ok_or_else(|| Error::Invalid("database has no committed revision".into()))?;
+        // Close the private SQL transaction before reading its checkpointed image.
         tx.connection.execute("ROLLBACK", ()).await?;
         tx.checkpoint_wal().await?;
         let image = &tx.image;
@@ -179,7 +177,6 @@ impl Database {
     /// Write `dump.sqlite` into an existing, private, exclusively owned state
     /// directory. Reusing the directory resumes the original revision, including
     /// after newer commits. Each retry verifies the saved plaintext on disk.
-    /// Historical formats without range maps still require restoring their checkpoint.
     pub async fn dump_sqlite_resumable(&self, state_dir: &Path) -> Result<Receipt> {
         let permit = self.admission.clone().read_owned().await;
         let (mut history, new_pin) = match Pin::read(self, &state_dir.join("dump.pin"))? {

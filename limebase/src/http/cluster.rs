@@ -6,7 +6,7 @@ use axum::{
     Router,
     body::{Body, Bytes},
     extract::{FromRequest, Request, State},
-    http::{HeaderMap, HeaderValue, StatusCode, header},
+    http::{HeaderMap, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
 };
@@ -19,7 +19,6 @@ use crate::{
     http::{self, App, COMMIT_REVISION, Failure, Server},
 };
 
-const READ: &str = "x-limebase-read";
 use crate::cluster::{FORWARDED, WRITER_PROBE};
 const MIN_REVISION: &str = "x-limebase-min-revision";
 
@@ -33,14 +32,14 @@ fn cluster_router(cluster: Cluster, token: String) -> Router {
         leader: Mutex::new(None),
         cluster,
     });
-    let routes = |mode: Option<&'static str>| {
+    let routes = |mode: ReadMode| {
         http::sql_routes().route_layer(middleware::from_fn_with_state(
             (sql.clone(), mode),
             route_query,
         ))
     };
-    routes(None)
-        .nest("/replica", routes(Some("replica")))
+    routes(ReadMode::Leader)
+        .nest("/replica", routes(ReadMode::Replica))
         .route_layer(middleware::from_fn_with_state(
             Arc::new(token),
             http::authorize,
@@ -88,14 +87,10 @@ enum ReadMode {
 }
 
 impl ReadMode {
-    fn parse(value: &[u8]) -> Result<Self, Failure> {
-        match value {
-            b"replica" => Ok(Self::Replica),
-            b"leader" => Ok(Self::Leader),
-            _ => Err((
-                StatusCode::BAD_REQUEST,
-                "expected replica or leader read mode".into(),
-            )),
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Replica => "replica",
+            Self::Leader => "leader",
         }
     }
 }
@@ -114,34 +109,27 @@ fn unavailable() -> Failure {
 impl ClusterSql {
     async fn destination(
         &self,
-        headers: &HeaderMap,
+        mode: ReadMode,
         baton: Option<&str>,
-        minimum: u64,
+        minimum: Option<u64>,
     ) -> Result<Destination, Failure> {
-        let requested = headers
-            .get(READ)
-            .map(|h| ReadMode::parse(h.as_bytes()))
-            .transpose()?;
-        let (mode, owner) = if let Some(baton) = baton {
+        let owner = if let Some(baton) = baton {
             let mut fields = baton.splitn(3, '.');
-            // Resolve the issuing node in today's directory. Joining, moving or
-            // retiring another member cannot change which server owns a session.
+            // Resolve the issuing node in today's directory. Membership changes
+            // leave the session with the node that issued it.
             let node = fields
                 .next()
                 .and_then(|s| s.parse::<Uuid>().ok())
                 .ok_or_else(invalid_baton)?;
-            let mode = fields
-                .next()
-                .and_then(|s| ReadMode::parse(s.as_bytes()).ok())
-                .ok_or_else(invalid_baton)?;
-            if fields.next().is_none() || requested.is_some_and(|read| read != mode) {
+            if fields.next() != Some(mode.as_str()) || fields.next().is_none() {
                 return Err(invalid_baton());
             }
-            (mode, Some(node))
+            Some(node)
         } else {
-            (requested.unwrap_or(ReadMode::Leader), None)
+            None
         };
-        if mode != ReadMode::Leader {
+        if mode == ReadMode::Replica {
+            let minimum = minimum.unwrap_or(0);
             if let Some(id) = owner.filter(|id| *id != self.cluster.node_id()) {
                 let node = self
                     .cluster
@@ -177,7 +165,7 @@ impl ClusterSql {
                 None,
             ));
         }
-        if headers.contains_key(MIN_REVISION) {
+        if minimum.is_some() {
             return Err((
                 StatusCode::BAD_REQUEST,
                 "minimum revision requires a replica read".into(),
@@ -211,6 +199,7 @@ impl ClusterSql {
     async fn forward(
         &self,
         mut peer: Url,
+        mode: ReadMode,
         path: &str,
         headers: &HeaderMap,
         body: Bytes,
@@ -218,12 +207,15 @@ impl ClusterSql {
         if headers.contains_key(FORWARDED) {
             return Err(unavailable());
         }
-        // Axum strips the local mount prefix before dispatching to these
-        // Hrana routes. Resolve that same route beneath the target's mount.
-        peer.path_segments_mut()
-            .expect("HTTP base URL")
-            .pop_if_empty()
-            .extend(path.trim_start_matches('/').split('/'));
+        // Axum strips nested mounts. Restore the replica path beneath the target URL.
+        {
+            let mut segments = peer.path_segments_mut().expect("HTTP base URL");
+            segments.pop_if_empty();
+            if mode == ReadMode::Replica {
+                segments.push("replica");
+            }
+            segments.extend(path.trim_start_matches('/').split('/'));
+        }
         let mut request = self
             .cluster
             .sql_client()
@@ -233,7 +225,6 @@ impl ClusterSql {
         for name in [
             header::AUTHORIZATION.as_str(),
             header::CONTENT_TYPE.as_str(),
-            READ,
             MIN_REVISION,
         ] {
             if let Some(value) = headers.get(name) {
@@ -264,28 +255,13 @@ impl ClusterSql {
 }
 
 async fn route_query(
-    State((sql, url_mode)): State<(Arc<ClusterSql>, Option<&'static str>)>,
+    State((sql, mode)): State<(Arc<ClusterSql>, ReadMode)>,
     request: Request,
     next: Next,
 ) -> Result<Response, Failure> {
     // Preserve the original body when proxying (including int64s and blobs).
     // Use Axum's size-limited extractor on both local and forwarded requests.
     let (mut parts, body) = request.into_parts();
-    if let Some(mode) = url_mode {
-        if parts
-            .headers
-            .get_all(READ)
-            .iter()
-            .any(|value| value != mode)
-        {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                "read mode conflicts with connection URL".into(),
-            ));
-        }
-        // Carry the connection's mode through the existing peer forwarding protocol.
-        parts.headers.insert(READ, HeaderValue::from_static(mode));
-    }
     let body = match Bytes::from_request(Request::from_parts(parts.clone(), body), &()).await {
         Ok(body) => body,
         Err(err) => return Ok(err.into_response()),
@@ -335,14 +311,13 @@ async fn route_query(
                 .and_then(|s| s.parse::<u64>().ok())
                 .ok_or((StatusCode::BAD_REQUEST, "invalid minimum revision".into()))
         })
-        .transpose()?
-        .unwrap_or(0);
+        .transpose()?;
     match sql
-        .destination(&parts.headers, envelope.baton.as_deref(), minimum)
+        .destination(mode, envelope.baton.as_deref(), minimum)
         .await?
     {
         Destination::Peer(peer) => {
-            sql.forward(peer, parts.uri.path(), &parts.headers, body)
+            sql.forward(peer, mode, parts.uri.path(), &parts.headers, body)
                 .await
         }
         Destination::Here(app, epoch) => {

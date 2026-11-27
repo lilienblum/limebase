@@ -22,17 +22,13 @@ export LIMEBASE_AUTH_TOKEN=local-dev-token
 limebase query --url http://127.0.0.1:8080/ 'SELECT 1 AS ready'
 ```
 
-For TypeScript, install `@libsql/client` and connect to the same URL.
+The SQL HTTP API exposes `POST /v1/pipeline` for requests and `POST /v1/cursor` for NDJSON batch results.
 
-```ts
-import { createClient } from "@libsql/client";
-
-const db = createClient({
-  url: "http://127.0.0.1:8080/",
-  authToken: "local-dev-token",
-});
-console.log((await db.execute("SELECT 1 AS ready")).rows);
-db.close();
+```sh
+curl http://127.0.0.1:8080/v1/pipeline \
+  -H "Authorization: Bearer $LIMEBASE_AUTH_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"requests":[{"type":"execute","stmt":{"sql":"SELECT 1 AS ready"}},{"type":"close"}]}'
 ```
 
 ## Performance
@@ -64,6 +60,8 @@ Start the server with `limebase --s3` to use Amazon S3, Cloudflare R2, or RustFS
 
 On AWS, omit explicit credentials to use an EC2 instance profile, ECS task role, or EKS workload identity. The credential provider uses the role settings supplied by the platform.
 
+Limebase stores commits as unversioned Protobuf records using the v1 schema. To upgrade an existing prefix from an older build, export with that build and import into a fresh prefix. [Storage migration](docs/storage-format.md#commit-records)
+
 ## Serve a cluster
 
 Give every member the same bucket, prefix, encryption key, client token, and separate `LIMEBASE_REPLICATION_TOKEN` for peer traffic. Each member needs its own replica directory and a URL that peers can reach directly. For example, run this on the first member behind an HTTPS proxy, then start the others with their own advertised URLs.
@@ -83,7 +81,7 @@ The example stores the databases under `tenants/main/` and `tenants/reports/`. T
 | `/ready`                                                      | Returns 204 when the member can serve at least one declared database, otherwise 503. |
 | `/databases/main/ready/leader`, `/databases/main/ready/local` | Check the path to the writer or the local replica for this database.                 |
 
-For an unnamed database, use `/` and `/replica/`. **Keep the trailing slash in SDK database URLs** so the client appends its SQL path under the intended route. If the advertised URL includes a mount such as `/storage`, include it in the client and health-check paths and preserve it at the reverse proxy.
+Append `v1/pipeline` or `v1/cursor` to the database URL. For an unnamed database, use `/` and `/replica/` as the base paths. If the advertised URL includes a mount such as `/storage`, include it in the client and health-check paths and preserve it at the reverse proxy.
 
 ![How requests reach the leader, the local replica, or a snapshot in storage.](docs/cluster-routing.svg)
 
@@ -91,7 +89,7 @@ For an unnamed database, use `/` and `/replica/`. **Keep the trailing slash in S
 
 The SQL service uses row-level MVCC for autocommit `INSERT`, `UPDATE`, and `DELETE`. Use `BEGIN CONCURRENT` to let multi-statement transactions update independent rows at the same time. On `SQLITE_BUSY`, retry the whole transaction. Use `BEGIN IMMEDIATE` to reserve the writer for schema changes. For an imported SQLite table that has only SQLite’s AUTOINCREMENT sequence, standalone inserts use the exclusive writer automatically. Use `BEGIN IMMEDIATE` for explicit transactions that insert into that table.
 
-A successful HTTP commit returns `x-limebase-commit-revision`. Send it as `x-limebase-min-revision` on a replica read to see at least that revision. A member can open the committed snapshot from the bucket when its local copy is behind. It returns 503 if the requested snapshot is unavailable. An open transaction stays on its original node and snapshot. Requesting a newer revision inside that transaction returns 409.
+A successful HTTP commit returns `x-limebase-commit-revision`. Send it as `x-limebase-min-revision` on a replica read to see at least that revision. A member can open the committed snapshot from the bucket when its local copy is behind. It returns 503 if the requested snapshot is unavailable. An open transaction stays on its original node and snapshot. Send its baton through the same leader or replica path. Requesting a newer revision inside that transaction returns 409.
 
 ### Recover a member
 

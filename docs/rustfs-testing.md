@@ -6,13 +6,13 @@ Run commands from the repository root. Mise supplies the pinned Rust, Bun, and S
 
 | Command               | What it checks                                                                                                                             |
 | --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
-| `mise run test`       | Formatting, Clippy, TypeScript, Rust workspace tests, SDK requests, and the filesystem and RustFS end-to-end suites.                       |
+| `mise run test`       | Formatting, Clippy, TypeScript, Rust workspace tests, HTTP requests, and the filesystem and RustFS end-to-end suites.                      |
 | `mise run e2e rustfs` | S3-compatible publication, failure recovery, failover, replica reads, and SQLite transfers on local RustFS.                                |
 | `mise run e2e scale`  | A 100-process local cluster. Pauses and interrupts replica streams, kills the leader, and verifies data across all members after takeover. |
 | `mise run e2e s3`     | Storage and cluster scenarios against an existing Amazon S3 bucket.                                                                        |
 | `mise run e2e r2`     | The cloud storage scenarios against an existing Cloudflare R2 bucket.                                                                      |
 
-For a focused Rust check, run `cargo test --locked --workspace --test http_service` for the Axum and Hyper embedding paths or `cargo test --locked -p limebase --test storage_compat` for frozen bucket histories. [Embedding tests](../limebase/tests/http_service.rs) · [Storage compatibility tests](../limebase/tests/storage_compat.rs)
+For a focused Rust check, run `cargo test --locked --workspace --test http_service` for the Axum and Hyper embedding paths or `bun test ./e2e/sqlite-file.test.ts` for checkpoint and patch export. [Embedding tests](../limebase/tests/http_service.rs) · [SQLite file tests](../e2e/sqlite-file.test.ts)
 
 ### Cloud test settings
 

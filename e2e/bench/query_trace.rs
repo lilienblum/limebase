@@ -12,7 +12,7 @@ use object_store::{
 tokio::task_local!(static INDEXED_QUERY: ());
 
 pub async fn scope(req: Request, next: Next) -> Response {
-    if req.uri().path().ends_with("/replica/v3/pipeline") {
+    if req.uri().path().ends_with("/replica/v1/pipeline") {
         INDEXED_QUERY.scope((), next.run(req)).await
     } else {
         next.run(req).await

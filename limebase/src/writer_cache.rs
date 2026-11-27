@@ -117,7 +117,7 @@ impl Database {
         Ok(bytes)
     }
 
-    // Eager checkpoints and legacy WAL segments have one whole-object digest.
+    // Checkpoints can be verified using their whole-object digest.
     // Only SQL restoration uses this path. Reconciliation of a lost PUT reply
     // must always read the object from the authoritative store.
     pub(crate) async fn read_snapshot_payload(&self, record: &Record) -> Result<Bytes> {
@@ -135,7 +135,7 @@ impl Database {
             .read_verified_from(cache.bucket.as_ref(), &self.prefix)
             .await?;
         if self.read_only {
-            // Legacy checkpoints and WAL segments have only a whole-object digest.
+            // Verify the whole object before trusting a cached checkpoint.
             let _ = cache.disk.put(&path, bytes.clone().into()).await;
         }
         Ok(bytes)

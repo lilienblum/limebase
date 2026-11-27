@@ -88,7 +88,7 @@ async function query(
   } = {},
 ) {
   const database = local ? url + "/replica" : url;
-  const response = await fetch(database + "/v3/pipeline", {
+  const response = await fetch(database + "/v1/pipeline", {
     method: "POST",
     signal: AbortSignal.timeout(60_000),
     headers: {

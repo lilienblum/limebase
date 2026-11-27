@@ -19,7 +19,7 @@ pub(crate) struct CheckpointIndex {
 }
 
 impl Database {
-    fn recovery_index_path(&self) -> Path {
+    pub(crate) fn recovery_index_path(&self) -> Path {
         self.prefix.child("recovery-index-v1")
     }
 
@@ -119,7 +119,7 @@ impl Database {
             for digest in before.difference(&after) {
                 let key = self
                     .prefix
-                    .child("recovery-packs-v2")
+                    .child("recovery-packs-v1")
                     .child(hex::encode(digest));
                 let _ = self.store.delete(&key).await;
             }
@@ -139,7 +139,7 @@ impl CheckpointIndex {
             db,
             Arc::new(files),
             Path::from(name),
-            b"limebase/local-checkpoint/formats-1-2/v1\0",
+            b"limebase/local-checkpoint-hint/protobuf/v1\0",
         ))
     }
 
@@ -148,14 +148,16 @@ impl CheckpointIndex {
             db,
             db.store.clone(),
             db.prefix.child("checkpoint-hint-v1"),
-            b"limebase/shared-checkpoint/v1\0",
+            b"limebase/shared-checkpoint-hint/protobuf/v1\0",
         )
     }
 
     fn at(db: &Database, files: Arc<dyn ObjectStore>, path: Path, domain: &[u8]) -> Self {
         let mut signer = Hmac::new_from_slice(&db.key).expect("HMAC accepts a 32-byte key");
         signer.update(domain);
-        signer.update(db.prefix.as_ref().as_bytes());
+        let prefix = db.prefix.as_ref().as_bytes();
+        signer.update(&(prefix.len() as u64).to_be_bytes());
+        signer.update(prefix);
         Self {
             files,
             path,
@@ -165,7 +167,6 @@ impl CheckpointIndex {
 
     fn hint_mac(&self, body: &[u8]) -> Hmac<Sha256> {
         let mut mac = self.signer.clone();
-        mac.update(b"\0protobuf/v2\0");
         mac.update(body);
         mac
     }
@@ -176,26 +177,15 @@ impl CheckpointIndex {
             return None;
         }
         let bytes = file.bytes().await.ok()?;
-        let receipt = if bytes.len() == 56 {
-            // Legacy hints held the revision, UUID and HMAC at fixed offsets.
-            let mut mac = self.signer.clone();
-            mac.update(&bytes[..24]);
-            mac.verify_slice(&bytes[24..]).ok()?;
-            Receipt {
-                revision: u64::from_be_bytes(bytes[..8].try_into().ok()?),
-                id: uuid::Uuid::from_slice(&bytes[8..24]).ok()?,
-            }
-        } else {
-            let hint = crate::patch::SignedIndex::decode(bytes).ok()?;
-            if hint.version != 2 {
-                return None;
-            }
-            self.hint_mac(&hint.body).verify_slice(&hint.mac).ok()?;
-            crate::storage::ProtoReceipt::decode(hint.body)
-                .ok()?
-                .try_into()
-                .ok()?
-        };
+        let hint = crate::patch::SignedIndex::decode(bytes).ok()?;
+        if hint.version != crate::patch::SignedIndex::VERSION {
+            return None;
+        }
+        self.hint_mac(&hint.body).verify_slice(&hint.mac).ok()?;
+        let receipt: Receipt = crate::storage::ProtoReceipt::decode(hint.body)
+            .ok()?
+            .try_into()
+            .ok()?;
         let record = db.record(receipt.revision).await.ok().flatten()?;
         (record.receipt == receipt && record.is_checkpoint()).then_some(record)
     }
@@ -206,7 +196,7 @@ impl CheckpointIndex {
             .into();
         let tag = self.hint_mac(&body).finalize().into_bytes();
         let bytes = crate::patch::SignedIndex {
-            version: 2,
+            version: crate::patch::SignedIndex::VERSION,
             body,
             mac: Bytes::copy_from_slice(&tag),
         }
@@ -222,28 +212,26 @@ mod tests {
     use object_store::memory::InMemory;
 
     #[tokio::test]
-    async fn signed_protobuf_checkpoint_hint_and_legacy_pointer_resolve_the_same_slot() -> Result<()>
-    {
+    async fn signed_checkpoint_hint_checks_version_and_signature() -> Result<()> {
         let db = Database::new(Arc::new(InMemory::new()), Path::from("notes"), [42; 32]);
         let published = db.execute("CREATE TABLE t(n)", ()).await?;
         let hint = CheckpointIndex::shared(&db);
         hint.save(published).await;
         let raw = hint.files.get(&hint.path).await?.bytes().await?;
         let mut decoded = crate::patch::SignedIndex::decode(raw).unwrap();
-        assert_eq!(decoded.version, 2);
+        assert_eq!(decoded.version, 1);
         assert_eq!(hint.checkpoint(&db).await.unwrap().receipt, published);
-        decoded.version = 3;
+        decoded.version = 2;
         hint.files
             .put(&hint.path, decoded.encode_to_vec().into())
             .await?;
         assert!(hint.checkpoint(&db).await.is_none());
-        let mut legacy = Vec::from(published.revision.to_be_bytes());
-        legacy.extend_from_slice(published.id.as_bytes());
-        let mut mac = hint.signer.clone();
-        mac.update(&legacy);
-        legacy.extend_from_slice(&mac.finalize().into_bytes());
-        hint.files.put(&hint.path, legacy.into()).await?;
-        assert_eq!(hint.checkpoint(&db).await.unwrap().receipt, published);
+        decoded.version = 1;
+        decoded.mac = Bytes::from_static(&[0; 32]);
+        hint.files
+            .put(&hint.path, decoded.encode_to_vec().into())
+            .await?;
+        assert!(hint.checkpoint(&db).await.is_none());
         Ok(())
     }
 }

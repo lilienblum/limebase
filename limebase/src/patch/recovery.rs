@@ -1,6 +1,5 @@
 //! Signed snapshots of live patch locations. A small snapshot lives in its
 //! root. Larger roots describe independent, immutable groups of logical ranges.
-mod legacy;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests;
 mod wire;
@@ -24,7 +23,7 @@ const MAX_EXTENTS: usize = (MAX_RECOVERY_INDEX_BYTES - 104) / 80;
 const GROUP: u64 = 512;
 const INLINE: usize = 256;
 const MAX_BLOCK_BYTES: usize = 64 * 1024;
-const DOMAIN: &[u8] = b"limebase/range-recovery-index/protobuf/v2\0";
+const DOMAIN: &[u8] = b"limebase/range-recovery-index/protobuf/v1\0";
 
 fn invalid() -> Error {
     Error::Invalid("invalid checkpoint recovery index".into())
@@ -39,7 +38,7 @@ fn mac(db: &Database, domain: &[u8], bytes: &[u8]) -> Hmac<Sha256> {
 }
 fn pack_path(db: &Database, digest: &[u8]) -> Path {
     db.prefix
-        .child("recovery-packs-v2")
+        .child("recovery-packs-v1")
         .child(hex::encode(digest))
 }
 
@@ -125,12 +124,10 @@ impl Block {
                 .ok_or_else(invalid)?;
             History::check_successor(Some(&previous), &record)?;
             match &record.payload {
-                Some(crate::storage::Payload::Patch(patch)) => {
+                crate::storage::Payload::Patch(patch) => {
                     let start = self.location.group * GROUP;
                     overlay.install_ranges(db, &record, patch, Some(start..start + GROUP))?;
                 }
-                // A subsequent patch contains the checkpointed WAL changes.
-                Some(crate::storage::Payload::Wal { .. }) => {}
                 _ => return Err(invalid()),
             }
             previous = record;
@@ -288,11 +285,8 @@ impl RecoveryIndex {
         if bytes.len() > MAX_RECOVERY_INDEX_BYTES {
             return Err(invalid());
         }
-        if bytes.starts_with(b"LBRANGE1") {
-            return legacy::decode(&bytes, db);
-        }
         let envelope = SignedIndex::decode(bytes).map_err(|_| invalid())?;
-        if envelope.version != 2 {
+        if envelope.version != SignedIndex::VERSION {
             return Err(invalid());
         }
         mac(db, DOMAIN, &envelope.body)
@@ -371,7 +365,7 @@ impl RecoveryIndex {
         checkpoint: Record,
         db: &Database,
     ) -> Result<History> {
-        let Some(crate::storage::Payload::Patch(patch)) = &tip.payload else {
+        let crate::storage::Payload::Patch(patch) = &tip.payload else {
             return Err(invalid());
         };
         patch.verify(db, tip)?;
@@ -420,7 +414,7 @@ impl History {
         );
         let tag = mac(source, DOMAIN, &body).finalize().into_bytes();
         let envelope = SignedIndex {
-            version: 2,
+            version: SignedIndex::VERSION,
             body,
             mac: Bytes::copy_from_slice(&tag),
         };

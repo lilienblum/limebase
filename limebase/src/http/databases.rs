@@ -1,72 +1,80 @@
 //! HTTP mounts for a node serving several named databases.
-use anyhow::Result;
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+use crate::{
+    Database,
+    cluster::{Cluster, Coordinator, DatabaseName, MemberConfig},
+};
+use anyhow::{Context, Result, ensure};
 use axum::{Router, extract::State, http::StatusCode, routing::get};
 use futures_util::{StreamExt, stream::FuturesUnordered};
-use reqwest::Url;
-use std::sync::Arc;
+use object_store::{local::LocalFileSystem, path::Path as ObjectPath};
 
-use crate::cluster::{Cluster, PeerTransport};
-pub use crate::cluster::{ClusterDatabases, DatabaseName};
-
-/// Open one cluster serving all declared databases below the member's base URL.
-/// Pass a map of sibling database prefixes on the same store to place the
-/// lease at their parent. For custom layouts, pass an explicit [`ClusterDatabases`].
-pub async fn cluster_router(
-    databases: impl Into<ClusterDatabases>,
-    local_dir: &std::path::Path,
-    node_url: &Url,
-    client_token: &str,
-    replication_token: &str,
-) -> Result<Router> {
-    cluster_router_with_transport(
-        databases,
-        local_dir,
-        node_url,
-        client_token,
-        replication_token,
-        PeerTransport::from_builder(PeerTransport::direct_builder)?,
-    )
-    .await
+pub(super) fn local_directory(
+    store: &LocalFileSystem,
+    prefix: &ObjectPath,
+) -> object_store::Result<PathBuf> {
+    // path_to_filesystem requires an object name. Its parent is the directory,
+    // including when the database uses the store root.
+    let mut directory = store.path_to_filesystem(&prefix.child("commits"))?;
+    directory.pop();
+    Ok(directory)
 }
 
-/// Open all named databases with the same host-configured peer transport.
-pub async fn cluster_router_with_transport(
-    databases: impl Into<ClusterDatabases>,
-    local_dir: &std::path::Path,
-    node_url: &Url,
-    client_token: &str,
-    replication_token: &str,
-    transport: PeerTransport,
-) -> Result<Router> {
-    Ok(cluster_router_with_handle(
-        databases,
-        local_dir,
-        node_url,
-        client_token,
-        replication_token,
-        transport,
-    )
-    .await?
-    .0)
+pub(super) fn check_named_prefixes(databases: &BTreeMap<DatabaseName, Database>) -> Result<()> {
+    // A nested prefix could put another database's objects inside a commit log.
+    let mut prefixes = Vec::new();
+    let mut directories = Vec::new();
+    for db in databases.values() {
+        let store = Arc::as_ptr(&db.store).cast::<()>();
+        prefixes.push((store, db.storage_prefix().parts().collect::<Vec<_>>()));
+        if let Some(local) = &db.local_store {
+            // Separate local store handles can name the same filesystem directory.
+            directories.push(local_directory(local, db.storage_prefix())?);
+        }
+    }
+    prefixes.sort_unstable();
+    directories.sort_unstable();
+    ensure!(
+        prefixes
+            .windows(2)
+            .all(|pair| pair[0].0 != pair[1].0 || !pair[1].1.starts_with(&pair[0].1))
+            && directories
+                .windows(2)
+                .all(|pair| !pair[1].starts_with(&pair[0])),
+        "named database storage prefixes must not overlap"
+    );
+    Ok(())
 }
 
 /// Open all named databases, retaining a node handle for graceful departure.
-pub async fn cluster_router_with_handle(
-    databases: impl Into<ClusterDatabases>,
-    local_dir: &std::path::Path,
-    node_url: &Url,
+pub(super) fn named_cluster_router(
+    coordination: &Database,
+    databases: BTreeMap<DatabaseName, Database>,
+    local_dir: &Path,
     client_token: &str,
-    replication_token: &str,
-    transport: PeerTransport,
+    config: MemberConfig,
 ) -> Result<(Router, Cluster)> {
-    crate::cluster::validate_token(client_token)?;
-    let databases = databases
-        .into()
-        .open(local_dir, node_url, replication_token, transport)?;
+    let peer_token = Arc::new(config.token.clone());
+    let first_name = databases
+        .keys()
+        .next()
+        .context("declare at least one database")?;
+    let coordinator = Coordinator::new(
+        coordination,
+        coordination.storage_prefix().clone(),
+        local_dir,
+        config,
+        Some(first_name.clone()),
+    )?;
     let mut clusters = Vec::with_capacity(databases.len());
     let mut routes = Router::new();
-    let peer_token = Arc::new(replication_token.to_owned());
-    for (name, cluster) in databases {
+    for (name, db) in databases {
+        let cluster = Cluster::attach(&coordinator, db, local_dir, Some(&name))?;
         routes = routes.nest(&name.mount_path(), cluster.router(client_token.to_owned())?);
         clusters.push(cluster);
     }
@@ -74,11 +82,7 @@ pub async fn cluster_router_with_handle(
         .first()
         .expect("a named cluster has at least one database")
         .clone();
-    routes = routes.merge(super::peers::control_routes(
-        handle.coordinator().clone(),
-        peer_token,
-        true,
-    ));
+    routes = routes.merge(super::peers::control_routes(coordinator, peer_token, true));
     Ok((
         routes.route("/ready", get(pool_ready).with_state(Arc::new(clusters))),
         handle,

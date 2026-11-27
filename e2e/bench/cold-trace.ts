@@ -63,7 +63,7 @@ export async function traceStorage(
     const bounds = range?.match(/^bytes=(\d+)-(\d+)$/);
     const bulk =
       request.method === "GET" &&
-      /^(images|patches|wal)\//.test(key) &&
+      /^(images|patches)\//.test(key) &&
       (!bounds || Number(bounds[2]) - Number(bounds[1]) + 1 > 65536);
     const call: Call = {
       start: performance.now(),

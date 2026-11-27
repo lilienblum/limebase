@@ -24,7 +24,7 @@ fn database(store: &Arc<InMemory>, prefix: &str) -> Database {
 
 async fn query(addr: SocketAddr, mount: &str) -> anyhow::Result<Value> {
     let reply = Client::new()
-        .post(format!("http://{addr}{mount}/v3/pipeline"))
+        .post(format!("http://{addr}{mount}/v1/pipeline"))
         .bearer_auth("client")
         .json(&json!({"requests":[{"type":"execute","stmt":{"sql":"SELECT 42","want_rows":true}}]}))
         .send()

@@ -2,20 +2,19 @@ syntax = "proto3";
 
 package limebase.storage.v1;
 
-// One raw Commit per numbered publication slot. The format, receipt,
-// sha256, and payload are mandatory. Writers emit format first to distinguish
-// their slots from older JSON and MessagePack encodings.
+// One raw Commit per numbered publication slot. Receipt, sha256, and payload
+// are mandatory. The payload field tags identify v1.
 message Commit {
-  uint32 format = 1;
+  reserved 1, 4, 5, 6, 9;
+  reserved "format", "wal";
   Receipt receipt = 2;
   bytes sha256 = 3;  // 32 raw bytes of the payload's digest.
-  oneof payload {
-    Checkpoint checkpoint = 4;
-    Wal wal = 5;
-    Patch patch = 6;
-  }
   Receipt epoch = 7;
   Receipt cluster_epoch = 8;
+  oneof payload {
+    Checkpoint checkpoint = 10;
+    Patch patch = 11;
+  }
 }
 
 message Receipt {
@@ -33,11 +32,6 @@ message CheckpointIndex {
   // Exactly one must be present. Hashes are concatenated 32-byte digests.
   optional bytes inline_hashes = 3;
   optional bytes block_hashes = 4;
-}
-
-message Wal {
-  Receipt parent = 1;
-  optional uint64 offset = 2; // Required, including at byte zero.
 }
 
 message Patch {

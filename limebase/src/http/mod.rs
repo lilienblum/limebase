@@ -2,14 +2,14 @@
 //! Use [`Limebase::hyper_service`] to forward Hyper requests or
 //! [`Limebase::router`] to mount the service in an Axum application.
 mod cluster;
-pub mod databases;
+mod databases;
 mod peers;
 mod service;
 pub use service::{ClusterConfig, Limebase, LimebaseConfig};
 
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -41,72 +41,17 @@ pub(crate) type Failure = (StatusCode, String);
 
 pub(crate) const COMMIT_REVISION: &str = "x-limebase-commit-revision";
 
-pub fn router(db: crate::Database, token: String, replication_token: Option<String>) -> Router {
+fn standalone_router(db: crate::Database, token: String) -> Router {
     let app = Server::new(db, String::new());
-    let mut routes = sql_routes()
-        .layer(Extension(app.clone()))
-        .route_layer(middleware::from_fn_with_state(Arc::new(token), authorize));
-    if !app.engine.db.is_read_only()
-        && let Some(token) = replication_token
-    {
-        routes = routes.merge(
-            Router::new()
-                .route("/replication/v1/next", post(next_change))
-                .with_state(app)
-                .route_layer(middleware::from_fn_with_state(Arc::new(token), authorize)),
-        );
-    }
-    routes
-}
-
-/// Serve SQL after the caller has recovered the local read replica. Until then
-/// authenticated SQL requests receive HTTP 503, independently of sibling routes.
-pub fn recovering_replica_router(token: String) -> (Router, impl FnOnce(&crate::ReadReplica)) {
-    let ready = Arc::new(OnceLock::<App>::new());
-    let routes = sql_routes()
-        .route_layer(middleware::from_fn_with_state(ready.clone(), replica_ready))
-        .route_layer(middleware::from_fn_with_state(Arc::new(token), authorize));
-    (routes, move |replica| {
-        ready.get_or_init(|| Server::new(replica.database().clone(), String::new()));
-    })
-}
-
-async fn replica_ready(
-    State(ready): State<Arc<OnceLock<App>>>,
-    mut req: Request,
-    next: Next,
-) -> Response {
-    let Some(app) = ready.get() else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            "local replica is recovering",
-        )
-            .into_response();
-    };
-    req.extensions_mut().insert(app.clone());
-    next.run(req).await
+    sql_routes()
+        .layer(Extension(app))
+        .route_layer(middleware::from_fn_with_state(Arc::new(token), authorize))
 }
 
 pub(crate) fn sql_routes() -> Router {
     Router::new()
-        .route("/v2/pipeline", post(pipeline))
-        .route("/v3/pipeline", post(pipeline))
-        .route("/v3/cursor", post(cursor))
-}
-
-async fn next_change(
-    State(app): State<App>,
-    Json(position): Json<Option<crate::Receipt>>,
-) -> Result<Response, Failure> {
-    match app.engine.db.change_after(position).await {
-        Ok(Some(change)) => {
-            let chunks = change.into_chunks().map(Ok::<_, std::convert::Infallible>);
-            Ok(Body::from_stream(futures_util::stream::iter(chunks)).into_response())
-        }
-        Ok(None) => Ok(StatusCode::NO_CONTENT.into_response()),
-        Err(err @ crate::Error::Conflict(_)) => Err((StatusCode::CONFLICT, err.to_string())),
-        Err(err) => Err((StatusCode::INTERNAL_SERVER_ERROR, err.to_string())),
-    }
+        .route("/v1/pipeline", post(pipeline))
+        .route("/v1/cursor", post(cursor))
 }
 
 pub(crate) async fn authorize(

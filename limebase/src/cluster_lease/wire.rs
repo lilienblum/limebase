@@ -1,9 +1,8 @@
-//! Durable cluster/v2 objects. The public peer protocol has its own encoding.
+//! Durable cluster/v1 objects. The public peer protocol has its own encoding.
 use super::directory::MAX_MEMBERS;
 use super::{ClusterDirectory, ClusterMember, Lease};
 use crate::{Error, Receipt, Result, storage::ProtoReceipt};
 use prost::{Message, encoding};
-use serde::Deserialize;
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
@@ -41,10 +40,6 @@ struct DirectoryMember {
     voter: Option<bool>,
 }
 
-fn is_legacy(bytes: &[u8]) -> bool {
-    bytes.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'{')
-}
-
 fn invalid(reason: &str) -> Error {
     Error::Invalid(format!("cluster state: {reason}"))
 }
@@ -69,9 +64,6 @@ pub(super) fn encode_lease(lease: &Lease) -> Vec<u8> {
 }
 
 pub(super) fn decode_lease(bytes: &[u8]) -> Result<Lease> {
-    if is_legacy(bytes) {
-        return serde_json::from_slice(bytes).map_err(|e| invalid(&e.to_string()));
-    }
     let lease = ClusterLease::decode(bytes).map_err(decode_error)?;
     if lease.schema != 1 {
         return Err(invalid("unknown lease schema"));
@@ -103,20 +95,6 @@ pub(super) fn encode_directory(directory: &ClusterDirectory) -> Vec<u8> {
 }
 
 pub(super) fn decode_directory(bytes: &[u8]) -> Result<ClusterDirectory> {
-    if is_legacy(bytes) {
-        #[derive(Deserialize)]
-        struct LegacySnapshot {
-            schema: u32,
-            #[serde(flatten)]
-            directory: ClusterDirectory,
-        }
-        let snapshot: LegacySnapshot =
-            serde_json::from_slice(bytes).map_err(|e| invalid(&e.to_string()))?;
-        if snapshot.schema != 1 {
-            return Err(invalid("unexpected directory schema"));
-        }
-        return Ok(snapshot.directory);
-    }
     // Repeated zero-length messages fit by the million within the object-size
     // budget. Bound the generated decoder's allocations before building its Vec.
     let mut remaining = bytes;
@@ -186,16 +164,22 @@ mod tests {
     }
 
     #[test]
-    fn lease_without_directory_supports_legacy_and_fails_closed_on_damaged_protobuf() {
-        let original = br#"{"epoch":{"revision":1,"id":"aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa"},"node":"https://one.test/","nonce":"bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb"}"#;
-        let old = Lease::decode(original).unwrap();
-        assert_eq!(old.directory, None);
-        let current = encode_lease(&old);
-        assert!(Lease::decode(&current).unwrap() == old);
+    fn lease_without_directory_round_trips_and_rejects_malformed_data() {
+        let lease = Lease {
+            epoch: Receipt {
+                revision: 1,
+                id: Uuid::new_v4(),
+            },
+            node: "https://one.test/".into(),
+            nonce: Uuid::new_v4(),
+            directory: None,
+        };
+        let current = encode_lease(&lease);
+        assert!(Lease::decode(&current).unwrap() == lease);
         let mut wire = ClusterLease::decode(current.as_slice()).unwrap();
         wire.nonce = vec![0; 16];
         assert!(Lease::decode(&wire.encode_to_vec()).is_err());
-        wire.nonce = old.nonce.as_bytes().to_vec();
+        wire.nonce = lease.nonce.as_bytes().to_vec();
         wire.schema = 2;
         assert!(Lease::decode(&wire.encode_to_vec()).is_err());
     }

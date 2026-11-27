@@ -14,7 +14,9 @@ use sha2::{Digest, Sha256};
 
 use super::{Digests, Snapshot, new_record, part_size};
 use crate::sqlite_file::stage_exists;
-use crate::{Database, Error, PutMode, Receipt, Record, Result, patch::RANGE};
+use object_store::PutMode;
+
+use crate::{Database, Error, Receipt, Record, Result, patch::RANGE};
 
 const CIPHERTEXT: &str = "encrypted-checkpoint";
 const MANIFEST: &str = "import-record";

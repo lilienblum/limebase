@@ -1,65 +1,207 @@
-mod protobuf;
-pub(crate) use protobuf::ProtoReceipt;
-
+// Wire definitions mirror limebase/proto/commit.proto. Keep the storage schema
+// independent of Rust's in-memory types.
 use super::{Payload, RangeMap, Record};
-use crate::{Error, Receipt, Result};
-use base64::prelude::{BASE64_STANDARD, Engine as _};
+use crate::{Error, Receipt, Result, patch::Patch};
 use bytes::Bytes;
-use serde::{Deserialize, Deserializer, de};
+use prost::Message;
+use uuid::Uuid;
+
+#[derive(Clone, PartialEq, Message)]
+struct Commit {
+    #[prost(message, optional, tag = "2")]
+    receipt: Option<ProtoReceipt>,
+    #[prost(bytes = "bytes", tag = "3")]
+    sha256: Bytes,
+    #[prost(message, optional, tag = "7")]
+    epoch: Option<ProtoReceipt>,
+    #[prost(message, optional, tag = "8")]
+    cluster_epoch: Option<ProtoReceipt>,
+    #[prost(oneof = "WirePayload", tags = "10, 11")]
+    payload: Option<WirePayload>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub(crate) struct ProtoReceipt {
+    #[prost(uint64, tag = "1")]
+    revision: u64,
+    #[prost(bytes = "vec", tag = "2")]
+    id: Vec<u8>,
+}
+
+#[derive(Clone, PartialEq, prost::Oneof)]
+enum WirePayload {
+    #[prost(message, tag = "10")]
+    Checkpoint(Checkpoint),
+    #[prost(message, tag = "11")]
+    Patch(WirePatch),
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct Checkpoint {
+    #[prost(message, optional, tag = "1")]
+    index: Option<Index>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct Index {
+    #[prost(uint64, tag = "1")]
+    len: u64,
+    #[prost(bytes = "bytes", tag = "2")]
+    mac: Bytes,
+    #[prost(bytes = "bytes", optional, tag = "3")]
+    inline_hashes: Option<Bytes>,
+    #[prost(bytes = "bytes", optional, tag = "4")]
+    block_hashes: Option<Bytes>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct WirePatch {
+    #[prost(message, optional, tag = "1")]
+    parent: Option<ProtoReceipt>,
+    #[prost(uint64, tag = "2")]
+    preserved: u64,
+    #[prost(uint64, tag = "3")]
+    len: u64,
+    #[prost(uint64, repeated, tag = "4")]
+    indices: Vec<u64>,
+    #[prost(bytes = "bytes", tag = "5")]
+    hashes: Bytes,
+    #[prost(bytes = "bytes", tag = "6")]
+    mac: Bytes,
+}
+
+impl From<Receipt> for ProtoReceipt {
+    fn from(receipt: Receipt) -> Self {
+        Self {
+            revision: receipt.revision,
+            id: receipt.id.as_bytes().to_vec(),
+        }
+    }
+}
+
+impl TryFrom<ProtoReceipt> for Receipt {
+    type Error = Error;
+
+    fn try_from(wire: ProtoReceipt) -> Result<Self> {
+        let id = Uuid::from_slice(&wire.id)
+            .map_err(|_| Error::Invalid("invalid Protobuf receipt UUID".into()))?;
+        Ok(Self {
+            revision: wire.revision,
+            id,
+        })
+    }
+}
+
+fn required(wire: Option<ProtoReceipt>) -> Result<Receipt> {
+    wire.ok_or_else(|| invalid("missing receipt"))?.try_into()
+}
+
+fn invalid(reason: &str) -> Error {
+    Error::Invalid(format!("invalid Protobuf commit: {reason}"))
+}
+
+impl TryFrom<&RangeMap> for Index {
+    type Error = Error;
+
+    fn try_from(map: &RangeMap) -> Result<Self> {
+        if map.hashes.is_empty() == map.blocks.is_empty() {
+            return Err(invalid("checkpoint must name exactly one index layout"));
+        }
+        Ok(Self {
+            len: map.len,
+            mac: map.mac.clone(),
+            inline_hashes: (!map.hashes.is_empty()).then(|| map.hashes.clone()),
+            block_hashes: (!map.blocks.is_empty()).then(|| map.blocks.clone()),
+        })
+    }
+}
+
+impl TryFrom<Index> for RangeMap {
+    type Error = Error;
+
+    fn try_from(index: Index) -> Result<Self> {
+        let (hashes, blocks) = match (index.inline_hashes, index.block_hashes) {
+            (Some(hashes), None) if !hashes.is_empty() => (hashes, Bytes::new()),
+            (None, Some(blocks)) if !blocks.is_empty() => (Bytes::new(), blocks),
+            _ => return Err(invalid("checkpoint must name exactly one index layout")),
+        };
+        if index.mac.len() != 32
+            || !hashes.len().is_multiple_of(32)
+            || !blocks.len().is_multiple_of(32)
+        {
+            return Err(invalid("invalid checkpoint index digests"));
+        }
+        Ok(Self {
+            len: index.len,
+            hashes,
+            blocks,
+            mac: index.mac,
+        })
+    }
+}
 
 impl Record {
     pub fn encode(&self) -> Result<Vec<u8>> {
-        protobuf::encode(self)
+        let payload = match &self.payload {
+            Payload::Checkpoint => WirePayload::Checkpoint(Checkpoint {
+                index: self.ranges.as_ref().map(Index::try_from).transpose()?,
+            }),
+            Payload::Patch(patch) => WirePayload::Patch(WirePatch {
+                parent: Some(patch.parent.into()),
+                preserved: patch.preserved,
+                len: patch.len,
+                indices: patch.indices.clone(),
+                hashes: patch.hashes.clone(),
+                mac: patch.mac.clone(),
+            }),
+        };
+        Ok(Commit {
+            receipt: Some(self.receipt.into()),
+            sha256: Bytes::copy_from_slice(&self.sha256),
+            epoch: self.epoch.map(ProtoReceipt::from),
+            cluster_epoch: self.cluster_epoch.map(ProtoReceipt::from),
+            payload: Some(payload),
+        }
+        .encode_to_vec())
     }
 
     pub fn decode(bytes: &[u8], revision: u64) -> Result<Self> {
-        // Canonical writers emit tag 1 first. Other protobuf encoders may put an
-        // unknown field first, including a byte that resembles a historical slot.
-        let record = match protobuf::decode(bytes) {
-            Ok(record) => record,
-            Err(_) if matches!(bytes.first(), Some(0x80..=0x8f | 0xde | 0xdf)) => {
-                let mut remaining = bytes;
-                let record = Self::deserialize(&mut rmp_serde::Deserializer::new(&mut remaining))
-                    .map_err(|err| Error::Invalid(format!("commit {revision}: {err}")))?;
-                if !remaining.is_empty() {
-                    return Err(Error::Invalid(format!(
-                        "trailing bytes in commit {revision}"
-                    )));
-                }
-                record
-            }
-            Err(_) if bytes.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'{') => {
-                Self::decode_json(bytes, revision)?
-            }
-            Err(err) => return Err(err),
+        let commit = Commit::decode(bytes).map_err(|err| invalid(&err.to_string()))?;
+        let (payload, ranges) = match commit.payload.ok_or_else(|| invalid("missing payload"))? {
+            WirePayload::Checkpoint(checkpoint) => (
+                Payload::Checkpoint,
+                checkpoint.index.map(RangeMap::try_from).transpose()?,
+            ),
+            WirePayload::Patch(patch) => (
+                Payload::Patch(Patch {
+                    parent: required(patch.parent)?,
+                    preserved: patch.preserved,
+                    len: patch.len,
+                    indices: patch.indices,
+                    hashes: patch.hashes,
+                    mac: patch.mac,
+                }),
+                None,
+            ),
+        };
+        let record = Self {
+            receipt: required(commit.receipt)?,
+            epoch: commit.epoch.map(Receipt::try_from).transpose()?,
+            cluster_epoch: commit.cluster_epoch.map(Receipt::try_from).transpose()?,
+            sha256: commit
+                .sha256
+                .as_ref()
+                .try_into()
+                .map_err(|_| invalid("SHA-256 length"))?,
+            payload,
+            ranges,
         };
         if record.receipt.revision != revision || revision == 0 {
             return Err(Error::Invalid(format!("unexpected record at {revision}")));
         }
-        let payload_valid = match record.format {
-            1 => record.payload.is_none() && record.epoch.is_none(),
-            2 | 3 => {
-                matches!(
-                    record.payload,
-                    Some(Payload::Checkpoint | Payload::Wal { .. })
-                ) && (record.format == 3) == record.epoch.is_some()
-            }
-            4 => record.is_patch() && record.ranges.is_none(),
-            version => {
-                return Err(Error::Invalid(format!(
-                    "unsupported format {version} at revision {revision}"
-                )));
-            }
-        };
-        if !payload_valid {
-            return Err(Error::Invalid(format!(
-                "invalid commit payload at revision {revision}"
-            )));
-        }
         if let Some(epoch) = record.epoch {
-            let valid = epoch.revision > 0
-                && (epoch.revision < revision
-                    || (epoch == record.receipt && (record.is_checkpoint() || record.is_patch())));
+            let valid =
+                epoch.revision > 0 && (epoch.revision < revision || epoch == record.receipt);
             if !valid {
                 return Err(Error::Invalid(format!(
                     "invalid writer epoch at revision {revision}"
@@ -77,85 +219,6 @@ impl Record {
         }
         Ok(record)
     }
-
-    fn decode_json(bytes: &[u8], revision: u64) -> Result<Self> {
-        // Older readers ignored additive fields unrelated to their format, even
-        // when those fields had a type unknown to that version.
-        #[derive(Deserialize)]
-        struct Legacy {
-            cluster_epoch: Option<Receipt>,
-            ranges_v1: Option<RangeMap>,
-            format: u8,
-            epoch: Option<serde_json::Value>,
-            receipt: Receipt,
-            sha256: String,
-            payload: Option<serde_json::Value>,
-        }
-        let invalid = |err| Error::Invalid(format!("commit {revision}: {err}"));
-        let wire: Legacy = serde_json::from_slice(bytes).map_err(invalid)?;
-        let payload = if (2..=4).contains(&wire.format) {
-            Some(serde_json::from_value(wire.payload.unwrap_or_default()).map_err(invalid)?)
-        } else {
-            None
-        };
-        let epoch = if wire.format == 3 || (wire.format == 4 && wire.epoch.is_some()) {
-            Some(serde_json::from_value(wire.epoch.unwrap_or_default()).map_err(invalid)?)
-        } else {
-            None
-        };
-        let mut sha256 = [0; 32];
-        let valid = if wire.format == 1 || wire.sha256.len() == 64 {
-            hex::decode_to_slice(wire.sha256, &mut sha256).is_ok()
-        } else {
-            BASE64_STANDARD.decode_slice(wire.sha256, &mut sha256) == Ok(32)
-        };
-        if !valid {
-            return Err(Error::Invalid(format!(
-                "invalid SHA-256 at revision {revision}"
-            )));
-        }
-        Ok(Self {
-            format: wire.format,
-            receipt: wire.receipt,
-            epoch,
-            cluster_epoch: wire.cluster_epoch,
-            payload,
-            sha256,
-            ranges: wire.ranges_v1,
-        })
-    }
-}
-
-// Internally tagged Serde payloads buffer fields before decoding them. Match
-// the actual wire type so binary hashes survive that step without transcoding.
-pub(crate) fn range_bytes<'de, D: Deserializer<'de>>(
-    deserializer: D,
-) -> std::result::Result<Bytes, D::Error> {
-    struct RangeBytes;
-
-    impl de::Visitor<'_> for RangeBytes {
-        type Value = Bytes;
-
-        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("binary bytes or legacy padded Base64")
-        }
-
-        fn visit_bytes<E: de::Error>(self, bytes: &[u8]) -> std::result::Result<Bytes, E> {
-            Ok(Bytes::copy_from_slice(bytes))
-        }
-
-        fn visit_byte_buf<E: de::Error>(self, bytes: Vec<u8>) -> std::result::Result<Bytes, E> {
-            Ok(bytes.into())
-        }
-
-        fn visit_str<E: de::Error>(self, text: &str) -> std::result::Result<Bytes, E> {
-            BASE64_STANDARD
-                .decode(text)
-                .map(Bytes::from)
-                .map_err(E::custom)
-        }
-    }
-    deserializer.deserialize_any(RangeBytes)
 }
 
 #[cfg(test)]
@@ -163,60 +226,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn frozen_wal_slot_decodes_identically_in_all_encodings() -> Result<()> {
-        let legacy =
-            include_bytes!("../../tests/fixtures/format-2/notes/commits/00000000000000000002");
-        // Encoded independently by @msgpack/msgpack using the same legacy WAL.
-        let packed =
-            include_bytes!("../../tests/fixtures/msgpack/notes/commits/00000000000000000002");
-        let record = Record::decode(legacy, 2)?;
-        assert!(Record::decode(packed, 2)? == record);
-        let emitted = record.encode()?;
-        // protoc encoded these bytes from the public schema and the same fields.
-        let protobuf =
-            include_bytes!("../../tests/fixtures/protobuf/notes/commits/00000000000000000002");
-        assert!(Record::decode(protobuf, 2)? == record);
-        assert_eq!(emitted, protobuf.as_slice());
-        // An additive field arriving before format must not look like an empty
-        // MessagePack map, whose first byte also happens to be 0x80.
-        assert!(Record::decode(&[&[0x80, 0x01, 0x00], emitted.as_slice()].concat(), 2)? == record);
-        assert!(Record::decode(&emitted, 2)? == record);
-        assert!(Record::decode(&emitted, 1).is_err());
-        assert!(Record::decode(&emitted[..emitted.len() - 1], 2).is_err());
-        assert!(Record::decode(&[emitted.as_slice(), &[0xc0]].concat(), 2).is_err());
-        let mut future = record;
-        future.format = 99;
-        assert!(Record::decode(&future.encode()?, 2).is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn legacy_range_maps_and_patch_hashes_survive_binary_reencoding() -> Result<()> {
-        let mut slot = serde_json::json!({
-            "format": 3,
-            "receipt": {"id": "0dab19b5-1b06-4217-8603-964d051359c7", "revision": 1},
-            "epoch": {"id": "0dab19b5-1b06-4217-8603-964d051359c7", "revision": 1},
-            "sha256": BASE64_STANDARD.encode([5; 32]),
-            "ranges_v1": {"len": 65536, "hashes": BASE64_STANDARD.encode([6; 32]), "mac": BASE64_STANDARD.encode([7; 32])},
-            "payload": {"kind": "checkpoint"}
-        });
-        let checkpoint = Record::decode(slot.to_string().as_bytes(), 1)?;
-        assert!(Record::decode(&checkpoint.encode()?, 1)? == checkpoint);
-        assert_eq!(&checkpoint.ranges.unwrap().hashes[..], &[6; 32]);
-        slot["format"] = 4.into();
-        slot["receipt"] =
-            serde_json::json!({"id": "ff0f960c-334c-472d-8572-7121b9af4716", "revision": 2});
-        let ranges = slot.as_object_mut().unwrap().remove("ranges_v1").unwrap();
-        slot["payload"] = serde_json::json!({
-            "kind":"patch", "parent": slot["epoch"], "len":65536, "preserved":65536, "indices":[0],
-            "hashes":ranges["hashes"], "mac":ranges["mac"]
-        });
-        let patch = Record::decode(slot.to_string().as_bytes(), 2)?;
-        assert!(Record::decode(&patch.encode()?, 2)? == patch);
-        let Some(Payload::Patch(patch)) = patch.payload else {
-            panic!("expected patch")
+    fn checkpoint_root_requires_exactly_one_hash_layout() {
+        let mut root = Index {
+            len: 65_536,
+            mac: Bytes::from_static(&[2; 32]),
+            inline_hashes: None,
+            block_hashes: None,
         };
-        assert_eq!(&patch.mac[..], &[7; 32]);
-        Ok(())
+        assert!(RangeMap::try_from(root.clone()).is_err());
+        root.block_hashes = Some(Bytes::new());
+        assert!(RangeMap::try_from(root.clone()).is_err());
+        root.block_hashes = Some(Bytes::from_static(&[3; 32]));
+        assert!(RangeMap::try_from(root.clone()).is_ok());
+        root.inline_hashes = Some(Bytes::from_static(&[1; 32]));
+        assert!(RangeMap::try_from(root).is_err());
     }
 }

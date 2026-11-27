@@ -1,0 +1,96 @@
+//! SQL operations on a pinned transaction and its cursors.
+
+use turso::{IntoParams, Row};
+
+use crate::{Error, Receipt, Result, Transaction};
+
+impl Transaction {
+    /// Execute one statement and collect its column metadata, rows and change count.
+    pub async fn run(&self, sql: &str, params: impl IntoParams) -> Result<turso::BatchResult> {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.check_concurrent_statement(sql)?;
+        let mut results = self.connection.batch([(sql, params)]).await?;
+        results
+            .pop()
+            .ok_or_else(|| Error::Invalid("missing statement result".into()))
+    }
+
+    pub fn is_active(&self) -> Result<bool> {
+        Ok(!self.connection.is_autocommit()?)
+    }
+
+    pub async fn columns(&self, sql: &str) -> Result<Vec<turso::Column>> {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.check_concurrent_statement(sql)?;
+        Ok(self.connection.prepare(sql).await?.columns())
+    }
+
+    /// Candidate for the next publication when this transaction opened.
+    /// With concurrent transactions, the UUID stays fixed and the final revision
+    /// is assigned by [`Transaction::commit`] after preceding publications.
+    pub fn receipt(&self) -> Receipt {
+        self.receipt
+    }
+
+    pub async fn execute(&self, sql: &str, params: impl IntoParams) -> Result<u64> {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.check_concurrent_statement(sql)?;
+        Ok(self.connection.execute(sql, params).await?)
+    }
+
+    pub async fn query(&self, sql: &str, params: impl IntoParams) -> Result<Rows<'_>> {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.check_concurrent_statement(sql)?;
+        Ok(Rows {
+            inner: self.connection.query(sql, params).await?,
+            _transaction: self,
+        })
+    }
+
+    pub async fn rollback(self) -> Result<()> {
+        self.connection.execute("ROLLBACK", ()).await?;
+        Ok(())
+    }
+
+    pub async fn commit(self) -> Result<Receipt> {
+        #[cfg(not(target_arch = "wasm32"))]
+        let tx = {
+            let mut tx = self;
+            if let Some(writer) = tx.concurrent.take() {
+                return writer.commit(tx).await;
+            }
+            tx
+        };
+        #[cfg(target_arch = "wasm32")]
+        let tx = self;
+        tx.prepare().await?.publish().await
+    }
+
+    pub(super) async fn checkpoint_wal(&self) -> Result<()> {
+        let mut rows = self
+            .connection
+            .query("PRAGMA wal_checkpoint(TRUNCATE)", ())
+            .await?;
+        let row = rows
+            .next()
+            .await?
+            .ok_or_else(|| Error::Invalid("missing checkpoint status".into()))?;
+        if row.get::<i64>(0)? != 0 || row.get::<i64>(1)? != row.get::<i64>(2)? {
+            return Err(Error::Invalid("incomplete WAL checkpoint".into()));
+        }
+        drop(rows);
+        Ok(())
+    }
+}
+
+/// A live SQL cursor borrows its transaction so it cannot run across publication.
+pub struct Rows<'tx> {
+    inner: turso::Rows,
+    _transaction: &'tx Transaction,
+}
+
+impl Rows<'_> {
+    pub async fn next(&mut self) -> Result<Option<Row>> {
+        Ok(self.inner.next().await?)
+    }
+}

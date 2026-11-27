@@ -3,7 +3,7 @@ syntax = "proto3";
 package limebase.storage.v1;
 import "commit.proto";
 
-// cluster/v2/lease is replaced by the leader's conditional heartbeat PUT.
+// cluster/v1/lease is replaced by the leader's conditional heartbeat PUT.
 // schema is 1. Both UUIDs, epoch and node are required; directory is absent
 // until the first durable membership snapshot is published.
 message ClusterLease {
@@ -14,7 +14,7 @@ message ClusterLease {
   Receipt directory = 5;
 }
 
-// An immutable cluster/v2/directories/<version UUID> object, published by the
+// An immutable cluster/v1/directories/<version UUID> object, published by the
 // lease CAS. schema is 1. Member IDs must be unique, with at most 1024 entries.
 message MembershipDirectory {
   uint32 schema = 1;

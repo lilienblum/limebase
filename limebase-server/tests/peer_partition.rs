@@ -32,7 +32,7 @@ fn gate_peer(cluster: &Cluster, blocked: &Arc<AtomicBool>, sql_only: bool) -> Re
         request: Request,
         next: Next,
     ) -> Response {
-        if blocked.load(Ordering::Relaxed) && (!sql_only || request.uri().path() == "/v3/pipeline")
+        if blocked.load(Ordering::Relaxed) && (!sql_only || request.uri().path() == "/v1/pipeline")
         {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         }
@@ -246,7 +246,7 @@ async fn one_way_majority_replaces_a_live_writer_but_a_single_voter_cannot() -> 
         anyhow::Ok(())
     })
     .await??;
-    let reply: serde_json::Value = client.post(ingress.join("/v3/pipeline")?).bearer_auth("sql")
+    let reply: serde_json::Value = client.post(ingress.join("/v1/pipeline")?).bearer_auth("sql")
         .json(&serde_json::json!({"requests":[{"type":"execute","stmt":{"sql":"SELECT answer FROM notes"}}]}))
         .send().await?.error_for_status()?.json().await?;
     assert_eq!(
@@ -370,8 +370,7 @@ async fn a_fresh_node_waits_for_bucket_discovery_while_the_existing_member_serve
         }
     })
     .await?;
-    let reply: serde_json::Value = client.post(primary_url.join("v3/pipeline")?).bearer_auth("sql")
-        .header("x-limebase-read", "replica")
+    let reply: serde_json::Value = client.post(primary_url.join("replica/v1/pipeline")?).bearer_auth("sql")
         .header("x-limebase-min-revision", commit.revision)
         .json(&serde_json::json!({"requests":[{"type":"execute","stmt":{"sql":"SELECT val FROM notes"}}]}))
         .send().await?.error_for_status()?.json().await?;

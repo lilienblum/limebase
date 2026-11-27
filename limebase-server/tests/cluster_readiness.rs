@@ -37,9 +37,9 @@ async fn sql(
     baton: Option<&str>,
 ) -> Result<Response> {
     let endpoint = if mode == "leader" {
-        url.join("v3/pipeline")?
+        url.join("v1/pipeline")?
     } else {
-        url.join(&format!("{mode}/v3/pipeline"))?
+        url.join(&format!("{mode}/v1/pipeline"))?
     };
     let mut req = client
         .post(endpoint)
@@ -342,15 +342,13 @@ async fn follower_recovers_a_missing_historical_replay_payload_from_the_bucket()
     let bytes = std::fs::read(writer_dir.path().join(&payload))?;
     std::fs::remove_file(writer_dir.path().join(&payload))?;
     writer.local_database().check_replica_storage(epoch).await?;
-    for path in ["cluster/v1/stream", "cluster/v1/next"] {
-        let response = client
-            .post(writer_url.join(path)?)
-            .bearer_auth("peers")
-            .json(&cursor)
-            .send()
-            .await?;
-        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE, "{path}");
-    }
+    let response = client
+        .post(writer_url.join("cluster/v1/stream")?)
+        .bearer_auth("peers")
+        .json(&cursor)
+        .send()
+        .await?;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
 
     let follower = Cluster::open(
         database(),

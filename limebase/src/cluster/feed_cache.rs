@@ -75,7 +75,7 @@ mod tests {
         let frames = futures_util::future::try_join_all(followers).await?;
         let headers: Vec<_> = frames
             .into_iter()
-            .map(|frame| frame.unwrap().into_chunks()[0].clone())
+            .map(|frame| frame.unwrap().into_stream_chunks()[1].clone())
             .collect();
         assert!(
             headers

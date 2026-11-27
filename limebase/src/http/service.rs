@@ -11,10 +11,10 @@ use url::Url;
 
 use crate::{
     Database,
-    cluster::{
-        Cluster, ClusterDatabases, DatabaseName, PeerTransport, local_directory, validate_token,
-    },
+    cluster::{Cluster, DatabaseName, MemberConfig, PeerTransport, validate_token},
 };
+
+use super::databases::{check_named_prefixes, local_directory, named_cluster_router};
 
 /// Peer settings for a clustered service. The advertised URL includes the host application's mount.
 pub struct ClusterConfig {
@@ -114,6 +114,7 @@ impl Limebase {
             checkpoint_index,
         } = config;
         validate_token(&client_token)?;
+        check_named_prefixes(&named)?;
         if let Some(cluster) = &cluster {
             check_replica_directory(&cluster.replica_directory, &database, &named)?;
         }
@@ -123,10 +124,7 @@ impl Limebase {
                 .map(|c| c.replica_directory.join("checkpoint-index"))
         });
         let prepare = |db: Database| {
-            let db = db
-                .with_incremental_writes()
-                .with_paged_checkpoints()
-                .with_cleanup_tracking();
+            let db = db.with_paged_checkpoints().with_cleanup_tracking();
             match &index {
                 Some(dir) => db.with_checkpoint_index(dir),
                 None => db,
@@ -138,14 +136,13 @@ impl Limebase {
             .map(|(name, db)| (name, prepare(db)))
             .collect();
         let Some(cluster) = cluster else {
-            ClusterDatabases::check_prefixes(&named)?;
             let router = if named.is_empty() {
-                super::router(database, client_token, None)
+                super::standalone_router(database, client_token)
             } else {
                 named.into_iter().fold(Router::new(), |router, (name, db)| {
                     router.nest(
                         &name.mount_path(),
-                        super::router(db, client_token.clone(), None),
+                        super::standalone_router(db, client_token.clone()),
                     )
                 })
             };
@@ -169,15 +166,17 @@ impl Limebase {
             .await?;
             (member.router(client_token)?, member)
         } else {
-            super::databases::cluster_router_with_handle(
-                ClusterDatabases::new(database, named),
+            named_cluster_router(
+                &database,
+                named,
                 &cluster.replica_directory,
-                &cluster.node_url,
                 &client_token,
-                &cluster.replication_token,
-                transport,
-            )
-            .await?
+                MemberConfig {
+                    node: cluster.node_url,
+                    token: cluster.replication_token,
+                    transport,
+                },
+            )?
         };
         Ok(Self {
             router,

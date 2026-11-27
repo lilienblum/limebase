@@ -10,8 +10,8 @@ impl Database {
         self
     }
 
-    /// Read the current epoch from the authoritative history. Legacy databases
-    /// have no epoch until their first promotion.
+    /// Read the current epoch from the authoritative history. The epoch is absent
+    /// until the first promotion.
     pub async fn primary_epoch(&self) -> Result<Option<Receipt>> {
         Ok(self.open_snapshot(None).await?.observed_epoch)
     }
@@ -26,7 +26,7 @@ impl Database {
         Ok(epoch)
     }
 
-    /// Replace a crashed primary or activate fencing on a legacy database.
+    /// Replace a crashed primary or activate fencing on a standalone database.
     /// The caller chooses the expected epoch; competing promotions for the
     /// same generation cannot both win. Use the returned epoch on the new host.
     pub async fn promote(&self, expected: Option<Receipt>) -> Result<Receipt> {

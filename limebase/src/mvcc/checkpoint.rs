@@ -1,6 +1,7 @@
-use crate::{Error, Result, image::WorkingImage, storage::WalVerifier};
+use crate::{Error, Result, image::WorkingImage};
 use turso::core::storage::sqlite3_ondisk::{
-    RawVersion, Version, WAL_FRAME_HEADER_SIZE, WAL_HEADER_SIZE, read_u32,
+    RawVersion, Version, WAL_FRAME_HEADER_SIZE, WAL_HEADER_SIZE, WAL_MAGIC_BE, WAL_MAGIC_LE,
+    WalHeader, checksum_wal, read_u32,
 };
 use turso::core::{CipherMode, EncryptionContext, EncryptionKey, OpenFlags};
 
@@ -101,5 +102,67 @@ impl WorkingImage {
             self.write_range(0, &crypto.encrypt_page(&page, 1)?)?;
         }
         Ok(())
+    }
+}
+
+// Verify the native checkpoint frames before they become durable image ranges.
+#[derive(Default)]
+struct WalVerifier {
+    state: Option<(WalHeader, (u32, u32))>,
+}
+
+impl WalVerifier {
+    // Carry the native WAL checksum across passive checkpoints.
+    fn append(&mut self, mut bytes: &[u8]) -> bool {
+        if self.state.is_none() {
+            if bytes.len() < WAL_HEADER_SIZE {
+                return false;
+            }
+            let header = WalHeader {
+                magic: read_u32(bytes, 0),
+                file_format: read_u32(bytes, 4),
+                page_size: read_u32(bytes, 8),
+                checkpoint_seq: read_u32(bytes, 12),
+                salt_1: read_u32(bytes, 16),
+                salt_2: read_u32(bytes, 20),
+                checksum_1: read_u32(bytes, 24),
+                checksum_2: read_u32(bytes, 28),
+            };
+            if !matches!(header.magic, WAL_MAGIC_BE | WAL_MAGIC_LE)
+                || header.file_format != 3007000
+                || !(512..=65536).contains(&header.page_size)
+                || !header.page_size.is_power_of_two()
+            {
+                return false;
+            }
+            let native = (header.magic == WAL_MAGIC_BE) == cfg!(target_endian = "big");
+            let sum = checksum_wal(&bytes[..24], &header, (0, 0), native);
+            if sum != (header.checksum_1, header.checksum_2) {
+                return false;
+            }
+            self.state = Some((header, sum));
+            bytes = &bytes[WAL_HEADER_SIZE..];
+        }
+        let (header, sum) = self.state.as_mut().unwrap();
+        let native = (header.magic == WAL_MAGIC_BE) == cfg!(target_endian = "big");
+        let frames = bytes.chunks_exact(WAL_FRAME_HEADER_SIZE + header.page_size as usize);
+        if !frames.remainder().is_empty() {
+            return false;
+        }
+        let mut committed = false;
+        for frame in frames {
+            if read_u32(frame, 0) == 0
+                || (read_u32(frame, 8), read_u32(frame, 12)) != (header.salt_1, header.salt_2)
+            {
+                return false;
+            }
+            *sum = checksum_wal(&frame[..8], header, *sum, native);
+            *sum = checksum_wal(&frame[WAL_FRAME_HEADER_SIZE..], header, *sum, native);
+            if *sum != (read_u32(frame, 16), read_u32(frame, 20)) {
+                return false;
+            }
+            committed = read_u32(frame, 4) != 0;
+        }
+        committed
     }
 }

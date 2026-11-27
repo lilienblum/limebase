@@ -1,8 +1,7 @@
-import { describe, expect, onTestFinished, test } from "bun:test";
-import { cp, readdir } from "node:fs/promises";
+import { describe, expect, test } from "bun:test";
+import { readdir } from "node:fs/promises";
 import { join } from "node:path";
-import { createClient } from "@libsql/client";
-import { connect } from "@tursodatabase/serverless";
+import { execute } from "./cluster-scenarios";
 import {
   authToken,
   binary,
@@ -14,7 +13,34 @@ import {
 
 buildTestServer();
 
-const fixture = join(import.meta.dir, "../limebase/tests/fixtures/format-1");
+async function pipeline(url: string, requests: unknown[]) {
+  const response = await fetch(url + "/v1/pipeline", {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${authToken}`,
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({ requests }),
+  });
+  expect(response.status).toBe(200);
+  return response.json();
+}
+
+async function statements(url: string, ...sql: string[]) {
+  const { results } = await pipeline(
+    url,
+    sql.map((sql) => ({ type: "execute", stmt: { sql } })),
+  );
+  expect(results).toMatchObject(sql.map(() => ({ type: "ok" })));
+}
+
+async function notes(url: string): Promise<string[]> {
+  const { result } = await execute(
+    url,
+    "SELECT body FROM notes ORDER BY rowid",
+  );
+  return result.rows.map(([cell]: [{ value: string }]) => cell.value);
+}
 
 test("the default command serves and exposes only deployment settings", async () => {
   const help = await Bun.$`${binary} --help`.text();
@@ -161,42 +187,33 @@ test("S3 is opt-in and takes its deployment settings from the environment", asyn
   ]);
 });
 
-describe.serial("Hrana over HTTP", () => {
+describe.serial("SQL over HTTP", () => {
   test("declared databases reopen existing data and isolate transactions", async () => {
     const { root, start } = await workspace("named-databases", null);
     const singleFlags = ["--prefix", "main"];
     const single = await start(singleFlags);
-    const original = createClient({ url: single.url, authToken });
-    await original.execute("CREATE TABLE notes AS SELECT 'original' AS body");
-    original.close();
+    await execute(
+      single.url,
+      "CREATE TABLE notes AS SELECT 'original' AS body",
+    );
     await single.stop();
 
     const names = ["--database", "main", "--database", "reports"];
     const server = await start(names);
-    const open = (url: string, name: string) => {
-      const client = createClient({
-        url: url + "/databases/" + name + "/",
-        authToken,
-      });
-      onTestFinished(() => client.close());
-      return client;
-    };
-    const main = open(server.url, "main");
-    const reports = open(server.url, "reports");
-    const tx = await main.transaction("write");
-    await tx.execute("INSERT INTO notes VALUES ('rollback')");
-    await reports.execute("CREATE TABLE notes AS SELECT 'report' AS body");
-    await tx.rollback();
-    const rows = async (client: ReturnType<typeof open>) =>
-      (await client.execute("SELECT body FROM notes ORDER BY rowid")).rows.map(
-        (row) => row.body,
-      );
-    expect(await rows(main)).toEqual(["original"]);
-    expect(await rows(reports)).toEqual(["report"]);
+    const main = server.url + "/databases/main";
+    const reports = server.url + "/databases/reports";
+    let { baton } = await execute(main, "BEGIN IMMEDIATE");
+    ({ baton } = await execute(main, "INSERT INTO notes VALUES ('rollback')", {
+      baton,
+    }));
+    await execute(reports, "CREATE TABLE notes AS SELECT 'report' AS body");
+    await execute(main, "ROLLBACK", { baton });
+    expect(await notes(main)).toEqual(["original"]);
+    expect(await notes(reports)).toEqual(["report"]);
     expect(
       await readdir(join(root, "limebase-data", "reports", "commits")),
     ).toHaveLength(1);
-    for (const path of ["/v3/pipeline", "/databases/missing/v3/pipeline"]) {
+    for (const path of ["/v1/pipeline", "/databases/missing/v1/pipeline"]) {
       expect((await fetch(server.url + path, { method: "POST" })).status).toBe(
         404,
       );
@@ -204,19 +221,17 @@ describe.serial("Hrana over HTTP", () => {
 
     await server.stop();
     const subset = await start(["--database", "reports"]);
-    expect(await rows(open(subset.url, "reports"))).toEqual(["report"]);
+    expect(await notes(subset.url + "/databases/reports")).toEqual(["report"]);
     expect(
       (
-        await fetch(subset.url + "/databases/main/v3/pipeline", {
+        await fetch(subset.url + "/databases/main/v1/pipeline", {
           method: "POST",
         })
       ).status,
     ).toBe(404);
     await subset.stop();
     const reopened = await start(singleFlags);
-    const reopenedClient = createClient({ url: reopened.url, authToken });
-    onTestFinished(() => reopenedClient.close());
-    expect(await rows(reopenedClient)).toEqual(["original"]);
+    expect(await notes(reopened.url)).toEqual(["original"]);
     for (const flags of [
       ["--database", "main", "--database", "main"],
       ["--database", "../main"],
@@ -228,7 +243,6 @@ describe.serial("Hrana over HTTP", () => {
   test("named databases use the configured parent prefix", async () => {
     const { root, start } = await workspace("named-prefix", null);
     const dir = join(root, "objects");
-    await cp(fixture, join(dir, "databases"), { recursive: true });
     const server = await start([
       "--data-dir",
       dir,
@@ -237,103 +251,148 @@ describe.serial("Hrana over HTTP", () => {
       "--prefix",
       "databases",
     ]);
-    const client = createClient({
-      url: server.url + "/databases/notes/",
-      authToken,
-    });
-    onTestFinished(() => client.close());
-    expect((await client.execute("SELECT body FROM notes")).rows[0].body).toBe(
-      "written by v0",
-    );
+    const url = server.url + "/databases/notes";
+    await execute(url, "CREATE TABLE notes (body TEXT)");
+    await execute(url, "INSERT INTO notes VALUES ('stored under databases')");
+    expect(
+      await readdir(join(dir, "databases", "notes", "commits")),
+    ).toHaveLength(2);
+    expect(await notes(url)).toEqual(["stored under databases"]);
   });
 
-  test("real SDKs can read v0, commit, roll back and recover after restart", async () => {
-    const { root, start } = await workspace("sdk");
+  test("v1 can commit, roll back, and recover after restart", async () => {
+    const { root, start } = await workspace("http-recovery");
     const dir = join(root, "limebase-data");
     const index = join(root, "limebase-checkpoint-index");
-    await cp(fixture, dir, { recursive: true });
     const { url, stop } = await start([]);
-    for (const path of ["/v2/pipeline", "/v3/pipeline", "/v3/cursor"]) {
-      for (const authorization of ["", "Bearer incorrect"]) {
-        const response = await fetch(url + path, {
-          method: "POST",
-          headers: { authorization },
-          body: "invalid",
-        });
-        expect(response.status).toBe(401);
-      }
+    for (const authorization of ["", "Bearer incorrect"]) {
+      const response = await fetch(url + "/v1/pipeline", {
+        method: "POST",
+        headers: { authorization },
+        body: "invalid",
+      });
+      expect(response.status).toBe(401);
     }
-    const client = createClient({ url, authToken });
-    const turso = connect({ url, authToken });
-    expect((await client.execute("SELECT body FROM notes")).rows[0].body).toBe(
-      "written by v0",
+    for (const path of ["/v2/pipeline", "/v3/pipeline", "/v3/cursor"]) {
+      const response = await fetch(url + path, {
+        method: "POST",
+        headers: { authorization: `Bearer ${authToken}` },
+      });
+      expect(response.status).toBe(404);
+    }
+    await statements(
+      url,
+      "BEGIN IMMEDIATE",
+      "CREATE TABLE notes (body TEXT)",
+      "INSERT INTO notes VALUES ('initial note')",
+      "COMMIT",
     );
-    expect((await turso.get("SELECT body FROM notes")).body).toBe(
-      "written by v0",
-    );
+    const commits = join(dir, "notes", "commits");
+    const [first] = await readdir(commits);
+    const initial = await Bun.file(join(commits, first)).bytes();
+    expect(await notes(url)).toEqual(["initial note"]);
     expect((await readdir(join(dir, "notes", "commits"))).length).toBe(1);
 
-    await client.executeMultiple(
-      "CREATE TABLE things (id INTEGER PRIMARY KEY, data BLOB); CREATE INDEX by_data ON things(data);",
+    await statements(
+      url,
+      "CREATE TABLE things (id INTEGER PRIMARY KEY, data BLOB)",
+      "CREATE INDEX by_data ON things(data)",
     );
-    const bytes = Uint8Array.from([0, 17, 255]);
-    const inserted = await client.execute({
-      sql: "INSERT INTO things(data) VALUES (:v)",
-      args: { v: bytes },
+    const blob = { type: "blob", base64: Uint8Array.of(0, 17, 255).toBase64() };
+    const {
+      results: [inserted],
+    } = await pipeline(url, [
+      {
+        type: "execute",
+        stmt: {
+          sql: "INSERT INTO things(data) VALUES (:v)",
+          named_args: [{ name: "v", value: blob }],
+        },
+      },
+    ]);
+    expect(inserted).toMatchObject({
+      type: "ok",
+      response: { result: { affected_row_count: 1, last_insert_rowid: "1" } },
     });
-    expect(inserted.rowsAffected).toBe(1);
-    const row = await turso.get(
-      "SELECT data FROM things WHERE id=?",
-      inserted.lastInsertRowid,
-    );
-    expect(new Uint8Array(row.data)).toEqual(bytes);
+    const {
+      results: [selected],
+    } = await pipeline(url, [
+      {
+        type: "execute",
+        stmt: {
+          sql: "SELECT data FROM things WHERE id=?",
+          args: [
+            {
+              type: "integer",
+              value: inserted.response.result.last_insert_rowid,
+            },
+          ],
+        },
+      },
+    ]);
+    expect(selected.response.result.rows).toEqual([[blob]]);
 
-    const tx = await client.transaction("write");
-    await tx.execute("INSERT INTO notes VALUES ('rolled back')");
-    expect((await turso.get("SELECT count(*) AS n FROM notes")).n).toBe(1);
-    await tx.rollback();
+    let { baton } = await execute(url, "BEGIN IMMEDIATE");
+    ({ baton } = await execute(
+      url,
+      "INSERT INTO notes VALUES ('rolled back')",
+      {
+        baton,
+      },
+    ));
+    expect(await notes(url)).toEqual(["initial note"]);
+    await execute(url, "ROLLBACK", { baton });
 
-    await client.batch(
-      [
+    const batch = async (sql: [string, string]) => {
+      const {
+        results: [entry],
+      } = await pipeline(url, [
+        {
+          type: "batch",
+          batch: {
+            steps: [
+              { stmt: { sql: "BEGIN IMMEDIATE" } },
+              ...sql.map((sql, step) => ({
+                condition: { type: "ok", step },
+                stmt: { sql },
+              })),
+              { condition: { type: "ok", step: 2 }, stmt: { sql: "COMMIT" } },
+              {
+                condition: { type: "error", step: 2 },
+                stmt: { sql: "ROLLBACK" },
+              },
+            ],
+          },
+        },
+      ]);
+      expect(entry.type).toBe("ok");
+      return entry.response.result.step_errors;
+    };
+    expect(
+      await batch([
         "INSERT INTO notes VALUES ('first')",
         "INSERT INTO notes VALUES ('second')",
-      ],
-      "write",
-    );
-    await expect(
-      client.batch(
-        ["INSERT INTO notes VALUES ('oops')", "INSERT INTO absent VALUES (1)"],
-        "write",
-      ),
-    ).rejects.toThrow();
-    await turso.run("INSERT INTO notes VALUES (?)", "from Turso SDK");
-    client.close();
-    await turso.close();
-    expect((await readdir(join(dir, "notes", "wal"))).length > 0).toBeTruthy();
+      ]),
+    ).toEqual([null, null, null, null, null]);
+    const errors = await batch([
+      "INSERT INTO notes VALUES ('oops')",
+      "INSERT INTO absent VALUES (1)",
+    ]);
+    expect(errors[2].message).toContain("absent");
+    expect(errors[4]).toBeNull();
+    await execute(url, "INSERT INTO notes VALUES ('after rollback')");
     await stop();
 
     expect((await readdir(index)).length).toBe(1);
     const restarted = await start([]);
-    const reader = createClient({ url: restarted.url, authToken });
-    const result = await reader.execute(
-      "SELECT body FROM notes ORDER BY rowid",
-    );
-    expect(result.rows.map((r) => r.body)).toEqual([
-      "written by v0",
+    expect(await notes(restarted.url)).toEqual([
+      "initial note",
       "first",
       "second",
-      "from Turso SDK",
+      "after rollback",
     ]);
-    reader.close();
 
-    for (const folder of ["commits", "images"]) {
-      for (const file of await readdir(join(fixture, "notes", folder))) {
-        const path = join("notes", folder, file);
-        expect(await Bun.file(join(dir, path)).bytes()).toEqual(
-          await Bun.file(join(fixture, path)).bytes(),
-        );
-      }
-    }
+    expect(await Bun.file(join(commits, first)).bytes()).toEqual(initial);
     await restarted.stop();
   }, 30000);
 });
@@ -344,15 +403,16 @@ describe.serial("Filesystem object-store recovery", () => {
     const dir = join(root, "objects");
     const flags = ["--data-dir", dir];
     const writer = await start(flags);
-    const client = createClient({ url: writer.url, authToken });
-    const seed = await client.transaction("write");
-    await seed.execute("CREATE TABLE padding (body BLOB)");
-    await seed.execute("INSERT INTO padding VALUES (zeroblob(1048576))");
-    await seed.execute("CREATE TABLE counter (value INTEGER)");
-    await seed.execute("INSERT INTO counter VALUES (0)");
-    await seed.commit();
-    await client.execute("UPDATE counter SET value = 1");
-    client.close();
+    await statements(
+      writer.url,
+      "BEGIN IMMEDIATE",
+      "CREATE TABLE padding (body BLOB)",
+      "INSERT INTO padding VALUES (zeroblob(1048576))",
+      "CREATE TABLE counter (value INTEGER)",
+      "INSERT INTO counter VALUES (0)",
+      "COMMIT",
+    );
+    await execute(writer.url, "UPDATE counter SET value = 1");
 
     const first = decodeCommit(
       await Bun.file(
@@ -379,17 +439,21 @@ describe.serial("Filesystem object-store recovery", () => {
     await writer.stop("SIGKILL");
 
     const replacement = await start(flags);
-    const reader = createClient({ url: replacement.url, authToken });
-    expect(
-      (await reader.execute("SELECT value FROM counter")).rows[0].value,
-    ).toBe(1);
+    const { result } = await execute(
+      replacement.url,
+      "SELECT value FROM counter",
+    );
+    expect(result.rows).toEqual([[{ type: "integer", value: "1" }]]);
     const row = (
-      await reader.execute(
+      await execute(
+        replacement.url,
         "SELECT length(body) AS bytes, hex(substr(body, -1)) AS tail FROM padding",
       )
-    ).rows[0];
-    expect(row).toMatchObject({ bytes: 1_048_576, tail: "00" });
-    reader.close();
+    ).result.rows[0];
+    expect(row).toEqual([
+      { type: "integer", value: "1048576" },
+      { type: "text", value: "00" },
+    ]);
     await replacement.stop();
   }, 30000);
 
@@ -399,29 +463,27 @@ describe.serial("Filesystem object-store recovery", () => {
     const flags = ["--data-dir", dir];
     const first = await start(flags);
     const second = await start(flags);
-    const firstClient = createClient({ url: first.url, authToken });
-    const secondClient = createClient({ url: second.url, authToken });
-    await firstClient.execute("CREATE TABLE notes (body TEXT)");
-    const winner = await firstClient.transaction("write");
-    const loser = await secondClient.transaction("write");
-    await winner.execute("INSERT INTO notes VALUES ('winner')");
-    await loser.execute("INSERT INTO notes VALUES ('loser')");
-    await winner.commit();
-    await expect(loser.commit()).rejects.toThrow(
-      /SQLITE_BUSY|committed revision/,
-    );
-    firstClient.close();
-    secondClient.close();
+    await execute(first.url, "CREATE TABLE notes (body TEXT)");
+    let { baton: winner } = await execute(first.url, "BEGIN IMMEDIATE");
+    let { baton: loser } = await execute(second.url, "BEGIN IMMEDIATE");
+    ({ baton: winner } = await execute(
+      first.url,
+      "INSERT INTO notes VALUES ('winner')",
+      { baton: winner },
+    ));
+    ({ baton: loser } = await execute(
+      second.url,
+      "INSERT INTO notes VALUES ('loser')",
+      { baton: loser },
+    ));
+    await execute(first.url, "COMMIT", { baton: winner });
+    await expect(
+      execute(second.url, "COMMIT", { baton: loser }),
+    ).rejects.toThrow(/SQLITE_BUSY|committed revision/);
     await first.stop();
     await second.stop();
 
-    const payloads = async () =>
-      (await readdir(join(dir, "images"))).concat(
-        await readdir(join(dir, "wal")).catch((err: NodeJS.ErrnoException) => {
-          if (err.code === "ENOENT") return [];
-          throw err;
-        }),
-      );
+    const payloads = () => readdir(join(dir, "images"));
     const snapshot = join(dir, "commits", "00000000000000000002");
     const published = await Bun.file(snapshot).bytes();
     expect(await payloads()).toHaveLength(3);
@@ -443,10 +505,7 @@ describe.serial("Filesystem object-store recovery", () => {
     );
 
     const replacement = await start(["--data-dir", dir]);
-    const reader = createClient({ url: replacement.url, authToken });
-    const recovered = await reader.execute("SELECT body FROM notes");
-    expect(recovered.rows.map((row) => row.body)).toEqual(["winner"]);
-    reader.close();
+    expect(await notes(replacement.url)).toEqual(["winner"]);
     await replacement.stop();
   }, 30000);
 });

@@ -1,4 +1,4 @@
-//! Import and export the database and WAL files in Turso's private memory I/O.
+//! Import and export database files in Turso's private memory I/O.
 //! Turso owns the WAL, checkpointing and encryption on this same backend.
 
 use std::io::ErrorKind;
@@ -17,6 +17,7 @@ pub(crate) struct WorkingImage {
     #[cfg(not(target_arch = "wasm32"))]
     pub patch_file: Option<Arc<crate::paged::PagedFile>>,
     pub(crate) file: Arc<dyn File>,
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) wal_name: String,
 }
 
@@ -30,29 +31,21 @@ impl WorkingImage {
             patch_file: None,
             io,
             file,
+            #[cfg(not(target_arch = "wasm32"))]
             wal_name: format!("{name}-wal"),
         })
     }
 
     pub fn load(&self, bytes: &[u8]) -> Result<()> {
-        self.load_file(&self.file, bytes)
-    }
-
-    pub fn load_wal(&self, bytes: &[u8]) -> Result<()> {
-        let wal = self
-            .io
-            .open_file(&self.wal_name, OpenFlags::Create, false)?;
-        self.load_file(&wal, bytes)
-    }
-
-    fn load_file(&self, file: &Arc<dyn File>, bytes: &[u8]) -> Result<()> {
         let mut offset = 0;
         for chunk in bytes.chunks(CHUNK) {
             let buffer = Arc::new(Buffer::new(chunk.to_vec()));
-            let written = file.pwrite(offset, buffer, Completion::new_write(|_| {}))?;
+            let written = self
+                .file
+                .pwrite(offset, buffer, Completion::new_write(|_| {}))?;
             self.io.wait_for_completion(written)?;
             offset += chunk.len() as u64;
-            if file.size()? != offset {
+            if self.file.size()? != offset {
                 return Err(Error::Invalid("incomplete image import".into()));
             }
         }
@@ -98,18 +91,7 @@ impl WorkingImage {
     }
 
     pub fn bytes(&self) -> Result<Vec<u8>> {
-        self.read_file(&self.file)
-    }
-
-    pub fn wal_bytes(&self) -> Result<Vec<u8>> {
-        let wal = self
-            .io
-            .open_file(&self.wal_name, OpenFlags::Create, false)?;
-        self.read_file(&wal)
-    }
-
-    fn read_file(&self, file: &Arc<dyn File>) -> Result<Vec<u8>> {
-        self.read_range(file, 0, file.size()?)
+        self.read_range(&self.file, 0, self.file.size()?)
     }
 
     pub(crate) fn read_range(&self, file: &Arc<dyn File>, start: u64, len: u64) -> Result<Vec<u8>> {

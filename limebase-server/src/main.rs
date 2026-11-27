@@ -22,7 +22,7 @@ use std::{env, net::SocketAddr, path::PathBuf, sync::Arc};
 #[command(
     name = "limebase",
     version,
-    about = "Serve databases over HTTP for Turso and libSQL clients",
+    about = "Serve Limebase databases over HTTP",
     args_conflicts_with_subcommands = true
 )]
 struct Cli {

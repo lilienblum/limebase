@@ -6,7 +6,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use object_store::{ObjectStore, PutMode, UpdateVersion, path::Path};
-use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{Database, Error, Receipt, Result};
@@ -23,12 +22,11 @@ mod tests;
 
 const MAX_LEASE_BYTES: u64 = 16 * 1024;
 
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq)]
 struct Lease {
     epoch: Receipt,
     node: String,
     nonce: Uuid,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     directory: Option<Receipt>,
 }
 
@@ -119,7 +117,7 @@ pub struct ClusterElectionStatus {
     pub epoch: Option<Receipt>,
     /// Only the process that conditionally installed this generation receives the grant.
     pub leadership: Option<ClusterLeadership>,
-    /// The directory committed in the observed lease. Legacy leases have none.
+    /// The directory committed in the observed lease, when initialized.
     pub directory: Option<Arc<ClusterDirectory>>,
     pub probe_latency: Duration,
 }
@@ -223,7 +221,7 @@ impl ClusterElection {
         if !valid_node(&node) || timeout.is_zero() {
             return Err(Error::Invalid("invalid election address or timeout".into()));
         }
-        let prefix = deployment_prefix.child("cluster").child("v2");
+        let prefix = deployment_prefix.child("cluster").child("v1");
         let path = prefix.child("lease");
         Ok(Self {
             store: Arc::new(LeaseStore {
@@ -357,22 +355,12 @@ impl ClusterElection {
         self.drive(None, preferred).await
     }
 
-    /// Campaign with legacy, static membership. Once a directory is published
-    /// the caller must supply its revision to [`Self::replace_unreachable_at`].
+    /// Replace a live owner with approval for this exact term and directory.
+    /// A change during approval also changes the lease's conditional-write version.
     pub async fn replace_unreachable(
         &mut self,
         expected: Receipt,
-        confirm: impl Future<Output = bool>,
-    ) -> Result<ClusterElectionStatus> {
-        self.replace_unreachable_at(expected, None, confirm).await
-    }
-
-    /// Replace a live owner with approval for this exact term and directory.
-    /// A change during approval also changes the lease's conditional-write version.
-    pub async fn replace_unreachable_at(
-        &mut self,
-        expected: Receipt,
-        directory: Option<Receipt>,
+        directory: Receipt,
         confirm: impl Future<Output = bool>,
     ) -> Result<ClusterElectionStatus> {
         self.drive(Some((expected, directory)), confirm).await
@@ -380,7 +368,7 @@ impl ClusterElection {
 
     async fn drive(
         &mut self,
-        replace: Option<(Receipt, Option<Receipt>)>,
+        replace: Option<(Receipt, Receipt)>,
         confirm: impl Future<Output = bool>,
     ) -> Result<ClusterElectionStatus> {
         if let Some(lease) = self.lease()
@@ -401,7 +389,7 @@ impl ClusterElection {
         let eligible = match replace {
             Some((epoch, version)) => {
                 Some(epoch) == status.epoch
-                    && version == status.directory.as_ref().map(|d| d.version)
+                    && Some(version) == status.directory.as_ref().map(|d| d.version)
             }
             None => status.leader.is_none(),
         };

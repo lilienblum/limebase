@@ -11,7 +11,7 @@ use turso::core::{EncryptionContext, EncryptionKey};
 use uuid::Uuid;
 
 use super::{CIPHER, SQLITE_MAGIC, page_size};
-use crate::{Database, Error, Payload, PreparedCommit, Receipt, Record, Result, patch};
+use crate::{Database, Error, PreparedCommit, Receipt, Record, Result, patch, storage::Payload};
 
 mod resume;
 
@@ -84,7 +84,6 @@ impl Snapshot {
 
 fn new_record() -> Record {
     Record {
-        format: 2,
         receipt: Receipt {
             revision: 1,
             id: Uuid::new_v4(),
@@ -92,7 +91,7 @@ fn new_record() -> Record {
         epoch: None,
         cluster_epoch: None,
         sha256: [0; 32],
-        payload: Some(Payload::Checkpoint),
+        payload: Payload::Checkpoint,
         ranges: None,
     }
 }

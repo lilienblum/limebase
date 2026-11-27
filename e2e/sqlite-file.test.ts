@@ -2,36 +2,44 @@ import { expect, test } from "bun:test";
 import { Database as SQLite } from "bun:sqlite";
 import { mkdir, readdir, rm } from "node:fs/promises";
 import { join } from "node:path";
+import { execute } from "./cluster-scenarios";
 import { binary, buildTestServer, encryptionKey, workspace } from "./fixtures";
 
 buildTestServer();
 
-test("dump opens historical checkpoints and folds committed WAL segments into a standalone file", async () => {
-  const { root } = await workspace("historical-dump");
-  const fixtures = join(import.meta.dir, "../limebase/tests/fixtures");
-  const cases: [string, string[][]][] = [
-    ["format-1/notes", [["written by v0"]]],
-    [
-      "format-2/checkpoints-and-wal",
-      [["second WAL segment"], ["first WAL segment"]],
-    ],
-  ];
-  for (const [fixture, expected] of cases) {
-    const file = join(root, fixture.split("/")[0] + ".sqlite");
-    await Bun.$`${binary} dump --data-dir ${join(fixtures, fixture)} ${file}`
-      .env({ ...Bun.env, LIMEBASE_ENCRYPTION_KEY: encryptionKey })
-      .quiet();
-    const db = new SQLite(file, { readonly: true });
-    try {
-      expect(
-        db.query("SELECT body FROM notes ORDER BY rowid").values(),
-      ).toEqual(expected);
-      expect(db.query("PRAGMA integrity_check").values()).toEqual([["ok"]]);
-    } finally {
-      db.close();
-    }
+test("dump restores a checkpoint and its patches into a standalone SQLite file", async () => {
+  const { root, start } = await workspace("patch-dump", null);
+  const dir = join(root, "objects");
+  const server = await start(["--data-dir", dir]);
+  let { baton } = await execute(server.url, "BEGIN IMMEDIATE");
+  for (const sql of [
+    "CREATE TABLE padding AS SELECT zeroblob(524288) AS body",
+    "CREATE TABLE notes(body TEXT)",
+    "INSERT INTO notes VALUES ('initial')",
+    "COMMIT",
+  ]) {
+    ({ baton } = await execute(server.url, sql, { baton }));
   }
-});
+  await execute(server.url, "UPDATE notes SET body = 'changed'");
+  await execute(server.url, "INSERT INTO notes VALUES ('second')");
+  await server.stop();
+  expect(await readdir(join(dir, "patches"))).toHaveLength(2);
+
+  const file = join(root, "dump.sqlite");
+  await Bun.$`${binary} dump --data-dir ${dir} ${file}`
+    .env({ ...Bun.env, LIMEBASE_ENCRYPTION_KEY: encryptionKey })
+    .quiet();
+  const db = new SQLite(file, { readonly: true });
+  try {
+    expect(db.query("SELECT body FROM notes ORDER BY rowid").values()).toEqual([
+      ["changed"],
+      ["second"],
+    ]);
+    expect(db.query("PRAGMA integrity_check").values()).toEqual([["ok"]]);
+  } finally {
+    db.close();
+  }
+}, 30_000);
 
 test("competing and interrupted imports preserve the winning first revision", async () => {
   const { root } = await workspace("competing-import");

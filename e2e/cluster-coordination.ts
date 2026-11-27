@@ -122,7 +122,7 @@ export function testClusterCoordination(
       }
       for (const { requests } of observers) requests.length = 0;
 
-      const lease = "/" + bucket + "/" + prefix + "/cluster/v2/lease";
+      const lease = "/" + bucket + "/" + prefix + "/cluster/v1/lease";
       const ticks = 8; // Cover the five-second idle stream interval as well.
       await Promise.all(
         observers.map(async ({ requests }, i) => {
@@ -164,9 +164,9 @@ export function testClusterCoordination(
         .filter(
           (key) =>
             key.includes("/cluster/v") &&
-            !key.startsWith(prefix + "/cluster/v2/directories/"),
+            !key.startsWith(prefix + "/cluster/v1/directories/"),
         );
-      expect(leases).toEqual([prefix + "/cluster/v2/lease"]);
+      expect(leases).toEqual([prefix + "/cluster/v1/lease"]);
       const leaseObject = await s3.send(
         new GetObjectCommand({ Bucket: bucket, Key: leases[0] }),
       );
@@ -178,7 +178,7 @@ export function testClusterCoordination(
       const snapshot = await s3.send(
         new GetObjectCommand({
           Bucket: bucket,
-          Key: prefix + "/cluster/v2/directories/" + httpReceipt(directory).id,
+          Key: prefix + "/cluster/v1/directories/" + httpReceipt(directory).id,
         }),
       );
       const published = decodeDirectory(
@@ -299,7 +299,7 @@ export function testClusterCoordination(
       return object.Body!;
     };
     const original = decodeLease(
-      await (await readObject("cluster/v2/lease")).transformToByteArray(),
+      await (await readObject("cluster/v1/lease")).transformToByteArray(),
     );
     expect(original.node).toBe(incumbent.url + "/");
     const nextSlot = new Map<string, string>();
@@ -337,7 +337,7 @@ export function testClusterCoordination(
     const successor = survivors.find((url) => db(url, "orders") === leader)!;
     const ingress = survivors.find((url) => url !== successor)!;
     const replacement = decodeLease(
-      await (await readObject("cluster/v2/lease")).transformToByteArray(),
+      await (await readObject("cluster/v1/lease")).transformToByteArray(),
     );
     expect(replacement.node).toBe(successor + "/");
     expect(replacement.epoch.revision).toBeGreaterThan(original.epoch.revision);

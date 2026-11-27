@@ -57,7 +57,7 @@ async fn contend(db: Database) -> Result<()> {
     // Changing routes and retaining a voter's tombstone races a vote that was
     // collected under the previous directory. The vote cannot replace the term.
     let attempt = follower
-        .replace_unreachable_at(grant.epoch(), expected, async {
+        .replace_unreachable(grant.epoch(), first.version, async {
             grant
                 .update_directory(expected, replacement.clone())
                 .await
@@ -71,7 +71,7 @@ async fn contend(db: Database) -> Result<()> {
     assert_eq!(second.members, replacement);
     assert_eq!(attempt.epoch, Some(grant.epoch()));
     let stale = follower
-        .replace_unreachable_at(grant.epoch(), expected, async {
+        .replace_unreachable(grant.epoch(), first.version, async {
             panic!("the old quorum cannot be consulted")
         })
         .await?;
@@ -81,7 +81,7 @@ async fn contend(db: Database) -> Result<()> {
         Err(Error::Conflict(2))
     ));
     let next = follower
-        .replace_unreachable_at(grant.epoch(), Some(second.version), async { true })
+        .replace_unreachable(grant.epoch(), second.version, async { true })
         .await?;
     assert_eq!(next.directory.unwrap(), second);
     assert!(next.leadership.is_some());
@@ -125,7 +125,7 @@ async fn aborted_snapshot_is_invisible_and_does_not_occupy_the_next_revision() -
     );
     let mut owner = election(&db, "owner")?;
     let grant = owner.tick(true).await?.leadership.unwrap();
-    let lock = std::fs::File::create(dir.path().join("deployment/cluster/v2/lease.lock"))?;
+    let lock = std::fs::File::create(dir.path().join("deployment/cluster/v1/lease.lock"))?;
     lock.lock()?;
     assert!(grant.update_directory(None, members()).await.is_err());
     assert!(
@@ -263,80 +263,4 @@ fn decoding_rejects_duplicate_ids_and_oversized_membership() {
         .collect::<Vec<_>>()
         .join(",");
     assert!(parse(many).is_err());
-}
-
-#[tokio::test]
-async fn election_reopens_json_membership_and_preserves_ids_through_protobuf_takeover() -> Result<()>
-{
-    json_takeover(Database::new(
-        Arc::new(InMemory::new()),
-        Path::from("db"),
-        [42; 32],
-    ))
-    .await?;
-    let dir = tempfile::tempdir()?;
-    json_takeover(Database::new_local(
-        Arc::new(LocalFileSystem::new_with_prefix(dir.path())?),
-        Path::from("db"),
-        [42; 32],
-    ))
-    .await
-}
-
-async fn json_takeover(db: Database) -> Result<()> {
-    // Independent historical bytes with a mounted address, a voter tombstone
-    // and a non-voting learner. Keep the immutable old snapshot byte-for-byte.
-    let lease = br#"{"epoch":{"revision":4,"id":"aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa"},"node":"https://old.example/root/","nonce":"bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb","directory":{"revision":7,"id":"cccccccc-cccc-4ccc-cccc-cccccccccccc"}}"#;
-    let snapshot = br#"{"schema":1,"version":{"revision":7,"id":"cccccccc-cccc-4ccc-cccc-cccccccccccc"},"members":{"dddddddd-dddd-4ddd-dddd-dddddddddddd":{"address":"https://old.example/root/","voter":true},"eeeeeeee-eeee-4eee-eeee-eeeeeeeeeeee":{"address":null,"voter":true},"ffffffff-ffff-4fff-ffff-ffffffffffff":{"address":"https://new.example/sql/","voter":false}}}"#;
-    let mut node = election(&db, "https://new.example/sql/")?;
-    let directory_path = node
-        .store
-        .directories
-        .child("cccccccc-cccc-4ccc-cccc-cccccccccccc");
-    db.store
-        .put(&node.store.path, lease.as_slice().into())
-        .await?;
-    db.store
-        .put(&directory_path, snapshot.as_slice().into())
-        .await?;
-    let observed = node.tick(false).await?;
-    let original = observed.directory.unwrap();
-    assert_eq!(original.version.revision, 7);
-    assert_eq!(original.members.len(), 3);
-    let grant = node
-        .replace_unreachable_at(observed.epoch.unwrap(), Some(original.version), async {
-            true
-        })
-        .await?
-        .leadership
-        .unwrap();
-    assert_eq!(grant.epoch().revision, 5);
-    let published = db.store.get(&node.store.path).await?.bytes().await?;
-    assert_eq!(published.first(), Some(&8));
-    assert_eq!(Lease::decode(&published)?.directory, Some(original.version));
-    let next = grant
-        .update_directory(Some(original.version), original.members.clone())
-        .await?;
-    assert_eq!(next.version.revision, 8);
-    let current = db
-        .store
-        .get(&node.store.directories.child(next.version.id.to_string()))
-        .await?
-        .bytes()
-        .await?;
-    assert_eq!(current.first(), Some(&8));
-    assert_eq!(
-        &db.store.get(&directory_path).await?.bytes().await?[..],
-        snapshot
-    );
-    assert_eq!(
-        election(&db, "restart")?
-            .tick(false)
-            .await?
-            .directory
-            .unwrap()
-            .members,
-        original.members
-    );
-    Ok(())
 }

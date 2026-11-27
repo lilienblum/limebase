@@ -1,5 +1,4 @@
-import { expect, onTestFinished, test } from "bun:test";
-import { createClient } from "@libsql/client";
+import { expect, test } from "bun:test";
 import { mkdir, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { authToken, binary, eventually, workspace } from "./fixtures";
@@ -127,7 +126,7 @@ export async function execute(
   } = {},
 ) {
   const database = options.read ? `${url}/${options.read}` : url;
-  const response = await fetch(database + "/v3/pipeline", {
+  const response = await fetch(database + "/v1/pipeline", {
     method: "POST",
     headers: {
       authorization: "Bearer " + authToken,
@@ -215,7 +214,7 @@ export function testCluster(
     await execute(moved, "COMMIT", { baton: inserted.baton });
     await eventually(() => expectNotes(moved, ["held"], true));
     await expect(
-      execute(joiner, selectNotes, { baton: lost.baton }),
+      execute(joiner, selectNotes, { read: "replica", baton: lost.baton }),
     ).rejects.toThrow(/baton/i);
     await expectNotes(writer, ["held"]);
   }, 240_000);
@@ -229,15 +228,12 @@ export function testCluster(
     const writer = nodes.find((node) => node.url === leader)!;
     const followers = nodes.filter((node) => node.url !== leader);
     const [ingress, other] = followers;
-    const client = createClient({ url: ingress.url + "/", authToken });
-    onTestFinished(() => client.close());
-
     const unauthorized = await fetch(ingress.url + "/cluster/v1/status", {
       headers: { authorization: "Bearer " + authToken },
     });
     expect(unauthorized.status).toBe(401);
     const postQuery = (url: string, headers: Record<string, string>) =>
-      fetch(url + "/v3/pipeline", {
+      fetch(url + "/v1/pipeline", {
         method: "POST",
         headers: { "content-type": "application/json", ...headers },
         body: JSON.stringify({
@@ -260,7 +256,7 @@ export function testCluster(
       ).status,
     ).toBe(503);
 
-    await client.execute("CREATE TABLE notes (body TEXT PRIMARY KEY)");
+    await execute(ingress.url, "CREATE TABLE notes (body TEXT PRIMARY KEY)");
     // A non-sticky load balancer can land each step of a transaction on a different node.
     const begin = await execute(ingress.url, "BEGIN IMMEDIATE");
     expect(begin.baton).toBeTruthy();
@@ -281,15 +277,17 @@ export function testCluster(
       ).rejects.toThrow(/readonly|read.only|read replica/i);
     }
 
-    // A local read transaction keeps its node and mode even when the next
-    // request reaches another region without a read preference.
+    // The replica path can continue a read transaction on its original node
+    // when a different member receives the next request.
     const localTx = await execute(ingress.url, "BEGIN", { read: "replica" });
     const read = await execute(other.url, selectNotes, {
+      read: "replica",
       baton: localTx.baton,
     });
     expect(read.result.rows).toEqual([[{ type: "text", value: "replicated" }]]);
     await expect(
       execute(leader, "INSERT INTO notes VALUES ('illegal')", {
+        read: "replica",
         baton: read.baton,
       }),
     ).rejects.toThrow(/readonly|read.only|read replica/i);
@@ -315,14 +313,15 @@ export function testCluster(
     // election is visible. Repeating this mutation cannot duplicate a row.
     await eventually(
       () =>
-        client.execute("INSERT OR IGNORE INTO notes VALUES ('after failover')"),
+        execute(
+          ingress.url,
+          "INSERT OR IGNORE INTO notes VALUES ('after failover')",
+        ),
       60_000,
     );
     const nextLeader = await leaderOf(followers.map((node) => node.url));
     const finalRows = ["replicated", "acknowledged", "after failover"];
-    expect(
-      (await client.execute(selectNotes)).rows.map((row) => row.body),
-    ).toEqual(finalRows);
+    await expectNotes(ingress.url, finalRows);
     await eventually(() => expectNotes(other.url, finalRows, true));
 
     // The old writer rejoins from its own saved replica directory under its original address.
@@ -469,17 +468,22 @@ export function testCluster(
     );
     await expect(
       execute(remoteOrders, selectNotes, {
+        read: "replica",
         baton: pinned.baton,
         minimum: later.revision!,
       }),
     ).rejects.toThrow(/^HTTP 409:/);
     const snapshot = await execute(remoteOrders, selectNotes, {
+      read: "replica",
       baton: pinned.baton,
     });
     expect(snapshot.result.rows).toEqual(
       ["orders", "placed"].map((value) => [{ type: "text", value }]),
     );
-    await execute(orders, "ROLLBACK", { baton: snapshot.baton });
+    await execute(orders, "ROLLBACK", {
+      read: "replica",
+      baton: snapshot.baton,
+    });
 
     await Promise.all(nodes.map((node) => node.stop("SIGKILL")));
     await startNode(fresh);

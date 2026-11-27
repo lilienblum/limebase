@@ -40,8 +40,7 @@ function meteredBucket(
       if (delayMs) await Bun.sleep(delayMs);
       const url = new URL(request.url);
       const payload =
-        request.method === "GET" &&
-        /\/(images|patches|wal)\//.test(url.pathname);
+        request.method === "GET" && /\/(images|patches)\//.test(url.pathname);
       const range = request.headers.get("range")?.match(/^bytes=(\d+)-(\d+)$/);
       // SQL faults one 64 KiB range at a time. The background download groups
       // contiguous ranges into larger requests on this indexed workload.
@@ -69,7 +68,7 @@ function meteredBucket(
         redirect: "manual",
         decompress: false,
       });
-      if (upstream.ok && url.pathname.endsWith("/cluster/v2/lease")) {
+      if (upstream.ok && url.pathname.endsWith("/cluster/v1/lease")) {
         if (request.method === "GET") lease.observed ??= performance.now();
         if (request.method === "PUT") lease.acquired ??= performance.now();
       }

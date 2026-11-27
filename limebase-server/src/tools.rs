@@ -24,7 +24,6 @@ pub(super) async fn query(
                 target
                     .open()?
                     .with_paged_checkpoints()
-                    .with_incremental_writes()
                     .with_cleanup_tracking(),
                 sql,
             )
@@ -70,7 +69,7 @@ async fn remote_query(mut url: reqwest::Url, sql: String) -> Result<p::StmtResul
     url.path_segments_mut()
         .unwrap()
         .pop_if_empty()
-        .extend(["v3", "pipeline"]);
+        .extend(["v1", "pipeline"]);
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())

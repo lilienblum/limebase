@@ -10,6 +10,17 @@ fn election(db: &Database, node: &str) -> Result<ClusterElection> {
     )
 }
 
+async fn initialize_directory(grant: &ClusterLeadership) -> Result<Receipt> {
+    let members = [(
+        Uuid::new_v4(),
+        ClusterMember {
+            address: Some("https://one.example/".into()),
+            voter: true,
+        },
+    )];
+    Ok(grant.update_directory(None, members.into()).await?.version)
+}
+
 async fn contend(db: Database) -> Result<()> {
     let mut a = election(&db, "a")?;
     let mut b = election(&db, "b")?;
@@ -21,6 +32,18 @@ async fn contend(db: Database) -> Result<()> {
     } else {
         (b, a, second.leadership.unwrap())
     };
+    let uninitialized = follower
+        .replace_unreachable(first.epoch(), first.epoch(), async {
+            panic!("takeover requires an initialized directory")
+        })
+        .await?;
+    assert!(uninitialized.leadership.is_none());
+    assert!(uninitialized.directory.is_none());
+    let directory = initialize_directory(&first).await?;
+    assert_eq!(
+        owner.tick(false).await?.directory.unwrap().version,
+        directory
+    );
     let mut restarted = election(&db, &owner.node)?;
     assert!(
         restarted
@@ -31,7 +54,7 @@ async fn contend(db: Database) -> Result<()> {
     );
     // A renewal during the candidate's final vote check invalidates its CAS.
     let renewed = follower
-        .replace_unreachable(first.epoch(), async {
+        .replace_unreachable(first.epoch(), directory, async {
             assert!(owner.tick(false).await.unwrap().leadership.is_some());
             true
         })
@@ -40,7 +63,7 @@ async fn contend(db: Database) -> Result<()> {
     assert!(renewed.leadership.is_none());
     assert!(
         follower
-            .replace_unreachable(first.epoch(), async { false })
+            .replace_unreachable(first.epoch(), directory, async { false })
             .await?
             .leadership
             .is_none()
@@ -63,7 +86,7 @@ async fn contend(db: Database) -> Result<()> {
     assert_eq!(late.epoch, Some(successor.epoch()));
     assert!(late.leadership.is_none());
     let stale_vote = owner
-        .replace_unreachable(first.epoch(), async { panic!("stale vote") })
+        .replace_unreachable(first.epoch(), directory, async { panic!("stale vote") })
         .await?;
     assert_eq!(stale_vote.epoch, Some(successor.epoch()));
     assert!(stale_vote.leadership.is_none());
@@ -86,7 +109,7 @@ async fn filesystem_compare_and_swap_works_across_independent_elections() -> Res
     let dir = tempfile::tempdir()?;
     // Crash just before rename leaves a partial staging file and the stable
     // lock inode. A newly opened election must recover from both.
-    let coord = dir.path().join("deployment/cluster/v2");
+    let coord = dir.path().join("deployment/cluster/v1");
     std::fs::create_dir_all(&coord)?;
     std::fs::write(coord.join("lease.next"), b"partial write")?;
     std::fs::write(coord.join("lease.lock"), b"")?;
@@ -107,13 +130,15 @@ async fn a_contested_local_lock_does_not_queue_a_live_takeover() -> Result<()> {
         [42; 32],
     );
     let mut owner = election(&db, "owner")?;
-    let epoch = owner.tick(true).await?.epoch.unwrap();
+    let grant = owner.tick(true).await?.leadership.unwrap();
+    let epoch = grant.epoch();
+    let directory = initialize_directory(&grant).await?;
     let mut candidate = election(&db, "candidate")?;
-    let lock = std::fs::File::create(dir.path().join("deployment/cluster/v2/lease.lock"))?;
+    let lock = std::fs::File::create(dir.path().join("deployment/cluster/v1/lease.lock"))?;
     lock.lock()?;
     let contested = tokio::time::timeout(
         Duration::from_secs(2),
-        candidate.replace_unreachable(epoch, async { true }),
+        candidate.replace_unreachable(epoch, directory, async { true }),
     )
     .await
     .expect("contested file lock must return without blocking")?;
@@ -122,7 +147,7 @@ async fn a_contested_local_lock_does_not_queue_a_live_takeover() -> Result<()> {
     drop(lock);
     assert!(
         candidate
-            .replace_unreachable(epoch, async { true })
+            .replace_unreachable(epoch, directory, async { true })
             .await?
             .leadership
             .is_some()
@@ -137,6 +162,7 @@ async fn adoption_is_idempotent_and_one_damaged_database_does_not_hold_up_others
     let damaged = Database::new(store.clone(), Path::from("deployment/b"), [43; 32]);
     let mut owner = election(&a, "first")?;
     let initial = owner.tick(true).await?.leadership.unwrap();
+    let directory = initialize_directory(&initial).await?;
     a.execute("CREATE TABLE t AS SELECT 42 AS value", ())
         .await?;
     let (writer, first_db_epoch) = initial.adopt(&a).await?;
@@ -154,7 +180,7 @@ async fn adoption_is_idempotent_and_one_damaged_database_does_not_hold_up_others
 
     let mut candidate = election(&a, "next")?;
     let next = candidate
-        .replace_unreachable(initial.epoch(), async { true })
+        .replace_unreachable(initial.epoch(), directory, async { true })
         .await?
         .leadership
         .unwrap();

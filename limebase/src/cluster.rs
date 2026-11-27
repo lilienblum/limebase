@@ -23,18 +23,20 @@ mod discovery;
 mod election;
 mod feed_cache;
 mod maintenance;
+mod replication;
 mod stream;
-#[cfg(feature = "http")]
-pub(crate) use databases::local_directory;
-pub use databases::{ClusterDatabases, DatabaseName};
+mod transport;
+pub use databases::DatabaseName;
 pub use discovery::{Arrival, Endorsement, PeerDirectory, Proposal};
 pub use election::{Vote, Writer};
 pub use maintenance::{Identity, Probe};
+pub use transport::PeerTransport;
 
 pub const FORWARDED: &str = "x-limebase-forwarded";
 pub const WRITER_PROBE: &str = "x-limebase-writer-probe";
 
 use election::{BallotBox, Campaign, elect, monitor_writer};
+use replication::{adopt, monitor_local_storage, replicate, warm_seed};
 
 const TICK: Duration = Duration::from_secs(1);
 const FAILOVER: Duration = Duration::from_secs(6);
@@ -44,54 +46,10 @@ const IDLE_INTERVAL: Duration = Duration::from_secs(5);
 #[derive(Clone)]
 pub struct Cluster(Arc<Runtime<Shared>>);
 
-/// HTTP configuration shared by a member's peer probes, replication, and forwarded SQL.
-#[derive(Clone)]
-pub struct PeerTransport {
-    control: Client,
-    sql: Client,
-}
-
 pub(crate) struct MemberConfig {
     pub node: Url,
     pub token: String,
     pub transport: PeerTransport,
-}
-
-impl PeerTransport {
-    /// Start a direct connection using bundled public CA roots for HTTPS.
-    /// Hosts can add their own roots or an explicit proxy to this builder.
-    pub fn direct_builder() -> reqwest::ClientBuilder {
-        let builder = Client::builder().no_proxy();
-        #[cfg(feature = "replication-tls")]
-        let builder = {
-            // Configure roots per client. Enabling reqwest's bundled-roots feature
-            // would also change the trust policy of the host's other HTTP clients.
-            let mut builder = builder.use_rustls_tls().tls_built_in_root_certs(false);
-            for certificate in webpki_root_certs::TLS_SERVER_ROOT_CERTS {
-                let root = reqwest::Certificate::from_der(certificate)
-                    .expect("compiled-in root certificate must be valid DER");
-                builder = builder.add_root_certificate(root);
-            }
-            builder
-        };
-        builder
-    }
-
-    /// Build both clients from host-supplied settings. Forwarded writes must never
-    /// follow redirects or retry, even if the host configured other HTTP defaults.
-    pub fn from_builder(builder: impl Fn() -> reqwest::ClientBuilder) -> Result<Self> {
-        let peer = || {
-            builder()
-                .connect_timeout(Duration::from_secs(2))
-                .redirect(reqwest::redirect::Policy::none())
-                .retry(reqwest::retry::never())
-        };
-        Ok(Self {
-            control: peer().read_timeout(Duration::from_secs(60)).build()?,
-            // A SQL query can produce its first response byte only after committing.
-            sql: peer().build()?,
-        })
-    }
 }
 
 struct Runtime<S> {
@@ -168,7 +126,6 @@ pub struct PeerStatus {
     deployment: String,
     id: Uuid,
     directory_version: Option<Receipt>,
-    #[serde(default)]
     leaving: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     members: Vec<String>,
@@ -176,11 +133,9 @@ pub struct PeerStatus {
     node: String,
     leader: Option<String>,
     latency_us: Option<u64>,
-    #[serde(default)]
     local_ready: bool,
-    #[serde(default)]
     applied_revision: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     seed_download_complete: Option<bool>,
 }
 
@@ -248,7 +203,7 @@ impl Cluster {
             )),
             None => Arc::new(disk),
         };
-        let authority = authority.with_paged_checkpoints().with_incremental_writes();
+        let authority = authority.with_paged_checkpoints();
         let local = ReadReplica::on_demand_handle(&authority, store);
         let (local_reader, bucket_reader) = authority.replica_readers(&local)?;
         let database_url = |url: &Url| match name {
@@ -610,299 +565,5 @@ impl Cluster {
     }
 }
 
-// A slow database recovers in its own task. Changes of the node lease cancel
-// pending recovery and remove old routes before another grant can be installed.
-async fn adopt(state: Arc<Shared>, authority: Database) {
-    let mut roles = state.control().elected.subscribe();
-    loop {
-        let (leader, epoch, lease) = {
-            let view = roles.borrow_and_update();
-            (
-                view.leader.as_ref().map(|url| state.database_url(url)),
-                view.epoch,
-                view.leadership.clone(),
-            )
-        };
-        state.elected.send_replace(DatabaseRole {
-            leader: leader.clone(),
-            epoch,
-            writer: None,
-            adoption_failed: false,
-        });
-        if let Some(lease) = lease {
-            let recover = async {
-                let mut delay = TICK;
-                loop {
-                    // Adoption still verifies against the bucket. Once fenced,
-                    // this writer can reuse the same local bytes as replica SQL.
-                    let writer = lease
-                        .adopt(&authority)
-                        .await
-                        .and_then(|(db, epoch)| Ok((db.with_replica_cache(&state.local)?, epoch)));
-                    match writer {
-                        Ok(writer) => {
-                            state.elected.send_replace(DatabaseRole {
-                                leader,
-                                epoch,
-                                writer: Some(writer),
-                                adoption_failed: false,
-                            });
-                            break;
-                        }
-                        Err(err) => {
-                            state.elected.send_if_modified(|view| {
-                                !std::mem::replace(&mut view.adoption_failed, true)
-                            });
-                            eprintln!(
-                                "Could not acquire database {}: {err}",
-                                authority.storage_prefix()
-                            );
-                            retry_after(&mut delay).await;
-                        }
-                    }
-                }
-            };
-            tokio::select! {
-                biased;
-                _ = roles.changed() => continue,
-                _ = recover => (),
-            }
-        }
-        let _ = roles.changed().await;
-    }
-}
-
-impl Cluster {
-    /// Return the next publication, waiting one idle interval for a new revision.
-    pub async fn next_change(
-        &self,
-        after: Option<Receipt>,
-    ) -> crate::Result<Option<crate::PublishedChange>> {
-        let state = &self.0.state;
-        let mut position = state.position.subscribe();
-        if self.local_position().is_none() {
-            return Err(crate::Error::ReplicaWarming);
-        }
-        if *position.borrow_and_update() == after {
-            let _ = tokio::time::timeout(IDLE_INTERVAL, position.changed()).await;
-        }
-        if self.local_position().is_none() {
-            return Err(crate::Error::ReplicaWarming);
-        }
-        state.local.change_after(after).await
-    }
-}
-
-// Keep disk availability independent of a pending peer request or bucket
-// operation. An idle, fully caught-up replica can lose its disk as well.
-async fn monitor_local_storage(state: Arc<Shared>) {
-    let mut ticks = tokio::time::interval(IDLE_INTERVAL);
-    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    loop {
-        ticks.tick().await;
-        let position = *state.position.borrow();
-        if let Some(position) = position {
-            *state.local_probe_started.lock().unwrap() = Some(Instant::now());
-            let _ = state.local.check_replica_storage(position).await;
-            *state.local_probe_started.lock().unwrap() = None;
-        }
-    }
-}
-
-async fn retry_after(delay: &mut Duration) {
-    tokio::time::sleep(*delay).await;
-    *delay = (*delay * 2).min(IDLE_INTERVAL);
-}
-
-async fn warm_seed(state: Arc<Shared>) {
-    let mut position = state.position.subscribe();
-    if position.wait_for(Option::is_some).await.is_err() {
-        return;
-    }
-    // Give the first SQL requests a head start on an empty disk. Both roles
-    // keep this same local replica, including through election and failover.
-    tokio::time::sleep(TICK).await;
-    let mut delay = TICK;
-    let mut progress = crate::ReplicaWarmup::new(&state.local);
-    loop {
-        let Ok(permit) = state.control().seed_download.acquire().await else {
-            return;
-        };
-        let result = progress.download().await;
-        drop(permit);
-        match result {
-            Ok(()) => break,
-            Err(err) => {
-                eprintln!("Seed download paused for {}: {err}", state.node);
-                tokio::time::sleep(delay).await;
-                delay = (delay * 2).min(Duration::from_secs(60));
-            }
-        }
-    }
-    state
-        .seed_download_complete
-        .store(true, std::sync::atomic::Ordering::Release);
-}
-
-async fn replicate(state: Arc<Shared>, authority: Database) {
-    let mut commits = authority.subscribe_publications();
-    let mut roles = state.elected.subscribe();
-    let mut delay = TICK;
-    let mut replica = loop {
-        // The durable checkpoint can initialize a replica before discovery
-        // finds a reachable peer.
-        let open = async {
-            let mut replica = ReadReplica::resume_for(&authority, state.local.clone()).await?;
-            state.position.send_replace(replica.position());
-            let result = replica.catch_up_from(&authority).await;
-            state.position.send_replace(replica.position());
-            result?;
-            crate::Result::Ok(replica)
-        };
-        match open.await {
-            Ok(replica) => break replica,
-            Err(err) => {
-                eprintln!("Cannot verify local replica: {err}");
-                retry_after(&mut delay).await;
-            }
-        }
-    };
-    loop {
-        let elected = {
-            let view = roles.borrow_and_update();
-            view.route(&state.node).zip(view.epoch)
-        };
-        let Some((route, epoch)) = elected else {
-            let _ = roles.changed().await;
-            continue;
-        };
-        // A paused peer or bucket read can hold a feed open after failover.
-        // Applying a frame is restartable from the replica's durable cursor.
-        let before = replica.position();
-        let result = tokio::select! {
-            biased;
-            _ = roles.wait_for(|view| view.ends_replication(&route, epoch)) => continue,
-            result = advance(&state, &authority, &route, &mut commits, &mut replica) => result,
-        };
-        if result.is_ok() || replica.position() != before {
-            delay = TICK;
-        }
-        if let Err(err) = result {
-            if matches!(route, Route::Remote(_)) {
-                state.control().hint();
-                // A disconnected or out-of-date peer cannot fill a gap. Use
-                // the durable log, then subscribe from our last verified slot.
-                if let Err(catchup) = replica.catch_up_from(&authority).await {
-                    eprintln!("Bucket catch-up paused for {}: {catchup}", state.node);
-                }
-                state.position.send_replace(replica.position());
-            }
-            eprintln!(
-                "Cluster replication paused at {:?}: {err:#}",
-                replica.position()
-            );
-            retry_after(&mut delay).await;
-        }
-    }
-}
-
-async fn advance(
-    state: &Shared,
-    authority: &Database,
-    route: &Route,
-    commits: &mut watch::Receiver<()>,
-    replica: &mut ReadReplica,
-) -> Result<()> {
-    if replica.position().is_none() {
-        let position = replica
-            .seed_from(authority)
-            .await?
-            .context("waiting for a database checkpoint")?;
-        state.position.send_replace(Some(position));
-        return Ok(());
-    }
-    match route {
-        Route::Remote(url) => stream::follow(state, authority, url, replica).await,
-        Route::Local { db, .. } => {
-            commits.borrow_and_update();
-            let after = replica.position();
-            if let Some(change) = db.change_after(after).await? {
-                let position = replica.apply_change(change.clone()).await?;
-                state.feed_cache.remember(after, change);
-                state.position.send_replace(Some(position));
-            } else if after.map_or(0, |p| p.revision) < db.attempted_revision() {
-                // A cancelled or unconfirmed slot PUT may still become visible.
-                let _ = tokio::time::timeout(IDLE_INTERVAL, commits.changed()).await;
-            } else {
-                let _ = commits.changed().await;
-            }
-            Ok(())
-        }
-    }
-}
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn simultaneous_stream_failures_wake_the_shared_election_once() -> Result<()> {
-        let directory = tempfile::tempdir()?;
-        let authority = Database::new(
-            Arc::new(crate::object_store::memory::InMemory::new()),
-            "notes".into(),
-            [7; 32],
-        );
-        let cluster = Cluster::open(
-            authority,
-            directory.path(),
-            Url::parse("http://127.0.0.1:1/")?,
-            "cluster-secret".into(),
-        )
-        .await?;
-        let control = cluster.0.state.control();
-        let mut wake = control.hints.subscribe();
-        control.hint();
-        assert!(wake.has_changed()?);
-        wake.borrow_and_update();
-        for _ in 0..100 {
-            control.hint();
-        }
-        assert!(!wake.has_changed()?);
-        *control.last_hint.lock().unwrap() = Some(Instant::now() - TICK);
-        control.hint();
-        assert!(wake.has_changed()?);
-        Ok(())
-    }
-
-    #[test]
-    fn an_established_remote_feed_waits_for_a_confirmed_successor() {
-        let owner = Url::parse("http://west.test/").unwrap();
-        let route = Route::Remote(owner.clone());
-        let term = Receipt {
-            revision: 1,
-            id: uuid::Uuid::new_v4(),
-        };
-        let mut view = DatabaseRole::default();
-        // A failed lease GET withdraws the SQL route. A silent lease may
-        // still carry the previous term. Neither identifies a new source.
-        assert!(!view.ends_replication(&route, term));
-        view.epoch = Some(term);
-        assert!(!view.ends_replication(&route, term));
-        view.leader = Some(owner.clone());
-        assert!(!view.ends_replication(&route, term));
-
-        view.leader = Some(Url::parse("http://east.test/").unwrap());
-        assert!(view.ends_replication(&route, term));
-        // A restarted owner may advertise the identical URL. Positive evidence
-        // of the new term closes the old stream even before routing resumes.
-        view.epoch = Some(Receipt {
-            revision: 2,
-            id: uuid::Uuid::new_v4(),
-        });
-        view.leader = Some(owner);
-        assert!(view.ends_replication(&route, term));
-        view.leader = None;
-        assert!(view.ends_replication(&route, term));
-    }
-}
+mod tests;

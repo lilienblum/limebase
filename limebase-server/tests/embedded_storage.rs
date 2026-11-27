@@ -98,7 +98,7 @@ async fn embedded_configuration() -> Result<()> {
         }
     })
     .await?;
-    let sql = follower.node_url().join("v3/pipeline")?;
+    let sql = follower.node_url().join("v1/pipeline")?;
     let request = json!({
         "requests": [{"type":"execute","stmt":{"sql":"SELECT answer FROM notes"}},{"type":"close"}]
     });

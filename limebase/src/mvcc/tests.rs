@@ -2,9 +2,7 @@ use super::*;
 use object_store::memory::InMemory;
 
 fn database(store: Arc<InMemory>) -> Database {
-    Database::new(store, "mvcc-orders".into(), [0x68; 32])
-        .with_paged_checkpoints()
-        .with_incremental_writes()
+    Database::new(store, "mvcc-orders".into(), [0x68; 32]).with_paged_checkpoints()
 }
 
 async fn seed(db: &Database, blob: usize) -> Result<()> {
@@ -87,7 +85,7 @@ async fn published_ranges_stay_bounded_while_an_old_snapshot_reads() -> Result<(
             .await?;
         let receipt = writer.commit().await?;
         let record = db.record(receipt.revision).await?.unwrap();
-        let Some(Payload::Patch(patch)) = record.payload else {
+        let crate::Payload::Patch(patch) = record.payload else {
             panic!("expected range patch")
         };
         assert!(
@@ -169,25 +167,21 @@ async fn checkpoint_cursor_resumes_after_native_wal_restart() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn shared_writer_preserves_format_and_accepts_mixed_paging_handles() -> Result<()> {
+async fn shared_writer_accepts_mixed_paging_handles() -> Result<()> {
     let db = Database::new(Arc::new(InMemory::new()), "mixed".into(), [2; 32]);
     let paged = db.clone().with_paged_checkpoints();
     seed(&paged, 512 * 1024).await?;
     let pin = db.begin_concurrent().await?;
-    let upgraded = paged
-        .clone()
-        .with_incremental_writes()
-        .begin_concurrent()
-        .await?;
+    let upgraded = paged.clone().begin_concurrent().await?;
     upgraded
         .execute("UPDATE accounts SET value=10 WHERE id=1", ())
         .await?;
     let first = upgraded.commit().await?;
-    assert_eq!(db.record(first.revision).await?.unwrap().format, 2);
+    assert!(db.record(first.revision).await?.unwrap().is_checkpoint());
     pin.execute("UPDATE accounts SET value=20 WHERE id=2", ())
         .await?;
     let last = pin.commit().await?;
-    assert_eq!(db.record(last.revision).await?.unwrap().format, 2);
+    assert!(db.record(last.revision).await?.unwrap().is_checkpoint());
     assert_eq!(values(&db).await?, [10, 20]);
     Ok(())
 }

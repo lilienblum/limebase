@@ -4,6 +4,7 @@ import "commit.proto";
 
 // The MAC authenticates the exact encoded body before decoding it. A recovery
 // root carries RecoveryRoot; the shared or local checkpoint hint carries Receipt.
+// The supported version is 1.
 message SignedIndex {
   uint32 version = 1;
   bytes body = 2;

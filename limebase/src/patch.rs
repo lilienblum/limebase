@@ -1,9 +1,8 @@
-//! A format-4 publication contains encrypted replacements for the 64 KiB
+//! A patch contains encrypted replacements for the 64 KiB
 //! ranges written by Turso's checkpoint, in increasing database-offset order.
 //! The authenticated manifest lets a reader verify one range independently.
 use bytes::Bytes;
 use hmac::{Hmac, Mac};
-use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::{Database, Error, History, Receipt, Record, Result, storage::RangeMap};
@@ -111,7 +110,7 @@ impl Sources {
     }
 }
 
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq)]
 pub(crate) struct Patch {
     pub parent: Receipt,
     /// Prefix inherited from the parent. A shrink followed by growth must not
@@ -119,9 +118,7 @@ pub(crate) struct Patch {
     pub preserved: u64,
     pub len: u64,
     pub indices: Vec<u64>,
-    #[serde(deserialize_with = "crate::storage::range_bytes")]
     pub hashes: Bytes,
-    #[serde(deserialize_with = "crate::storage::range_bytes")]
     pub mac: Bytes,
 }
 

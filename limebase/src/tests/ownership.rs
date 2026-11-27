@@ -7,15 +7,17 @@ use std::{sync::Arc, time::Duration};
 async fn crashed_owner_and_prepared_write_are_fenced_across_restarts() -> crate::Result<()> {
     let store = Arc::new(InMemory::new());
     let open = || database(store.clone());
-    let legacy = open();
-    seed(&legacy).await?;
-    let old_tx = legacy.begin().await?;
+    let standalone = open();
+    seed(&standalone).await?;
+    let old_tx = standalone.begin().await?;
     old_tx.execute("UPDATE accounts SET balance=99", ()).await?;
     let prepared = old_tx.prepare().await?;
     let first = open().promote(None).await?;
     assert!(matches!(prepared.publish().await, Err(Error::Conflict(2))));
     assert!(matches!(
-        legacy.execute("UPDATE accounts SET balance=99", ()).await,
+        standalone
+            .execute("UPDATE accounts SET balance=99", ())
+            .await,
         Err(Error::Fenced { .. })
     ));
     let a = open().with_primary_epoch(first);
