@@ -1,0 +1,12 @@
+amends "package://github.com/jdx/hk/releases/download/v2.14.0/hk@2.14.0#/Config.pkl"
+import "package://github.com/jdx/hk/releases/download/v2.14.0/hk@2.14.0#/Builtins.pkl"
+
+steps {
+  ["bun-fmt"] = Builtins.bun_fmt
+  ["rustfmt"] {
+    glob = "*.rs"
+    // A staged module declaration can refer to an unstaged child file.
+    check = "rustfmt --edition 2024 --config skip_children=true --check {{files}}"
+    fix = "rustfmt --edition 2024 --config skip_children=true {{files}}"
+  }
+}
