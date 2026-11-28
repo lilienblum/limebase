@@ -33,6 +33,18 @@ curl http://127.0.0.1:8080/v1/pipeline \
 
 ## Performance
 
+### Hot Limebase versus local libSQL
+
+Local libSQL is our target for warm application requests. The same eight shoppers sent SQL over loopback HTTP to native libSQL Server (`sqld` 0.24.32) and a Limebase leader that flushed its local journal and uploaded to a real APAC R2 bucket. Each cell shows **operations/s · p95 response time**.
+
+| Deployment                                   |   Catalog browse | Two-item checkout |
+| -------------------------------------------- | ---------------: | ----------------: |
+| Local libSQL, default (`synchronous=NORMAL`) |   3,102 · 4.6 ms |       573 · 15 ms |
+| Local libSQL, strong (`synchronous=FULL`)    |   3,601 · 2.9 ms |       529 · 16 ms |
+| Limebase + background R2, default            | 13,793 · 0.76 ms |      84.4 · 99 ms |
+
+Limebase served 3.8× as many indexed browses as strong-mode libSQL and reached 16% of its checkout throughput. Both libSQL runs used WAL with macOS `fullfsync` off. All 216 Limebase checkouts were verified on an empty replacement after a final 7.6 s backup drain. [Method](docs/rustfs-testing.md#hot-comparison-with-local-libsql) · [Per-round results](docs/benchmarks/commerce-libsql-2026-11-28.csv)
+
 ### Hot and cold shopping requests
 
 We reran the same indexed catalog browse and two-item checkout on November 28 with Limebase `5626ea1`, SQLite 3.54.1, and Turso Cloud Free in Tokyo. Each hot cell shows **operations/s · p95 response time** with eight shoppers.
