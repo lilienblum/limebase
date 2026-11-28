@@ -277,7 +277,9 @@ pub(in crate::cluster) async fn elect(state: Arc<Control>, mut election: Cluster
             last_incumbent = Instant::now();
         }
         let directory = state.authoritative_directory().map(|d| d.version);
+        let renewal_started = (Instant::now(), std::time::SystemTime::now());
         let result = match (previous, incumbent.as_ref(), epoch, directory) {
+            _ if state.single_node => election.tick(true).await,
             (Some(score), Some(leader), Some(epoch), Some(version))
                 if preferred_replacement(&state, leader, epoch, version, score).await =>
             {
@@ -321,6 +323,7 @@ pub(in crate::cluster) async fn elect(state: Arc<Control>, mut election: Cluster
                     leadership: status.leadership,
                     latency_us: Some(latency_us),
                     last_sample: Some(Instant::now()),
+                    renewal_started: Some(renewal_started),
                 });
             }
             Err(err) => {

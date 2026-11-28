@@ -125,7 +125,7 @@ fn number(prefix: &ObjectPath, key: &ObjectPath, suffix: &str) -> Option<u64> {
     digits.parse::<u64>().ok().filter(|&revision| revision != 0)
 }
 
-pub(super) fn slot_revision(prefix: &ObjectPath, key: &ObjectPath) -> Option<u64> {
+pub(crate) fn slot_revision(prefix: &ObjectPath, key: &ObjectPath) -> Option<u64> {
     number(prefix, key, "")
 }
 

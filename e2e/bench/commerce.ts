@@ -15,7 +15,7 @@ type Options = {
   url: string;
   token?: string;
   rounds?: 1 | 2 | 3;
-  afterVerification?: () => Promise<string | void>;
+  afterVerification?: (lastCommit: number) => Promise<string | void>;
   onPhase?: (event: PhaseEvent) => void | Promise<void>;
 };
 type Statement = {
@@ -179,6 +179,7 @@ function connection(target: () => URL, token?: string) {
   };
   if (token) headers.authorization = "Bearer " + token;
   let cleanup = false;
+  let lastCommit = 0;
   function budget(bodyBytes: number) {
     // Leave room for in-flight work and a final DROP transaction, including when stopping early.
     const reserve = cleanup ? 0 : 1;
@@ -218,6 +219,12 @@ function connection(target: () => URL, token?: string) {
       const data = await response.text();
       usage.responseBytes += Buffer.byteLength(data);
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const revision = response.headers.get("x-limebase-commit-revision");
+      if (revision !== null) {
+        const value = Number(revision);
+        assert(Number.isSafeInteger(value) && value > 0);
+        lastCommit = Math.max(lastCommit, value);
+      }
       entries = JSON.parse(data).results;
       assert(
         Array.isArray(entries) &&
@@ -291,6 +298,7 @@ function connection(target: () => URL, token?: string) {
   }
   return {
     usage,
+    lastCommit: () => lastCommit,
     request,
     startCleanup: () => {
       cleanup = true;
@@ -685,7 +693,7 @@ export async function runCommerce({
     await verifyState();
     if (afterVerification) {
       phaseName = "verify recovered data";
-      const replacement = await afterVerification();
+      const replacement = await afterVerification(db.lastCommit());
       if (replacement) {
         const next = endpoint(replacement);
         assert(

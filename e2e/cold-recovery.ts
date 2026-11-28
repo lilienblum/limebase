@@ -1,7 +1,12 @@
 import { expect, onTestFinished, test } from "bun:test";
-import { ListObjectsV2Command, type S3Client } from "@aws-sdk/client-s3";
+import {
+  HeadObjectCommand,
+  ListObjectsV2Command,
+  type S3Client,
+} from "@aws-sdk/client-s3";
 import { readdir } from "node:fs/promises";
 import {
+  appliedRevision,
   clusterWorkspace,
   execute,
   leaderOf,
@@ -16,7 +21,7 @@ import { binary, encryptionKey, eventually } from "./fixtures";
 export function meteredBucket(
   endpoint: string,
   imageBytes = Infinity,
-  allowBulk?: (path: string) => Promise<boolean>,
+  allowBulk?: (path: string, start: number, end: number) => Promise<boolean>,
 ) {
   const delayMs = Number(Bun.env.LIMEBASE_TEST_BUCKET_DELAY_MS ?? 0);
   if (!Number.isInteger(delayMs) || delayMs < 0 || delayMs > 1000)
@@ -46,9 +51,6 @@ export function meteredBucket(
       // contiguous ranges into larger requests on this indexed workload.
       const bulk =
         payload && range && Number(range[2]) - Number(range[1]) + 1 > 65536;
-      if (bulk && allowBulk && !(await allowBulk(url.pathname))) {
-        return new Response(null, { status: 403 });
-      }
       if (payload && !access.allowPayloadGets) {
         access.deniedPayloadGets++;
         return new Response(null, { status: 403 });
@@ -80,11 +82,17 @@ export function meteredBucket(
       }
       if (!upstream.body || request.method === "HEAD") return upstream;
       const received = await upstream.arrayBuffer();
-      totals.received += received.byteLength;
       if (bulk && upstream.ok) {
+        if (
+          allowBulk &&
+          !(await allowBulk(url.pathname, Number(range[1]), Number(range[2])))
+        ) {
+          return new Response(null, { status: 403 });
+        }
         checkpoint.bulkBytes += received.byteLength;
         checkpoint.bulkGets++;
       }
+      totals.received += received.byteLength;
       return new Response(received, {
         status: upstream.status,
         headers: upstream.headers,
@@ -117,6 +125,107 @@ export function testColdRecovery(
     parentPrefix: string;
   },
 ) {
+  test("a cold follower applies live commits while its overlapping checkpoint range is in flight", async () => {
+    const { s3, bucket, env, parentPrefix } = fixture();
+    const { startNode, prefix } = await clusterWorkspace(
+      "live-seed",
+      [],
+      env,
+      parentPrefix,
+    );
+    const [writer, follower] = nodeAddresses(2);
+    await startNode(writer);
+    await leaderOf([writer]);
+    // Put the single-row table inside a bulk range of one checkpoint, away
+    // from the header pages already cached when the follower verifies its seed.
+    let { baton } = await execute(writer, "BEGIN IMMEDIATE");
+    for (const sql of [
+      "CREATE TABLE padding AS SELECT zeroblob(262144) AS body",
+      "CREATE TABLE counter AS SELECT 0 AS n",
+      "INSERT INTO padding VALUES (zeroblob(2097152))",
+    ]) {
+      ({ baton } = await execute(writer, sql, { baton }));
+    }
+    const seed = await execute(writer, "COMMIT", { baton });
+    // The cold follower must seed from this checkpoint even with async upload.
+    await eventually(() =>
+      s3.send(
+        new HeadObjectCommand({
+          Bucket: bucket,
+          Key: prefix + "/commits/" + seed.revision!.padStart(20, "0"),
+        }),
+      ),
+    );
+    const root = await execute(
+      writer,
+      "SELECT rootpage FROM sqlite_schema WHERE name='counter'",
+    );
+    const offset = (Number(root.result.rows[0][0].value) - 1) * 4096;
+    const release = Promise.withResolvers<void>();
+    let parked = false;
+    const disk = meteredBucket(
+      env.LIMEBASE_STORAGE_ENDPOINT!,
+      Infinity,
+      async (path, start, end) => {
+        if (path.includes("/images/") && start <= offset && offset <= end) {
+          parked = true;
+          await release.promise;
+        }
+        return true;
+      },
+    );
+    const options = {
+      env: { ...env, LIMEBASE_STORAGE_ENDPOINT: disk.endpoint },
+    };
+    try {
+      const node = await startNode(follower, options);
+      expect(await leaderOf([writer, follower])).toBe(writer);
+      await eventually(() => expect(parked).toBe(true));
+      expect(await appliedRevision(follower)).toBe(Number(seed.revision));
+      expect(await downloadComplete(follower)).toBe(false);
+      const finishedGets = disk.checkpoint.bulkGets;
+
+      // Only the peer stream can deliver commits made after this cutoff.
+      disk.access.available = false;
+      const readCounter = async (minimum: string) =>
+        (
+          await execute(follower, "SELECT n FROM counter", {
+            read: "replica",
+            minimum,
+          })
+        ).result.rows[0][0].value;
+      let latest = seed.revision!;
+      for (const n of [1, 2]) {
+        const { revision } = await execute(writer, "UPDATE counter SET n=n+1");
+        expect(Number(revision)).toBe(Number(latest) + 1);
+        latest = revision!;
+        await eventually(async () => {
+          expect(await appliedRevision(follower)).toBe(Number(latest));
+          expect(await readCounter(latest)).toBe(String(n));
+        });
+        expect(await downloadComplete(follower)).toBe(false);
+      }
+
+      disk.access.available = true;
+      release.resolve();
+      await waitForDownload(follower);
+      expect(disk.checkpoint.bulkGets).toBeGreaterThan(finishedGets);
+      // Reopen the same disk with a fresh SQL page cache after the old bytes
+      // have arrived. Metadata is available for restart, payloads are local.
+      await node.stop("SIGKILL");
+      disk.access.allowPayloadGets = false;
+      await startNode(follower, options);
+      await eventually(async () =>
+        expect(await appliedRevision(follower)).toBe(Number(latest)),
+      );
+      disk.access.available = false;
+      expect(await readCounter(latest)).toBe("2");
+      expect(disk.access.deniedPayloadGets).toBe(0);
+    } finally {
+      release.resolve();
+    }
+  }, 90_000);
+
   test("empty-disk takeover reads and writes an indexed row on demand and survives a second crash", async () => {
     const { s3, bucket, env, parentPrefix } = fixture();
     const { startNode, nodeDir, prefix } = await clusterWorkspace(
@@ -218,6 +327,7 @@ export function testColdRecovery(
         execute(
           c,
           "UPDATE catalog SET label='acknowledged on C' WHERE id=1731",
+          { durability: "bucket" },
         ),
       60_000,
     );

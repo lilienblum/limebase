@@ -58,7 +58,8 @@ pub(super) fn named_cluster_router(
     local_dir: &Path,
     client_token: &str,
     config: MemberConfig,
-) -> Result<(Router, Cluster)> {
+) -> Result<(Router, Vec<Cluster>)> {
+    let single_node = config.single_node;
     let peer_token = Arc::new(config.token.clone());
     let first_name = databases
         .keys()
@@ -78,14 +79,15 @@ pub(super) fn named_cluster_router(
         routes = routes.nest(&name.mount_path(), cluster.router(client_token.to_owned())?);
         clusters.push(cluster);
     }
-    let handle = clusters
-        .first()
-        .expect("a named cluster has at least one database")
-        .clone();
-    routes = routes.merge(super::peers::control_routes(coordinator, peer_token, true));
+    if !single_node {
+        routes = routes.merge(super::peers::control_routes(coordinator, peer_token, true));
+    }
     Ok((
-        routes.route("/ready", get(pool_ready).with_state(Arc::new(clusters))),
-        handle,
+        routes.route(
+            "/ready",
+            get(pool_ready).with_state(Arc::new(clusters.clone())),
+        ),
+        clusters,
     ))
 }
 

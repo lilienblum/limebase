@@ -109,3 +109,53 @@ Limebase,"local compute, APAC R2",a8ea37d,0,0,browse,8,72,42.642,153.279,208.45,
 Limebase,"local compute, APAC R2",a8ea37d,0,0,history,8,72,39.704,155.145,213.389,44.301,36.432,39.156
 Limebase,"local compute, APAC R2",a8ea37d,0,0,checkout,8,72,1.081,5260.311,13177.779,1.082,1.087,1.074
 Limebase,"local compute, APAC R2",a8ea37d,0,0,mixed,8,144,4.085,499.937,5391.011,4.282,4.127,3.869
+Limebase,"local compute, APAC R2, local ACK",local journal v1,0,0,overhead,1,48,2062.993,0.27,1.881,3622.71,2752.037,1227.304
+Limebase,"local compute, APAC R2, local ACK",local journal v1,0,0,browse,1,72,2567.108,0.31,0.662,2721.847,3442.752,1957.839
+Limebase,"local compute, APAC R2, local ACK",local journal v1,0,0,history,1,72,2104.509,0.343,1.033,1933.755,2184.64,2219.063
+Limebase,"local compute, APAC R2, local ACK",local journal v1,0,0,checkout,1,72,74.473,13.039,16.428,77.164,75.009,71.469
+Limebase,"local compute, APAC R2, local ACK",local journal v1,0,0,mixed,1,144,235.254,1.5,13.615,256.695,228.492,223.216
+Limebase,"local compute, APAC R2, local ACK",local journal v1,0,0,overhead,8,48,6326.16,0.506,2.259,6389.991,5727.582,6986.518
+Limebase,"local compute, APAC R2, local ACK",local journal v1,0,0,browse,8,72,14225.856,0.501,0.705,15354.684,14228.546,13249.303
+Limebase,"local compute, APAC R2, local ACK",local journal v1,0,0,history,8,72,6574.642,0.619,2.458,7290.031,6062.711,6485.829
+Limebase,"local compute, APAC R2, local ACK",local journal v1,0,0,checkout,8,72,78.916,95.055,117.012,84.609,80.916,72.267
+Limebase,"local compute, APAC R2, local ACK",local journal v1,0,0,mixed,8,144,291.522,1.649,99.178,316.075,307.466,258.091
+Limebase,"local compute, APAC R2, local ACK",local journal v1,32,0,overhead,1,48,29.045,34.062,35.961,29.092,29.615,28.451
+Limebase,"local compute, APAC R2, local ACK",local journal v1,32,0,browse,1,72,28.728,34.208,36.997,28.554,29.337,28.314
+Limebase,"local compute, APAC R2, local ACK",local journal v1,32,0,history,1,72,28.329,34.766,37.911,27.943,29.344,27.752
+Limebase,"local compute, APAC R2, local ACK",local journal v1,32,0,checkout,1,72,18.762,49.143,70.205,20.879,16.024,20.163
+Limebase,"local compute, APAC R2, local ACK",local journal v1,32,0,mixed,1,144,25.586,35.688,51.066,26.17,25.194,25.415
+Limebase,"local compute, APAC R2, local ACK",local journal v1,32,0,overhead,8,48,229.921,33.987,36.881,229.645,235.105,225.224
+Limebase,"local compute, APAC R2, local ACK",local journal v1,32,0,browse,8,72,232.843,34.307,34.616,232.678,234.669,231.207
+Limebase,"local compute, APAC R2, local ACK",local journal v1,32,0,history,8,72,220.34,35.158,39.283,222.631,225.192,213.542
+Limebase,"local compute, APAC R2, local ACK",local journal v1,32,0,checkout,8,72,73.025,95.372,128.921,75.672,74.177,69.514
+Limebase,"local compute, APAC R2, local ACK",local journal v1,32,0,mixed,8,144,191.408,36.169,57.029,194.998,186.891,192.516
+TurboLite,"local compute, APAC R2, local WAL",0.5.0,0,0,overhead,1,48,6749.987,0.116,0.217,5595.955,7459.354,7593.883
+TurboLite,"local compute, APAC R2, local WAL",0.5.0,0,0,browse,1,72,5782.765,0.147,0.259,4645.911,6298.66,6907.22
+TurboLite,"local compute, APAC R2, local WAL",0.5.0,0,0,history,1,72,4774.892,0.176,0.253,4640.035,4371.552,5434.218
+TurboLite,"local compute, APAC R2, local WAL",0.5.0,0,0,checkout,1,72,29.452,6.241,8.537,136.33,160.149,11.327
+TurboLite,"local compute, APAC R2, local WAL",0.5.0,0,0,mixed,1,144,573.317,0.296,6.491,579.29,575.665,565.184
+TurboLite,"local compute, APAC R2, local WAL",0.5.0,0,0,overhead,8,48,18832.451,0.249,0.807,14259.716,27503.223,18934.911
+TurboLite,"local compute, APAC R2, local WAL",0.5.0,0,0,browse,8,72,16421.017,0.364,0.714,20122.276,17841.651,12995.803
+TurboLite,"local compute, APAC R2, local WAL",0.5.0,0,0,history,8,72,15071.038,0.443,0.851,18268.9,16923.254,11733.073
+TurboLite,"local compute, APAC R2, local WAL",0.5.0,0,0,checkout,8,72,185.745,35.98,75.977,187.197,194.682,176.285
+TurboLite,"local compute, APAC R2, local WAL",0.5.0,0,0,mixed,8,144,698.781,10.675,18.221,673.316,732.792,692.827
+TurboLite,"local compute, APAC R2, checkout checkpoint",0.5.0,0,0,overhead,1,48,5845.046,0.143,0.232,5961.161,6249.592,5391.063
+TurboLite,"local compute, APAC R2, checkout checkpoint",0.5.0,0,0,browse,1,72,4029.606,0.221,0.316,4133.299,4065.959,3897.0
+TurboLite,"local compute, APAC R2, checkout checkpoint",0.5.0,0,0,history,1,72,2815.557,0.259,0.582,4711.271,1794.879,3377.111
+TurboLite,"local compute, APAC R2, checkout checkpoint",0.5.0,0,0,checkout,1,72,0.712,1338.844,1779.886,0.69,0.708,0.741
+TurboLite,"local compute, APAC R2, checkout checkpoint",0.5.0,0,0,mixed,1,144,2.643,0.468,1638.022,2.671,2.675,2.584
+TurboLite,"local compute, APAC R2, checkout checkpoint",0.5.0,0,0,overhead,8,48,4072.816,0.817,3.822,3417.039,3860.344,5408.451
+TurboLite,"local compute, APAC R2, checkout checkpoint",0.5.0,0,0,browse,8,72,4837.097,1.072,4.368,7439.36,8784.236,2688.561
+TurboLite,"local compute, APAC R2, checkout checkpoint",0.5.0,0,0,history,8,72,5219.188,0.911,2.733,7414.655,7186.526,3324.637
+TurboLite,"local compute, APAC R2, checkout checkpoint",0.5.0,0,0,checkout,8,72,0.718,9263.72,13583.791,0.702,0.722,0.729
+TurboLite,"local compute, APAC R2, checkout checkpoint",0.5.0,0,0,mixed,8,144,2.721,2690.844,5318.689,2.925,2.732,2.535
+HaQLite,"local compute, APAC R2, Continuous",db6db54,0,0,overhead,1,48,4288.57,0.217,0.306,3472.191,4548.685,5216.824
+HaQLite,"local compute, APAC R2, Continuous",db6db54,0,0,browse,1,72,4014.739,0.222,0.348,3359.482,4380.495,4518.817
+HaQLite,"local compute, APAC R2, Continuous",db6db54,0,0,history,1,72,3858.883,0.226,0.338,3933.97,3848.055,3797.093
+HaQLite,"local compute, APAC R2, Continuous",db6db54,0,0,checkout,1,72,2171.313,0.426,0.67,2073.815,2182.165,2266.601
+HaQLite,"local compute, APAC R2, Continuous",db6db54,0,0,mixed,1,144,3485.122,0.224,0.496,3225.445,3595.752,3667.552
+HaQLite,"local compute, APAC R2, Continuous",db6db54,0,0,overhead,8,48,6105.187,1.165,1.894,5693.865,5855.176,6898.038
+HaQLite,"local compute, APAC R2, Continuous",db6db54,0,0,browse,8,72,5617.266,1.34,1.712,5635.898,5473.569,5749.192
+HaQLite,"local compute, APAC R2, Continuous",db6db54,0,0,history,8,72,5277.415,1.406,2.006,5256.098,5438.939,5145.475
+HaQLite,"local compute, APAC R2, Continuous",db6db54,0,0,checkout,8,72,388.27,0.646,42.311,252.133,511.687,553.677
+HaQLite,"local compute, APAC R2, Continuous",db6db54,0,0,mixed,8,144,2491.702,0.833,4.602,3524.046,1756.756,2848.996

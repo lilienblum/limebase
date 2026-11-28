@@ -4,7 +4,7 @@ use std::{sync::Arc, time::Duration};
 use anyhow::{Result, anyhow};
 use limebase::{
     Database, ReadReplica,
-    cluster::{Cluster, Route},
+    cluster::{Cluster, CommitDurability, PeerTransport, Route},
 };
 use object_store::{
     ObjectStore,
@@ -65,7 +65,7 @@ async fn wait_ready(client: &Client, url: &Url, endpoint: &str) -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn stalled_epoch_check_rejects_sql_before_dispatch() -> Result<()> {
+async fn bucket_durability_rejects_sql_when_its_epoch_check_stalls() -> Result<()> {
     let root = tempfile::tempdir()?;
     let store = Arc::new(ThrottledStore::new(
         InMemory::new(),
@@ -75,7 +75,14 @@ async fn stalled_epoch_check_rejects_sql_before_dispatch() -> Result<()> {
     db.execute("CREATE TABLE notes (id INTEGER)", ()).await?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let url = Url::parse(&format!("http://{}", listener.local_addr()?))?;
-    let cluster = Cluster::open(db, root.path(), url.clone(), "peers".into()).await?;
+    let cluster = Cluster::open_with_durability(
+        db,
+        root.path(),
+        url.clone(),
+        "peers".into(),
+        PeerTransport::from_builder(PeerTransport::direct_builder)?,
+        CommitDurability::Bucket,
+    )?;
     let server = member(listener, &cluster).await?;
     let client = Client::new();
     wait_ready(&client, &url, "ready/leader").await?;
@@ -136,6 +143,53 @@ async fn stalled_epoch_check_rejects_sql_before_dispatch() -> Result<()> {
         result["results"][0]["response"]["result"]["rows"],
         json!([[{"type":"integer","value":"2"}]])
     );
+    server.abort();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn local_acknowledgments_stop_when_lease_renewals_stall() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Arc::new(ThrottledStore::new(
+        InMemory::new(),
+        ThrottleConfig::default(),
+    ));
+    let db = Database::new(store.clone(), Path::from("lease-expiry"), [42; 32]);
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let url = Url::parse(&format!("http://{}", listener.local_addr()?))?;
+    let cluster = Cluster::open(db, root.path(), url.clone(), "peers".into()).await?;
+    let server = member(listener, &cluster).await?;
+    let client = Client::new();
+    wait_ready(&client, &url, "ready/leader").await?;
+    let created = sql(
+        &client,
+        &url,
+        "CREATE TABLE notes(id INTEGER)",
+        "leader",
+        None,
+        None,
+    )
+    .await?;
+    assert!(created.headers().contains_key("x-limebase-commit-revision"));
+
+    store.config_mut(|cfg| cfg.wait_put_per_call = Duration::from_secs(60));
+    let warm = sql(&client, &url, "SELECT id FROM notes", "leader", None, None).await?;
+    assert_eq!(warm.status(), StatusCode::OK);
+    timeout(Duration::from_secs(6), async {
+        while cluster.leader_ready().await {
+            sleep(Duration::from_millis(40)).await;
+        }
+    })
+    .await?;
+    for stmt in ["SELECT id FROM notes", "INSERT INTO notes VALUES (1)"] {
+        let rejected = sql(&client, &url, stmt, "leader", None, None).await?;
+        assert_eq!(rejected.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(
+            !rejected
+                .headers()
+                .contains_key("x-limebase-commit-revision")
+        );
+    }
     server.abort();
     Ok(())
 }

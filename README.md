@@ -2,7 +2,7 @@
 
 # Limebase
 
-Limebase is a self-hosted SQL database built on Turso. Run the `limebase` CLI or embed the `limebase` Rust crate in a Hyper or Axum application. Data lives in a local directory or an S3-compatible bucket. In a cluster, the elected leader publishes each commit to shared storage before acknowledging it. A replacement can recover acknowledged writes even if every member loses its disk.
+Limebase is a self-hosted SQL database built on Turso. Run the `limebase` CLI or embed the `limebase` Rust crate in a Hyper or Axum application. Data lives in a local directory or an S3-compatible bucket. A bucket-backed server acknowledges commits after flushing its local journal and copies them to object storage in the background. Request bucket durability for transactions that must survive losing the writer and its disk immediately after acknowledgment.
 
 ## Start a local server
 
@@ -33,20 +33,22 @@ curl http://127.0.0.1:8080/v1/pipeline \
 
 ## Performance
 
-### Shopping workload against Turso Cloud
+### Shopping workload
 
-Eight clients browsed an indexed catalog, fetched a customer's four newest orders, or checked out two items in one durable transaction. Each cell shows **completed operations/s · client p95** over three short rounds. The mixed workload used 50% browse, 25% history and 25% checkout.
+Eight clients browsed an indexed catalog, fetched recent orders, or checked out two items in one transaction. The mixed workload was 50% browse, 25% order history and 25% checkout. Each cell shows **completed operations/s · p95 response time** over three short rounds. All R2 configurations used the same APAC bucket and Mac.
 
-| Workload       | Turso Free, Tokyo | Limebase, APAC R2 | Limebase, local RustFS |
-| -------------- | ----------------: | ----------------: | ---------------------: |
-| Browse catalog |       232 · 45 ms |     42.6 · 208 ms |         5,185 · 1.7 ms |
-| Order history  |       202 · 64 ms |     39.7 · 213 ms |         3,793 · 3.1 ms |
-| Checkout       |    8.3 · 1,166 ms |  1.08 · 13,178 ms |           89.9 · 98 ms |
-| Mixed          |     52.6 · 452 ms |   4.09 · 5,391 ms |            366 · 78 ms |
+| Deployment and write acknowledgment                    |          Browse |   Order history | Two-item checkout |           Mixed |
+| ------------------------------------------------------ | --------------: | --------------: | ----------------: | --------------: |
+| Limebase, local journal + background R2                | 14,226 · 0.7 ms |  6,575 · 2.5 ms |     78.9 · 117 ms |     292 · 99 ms |
+| TurboLite, local WAL + final R2 checkpoint             | 16,421 · 0.7 ms | 15,071 · 0.9 ms |       186 · 76 ms |     699 · 18 ms |
+| HaQLite, Continuous mode + R2                          |  5,617 · 1.7 ms |  5,277 · 2.0 ms |       388 · 42 ms |  2,492 · 4.6 ms |
+| Limebase, local journal + 32 ms simulated client delay |     233 · 35 ms |     220 · 39 ms |     73.0 · 129 ms |     191 · 57 ms |
+| Turso Cloud Free, Tokyo                                |     232 · 45 ms |     202 · 64 ms |   8.27 · 1,166 ms |   52.6 · 452 ms |
+| Prior Limebase, synchronous R2 (`a8ea37d`)             |   42.6 · 208 ms |   39.7 · 213 ms |  1.08 · 13,178 ms | 4.09 · 5,391 ms |
 
-Turso served SQL from its Tokyo region. Both Limebase leaders ran on the client’s Mac. One used a real Cloudflare R2 Standard bucket in APAC over the Internet, the other used a local RustFS container. The APAC R2 run recovered all 216 acknowledged checkouts on an empty-disk replacement. Reads exceeded 200 ms p95 on this path. Deployment with compute near the bucket remains unmeasured.
+Turso's client crossed the network to Tokyo. The other SQL servers ran on the client’s Mac. The additional Limebase run injected a fixed 32 ms client delay while keeping storage traffic on real R2. Turso waits for remote durability. The new Limebase default flushes the writer’s disk before acknowledgment. [Turso durability](https://docs.turso.tech/cloud/durability)
 
-Against `a3b3583`, the bucket leader improved from **21.2 to 89.9 checkouts/s** on loopback. A bounded writer queue eliminated 240 busy retries across the workload, and every traced checkout fit in one durable commit PUT. Checkout p95 fell from 608 to 98 ms. Queuing raised p50 from 26 to 85 ms. An empty-disk replacement recovered all 216 acknowledged checkouts and passed SQLite's integrity check. [Method, per-round data and local-disk results](docs/rustfs-testing.md#commerce-comparison-with-turso-cloud)
+Limebase recovered all 216 checkouts on an empty replacement after waiting for backup. The final drain took 9.3 seconds with loopback clients and 1.5 seconds with client delay. TurboLite also recovered all orders after an explicit final checkpoint. HaQLite verified the live ledger, but its restored copies did not pass our independent recovery check within the test window. HaQLite led on checkout and mixed throughput. TurboLite led on order-history reads. [Method and recovery results](docs/rustfs-testing.md#local-acknowledgments-on-apac-r2) · [Per-round measurements](docs/benchmarks/commerce-2026-11-28.csv)
 
 ### Point reads and single-row updates
 
@@ -79,6 +81,10 @@ Start the server with `limebase --s3` to use Amazon S3, Cloudflare R2, or RustFS
 
 On AWS, omit explicit credentials to use an EC2 instance profile, ECS task role, or EKS workload identity. The credential provider uses the role settings supplied by the platform.
 
+Keep the local writer directory on a persistent volume. It defaults to `./replica` and can be set with `--cluster-local-dir`, including on a single-node S3 server. Use `--commit-durability bucket` or `LIMEBASE_COMMIT_DURABILITY=bucket` to wait for object storage on every write. On a local-acknowledgment server, send `x-limebase-durability: bucket` on the HTTP request that commits a transaction to wait for that particular write. A timeout leaves the local commit in place. Check the application's transaction ID before retrying.
+
+The writer uploads in revision order. The database status route, `GET /cluster/v1/status`, reports `bucket_synced_revision` on the local-acknowledgment leader. Authenticate with the replication token for a cluster or the client token for a single-node server. Up to 1,024 revisions can be pending before new writes receive a retryable busy error. A clean shutdown attempts to sync pending commits across the served databases before leaving. A replacement with an empty disk can recover through the last revision confirmed in the bucket. Unuploaded writes can also be lost during failover if another machine takes over before the original journal is replayed.
+
 Limebase stores encrypted patches of up to 64 KiB inside the commit object. Concurrent transactions can share one conditional bucket PUT, each with its own durable receipt. Larger changes upload a separate payload before publication. [Storage format](docs/storage-format.md#commit-records)
 
 ## Serve a cluster
@@ -108,11 +114,11 @@ Append `v1/pipeline` or `v1/cursor` to the database URL. For an unnamed database
 
 The SQL service uses row-level MVCC for autocommit `INSERT`, `UPDATE`, and `DELETE`. Use `BEGIN CONCURRENT` to let multi-statement transactions update independent rows at the same time. On `SQLITE_BUSY`, retry the whole transaction. Use `BEGIN IMMEDIATE` to reserve the writer for schema changes. For an imported SQLite table that has only SQLite’s AUTOINCREMENT sequence, standalone inserts use the exclusive writer automatically. Use `BEGIN IMMEDIATE` for explicit transactions that insert into that table.
 
-A successful HTTP commit returns `x-limebase-commit-revision`. Send it as `x-limebase-min-revision` on a replica read to see at least that revision. A member can open the committed snapshot from the bucket when its local copy is behind. It returns 503 if the requested snapshot is unavailable. An open transaction stays on its original node and snapshot. Send its baton through the same leader or replica path. Requesting a newer revision inside that transaction returns 409.
+A successful HTTP commit returns `x-limebase-commit-revision`. Send it as `x-limebase-min-revision` on a replica read to request a snapshot at or beyond that position. Replicas stream bucket-confirmed commits while older checkpoint pages continue downloading. With local acknowledgment, a replica can temporarily return 503 until upload catches up. Use bucket durability when a read-your-writes guarantee must survive failover. A later leader can reuse the numeric position of a lost local-only write. A member can open the committed snapshot from the bucket when its local copy is behind. It returns 503 if the requested snapshot is unavailable. An open transaction stays on its original node and snapshot. Send its baton through the same leader or replica path. Requesting a newer revision inside that transaction returns 409.
 
 ### Retry an order after a lost response
 
-Generate a unique request ID before checkout and keep it for every retry. Store the ID and the original order inputs together.
+Generate a unique request ID before checkout and keep it for every retry. For an order that must survive failover, request bucket durability on the commit that records it. Store the ID and the original order inputs together.
 
 ```sql
 CREATE TABLE orders (

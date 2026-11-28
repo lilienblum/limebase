@@ -20,6 +20,10 @@ pub(crate) struct JournalStore {
     disk: Arc<LocalFileSystem>,
     prefix: ObjectPath,
     progress: Arc<PublicationProgress>,
+    // A cluster writer's local journal starts after a verified bucket receipt.
+    // Older slots and immutable payloads can still reside exclusively there.
+    #[cfg(feature = "cluster")]
+    base: Option<(u64, Arc<dyn ObjectStore>)>,
 }
 
 impl JournalStore {
@@ -32,7 +36,15 @@ impl JournalStore {
             disk,
             prefix,
             progress,
+            #[cfg(feature = "cluster")]
+            base: None,
         }
+    }
+
+    #[cfg(feature = "cluster")]
+    pub(crate) fn with_remote_base(mut self, revision: u64, store: Arc<dyn ObjectStore>) -> Self {
+        self.base = Some((revision, store));
+        self
     }
 
     fn object(&self, key: &ObjectPath) -> Result<LocalObject> {
@@ -134,7 +146,31 @@ impl ObjectStore for JournalStore {
     }
 
     async fn get_opts(&self, location: &ObjectPath, options: GetOptions) -> Result<GetResult> {
-        if journal::slot_revision(&self.prefix, location).is_none() {
+        let revision = journal::slot_revision(&self.prefix, location);
+        #[cfg(feature = "cluster")]
+        if let Some((floor, remote)) = &self.base {
+            if revision.is_some_and(|r| r <= *floor) {
+                return remote.get_opts(location, options).await;
+            }
+            if revision.is_none()
+                && matches!(
+                    location
+                        .prefix_match(&self.prefix)
+                        .and_then(|mut p| p.next())
+                        .as_ref()
+                        .map(|p| p.as_ref()),
+                    Some("images" | "patches" | "index-blocks" | "recovery-packs-v1")
+                )
+            {
+                return match self.disk.get_opts(location, options.clone()).await {
+                    Err(object_store::Error::NotFound { .. }) => {
+                        remote.get_opts(location, options).await
+                    }
+                    result => result,
+                };
+            }
+        }
+        if revision.is_none() {
             return self.disk.get_opts(location, options).await;
         }
         let (size, digest, bytes) = self

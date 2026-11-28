@@ -13,6 +13,8 @@ impl Coordinator {
             node: mut node_url,
             token: replication_token,
             transport,
+            durability,
+            single_node,
         } = config;
         validate_token(&replication_token)?;
         discovery::normalize(&mut node_url)?;
@@ -21,11 +23,14 @@ impl Coordinator {
             ClusterElection::new(authority, deployment_prefix, node_url.to_string(), FAILOVER)?;
         let id = discovery::node_id(root)?;
         let state = Arc::new(Control {
+            durability,
+            single_node,
             probe_mount,
             id,
             maintenance: Default::default(),
             changes: Default::default(),
             leaving: Default::default(),
+            draining: Default::default(),
             deployment,
             directory: Default::default(),
             hints: watch::Sender::new(()),
@@ -39,12 +44,14 @@ impl Coordinator {
             sql_client: transport.sql,
             elected: watch::Sender::new(Elected::default()),
         });
-        let tasks = vec![
-            tokio::spawn(elect(state.clone(), election)),
-            tokio::spawn(monitor_writer(state.clone())),
-            tokio::spawn(discovery::discover(state.clone())),
-            tokio::spawn(maintenance::maintain(state.clone())),
-        ];
+        let mut tasks = vec![tokio::spawn(elect(state.clone(), election))];
+        if !single_node {
+            tasks.extend([
+                tokio::spawn(monitor_writer(state.clone())),
+                tokio::spawn(discovery::discover(state.clone())),
+                tokio::spawn(maintenance::maintain(state.clone())),
+            ]);
+        }
         Ok(Self(Arc::new(Runtime { state, tasks })))
     }
 }

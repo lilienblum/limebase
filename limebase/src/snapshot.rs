@@ -314,6 +314,8 @@ impl Database {
         permit: Option<tokio::sync::OwnedRwLockReadGuard<()>>,
         cache: Option<&ReadCache>,
     ) -> Result<Transaction> {
+        #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
+        self.check_local_admission()?;
         let receipt = Receipt {
             revision: history
                 .revision()

@@ -1,7 +1,7 @@
 //! Elect a bucket-fenced writer, route SQL to it, and replicate its published
 //! history into each member's own read-only store.
 use std::{
-    path::Path,
+    path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -27,6 +27,8 @@ mod replication;
 mod stream;
 mod transport;
 pub use databases::DatabaseName;
+#[cfg(feature = "http")]
+pub(crate) use discovery::node_id;
 pub use discovery::{Arrival, Endorsement, PeerDirectory, Proposal};
 pub use election::{Vote, Writer};
 pub use maintenance::{Identity, Probe};
@@ -40,16 +42,29 @@ use replication::{adopt, monitor_local_storage, replicate, warm_seed};
 
 const TICK: Duration = Duration::from_secs(1);
 const FAILOVER: Duration = Duration::from_secs(6);
+// A successor waits out this interval after acquiring the bucket lease. The
+// incumbent measures from the start of its last successful conditional renewal.
+const LOCAL_GRANT: Duration = Duration::from_secs(3);
 const IDLE_INTERVAL: Duration = Duration::from_secs(5);
 
 /// A database on a cluster member. Members discover one another through their shared lease.
 #[derive(Clone)]
 pub struct Cluster(Arc<Runtime<Shared>>);
 
+/// Where a bucket-backed SQL server persists a commit before acknowledging it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CommitDurability {
+    #[default]
+    Local,
+    Bucket,
+}
+
 pub(crate) struct MemberConfig {
     pub node: Url,
     pub token: String,
     pub transport: PeerTransport,
+    pub durability: CommitDurability,
+    pub single_node: bool,
 }
 
 struct Runtime<S> {
@@ -69,6 +84,8 @@ impl<S> Drop for Runtime<S> {
 pub struct Coordinator(Arc<Runtime<Control>>);
 
 struct Control {
+    durability: CommitDurability,
+    single_node: bool,
     maintenance: maintenance::Observations,
     probe_mount: Option<DatabaseName>,
     node: Url,
@@ -77,6 +94,7 @@ struct Control {
     directory: std::sync::RwLock<discovery::DirectoryCache>,
     changes: tokio::sync::Mutex<()>,
     leaving: std::sync::atomic::AtomicBool,
+    draining: std::sync::atomic::AtomicBool,
     hints: watch::Sender<()>,
     // Databases on this node share one background download slot. Foreground
     // range faults and replication never acquire it.
@@ -95,6 +113,10 @@ struct Shared {
     name: Option<DatabaseName>,
     node: Url,
     local: Database,
+    writer_root: Option<PathBuf>,
+    // A transient lease error withdraws the SQL route immediately. Keep the
+    // durable writer available for clean shutdown even while re-adoption runs.
+    last_local_writer: std::sync::Mutex<Option<Database>>,
     local_reader: Database,
     bucket_reader: Database,
     local_reads: crate::snapshot::ReadCache,
@@ -113,6 +135,7 @@ struct Elected {
     leadership: Option<ClusterLeadership>,
     latency_us: Option<u64>,
     last_sample: Option<Instant>,
+    renewal_started: Option<(Instant, std::time::SystemTime)>,
 }
 
 #[derive(Default)]
@@ -139,6 +162,8 @@ pub struct PeerStatus {
     applied_revision: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     seed_download_complete: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bucket_synced_revision: Option<u64>,
 }
 
 pub enum Route {
@@ -174,15 +199,48 @@ impl Cluster {
         replication_token: String,
         transport: PeerTransport,
     ) -> Result<Self> {
-        let coordinator = Coordinator::new(
-            &authority,
-            authority.storage_prefix().clone(),
+        Self::open_with_durability(
+            authority,
+            local_dir,
+            node_url,
+            replication_token,
+            transport,
+            CommitDurability::Local,
+        )
+    }
+
+    /// Start a member that acknowledges commits at the configured storage boundary.
+    pub fn open_with_durability(
+        authority: Database,
+        local_dir: impl AsRef<Path>,
+        node_url: Url,
+        replication_token: String,
+        transport: PeerTransport,
+        durability: CommitDurability,
+    ) -> Result<Self> {
+        Self::open_member(
+            authority,
             local_dir.as_ref(),
             MemberConfig {
                 node: node_url,
                 token: replication_token,
                 transport,
+                durability,
+                single_node: false,
             },
+        )
+    }
+
+    pub(crate) fn open_member(
+        authority: Database,
+        local_dir: &Path,
+        config: MemberConfig,
+    ) -> Result<Self> {
+        let coordinator = Coordinator::new(
+            &authority,
+            authority.storage_prefix().clone(),
+            local_dir,
+            config,
             None,
         )?;
         Self::attach(&coordinator, authority, local_dir, None)
@@ -213,7 +271,13 @@ impl Cluster {
             None => Ok(url.clone()),
         };
         let node = database_url(&control.node)?;
+        let writer_root = authority.local_store.is_none().then(|| {
+            name.map_or_else(|| dir.to_owned(), |n| n.replica_directory(dir))
+                .join(".writer")
+        });
         let state = Arc::new(Shared {
+            writer_root,
+            last_local_writer: Default::default(),
             coordinator: coordinator.clone(),
             name: name.cloned(),
             node,
@@ -333,6 +397,10 @@ impl Cluster {
             .collect()
     }
 
+    pub(crate) fn single_node(&self) -> bool {
+        self.0.state.control().single_node
+    }
+
     pub fn node_id(&self) -> Uuid {
         self.0.state.control().id
     }
@@ -352,6 +420,9 @@ impl Cluster {
             return Some(state.node.clone());
         }
         let control = state.control();
+        if control.single_node {
+            return None;
+        }
         let mut tried = 0;
         if let Some(directory) = control.directory() {
             tried = directory.version.revision;
@@ -377,8 +448,36 @@ impl Cluster {
         state.verify_member_route(&directory, id).await
     }
 
+    pub(crate) fn stop_local_admission(&self) {
+        self.0
+            .state
+            .control()
+            .draining
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(crate) async fn drain_local_writer(&self) -> Result<()> {
+        let writer = self.0.state.last_local_writer.lock().unwrap().clone();
+        if let Some(db) = writer {
+            // Let an append already inside the fsync boundary settle. A pinned
+            // transaction can delay graceful shutdown up to the caller's deadline.
+            let _transactions = db.admission.write().await;
+            db.upload_through(u64::MAX).await?;
+        }
+        Ok(())
+    }
+
     /// Request departure from this deployment before closing its HTTP listener.
     pub async fn leave(&self) -> Result<()> {
+        self.stop_local_admission();
+        self.drain_local_writer().await?;
+        self.depart().await
+    }
+
+    pub(crate) async fn depart(&self) -> Result<()> {
+        if self.single_node() {
+            return Ok(());
+        }
         self.0.state.control().leave().await
     }
 
@@ -440,6 +539,11 @@ impl Cluster {
                 let (db, epoch) = writer.context("database writer unavailable")?;
                 let head = state.verify_writer(term, &db, epoch, FAILOVER).await?;
                 return Ok((Route::Local { db, epoch }, Some(head)));
+            }
+            if state.control().single_node {
+                anyhow::ensure!(leader.is_none(), "another process owns the database");
+                tokio::time::timeout_at(deadline, terms.changed()).await??;
+                continue;
             }
             if let Some(peer) = leader.filter(|url| url != &state.control().node) {
                 return Ok((Route::Remote(state.database_url(&peer)), None));
@@ -517,8 +621,13 @@ impl Shared {
             .clone()
             .filter(|lease| lease.epoch() == term)
             .context("node no longer owns this generation")?;
-        let (_, head) = tokio::time::timeout(timeout, async {
-            tokio::try_join!(lease.verify(), db.ownership_head())
+        let head = tokio::time::timeout(timeout, async {
+            if db.has_local_commits() {
+                db.check_local_admission()?;
+                Ok::<_, anyhow::Error>(db.ownership_head().await?)
+            } else {
+                Ok(tokio::try_join!(lease.verify(), db.ownership_head())?.1)
+            }
         })
         .await
         .context("writer epoch check timed out")??;

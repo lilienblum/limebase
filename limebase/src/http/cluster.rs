@@ -20,6 +20,7 @@ use crate::{
 };
 
 use crate::cluster::{FORWARDED, WRITER_PROBE};
+const DURABILITY: &str = "x-limebase-durability";
 const MIN_REVISION: &str = "x-limebase-min-revision";
 
 /// Hrana routes for one cluster peer. A new stream defaults to the leader.
@@ -50,7 +51,12 @@ impl Cluster {
     /// Mount public Hrana SQL and peer traffic at the member's advertised base URL.
     pub fn router(&self, auth_token: String) -> anyhow::Result<Router> {
         self.set_sql_token(&auth_token)?;
-        Ok(cluster_router(self.clone(), auth_token).merge(self.peer_router()))
+        let operational = if self.single_node() {
+            super::peers::database_routes(self.clone(), Arc::new(auth_token.clone()))
+        } else {
+            self.peer_router()
+        };
+        Ok(cluster_router(self.clone(), auth_token).merge(operational))
     }
 
     /// Mount authenticated peer traffic when the host provides its own SQL interface.
@@ -183,12 +189,19 @@ impl ClusterSql {
                 }
                 let verified = head.map(|tip| (epoch, db.routed_head(tip)));
                 let mut leader = self.leader.lock().unwrap();
+                // A renewed term can install a new outbox after a transient error.
+                // Validate under the cache lock so a delayed request cannot put a retired engine back.
+                db.check_local_admission().map_err(|_| unavailable())?;
                 if let Some((current, app)) = &*leader {
-                    if *current == epoch {
+                    if *current == epoch
+                        && Arc::ptr_eq(&db.publications, &app.engine.db.publications)
+                    {
                         return Ok(Destination::Here(app.clone(), verified));
                     }
                     // A concurrent route check may have already installed a newer epoch.
-                    if current.revision >= epoch.revision {
+                    if current.revision > epoch.revision
+                        || (current.revision == epoch.revision && *current != epoch)
+                    {
                         return Err(unavailable());
                     }
                 }
@@ -210,7 +223,7 @@ impl ClusterSql {
         headers: &HeaderMap,
         body: Bytes,
     ) -> Result<Response, Failure> {
-        if headers.contains_key(FORWARDED) {
+        if self.cluster.single_node() || headers.contains_key(FORWARDED) {
             return Err(unavailable());
         }
         // Axum strips nested mounts. Restore the replica path beneath the target URL.
@@ -232,6 +245,7 @@ impl ClusterSql {
             header::AUTHORIZATION.as_str(),
             header::CONTENT_TYPE.as_str(),
             MIN_REVISION,
+            DURABILITY,
         ] {
             if let Some(value) = headers.get(name) {
                 request = request.header(name, value);
@@ -307,6 +321,16 @@ async fn route_query(
         );
         return Ok(response);
     }
+    let bucket_ack = match parts.headers.get(DURABILITY).map(|v| v.as_bytes()) {
+        None | Some(b"local") => false,
+        Some(b"bucket") if mode == ReadMode::Leader => true,
+        _ => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "expected local or bucket durability on the writer".into(),
+            ));
+        }
+    };
     let minimum = parts
         .headers
         .get(MIN_REVISION)
@@ -332,8 +356,38 @@ async fn route_query(
                 parts.extensions.insert(head);
                 epoch
             });
+            let sync = bucket_ack
+                .then(|| app.engine.db.clone())
+                .filter(|db| db.has_local_commits());
             parts.extensions.insert(app);
             let mut response = next.run(Request::from_parts(parts, Body::from(body))).await;
+            if let Some(writer) = sync
+                && let Some(revision) = response.headers().get(COMMIT_REVISION)
+            {
+                let revision = revision
+                    .to_str()
+                    .ok()
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .ok_or_else(|| {
+                        (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "invalid commit receipt".into(),
+                        )
+                    })?;
+                let synced = tokio::time::timeout(
+                    std::time::Duration::from_secs(30),
+                    writer.wait_for_bucket_revision(revision),
+                )
+                .await;
+                if !matches!(synced, Ok(Ok(tip)) if tip.revision >= revision)
+                    && writer
+                        .synced_local_position()
+                        .is_none_or(|tip| tip.revision < revision)
+                {
+                    return Err((StatusCode::SERVICE_UNAVAILABLE,
+                        "local commit succeeded, bucket confirmation unavailable; check the transaction before retrying".into()));
+                }
+            }
             if probe && let Some(epoch) = epoch {
                 response.headers_mut().insert(
                     WRITER_PROBE,

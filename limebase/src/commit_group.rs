@@ -21,7 +21,7 @@ pub(super) fn capacity(start: u64) -> usize {
 
 pub(super) struct Group {
     pub start: u64,
-    slots: Vec<Bytes>,
+    pub(super) slots: Vec<Bytes>,
 }
 
 impl Group {

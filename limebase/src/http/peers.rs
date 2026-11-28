@@ -96,25 +96,28 @@ pub(crate) fn control_routes(
 }
 
 pub(crate) fn database_routes(db: Cluster, token: Arc<String>) -> Router {
-    Router::new()
-        .route(
-            "/cluster/v1/status",
-            get(
-                |State(db): State<Cluster>, Query(q): Query<StatusQuery>| async move {
-                    Json(db.status(q.brief))
-                },
-            ),
-        )
-        .route(
-            "/cluster/v1/writer",
-            get(|State(db): State<Cluster>| async move {
-                db.writer()
-                    .await
-                    .map(Json)
-                    .ok_or(StatusCode::SERVICE_UNAVAILABLE)
-            }),
-        )
-        .route("/cluster/v1/stream", post(subscribe))
+    let mut routes = Router::new().route(
+        "/cluster/v1/status",
+        get(
+            |State(db): State<Cluster>, Query(q): Query<StatusQuery>| async move {
+                Json(db.status(q.brief))
+            },
+        ),
+    );
+    if !db.single_node() {
+        routes = routes
+            .route(
+                "/cluster/v1/writer",
+                get(|State(db): State<Cluster>| async move {
+                    db.writer()
+                        .await
+                        .map(Json)
+                        .ok_or(StatusCode::SERVICE_UNAVAILABLE)
+                }),
+            )
+            .route("/cluster/v1/stream", post(subscribe));
+    }
+    routes
         .route_layer(middleware::from_fn_with_state(
             token,
             crate::http::authorize,

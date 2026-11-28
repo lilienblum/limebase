@@ -64,12 +64,14 @@ impl Database {
     }
 
     async fn open_concurrent(&self, permit: OwnedRwLockReadGuard<()>) -> Result<Transaction> {
+        #[cfg(feature = "cluster")]
+        self.check_local_admission()?;
         if self.is_read_only() {
             return Err(Error::ReadOnly);
         }
         let cluster_grant = self
             .cluster_leadership
-            .as_ref()
+            .as_deref()
             .map(crate::ClusterLeadership::epoch);
         let mut cache = self.mvcc.lock().await;
         while let Some(writer) = cache.upgrade()

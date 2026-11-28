@@ -34,6 +34,13 @@ impl Database {
         &self,
         _path: &object_store::path::Path,
     ) -> object_store::Result<()> {
+        #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
+        if let Some(remote) = self.remote_base_object(_path) {
+            if let Some(object) = remote.local_object(_path)? {
+                object.confirm().await?;
+            }
+            return Ok(());
+        }
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(object) = self.local_object(_path)? {
             object.confirm().await?;
@@ -92,12 +99,14 @@ impl Transaction {
         transfer: bool,
         payload: CommitPayload,
     ) -> Result<PreparedCommit> {
+        #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
+        self.db.check_upload_capacity(self.receipt.revision)?;
         let bytes = bytes::Bytes::from(payload.bytes);
         let mut record = Record {
             cluster_epoch: if transfer {
                 self.db
                     .cluster_leadership
-                    .as_ref()
+                    .as_deref()
                     .map(ClusterLeadership::epoch)
             } else {
                 None
@@ -206,10 +215,21 @@ impl PreparedCommit {
     // retry after an ambiguous failure confirms the exact complete publication.
     async fn publish_bytes(&self, last: &PreparedCommit, bytes: &bytes::Bytes) -> Result<()> {
         let db = &self.db;
+        let path = db.record_path(self.record.receipt.revision);
         if let Some(grant) = &db.cluster_leadership {
+            #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
+            if db.has_local_commits() {
+                db.check_local_admission()?;
+                db.check_upload_capacity(last.record.receipt.revision)?;
+                if db.remote_base_object(&path).is_some() || self.record.epoch != db.writer_epoch {
+                    return Err(Error::Conflict(self.record.receipt.revision));
+                }
+            } else {
+                grant.verify().await?;
+            }
+            #[cfg(not(all(feature = "cluster", not(target_arch = "wasm32"))))]
             grant.verify().await?;
         }
-        let path = db.record_path(self.record.receipt.revision);
         let _attempt = PublicationAttempt(last);
         if let Err(source) = db.create_immutable(&path, bytes.clone()).await {
             let observed = db.store.get(&path).await;
@@ -223,7 +243,7 @@ impl PreparedCommit {
                             source,
                         });
                     }
-                    return Ok(());
+                    return self.confirm_admission();
                 }
                 if let Ok(Some(existing)) = db.receipt_at(self.record.receipt.revision).await
                     && existing != self.record.receipt
@@ -234,6 +254,20 @@ impl PreparedCommit {
             return Err(Error::OutcomeUnknown {
                 receipt: self.record.receipt,
                 source,
+            });
+        }
+        self.confirm_admission()
+    }
+
+    fn confirm_admission(&self) -> Result<()> {
+        #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
+        if let Err(err) = self.db.check_local_admission() {
+            return Err(Error::OutcomeUnknown {
+                receipt: self.record.receipt,
+                source: object_store::Error::Generic {
+                    store: "local writer",
+                    source: Box::new(err),
+                },
             });
         }
         Ok(())

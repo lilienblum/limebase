@@ -135,6 +135,8 @@ pub struct ClusterElectionStatus {
 pub struct ClusterLeadership {
     store: Arc<LeaseStore>,
     epoch: Receipt,
+    #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
+    pub(crate) local_admission: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
 }
 
 impl ClusterLeadership {
@@ -166,7 +168,7 @@ impl ClusterLeadership {
             return Err(Error::ReadOnly);
         }
         let mut writer = db.clone();
-        writer.cluster_leadership = Some(self.clone());
+        writer.cluster_leadership = Some(Arc::new(self.clone()));
         // A surviving replica can have an old bucket-SQL cursor even when its
         // disk is caught up. Recover this writer independently, then verify the
         // canonical suffix before fencing. Existing SQL readers keep their cursor.
@@ -324,6 +326,8 @@ impl ClusterElection {
                 ClusterLeadership {
                     store: self.store.clone(),
                     epoch: l.epoch,
+                    #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
+                    local_admission: None,
                 }
             }),
             probe_latency,

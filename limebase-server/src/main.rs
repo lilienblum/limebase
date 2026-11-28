@@ -12,7 +12,7 @@ use base64::prelude::{BASE64_STANDARD, Engine as _};
 use clap::{Parser, Subcommand};
 use limebase::{
     ClusterConfig, Database, Limebase, LimebaseConfig,
-    cluster::{DatabaseName, PeerTransport},
+    cluster::{CommitDurability, DatabaseName, PeerTransport},
 };
 use object_store::{local::LocalFileSystem, path::Path};
 use std::{env, net::SocketAddr, path::PathBuf, sync::Arc};
@@ -78,8 +78,11 @@ struct Serve {
     #[arg(long)]
     node_url: Option<reqwest::Url>,
     /// Directory for this node's identity and local replica (default: ./replica).
-    #[arg(long, requires = "node_url")]
+    #[arg(long)]
     cluster_local_dir: Option<PathBuf>,
+    /// Acknowledge bucket-backed writes on local disk (default) or after bucket publication.
+    #[arg(long, value_parser = ["local", "bucket"])]
+    commit_durability: Option<String>,
 }
 
 #[derive(clap::Args)]
@@ -149,19 +152,37 @@ impl Serve {
         let token = env_setting("LIMEBASE_AUTH_TOKEN")?;
         let mut config = LimebaseConfig::new(connection.open(prefix), token)
             .with_database_names(self.databases)?;
-        if let Some(url) = self.node_url {
+        let durability = match self
+            .commit_durability
+            .or_else(|| env::var("LIMEBASE_COMMIT_DURABILITY").ok())
+            .as_deref()
+        {
+            None | Some("local") => CommitDurability::Local,
+            Some("bucket") => CommitDurability::Bucket,
+            _ => anyhow::bail!("commit durability must be local or bucket"),
+        };
+        let directory = self.cluster_local_dir.unwrap_or_else(|| "replica".into());
+        let mut peer = if let Some(url) = self.node_url {
             let secret = env::var("LIMEBASE_REPLICATION_TOKEN")
                 .context("set LIMEBASE_REPLICATION_TOKEN for cluster traffic")?;
-            let mut peer = ClusterConfig::new(
-                url,
-                self.cluster_local_dir.unwrap_or_else(|| "replica".into()),
-                secret,
-            );
+            Some(ClusterConfig::new(url, directory, secret))
+        } else {
+            #[cfg(feature = "s3")]
+            if self.storage.s3 {
+                Some(ClusterConfig::single_node(directory)?)
+            } else {
+                None
+            }
+            #[cfg(not(feature = "s3"))]
+            None
+        };
+        if let Some(peer) = &mut peer {
             peer.transport = Some(cli_peer_transport()?);
-            config.cluster = Some(peer);
+            peer.commit_durability = durability;
         } else {
             config.checkpoint_index = Some("limebase-checkpoint-index".into());
         }
+        config.cluster = peer;
         Ok(config)
     }
 }
@@ -189,10 +210,7 @@ async fn serve(args: Serve) -> Result<()> {
         result = axum::serve(listener, routes).into_future() => result?,
         result = async {
             stop.await?;
-            if let Err(err) = service.shutdown().await {
-                eprintln!("Could not publish cluster leave: {err}");
-            }
-            std::io::Result::Ok(())
+            service.shutdown().await
         } => result?,
     }
     Ok(())

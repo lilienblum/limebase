@@ -99,7 +99,10 @@ export function testSqliteTransfer(
     // Finish the migration with an already-fenced, named database behind a mount.
     const [origin] = nodeAddresses(1);
     const node = origin + "/debug/sql";
-    await startNode(node);
+    // The dump opens the bucket independently after the CLI write returns.
+    await startNode(node, {
+      env: { ...env, LIMEBASE_COMMIT_DURABILITY: "bucket" },
+    });
     const url = node + "/databases/catalog";
     await leaderOf([url]);
     const write = JSON.parse(

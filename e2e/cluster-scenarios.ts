@@ -74,6 +74,18 @@ export async function appliedRevision(url: string): Promise<number | null> {
   return status.applied_revision;
 }
 
+export async function waitForBucketSync(url: string, revision: number) {
+  expect(revision).toBeGreaterThan(0);
+  await eventually(
+    async () => {
+      const status = await peerGet(url, "status?brief=true");
+      expect(status.bucket_synced_revision).toBeGreaterThanOrEqual(revision);
+    },
+    300_000,
+    250,
+  );
+}
+
 export async function directoryAt(url: string): Promise<{
   version: { revision: number; id: string };
   members: Record<string, { address: string | null; voter: boolean }>;
@@ -122,6 +134,7 @@ export async function execute(
   options: {
     read?: "replica";
     minimum?: string;
+    durability?: "bucket" | "local";
     baton?: string;
   } = {},
 ) {
@@ -131,6 +144,9 @@ export async function execute(
     headers: {
       authorization: "Bearer " + authToken,
       "content-type": "application/json",
+      ...(options.durability && {
+        "x-limebase-durability": options.durability,
+      }),
       ...(options.minimum && { "x-limebase-min-revision": options.minimum }),
     },
     body: JSON.stringify({
@@ -296,7 +312,9 @@ export function testCluster(
     // Prevent either replica from applying the next commit. The replacement must recover it from the bucket.
     for (const follower of followers) follower.signal("SIGSTOP");
     try {
-      await execute(leader, "INSERT INTO notes VALUES ('acknowledged')");
+      await execute(leader, "INSERT INTO notes VALUES ('acknowledged')", {
+        durability: "bucket",
+      });
       const pending = await execute(leader, "BEGIN IMMEDIATE");
       const uncommitted = await execute(
         leader,
@@ -355,7 +373,11 @@ export function testCluster(
     await eventually(() => expectNotes(follower.url, ["before loss"], true));
     // The last acknowledged write reaches the bucket while its only follower is paused.
     follower.signal("SIGSTOP");
-    await execute(leader, "INSERT INTO notes VALUES ('acknowledged at crash')");
+    await execute(
+      leader,
+      "INSERT INTO notes VALUES ('acknowledged at crash')",
+      { durability: "bucket" },
+    );
     await Promise.all(original.map((node) => node.stop("SIGKILL")));
     await Promise.all(
       originalUrls.map((url) => rm(nodeDir(url), { recursive: true })),
@@ -441,6 +463,7 @@ export function testCluster(
     await execute(
       db(east, "reports"),
       "INSERT INTO notes VALUES ('independent')",
+      { durability: "bucket" },
     );
 
     // Two ingress nodes race to consume the same one-use transaction handle.

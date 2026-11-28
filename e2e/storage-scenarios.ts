@@ -15,7 +15,13 @@ import {
   selectNotes,
   testCluster,
 } from "./cluster-scenarios";
-import { buildTestServer, eventually, repo } from "./fixtures";
+import {
+  binary,
+  buildTestServer,
+  encryptionKey,
+  eventually,
+  repo,
+} from "./fixtures";
 import { testSqliteTransfer } from "./sqlite-transfer";
 import {
   storageConnection,
@@ -137,23 +143,20 @@ export function testStorage(fixture: () => Fixture) {
   test("cold recovery isolates missing and corrupted checkpoints and resumes after repair", async () => {
     const { client: s3, bucket, env, scope } = fixture();
     const names = ["healthy", "missing", "damaged"];
-    const { start, startNode, store, prefix } = await clusterWorkspace(
+    const { startNode, prefix } = await clusterWorkspace(
       "checkpoint-repair",
       names,
       env,
       scope.prefix,
     );
-    const seed = await start([
-      ...store,
-      ...names.flatMap((name) => ["--database", name]),
-    ]);
+    // Prepare one checkpoint per database in the bucket before the first
+    // cluster owner publishes its own election and recovery records.
     for (const name of names) {
-      await execute(
-        seed.url + "/databases/" + name,
-        `CREATE TABLE notes AS SELECT '${name}' AS body`,
-      );
+      const sql = `CREATE TABLE notes AS SELECT '${name}' AS body`;
+      await Bun.$`${binary} query --s3 --prefix ${prefix} --database ${name} ${sql}`
+        .env({ ...env, LIMEBASE_ENCRYPTION_KEY: encryptionKey })
+        .quiet();
     }
-    await seed.stop();
 
     const saved = new Map<string, Uint8Array>();
     for (const name of ["missing", "damaged"]) {

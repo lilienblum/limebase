@@ -33,7 +33,7 @@ pub(super) fn normalize(url: &mut Url) -> Result<()> {
 }
 
 // Publish a fully written ID without ever replacing a concurrent initializer's ID.
-pub(super) fn node_id(root: &Path) -> Result<Uuid> {
+pub(crate) fn node_id(root: &Path) -> Result<Uuid> {
     std::fs::create_dir_all(root)?;
     let path = root.join(".limebase-node-id");
     let read = || -> Result<Uuid> {

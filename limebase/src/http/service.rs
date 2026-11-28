@@ -11,7 +11,9 @@ use url::Url;
 
 use crate::{
     Database,
-    cluster::{Cluster, DatabaseName, MemberConfig, PeerTransport, validate_token},
+    cluster::{
+        Cluster, CommitDurability, DatabaseName, MemberConfig, PeerTransport, validate_token,
+    },
 };
 
 use super::databases::{check_named_prefixes, local_directory, named_cluster_router};
@@ -23,6 +25,8 @@ pub struct ClusterConfig {
     pub replication_token: String,
     /// Supply a client configured by the host to override the direct peer transport.
     pub transport: Option<PeerTransport>,
+    pub commit_durability: CommitDurability,
+    single_node: bool,
 }
 
 impl ClusterConfig {
@@ -36,7 +40,20 @@ impl ClusterConfig {
             replica_directory: replica_directory.into(),
             replication_token: replication_token.into(),
             transport: None,
+            commit_durability: CommitDurability::Local,
+            single_node: false,
         }
+    }
+    /// Run one bucket-backed server with a persistent writer directory and no peer connections.
+    pub fn single_node(directory: PathBuf) -> Result<Self> {
+        let id = crate::cluster::node_id(&directory)?;
+        let mut config = Self::new(
+            Url::parse(&format!("http://{id}.invalid/"))?,
+            directory,
+            uuid::Uuid::new_v4().to_string(),
+        );
+        config.single_node = true;
+        Ok(config)
     }
 }
 
@@ -101,7 +118,7 @@ impl LimebaseConfig {
 /// A running standalone SQL service or cluster member for a Hyper or Axum host.
 pub struct Limebase {
     router: Router,
-    member: Option<Cluster>,
+    members: Vec<Cluster>,
 }
 
 impl Limebase {
@@ -148,40 +165,33 @@ impl Limebase {
             };
             return Ok(Self {
                 router,
-                member: None,
+                members: Vec::new(),
             });
         };
         let transport = match cluster.transport {
             Some(transport) => transport,
             None => PeerTransport::from_builder(PeerTransport::direct_builder)?,
         };
-        let (router, member) = if named.is_empty() {
-            let member = Cluster::open_with_transport(
-                database,
-                cluster.replica_directory,
-                cluster.node_url,
-                cluster.replication_token,
-                transport,
-            )
-            .await?;
-            (member.router(client_token)?, member)
+        let member_config = MemberConfig {
+            node: cluster.node_url,
+            token: cluster.replication_token,
+            transport,
+            durability: cluster.commit_durability,
+            single_node: cluster.single_node,
+        };
+        let (router, members) = if named.is_empty() {
+            let member = Cluster::open_member(database, &cluster.replica_directory, member_config)?;
+            (member.router(client_token)?, vec![member])
         } else {
             named_cluster_router(
                 &database,
                 named,
                 &cluster.replica_directory,
                 &client_token,
-                MemberConfig {
-                    node: cluster.node_url,
-                    token: cluster.replication_token,
-                    transport,
-                },
+                member_config,
             )?
         };
-        Ok(Self {
-            router,
-            member: Some(member),
-        })
+        Ok(Self { router, members })
     }
 
     /// Routes relative to the service root. Use `Router::nest` to mount below a path.
@@ -198,8 +208,17 @@ impl Limebase {
     /// Publish graceful cluster departure while the host can still serve peer requests.
     /// Standalone services have no peer state to release. Drop the routes when the listener stops.
     pub async fn shutdown(&self) -> Result<()> {
-        if let Some(member) = &self.member {
-            tokio::time::timeout(Duration::from_secs(5), member.leave())
+        if let Some(member) = self.members.first() {
+            member.stop_local_admission();
+            tokio::time::timeout(
+                Duration::from_secs(120),
+                futures_util::future::try_join_all(
+                    self.members.iter().map(Cluster::drain_local_writer),
+                ),
+            )
+            .await
+            .context("timed out syncing local commits before departure")??;
+            tokio::time::timeout(Duration::from_secs(5), member.depart())
                 .await
                 .context("cluster leave timed out")??;
         }

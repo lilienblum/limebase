@@ -10,7 +10,14 @@ description = "Embedded Turso databases with object-store durability"
 default = ["s3"]
 s3 = ["object_store/aws"]
 cluster = ["dep:reqwest"]
-http = ["cluster", "dep:axum", "dep:hyper-util", "dep:ring", "dep:subtle"]
+http = [
+  "cluster",
+  "dep:axum",
+  "dep:hyper-util",
+  "dep:ring",
+  "dep:subtle",
+  "tokio/fs",
+]
 replication-tls = [
   "cluster",
   "reqwest/rustls-tls-native-roots",

@@ -60,3 +60,92 @@ fn an_established_remote_feed_waits_for_a_confirmed_successor() {
     view.leader = None;
     assert!(view.ends_replication(&route, term));
 }
+
+#[cfg(feature = "http")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn same_term_readoption_replaces_the_hrana_writer_and_expires_its_sessions() -> Result<()> {
+    use axum::{body::Body, http::Request};
+    use hyper::service::Service;
+    use hyper_util::service::TowerToHyperService;
+    use object_store::memory::InMemory;
+    use serde_json::{Value, json};
+
+    let directory = tempfile::tempdir()?;
+    let store = Arc::new(InMemory::new());
+    let authority = Database::new(store.clone(), "notes".into(), [17; 32]);
+    let member = Cluster::open_member(
+        authority.clone(),
+        directory.path(),
+        MemberConfig {
+            node: Url::parse("http://one.test/")?,
+            token: "peers".into(),
+            transport: PeerTransport::from_builder(PeerTransport::direct_builder)?,
+            durability: CommitDurability::Local,
+            single_node: true,
+        },
+    )?;
+    let mut roles = member.0.state.elected.subscribe();
+    let app = TowerToHyperService::new(member.router("client".into())?);
+    let pipeline = |stmt: &str, baton: Option<&str>, bucket: bool| {
+        let mut request = Request::post("/v1/pipeline")
+            .header("authorization", "Bearer client")
+            .header("content-type", "application/json");
+        if bucket {
+            request = request.header("x-limebase-durability", "bucket");
+        }
+        let body = json!({"baton":baton,"requests":[{"type":"execute","stmt":{"sql":stmt}}]});
+        app.call(request.body(Body::from(body.to_string())).unwrap())
+    };
+
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let (term, (old, epoch)) = {
+            let ready = roles.wait_for(|role| role.writer.is_some()).await?;
+            (ready.epoch, ready.writer.clone().unwrap())
+        };
+        let schema = pipeline("CREATE TABLE items(id INTEGER)", None, true).await?;
+        assert!(schema.headers().contains_key("x-limebase-commit-revision"));
+        let opened = pipeline("BEGIN", None, false).await?;
+        let session: Value =
+            serde_json::from_slice(&axum::body::to_bytes(opened.into_body(), 4096).await?)?;
+        assert_eq!(session["results"][0]["type"], "ok");
+        let baton = session["baton"].as_str().expect("open transaction baton");
+
+        // Break only renewal. Restoring the original lease lets the same
+        // campaign reacquire its grant without another database transfer.
+        let lease = authority.prefix.child("cluster").child("v1").child("lease");
+        let saved = store.get(&lease).await?.bytes().await?;
+        store.delete(&lease).await?;
+        roles
+            .wait_for(|role| role.epoch.is_none() && role.writer.is_none())
+            .await?;
+        store.put(&lease, saved.into()).await?;
+        {
+            let ready = roles.wait_for(|role| role.writer.is_some()).await?;
+            let (new, recovered) = ready.writer.as_ref().unwrap();
+            assert_eq!(ready.epoch, term);
+            assert_eq!(*recovered, epoch);
+            assert!(!Arc::ptr_eq(&old.publications, &new.publications));
+        }
+
+        // A request that resolved the old writer before the renewal failure
+        // cannot open a new transaction when the same bucket term returns.
+        assert!(matches!(
+            old.begin_concurrent().await,
+            Err(crate::Error::Fenced { .. })
+        ));
+        let rejected = pipeline("COMMIT", Some(baton), false).await?;
+        assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+        let local = pipeline("INSERT INTO items VALUES (1)", None, false).await?;
+        assert!(local.headers().contains_key("x-limebase-commit-revision"));
+        let backed = pipeline("INSERT INTO items VALUES (2)", None, true).await?;
+        let confirmed = backed.headers()["x-limebase-commit-revision"]
+            .to_str()?
+            .parse::<u64>()?;
+        assert!(authority.receipt_at(confirmed).await?.is_some());
+        let tx = authority.begin().await?;
+        let mut result = tx.query("SELECT sum(id) FROM items", ()).await?;
+        assert_eq!(result.next().await?.unwrap().get::<i64>(0)?, 3);
+        anyhow::Ok(())
+    })
+    .await?
+}

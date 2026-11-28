@@ -43,6 +43,8 @@ pub use cluster_lease::{
     ClusterDirectory, ClusterElection, ClusterElectionStatus, ClusterLeadership, ClusterMember,
 };
 mod image;
+#[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
+mod local_commits;
 #[cfg(not(target_arch = "wasm32"))]
 mod local_publication;
 #[cfg(not(target_arch = "wasm32"))]
@@ -113,6 +115,9 @@ pub enum Error {
     },
     #[error("another transaction committed revision {0}")]
     Conflict(u64),
+    #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
+    #[error("waiting for pending local commits to reach the bucket")]
+    UploadBacklog,
     #[error("publication outcome unknown for {receipt:?}: {source}")]
     OutcomeUnknown {
         receipt: Receipt,
@@ -130,6 +135,8 @@ pub struct Receipt {
 }
 
 struct PublicationProgress {
+    #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
+    journal_lease: OnceLock<std::fs::File>,
     #[cfg(not(target_arch = "wasm32"))]
     journal: Mutex<local_publication::JournalIndex>,
     groups: Mutex<commit_group::Directory>,
@@ -155,7 +162,9 @@ pub struct Database {
     writer_epoch: Option<Receipt>,
     #[cfg(not(target_arch = "wasm32"))]
     mvcc: Arc<tokio::sync::Mutex<std::sync::Weak<mvcc::Writer>>>,
-    cluster_leadership: Option<ClusterLeadership>,
+    cluster_leadership: Option<Arc<ClusterLeadership>>,
+    #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
+    local_commits: Option<Arc<local_commits::Outbox>>,
     publications: Arc<PublicationProgress>,
     admission: Arc<tokio::sync::RwLock<()>>,
     read_only: bool,
@@ -210,7 +219,11 @@ impl Database {
             #[cfg(not(target_arch = "wasm32"))]
             mvcc: Arc::default(),
             cluster_leadership: None,
+            #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
+            local_commits: None,
             publications: Arc::new(PublicationProgress {
+                #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
+                journal_lease: OnceLock::new(),
                 #[cfg(not(target_arch = "wasm32"))]
                 journal: Mutex::default(),
                 groups: Mutex::default(),

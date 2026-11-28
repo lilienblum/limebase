@@ -134,12 +134,17 @@ describe.serial("RustFS", () => {
           LIMEBASE_STORAGE_ENDPOINT: gate.url.origin,
         },
       );
-      const { url } = await start(["--s3"]);
-      await execute(url, "CREATE TABLE counter AS SELECT 0 AS n");
+      const { url } = await start(["--s3", "--commit-durability", "bucket"]);
+      const origin = await execute(
+        url,
+        "CREATE TABLE counter AS SELECT 0 AS n",
+      );
       await execute(url, "SELECT n FROM counter");
       for (let revision = 2; revision <= 98; revision++) {
         const result = await execute(url, "UPDATE counter SET n=n+1");
-        expect(result.revision).toBe(String(revision));
+        expect(result.revision).toBe(
+          String(Number(origin.revision) + revision - 1),
+        );
       }
       expect(indexWrites).toBe(1);
       countRead = true;
@@ -156,7 +161,7 @@ describe.serial("RustFS", () => {
     }
   }, 60_000);
 
-  test("a replica exposes a streamed change only after RustFS publishes its commit slot", async () => {
+  test("default commits return during a stalled bucket PUT and a bucket request waits for it", async () => {
     const reachedSlot = Promise.withResolvers<void>();
     const releaseSlot = Promise.withResolvers<void>();
     let blockedPath: string | undefined;
@@ -202,15 +207,9 @@ describe.serial("RustFS", () => {
       const slot = prefix + "/commits/" + next.toString().padStart(20, "0");
       blockedPath = "/" + bucket + "/" + slot;
       write = execute(leader, "INSERT INTO notes VALUES ('second')");
-      await Promise.race([
-        reachedSlot.promise,
-        write.then(() => {
-          throw new Error("write finished before its slot PUT was released");
-        }),
-        Bun.sleep(10_000).then(() => {
-          throw new Error("commit slot PUT never arrived");
-        }),
-      ]);
+      expect((await write).revision).toBe(String(next));
+      await reachedSlot.promise;
+      await expectNotes(leader, ["first", "second"]);
       const slots = await s3.send(
         new ListObjectsV2Command({ Bucket: bucket, Prefix: slot }),
       );
@@ -222,8 +221,19 @@ describe.serial("RustFS", () => {
           minimum: String(next),
         }),
       ).rejects.toThrow(/^HTTP 503:/);
+      // Forward the stronger request through the follower. Its data is locally
+      // visible on the leader while the caller is still waiting for the bucket.
+      let confirmed = false;
+      const strict = execute(replica, "INSERT INTO notes VALUES ('third')", {
+        durability: "bucket",
+      }).then((result) => {
+        confirmed = true;
+        return result;
+      });
+      await eventually(() => expectNotes(leader, ["first", "second", "third"]));
+      expect(confirmed).toBe(false);
       releaseSlot.resolve();
-      expect((await write).revision).toBe(String(next));
+      expect((await strict).revision).toBe(String(next + 1n));
       const committed = await s3.send(
         new GetObjectCommand({ Bucket: bucket, Key: slot }),
       );
@@ -231,7 +241,9 @@ describe.serial("RustFS", () => {
         decodeCommit(await committed.Body!.transformToByteArray()).receipt
           .revision,
       ).toBe(Number(next));
-      await eventually(() => expectNotes(replica, ["first", "second"], true));
+      await eventually(() =>
+        expectNotes(replica, ["first", "second", "third"], true),
+      );
     } finally {
       releaseSlot.resolve();
       try {

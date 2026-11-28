@@ -32,22 +32,58 @@ pub(super) async fn adopt(state: Arc<Shared>, authority: Database) {
         });
         if let Some(lease) = lease {
             let recover = async {
+                // An old SQL session must stay fenced even if this same bucket
+                // term is later re-adopted after a transient election failure.
+                let incarnation = Arc::new(());
+                // A live owner can be replaced by a quorum. Its last successful
+                // renewal may still authorize local I/O for one bounded interval.
+                if state.writer_root.is_some() && lease.epoch().revision > 1 {
+                    tokio::time::sleep(super::LOCAL_GRANT).await;
+                }
                 let mut delay = TICK;
                 loop {
                     // Adoption still verifies against the bucket. Once fenced,
                     // this writer can reuse the same local bytes as replica SQL.
-                    let writer = lease
-                        .adopt(&authority)
-                        .await
-                        .and_then(|(db, epoch)| Ok((db.with_replica_cache(&state.local)?, epoch)));
+                    let writer = match &state.writer_root {
+                        Some(root) => {
+                            let control = Arc::downgrade(&state.coordinator.0.state);
+                            let active = Arc::downgrade(&incarnation);
+                            let term = lease.epoch();
+                            let guarded = lease.clone().with_local_admission(Arc::new(move || {
+                                active.upgrade().is_some()
+                                    && control
+                                        .upgrade()
+                                        .is_some_and(|control| control.admits_local(term))
+                            }));
+                            match authority.clone().with_replica_cache(&state.local) {
+                                Ok(db)
+                                    if state.control().durability
+                                        == super::CommitDurability::Local =>
+                                {
+                                    guarded.adopt_local(&db, root).await
+                                }
+                                Ok(db) => guarded.adopt_after_draining(&db, root).await,
+                                Err(err) => Err(err),
+                            }
+                        }
+                        None => lease.adopt(&authority).await.and_then(|(db, epoch)| {
+                            Ok((db.with_replica_cache(&state.local)?, epoch))
+                        }),
+                    };
                     match writer {
                         Ok(writer) => {
+                            if writer.0.has_local_commits() {
+                                *state.last_local_writer.lock().unwrap() = Some(writer.0.clone());
+                            }
                             state.elected.send_replace(DatabaseRole {
                                 leader,
                                 epoch,
-                                writer: Some(writer),
+                                writer: Some(writer.clone()),
                                 adoption_failed: false,
                             });
+                            if writer.0.has_local_commits() {
+                                sync_bucket(&writer.0).await;
+                            }
                             break;
                         }
                         Err(err) => {
@@ -70,6 +106,24 @@ pub(super) async fn adopt(state: Arc<Shared>, authority: Database) {
             }
         }
         let _ = roles.changed().await;
+    }
+}
+
+// The on-disk log owns pending work. Notifications only shorten the interval
+// before an upload; coalesced notifications and restarts lose no queued slots.
+async fn sync_bucket(writer: &Database) {
+    let mut commits = writer.subscribe_publications();
+    let mut delay = TICK;
+    loop {
+        commits.borrow_and_update();
+        if let Err(err) = writer.flush_local_commits().await {
+            eprintln!("Bucket sync paused for {}: {err}", writer.storage_prefix());
+            retry_after(&mut delay).await;
+            continue;
+        }
+        delay = TICK;
+        // A cancelled local append may have landed without waking this task.
+        let _ = tokio::time::timeout(IDLE_INTERVAL, commits.changed()).await;
     }
 }
 
@@ -204,15 +258,28 @@ async fn advance(
         return Ok(());
     }
     match route {
+        Route::Remote(_) if state.control().single_node => {
+            tokio::time::sleep(IDLE_INTERVAL).await;
+            Ok(())
+        }
         Route::Remote(url) => stream::follow(state, url, replica).await,
         Route::Local { db, .. } => {
             commits.borrow_and_update();
             let after = replica.position();
+            // A follower's durable history must survive a lost writer disk.
+            // Advance this stream only through commits confirmed in the bucket.
+            if db
+                .synced_local_position()
+                .is_some_and(|synced| after.is_some_and(|r| r.revision >= synced.revision))
+            {
+                let _ = commits.changed().await;
+                return Ok(());
+            }
             if let Some(change) = db.change_for_local_mirror(after).await? {
                 let position = replica.apply_change(change.clone()).await?;
                 state.feed_cache.remember(after, change);
                 state.position.send_replace(Some(position));
-            } else if after.map_or(0, |p| p.revision) < db.attempted_revision() {
+            } else if after.map_or(0, |p| p.revision) < authority.attempted_revision() {
                 // A cancelled or unconfirmed slot PUT may still become visible.
                 let _ = tokio::time::timeout(IDLE_INTERVAL, commits.changed()).await;
             } else {

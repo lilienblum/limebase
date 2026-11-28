@@ -237,6 +237,8 @@ impl Published {
 fn member_error(cause: Arc<Error>, receipt: Receipt) -> Error {
     match cause.as_ref() {
         Error::Conflict(revision) => Error::Conflict(*revision),
+        #[cfg(feature = "cluster")]
+        Error::UploadBacklog => Error::UploadBacklog,
         Error::Fenced { expected, current } => Error::Fenced {
             expected: *expected,
             current: *current,
