@@ -180,7 +180,7 @@ export async function workspace(
         executable,
         "--listen",
         listen,
-        ...(prefix === null ? [] : ["--prefix", prefix]),
+        ...(prefix === null ? [] : ["--storage-prefix", prefix]),
         ...flags,
       ],
       {

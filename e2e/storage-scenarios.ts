@@ -153,7 +153,7 @@ export function testStorage(fixture: () => Fixture) {
     // cluster owner publishes its own election and recovery records.
     for (const name of names) {
       const sql = `CREATE TABLE notes AS SELECT '${name}' AS body`;
-      await Bun.$`${binary} query --s3 --prefix ${prefix} --database ${name} ${sql}`
+      await Bun.$`${binary} query --s3 --storage-prefix ${prefix} --database ${name} ${sql}`
         .env({ ...env, LIMEBASE_ENCRYPTION_KEY: encryptionKey })
         .quiet();
     }

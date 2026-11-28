@@ -112,7 +112,7 @@ export function testTransferResume(
       LIMEBASE_STORAGE_ENDPOINT: proxy.url,
       LIMEBASE_ENCRYPTION_KEY: encryptionKey,
     };
-    const storage = ["--s3", "--prefix", prefix];
+    const storage = ["--s3", "--storage-prefix", prefix];
     const run = async (...args: string[]) =>
       Bun.$`${binary} ${args} ${storage}`.env(cliEnv).quiet();
     const interrupt = async (

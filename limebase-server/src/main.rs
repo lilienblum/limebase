@@ -39,7 +39,7 @@ enum Command {
         #[command(flatten)]
         target: DatabaseTarget,
         /// Query a server or database at its HTTP(S) base URL.
-        #[arg(long, conflicts_with_all = ["data_dir", "prefix"])]
+        #[arg(long, conflicts_with_all = ["data_dir", "storage_prefix"])]
         #[cfg_attr(feature = "s3", arg(conflicts_with = "s3"))]
         url: Option<reqwest::Url>,
     },
@@ -99,8 +99,8 @@ struct Storage {
     #[arg(long, conflicts_with = "data_dir")]
     s3: bool,
     /// Deployment storage prefix (default: storage root).
-    #[arg(long)]
-    prefix: Option<String>,
+    #[arg(long, value_name = "PREFIX")]
+    storage_prefix: Option<String>,
 }
 
 #[derive(clap::Args)]
@@ -237,7 +237,9 @@ fn cli_peer_transport() -> Result<PeerTransport> {
 
 impl Storage {
     fn prefix(&self) -> Result<Path> {
-        Ok(Path::parse(self.prefix.as_deref().unwrap_or_default())?)
+        Ok(Path::parse(
+            self.storage_prefix.as_deref().unwrap_or_default(),
+        )?)
     }
 
     fn connect(&self) -> Result<Connection> {

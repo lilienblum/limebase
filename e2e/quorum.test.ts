@@ -118,7 +118,7 @@ test(
       // The live replica has row 2, and the independent archive export has only row 1.
       const { root } = await workspace("behind-archive");
       const file = join(root, "backup.sqlite");
-      await Bun.$`${binary} dump ${file} --s3 --prefix quorum`
+      await Bun.$`${binary} dump ${file} --s3 --storage-prefix quorum`
         .cwd(root)
         .env({ ...env, LIMEBASE_ENCRYPTION_KEY: encryptionKey })
         .quiet();
@@ -263,7 +263,7 @@ test(
       const { root } = await workspace("quorum-archive-restore");
       const archiveEnv = { ...env, LIMEBASE_ENCRYPTION_KEY: encryptionKey };
       const direct =
-        await Bun.$`${binary} query "CREATE TABLE archive_divergence(id INTEGER)" --s3 --prefix quorum`
+        await Bun.$`${binary} query "CREATE TABLE archive_divergence(id INTEGER)" --s3 --storage-prefix quorum`
           .cwd(root)
           .env(archiveEnv)
           .nothrow()
@@ -273,7 +273,7 @@ test(
         /writer fenced|owned by a voter cluster/,
       );
       const cleanup =
-        await Bun.$`${binary} cleanup --s3 --prefix quorum --apply`
+        await Bun.$`${binary} cleanup --s3 --storage-prefix quorum --apply`
           .cwd(root)
           .env(archiveEnv)
           .nothrow()
@@ -289,7 +289,7 @@ test(
         cluster.voters.filter((url) => url !== leader).map(cluster.kill),
       );
       const file = join(root, "restore.sqlite");
-      await Bun.$`${binary} dump ${file} --s3 --prefix quorum`
+      await Bun.$`${binary} dump ${file} --s3 --storage-prefix quorum`
         .cwd(root)
         .env(archiveEnv)
         .quiet();

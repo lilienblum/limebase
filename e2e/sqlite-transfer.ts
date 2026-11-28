@@ -26,7 +26,7 @@ export function testSqliteTransfer(
       env,
       scope.prefix,
     );
-    const storage = ["--s3", "--prefix", prefix];
+    const storage = ["--s3", "--storage-prefix", prefix];
     const args = [...storage, "--database", "catalog"];
     const cli = (flags: string[], key = encryptionKey) =>
       Bun.$`${binary} ${flags}`

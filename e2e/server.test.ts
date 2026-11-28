@@ -49,7 +49,7 @@ test("the default command serves and exposes only deployment settings", async ()
     "--database",
     "--listen",
     "--node-url",
-    "--prefix",
+    "--storage-prefix",
     "--s3",
     "--data-dir",
     "--cluster-local-dir",
@@ -57,6 +57,7 @@ test("the default command serves and exposes only deployment settings", async ()
     expect(help).toContain(flag);
   }
   for (const retired of [
+    "--prefix",
     "--bucket",
     "--region",
     "--endpoint",
@@ -175,6 +176,14 @@ test("S3 is opt-in and takes its deployment settings from the environment", asyn
   for (const args of [
     [...query, "--data-dir", root],
     [...query, "--url", "http://localhost"],
+    [
+      "query",
+      "SELECT 1",
+      "--url",
+      "http://localhost",
+      "--storage-prefix",
+      "tenant",
+    ],
   ]) {
     expect((await run(args)).exitCode).toBe(2);
   }
@@ -191,7 +200,7 @@ test("S3 is opt-in and takes its deployment settings from the environment", asyn
 describe.serial("SQL over HTTP", () => {
   test("declared databases reopen existing data and isolate transactions", async () => {
     const { root, start } = await workspace("named-databases", null);
-    const singleFlags = ["--prefix", "main"];
+    const singleFlags = ["--storage-prefix", "main"];
     const single = await start(singleFlags);
     await execute(
       single.url,
@@ -249,7 +258,7 @@ describe.serial("SQL over HTTP", () => {
       dir,
       "--database",
       "notes",
-      "--prefix",
+      "--storage-prefix",
       "databases",
     ]);
     const url = server.url + "/databases/notes";

@@ -13,7 +13,7 @@ fn bucket_name() -> Result<String> {
             && name
                 .bytes()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_')),
-        "LIMEBASE_STORAGE_BUCKET must be a bucket name without a path (use --prefix for the storage path)"
+        "LIMEBASE_STORAGE_BUCKET must be a bucket name without a path (use --storage-prefix for the storage path)"
     );
     Ok(name)
 }

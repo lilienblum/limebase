@@ -99,7 +99,7 @@ export async function verifyPaymentFailover(
   await Promise.all(cluster.voters.map(cluster.kill));
   const { root } = await workspace("quorum-payment-archive");
   const file = join(root, "payments.sqlite");
-  await Bun.$`${binary} dump ${file} --s3 --prefix ${prefix}`
+  await Bun.$`${binary} dump ${file} --s3 --storage-prefix ${prefix}`
     .cwd(root)
     .env({ ...env, LIMEBASE_ENCRYPTION_KEY: encryptionKey })
     .quiet();

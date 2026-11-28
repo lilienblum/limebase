@@ -69,7 +69,7 @@ Start the server with `limebase --s3` to use Amazon S3, Cloudflare R2, or RustFS
 
 | Setting                                                                | Value                                                                                                       |
 | ---------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
-| `LIMEBASE_STORAGE_BUCKET`                                              | Required bucket name. Use `--prefix` for a path inside it.                                                  |
+| `LIMEBASE_STORAGE_BUCKET`                                              | Required bucket name. Use `--storage-prefix` for a path inside it.                                          |
 | `LIMEBASE_STORAGE_REGION`                                              | Signing region. Defaults to `us-east-1`. Set to `auto` for R2.                                              |
 | `LIMEBASE_STORAGE_ENDPOINT`                                            | Custom endpoint, such as `https://ACCOUNT_ID.r2.cloudflarestorage.com`. Omit for the regional AWS endpoint. |
 | `LIMEBASE_STORAGE_ACCESS_KEY_ID`, `LIMEBASE_STORAGE_SECRET_ACCESS_KEY` | Set both for explicit credentials.                                                                          |
@@ -105,10 +105,10 @@ Give every member the same bucket, prefix, encryption key, client token, and sep
 limebase --listen 0.0.0.0:8080 --s3 \
   --node-url https://node-a.example.com --cluster-local-dir ./replica \
   --voter https://node-a.example.com --voter https://node-b.example.com --voter https://node-c.example.com \
-  --prefix tenants --database main --database reports
+  --storage-prefix tenants --database main --database reports
 ```
 
-The example stores the databases under `tenants/main/` and `tenants/reports/`. They share one elected leader and client token, and each has its own SQL tables and commit revisions. Declare the same names on every member. An unnamed database uses the storage prefix itself. The same `--prefix` and `--database` flags work on a standalone server.
+The example stores the databases under `tenants/main/` and `tenants/reports/`. They share one elected leader and client token, and each has its own SQL tables and commit revisions. Declare the same names on every member. An unnamed database uses the storage prefix itself. The same `--storage-prefix` and `--database` flags work on a standalone server.
 
 Set the same fixed, odd-sized voter list on every member. With three voters, a commit succeeds once two disks have persisted it. If the leader goes offline, the remaining two can elect a successor and recover all acknowledged writes even during an R2 outage. A lone survivor waits for a quorum before accepting writes. The elected SQL leader archives committed records to the bucket in order. Its database status reports the last confirmed archive revision in `archived_revision`.
 
@@ -169,10 +169,10 @@ Use `query --url` for writes to a running cluster. Direct storage commands use t
 
 ```sh
 limebase query --url https://db.example.com/databases/main/ 'SELECT 1'
-limebase dump --s3 --prefix tenants --database main ./main.sqlite
+limebase dump --s3 --storage-prefix tenants --database main ./main.sqlite
 sqlite3 -readonly ./main.sqlite 'PRAGMA integrity_check'
-limebase import --s3 --prefix tenants --database restored ./main.sqlite
-limebase cleanup --s3 --prefix tenants --database main
+limebase import --s3 --storage-prefix tenants --database restored ./main.sqlite
+limebase cleanup --s3 --storage-prefix tenants --database main
 ```
 
 `dump` writes one committed revision to a new plaintext SQLite file. `import` requires the `sqlite3` executable on PATH and an empty destination database. To resume an interrupted transfer, keep its temporary working directory and rerun the same command. Both the working files and the dump contain plaintext. `cleanup` previews unreachable uploads. Add `--apply` to delete confirmed losing uploads and completed tracking records.

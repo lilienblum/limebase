@@ -62,7 +62,7 @@ test("competing and interrupted imports preserve the winning first revision", as
     db.close();
   }
   const cli = (...args: string[]) =>
-    Bun.$`${binary} ${args} --data-dir ${store} --prefix ${prefix}`
+    Bun.$`${binary} ${args} --data-dir ${store} --storage-prefix ${prefix}`
       .env({ ...Bun.env, LIMEBASE_ENCRYPTION_KEY: encryptionKey })
       .quiet()
       .nothrow();
@@ -102,30 +102,34 @@ test("a foreign object, invalid source or late corrupt page cannot replace a dat
   );
   db.close();
   expect(
-    (await cli("import", source, "--prefix", "used")).stderr.toString(),
+    (await cli("import", source, "--storage-prefix", "used")).stderr.toString(),
   ).toContain("empty destination database");
   expect(await readdir(prefix)).toEqual(["keep"]);
   expect(await Bun.file(join(prefix, "keep")).text()).toBe("untouched");
   const invalid = join(root, "bad.db");
   await Bun.write(invalid, "invalid database");
-  expect((await cli("import", invalid, "--prefix", "new")).exitCode).not.toBe(
-    0,
-  );
+  expect(
+    (await cli("import", invalid, "--storage-prefix", "new")).exitCode,
+  ).not.toBe(0);
   expect(await Bun.file(join(store, "new", "storage-owner")).exists()).toBe(
     false,
   );
-  expect((await cli("import", source, "--prefix", "new")).exitCode).toBe(0);
+  expect(
+    (await cli("import", source, "--storage-prefix", "new")).exitCode,
+  ).toBe(0);
   const dir = join(store, "new", "images");
   const image = join(dir, (await readdir(dir))[0]);
   const bytes = new Uint8Array(await Bun.file(image).arrayBuffer());
   bytes[bytes.length - 100] ^= 1;
   await Bun.write(image, bytes);
   const out = join(root, "local.db");
-  expect((await cli("dump", out, "--prefix", "new")).exitCode).not.toBe(0);
+  expect((await cli("dump", out, "--storage-prefix", "new")).exitCode).not.toBe(
+    0,
+  );
   expect(await Bun.file(out).exists()).toBe(false);
   await Bun.write(out + "-wal", "prior");
   expect(
-    (await cli("dump", out, "--prefix", "new")).stderr.toString(),
+    (await cli("dump", out, "--storage-prefix", "new")).stderr.toString(),
   ).toContain("already exists");
   expect(await Bun.file(out + "-wal").text()).toBe("prior");
 }, 30_000);

@@ -456,7 +456,7 @@ export function testColdRecovery(
     const [node] = nodeAddresses(1);
     for (const name of names) {
       const sql = "CREATE TABLE items AS SELECT randomblob(3145728) AS content";
-      await Bun.$`${binary} query --s3 --prefix ${prefix} --database ${name} ${sql}`
+      await Bun.$`${binary} query --s3 --storage-prefix ${prefix} --database ${name} ${sql}`
         .env({ ...env, LIMEBASE_ENCRYPTION_KEY: encryptionKey })
         .quiet();
     }
