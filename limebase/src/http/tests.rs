@@ -9,9 +9,14 @@ async fn execute(app: &App, head: Option<RoutedHead>, sql: &[&str]) -> Result<Va
         .map(|sql| json!({"type":"execute","stmt":{"sql":sql}}))
         .collect();
     let body = serde_json::from_value(json!({"requests":requests}))?;
-    let reply = pipeline(Extension(app.clone()), head.map(Extension), Json(body))
-        .await
-        .unwrap();
+    let reply = pipeline(
+        Extension(app.clone()),
+        head.map(Extension),
+        None,
+        Json(body),
+    )
+    .await
+    .unwrap();
     Ok(serde_json::from_slice(
         &axum::body::to_bytes(reply.into_body(), 16384).await?,
     )?)

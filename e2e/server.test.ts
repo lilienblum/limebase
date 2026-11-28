@@ -104,6 +104,48 @@ test("CLI requires a 32-byte key in standard padded Base64", async () => {
   }
 });
 
+test("CLI reports the local commit receipt when bucket confirmation is unavailable", async () => {
+  const id = "05c443ca-144b-44eb-b467-88d132691060";
+  const paths: string[] = [];
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch(request) {
+      paths.push(new URL(request.url).pathname);
+      return new Response("Untrusted upstream response", {
+        status: 503,
+        headers: {
+          "x-limebase-commit-revision": "42",
+          "x-limebase-commit-id": paths.length === 1 ? id : "malformed receipt",
+        },
+      });
+    },
+  });
+  try {
+    const url = new URL("databases/orders/durable/", server.url).href;
+    const run = () =>
+      Bun.$`${binary} query --url ${url} "INSERT INTO payments VALUES (7)"`
+        .env({ ...Bun.env, LIMEBASE_AUTH_TOKEN: authToken })
+        .quiet()
+        .nothrow();
+    const confirmedLocal = await run();
+    expect(confirmedLocal.exitCode).toBe(1);
+    const message = confirmedLocal.stderr.toString();
+    expect(message).toContain(`Local commit succeeded (revision 42, ID ${id})`);
+    expect(message).toContain("Check the transaction before retrying");
+    expect(message).not.toContain("Untrusted upstream response");
+    const malformed = await run();
+    expect(malformed.exitCode).toBe(1);
+    expect(malformed.stderr.toString()).toContain("503");
+    expect(malformed.stderr.toString()).not.toContain("Local commit succeeded");
+    expect(paths).toEqual(
+      Array(2).fill("/databases/orders/durable/v1/pipeline"),
+    );
+  } finally {
+    await server.stop(true);
+  }
+});
+
 test("S3 is opt-in and takes its deployment settings from the environment", async () => {
   const { root } = await workspace("bucket-selection");
   const env = Object.fromEntries(

@@ -131,3 +131,23 @@ Limebase + R2,final 30 ms client delay,hot,8,browse,72,234.655,32.948,39.737,,22
 Limebase + R2,final 30 ms client delay,hot,8,history,72,219.042,35.612,39.478,,216.759,230.973,210.39
 Limebase + R2,final 30 ms client delay,hot,8,checkout,72,170.93,43.284,53.232,,167.122,176.053,169.857
 Limebase + R2,final 30 ms client delay,hot,8,mixed,144,212.282,36.634,42.981,,215.35,210.002,211.566
+Limebase + R2,durable URL 30 ms client delay run 1,hot,1,overhead,48,29.402,33.627,36.267,,28.709,30.519,29.039
+Limebase + R2,durable URL 30 ms client delay run 1,hot,1,browse,72,28.178,33.799,40.121,,27.758,30.202,26.789
+Limebase + R2,durable URL 30 ms client delay run 1,hot,1,history,72,29.261,33.604,37.843,,28.69,30.028,29.098
+Limebase + R2,durable URL 30 ms client delay run 1,hot,1,checkout,72,1.643,556.554,906.332,,1.529,1.881,1.564
+Limebase + R2,durable URL 30 ms client delay run 1,hot,1,mixed,144,5.772,35.98,622.592,,5.711,5.598,6.023
+Limebase + R2,durable URL 30 ms client delay run 1,hot,8,overhead,48,225.452,35.101,39.06,,215.808,239.35,222.477
+Limebase + R2,durable URL 30 ms client delay run 1,hot,8,browse,72,223.595,34.205,39.571,,213.875,223.229,234.644
+Limebase + R2,durable URL 30 ms client delay run 1,hot,8,history,72,214.471,36.517,41.921,,216.097,219.711,207.947
+Limebase + R2,durable URL 30 ms client delay run 1,hot,8,checkout,72,6.706,1133.463,1692.351,,7.369,5.911,7.018
+Limebase + R2,durable URL 30 ms client delay run 1,hot,8,mixed,144,21.11,36.193,1179.334,,22.14,18.602,23.154
+Limebase + R2,durable URL 30 ms client delay run 2,hot,1,overhead,48,29.241,33.824,37.577,,29.361,29.554,28.819
+Limebase + R2,durable URL 30 ms client delay run 2,hot,1,browse,72,28.67,34.383,37.57,,27.913,28.737,29.399
+Limebase + R2,durable URL 30 ms client delay run 2,hot,1,history,72,28.356,34.63,37.993,,28.552,27.912,28.614
+Limebase + R2,durable URL 30 ms client delay run 2,hot,1,checkout,72,1.65,572.372,864.138,,1.672,1.667,1.613
+Limebase + R2,durable URL 30 ms client delay run 2,hot,1,mixed,144,5.508,35.877,663.663,,5.718,5.345,5.474
+Limebase + R2,durable URL 30 ms client delay run 2,hot,8,overhead,48,225.212,33.624,41.953,,210.902,234.818,231.446
+Limebase + R2,durable URL 30 ms client delay run 2,hot,8,browse,72,230.803,34.18,36.395,,223.038,231.986,237.87
+Limebase + R2,durable URL 30 ms client delay run 2,hot,8,history,72,215.61,36.573,39.254,,216.486,220.737,209.885
+Limebase + R2,durable URL 30 ms client delay run 2,hot,8,checkout,72,6.833,1107.423,1273.637,,7.865,6.556,6.275
+Limebase + R2,durable URL 30 ms client delay run 2,hot,8,mixed,144,16.479,37.79,2442.243,,12.325,21.248,18.569

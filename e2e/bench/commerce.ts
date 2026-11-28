@@ -214,6 +214,10 @@ function connection(target: () => URL, token?: string) {
     usage.httpRequests++;
     usage.requestBytes += bytes;
     let entries: ResponseEntry[];
+    const unconfirmed = (detail = "") =>
+      new Unconfirmed(
+        `No confirmed ${atomic ? "transaction" : "query"} response${detail}; request was not replayed`,
+      );
     try {
       const response = await fetch(target(), {
         method: "POST",
@@ -225,7 +229,14 @@ function connection(target: () => URL, token?: string) {
       });
       const data = await response.text();
       usage.responseBytes += Buffer.byteLength(data);
-      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      if (!response.ok) {
+        const detail = response.headers.has("x-limebase-commit-revision")
+          ? ", local commit receipt returned"
+          : data === "cluster leader unavailable"
+            ? ", cluster leader unavailable"
+            : "";
+        throw unconfirmed(` (HTTP ${response.status}${detail})`);
+      }
       const revision = response.headers.get("x-limebase-commit-revision");
       if (revision !== null) {
         const value = Number(revision);
@@ -238,14 +249,8 @@ function connection(target: () => URL, token?: string) {
           entries.length === 2 &&
           entries[1]?.response?.type === "close",
       );
-    } catch (e) {
-      const status =
-        e instanceof Error && /^HTTP \d{3}$/.test(e.message)
-          ? " (" + e.message + ")"
-          : "";
-      throw new Unconfirmed(
-        `No confirmed ${atomic ? "transaction" : "query"} response${status}; request was not replayed`,
-      );
+    } catch (error) {
+      throw error instanceof Unconfirmed ? error : unconfirmed();
     }
     const first = entries[0];
     if (first.type === "error")
@@ -489,6 +494,7 @@ export async function runCommerce({
   let schemaUnconfirmed = false;
   let verified = false;
   let phaseName = "create";
+  let runError: Error | undefined;
   const browsePlan: string[] = [],
     historyPlan: string[] = [];
   try {
@@ -798,10 +804,11 @@ export async function runCommerce({
     }
     verified = true;
   } catch (e) {
-    throw new Error(
+    runError = new Error(
       `${phaseName}: ${e instanceof Error ? e.message : "failed"}`,
     );
-  } finally {
+  }
+  try {
     db.startCleanup();
     if (schemaUnconfirmed) owned = await ownsSchema();
     if (owned) {
@@ -826,7 +833,14 @@ export async function runCommerce({
         [[0]],
       );
     }
+  } catch (cleanupError) {
+    if (!runError) throw cleanupError;
+    throw new AggregateError(
+      [runError, cleanupError],
+      `${runError.message}. Schema cleanup also failed.`,
+    );
   }
+  if (runError) throw runError;
   const usage = db.usage;
   assert(
     usage.reportedRowsRead <= limits.rowsRead &&

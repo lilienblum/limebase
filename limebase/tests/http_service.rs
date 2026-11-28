@@ -157,10 +157,16 @@ async fn named_databases_reject_separate_clients_for_one_local_history() -> anyh
 }
 
 #[tokio::test]
-async fn named_embedded_service_mounts_public_throttled_sync_controls() -> anyhow::Result<()> {
-    let root = database(&Arc::new(InMemory::new()), "test");
-    let config = LimebaseConfig::new(root, "client")
-        .with_database_names(["notes".parse()?, "orders".parse()?])?;
+async fn named_durable_sql_uses_the_configured_authority() -> anyhow::Result<()> {
+    let store = Arc::new(InMemory::new());
+    let root = database(&store, "test");
+    let authority = database(&store, "notes");
+    let mut config = LimebaseConfig::new(root, "client");
+    config.add_database("notes".parse()?, database(&store, "notes"))?;
+    config.add_database(
+        "replica".parse()?,
+        limebase::ReadReplica::local_handle(&authority, Arc::new(InMemory::new())),
+    )?;
     let service = Limebase::open(config).await?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
@@ -168,50 +174,149 @@ async fn named_embedded_service_mounts_public_throttled_sync_controls() -> anyho
     let server = tokio::spawn(axum::serve(listener, app).into_future());
     let client = Client::new();
     let base = format!("http://{addr}/app/databases/notes");
-    let calls = (0..16).map(|_| client.post(format!("{base}/v1/push")).send());
-    let mut accepted = 0;
-    for reply in futures_util::future::try_join_all(calls).await? {
-        match reply.status() {
-            reqwest::StatusCode::OK => {
-                accepted += 1;
-                assert_eq!(reply.json::<Value>().await?, Value::Null);
-            }
-            reqwest::StatusCode::TOO_MANY_REQUESTS => {
-                assert_eq!(reply.headers()["retry-after"], "1")
-            }
-            other => panic!("unexpected sync status {other}"),
-        }
+    for old in ["push", "pull"] {
+        assert_eq!(
+            client
+                .post(format!("{base}/v1/{old}"))
+                .send()
+                .await?
+                .status(),
+            404
+        );
     }
-    assert_eq!(accepted, 1);
-    assert!(
+    for path in ["pipeline", "cursor"] {
+        assert_eq!(
+            client
+                .post(format!("{base}/durable/v1/{path}"))
+                .send()
+                .await?
+                .status(),
+            401
+        );
+    }
+    let sql = |statement: &str| {
         client
-            .post(format!("{base}/v1/pull"))
-            .send()
-            .await?
-            .status()
-            .is_success()
-    );
-    assert!(
-        client
-            .post(format!("http://{addr}/app/databases/orders/v1/push"))
-            .send()
-            .await?
-            .status()
-            .is_success()
+            .post(format!("{base}/durable/v1/pipeline"))
+            .bearer_auth("client")
+            .json(&json!({"requests":[{"type":"execute","stmt":{"sql":statement}}]}))
+    };
+    let reply = sql("CREATE TABLE notes(n INTEGER)")
+        .send()
+        .await?
+        .error_for_status()?;
+    let receipt = limebase::Receipt {
+        revision: reply.headers()["x-limebase-commit-revision"]
+            .to_str()?
+            .parse()?,
+        id: reply.headers()["x-limebase-commit-id"].to_str()?.parse()?,
+    };
+    assert_eq!(authority.receipt_at(receipt.revision).await?, Some(receipt));
+    authority
+        .execute("INSERT INTO notes VALUES (42)", ())
+        .await?;
+    let result: Value = sql("SELECT n FROM notes")
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(
+        result["results"][0]["response"]["result"]["rows"][0][0]["value"],
+        "42"
     );
     assert_eq!(
         client
-            .post(format!("{base}/v1/push"))
-            .body("invalid receipt")
+            .post(format!(
+                "http://{addr}/app/databases/replica/durable/v1/pipeline"
+            ))
+            .bearer_auth("client")
             .send()
             .await?
             .status(),
-        400
+        404
     );
+    server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn durable_and_default_connections_keep_their_own_transactions() -> anyhow::Result<()> {
+    let db = database(&Arc::new(InMemory::new()), "batons");
+    db.execute("CREATE TABLE events(n INTEGER)", ()).await?;
+    let service = Limebase::open(LimebaseConfig::new(db, "client")).await?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let base = format!("http://{}", listener.local_addr()?);
+    let server = tokio::spawn(axum::serve(listener, service.router()).into_future());
+    let client = Client::new();
+    let post = |profile: &str, route: &str, payload: Value| {
+        client
+            .post(format!("{base}{profile}/v1/{route}"))
+            .bearer_auth("client")
+            .json(&payload)
+    };
+    let begin = json!({"requests":[
+        {"type":"execute","stmt":{"sql":"BEGIN"}},
+        {"type":"execute","stmt":{"sql":"INSERT INTO events VALUES (1)"}}
+    ]});
+    for (profile, wrong) in [("/durable", ""), ("", "/durable")] {
+        let opened: Value = post(profile, "pipeline", begin.clone())
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        assert!(
+            opened["results"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|r| r["type"] == "ok")
+        );
+        let baton = opened["baton"].as_str().unwrap();
+        let commit = json!({"baton":baton,"batch":{"steps":[{"stmt":{"sql":"COMMIT"}}]}});
+        assert_eq!(
+            post(wrong, "cursor", commit.clone()).send().await?.status(),
+            400
+        );
+        let committed = post(profile, "cursor", commit)
+            .send()
+            .await?
+            .error_for_status()?;
+        assert!(committed.headers().contains_key("x-limebase-commit-id"));
+    }
+    let write =
+        json!({"requests":[{"type":"execute","stmt":{"sql":"INSERT INTO events VALUES (3)"}}]});
+    for override_value in ["local", "unknown"] {
+        let reply = post("/durable", "pipeline", write.clone())
+            .header("x-limebase-durability", override_value)
+            .send()
+            .await?;
+        assert_eq!(reply.status(), 400);
+    }
+    let duplicate = post("/durable", "pipeline", write)
+        .header("x-limebase-durability", "bucket")
+        .header("x-limebase-durability", "bucket")
+        .send()
+        .await?;
+    assert_eq!(duplicate.status(), 400);
+    let count: Value = post(
+        "/durable",
+        "pipeline",
+        json!({"requests":[
+            {"type":"execute","stmt":{"sql":"SELECT count(*) FROM events"}}
+        ]}),
+    )
+    .header("x-limebase-durability", "bucket")
+    .send()
+    .await?
+    .error_for_status()?
+    .json()
+    .await?;
     assert_eq!(
-        client.get(format!("{base}/v1/pull")).send().await?.status(),
-        405
+        count["results"][0]["response"]["result"]["rows"][0][0]["value"],
+        "2"
     );
+    service.shutdown().await?;
     server.abort();
     Ok(())
 }

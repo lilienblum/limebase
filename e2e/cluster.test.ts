@@ -143,7 +143,13 @@ describe.serial("Filesystem cluster", () => {
     await expect(
       execute(database, insert, { read: "replica", baton: pending.baton }),
     ).rejects.toThrow(/^HTTP 400: .*baton/);
+    await expect(
+      execute(database + "/durable", insert, { baton: pending.baton }),
+    ).rejects.toThrow(/^HTTP 400: .*baton/);
     await execute(database, "ROLLBACK", { baton: pending.baton });
+    await expect(
+      execute(database + "/durable", insert, { durability: "local" }),
+    ).rejects.toThrow(/^HTTP 400:/);
 
     for (const suffix of ["/local", "/read/local", "/read/replica"]) {
       await expect(execute(database + suffix, insert)).rejects.toThrow(

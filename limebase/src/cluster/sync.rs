@@ -65,14 +65,14 @@ impl Cluster {
                 match route {
                     Route::Remote(peer) => {
                         ensure!(!forwarded, "leader changed during push");
-                        let mut request = self
-                            .sql_client()
-                            .post(peer.join("v1/push")?)
-                            .header(FORWARDED, "1");
-                        if let Some(receipt) = requested {
-                            request = request.json(&receipt);
-                        }
-                        let reply = request.send().await?;
+                        let control = state.control();
+                        let reply = control
+                            .client
+                            .post(peer.join("cluster/v1/push")?)
+                            .bearer_auth(&control.secret)
+                            .json(&requested)
+                            .send()
+                            .await?;
                         match reply.status() {
                             StatusCode::TOO_MANY_REQUESTS => {
                                 return Err(SyncError::Throttled.into());
@@ -143,7 +143,7 @@ impl Database {
             .context("empty database")
     }
 
-    pub(crate) async fn push_request(&self, requested: Option<Receipt>) -> Result<Option<Receipt>> {
+    async fn push_request(&self, requested: Option<Receipt>) -> Result<Option<Receipt>> {
         self.publications
             .push_gate
             .run(async {

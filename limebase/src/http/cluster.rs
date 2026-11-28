@@ -16,15 +16,15 @@ use uuid::Uuid;
 
 use crate::{
     cluster::{Cluster, Route},
-    http::{self, App, COMMIT_REVISION, Failure, Server},
+    http::{self, App, COMMIT_REVISION, Failure, Server, WritePolicy},
 };
 
 use crate::cluster::{FORWARDED, WRITER_PROBE};
-const DURABILITY: &str = "x-limebase-durability";
 const MIN_REVISION: &str = "x-limebase-min-revision";
 
 /// Hrana routes for one cluster peer. A new stream defaults to the leader.
-/// The `/replica/` connection URL opens a read-only stream on a ready copy.
+/// A durable connection uses the leader and confirms writes in storage.
+/// A replica connection opens a read-only stream on a ready copy.
 /// Batons retain the stream's node and read mode.
 fn cluster_router(cluster: Cluster, token: String) -> Router {
     let node = cluster.node_id();
@@ -33,14 +33,15 @@ fn cluster_router(cluster: Cluster, token: String) -> Router {
         leader: Mutex::new(None),
         cluster,
     });
-    let routes = |mode: ReadMode| {
+    let routes = |mode: SqlEndpoint| {
         http::sql_routes().route_layer(middleware::from_fn_with_state(
             (sql.clone(), mode),
             route_query,
         ))
     };
-    routes(ReadMode::Leader)
-        .nest("/replica", routes(ReadMode::Replica))
+    routes(SqlEndpoint::Leader)
+        .nest("/replica", routes(SqlEndpoint::Replica))
+        .nest("/durable", routes(SqlEndpoint::Durable))
         .route_layer(middleware::from_fn_with_state(
             Arc::new(token),
             http::authorize,
@@ -56,11 +57,7 @@ impl Cluster {
         } else {
             self.peer_router()
         };
-        Ok(cluster_router(self.clone(), auth_token)
-            .merge(operational)
-            .merge(super::sync::routes(super::sync::Target::Member(
-                self.clone(),
-            ))))
+        Ok(cluster_router(self.clone(), auth_token).merge(operational))
     }
 
     /// Mount authenticated peer traffic when the host provides its own SQL interface.
@@ -91,16 +88,17 @@ enum Destination {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum ReadMode {
+enum SqlEndpoint {
     Replica,
     Leader,
+    Durable,
 }
 
-impl ReadMode {
-    fn as_str(self) -> &'static str {
+impl SqlEndpoint {
+    fn baton_owner(self) -> &'static str {
         match self {
             Self::Replica => "replica",
-            Self::Leader => "leader",
+            Self::Leader | Self::Durable => "leader",
         }
     }
 }
@@ -119,7 +117,7 @@ fn unavailable() -> Failure {
 impl ClusterSql {
     async fn destination(
         &self,
-        mode: ReadMode,
+        mode: SqlEndpoint,
         baton: Option<&str>,
         minimum: Option<u64>,
     ) -> Result<Destination, Failure> {
@@ -131,14 +129,14 @@ impl ClusterSql {
                 .next()
                 .and_then(|s| s.parse::<Uuid>().ok())
                 .ok_or_else(invalid_baton)?;
-            if fields.next() != Some(mode.as_str()) || fields.next().is_none() {
+            if fields.next() != Some(mode.baton_owner()) || fields.next().is_none() {
                 return Err(invalid_baton());
             }
             Some(node)
         } else {
             None
         };
-        if mode == ReadMode::Replica {
+        if mode == SqlEndpoint::Replica {
             let minimum = minimum.unwrap_or(0);
             if let Some(id) = owner.filter(|id| *id != self.cluster.node_id()) {
                 let node = self
@@ -222,7 +220,7 @@ impl ClusterSql {
     async fn forward(
         &self,
         mut peer: Url,
-        mode: ReadMode,
+        mode: SqlEndpoint,
         path: &str,
         headers: &HeaderMap,
         body: Bytes,
@@ -230,12 +228,18 @@ impl ClusterSql {
         if self.cluster.single_node() || headers.contains_key(FORWARDED) {
             return Err(unavailable());
         }
-        // Axum strips nested mounts. Restore the replica path beneath the target URL.
+        // Axum strips nested mounts. Forward the same connection profile beneath the peer URL.
         {
             let mut segments = peer.path_segments_mut().expect("HTTP base URL");
             segments.pop_if_empty();
-            if mode == ReadMode::Replica {
-                segments.push("replica");
+            match mode {
+                SqlEndpoint::Replica => {
+                    segments.push("replica");
+                }
+                SqlEndpoint::Durable => {
+                    segments.push("durable");
+                }
+                SqlEndpoint::Leader => {}
             }
             segments.extend(path.trim_start_matches('/').split('/'));
         }
@@ -249,7 +253,7 @@ impl ClusterSql {
             header::AUTHORIZATION.as_str(),
             header::CONTENT_TYPE.as_str(),
             MIN_REVISION,
-            DURABILITY,
+            http::DURABILITY,
         ] {
             if let Some(value) = headers.get(name) {
                 request = request.header(name, value);
@@ -283,7 +287,7 @@ impl ClusterSql {
 }
 
 async fn route_query(
-    State((sql, mode)): State<(Arc<ClusterSql>, ReadMode)>,
+    State((sql, mode)): State<(Arc<ClusterSql>, SqlEndpoint)>,
     request: Request,
     next: Next,
 ) -> Result<Response, Failure> {
@@ -329,16 +333,13 @@ async fn route_query(
         );
         return Ok(response);
     }
-    let bucket_ack = match parts.headers.get(DURABILITY).map(|v| v.as_bytes()) {
-        None | Some(b"local") => false,
-        Some(b"bucket") if mode == ReadMode::Leader => true,
-        _ => {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                "expected local or bucket durability on the writer".into(),
-            ));
-        }
-    };
+    let policy = WritePolicy::from_headers(&parts.headers, mode == SqlEndpoint::Durable)?;
+    if mode == SqlEndpoint::Replica && matches!(policy, WritePolicy::BucketHeader) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "bucket durability requires the writer".into(),
+        ));
+    }
     let minimum = parts
         .headers
         .get(MIN_REVISION)
@@ -364,38 +365,9 @@ async fn route_query(
                 parts.extensions.insert(head);
                 epoch
             });
-            let sync = bucket_ack
-                .then(|| app.engine.db.clone())
-                .filter(|db| db.has_local_commits());
+            parts.extensions.insert(policy);
             parts.extensions.insert(app);
             let mut response = next.run(Request::from_parts(parts, Body::from(body))).await;
-            if let Some(writer) = sync
-                && let Some(revision) = response.headers().get(COMMIT_REVISION)
-            {
-                let revision = revision
-                    .to_str()
-                    .ok()
-                    .and_then(|v| v.parse::<u64>().ok())
-                    .ok_or_else(|| {
-                        (
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            "invalid commit receipt".into(),
-                        )
-                    })?;
-                let synced = tokio::time::timeout(
-                    std::time::Duration::from_secs(30),
-                    writer.wait_for_bucket_revision(revision),
-                )
-                .await;
-                if !matches!(synced, Ok(Ok(tip)) if tip.revision >= revision)
-                    && writer
-                        .synced_local_position()
-                        .is_none_or(|tip| tip.revision < revision)
-                {
-                    return Err((StatusCode::SERVICE_UNAVAILABLE,
-                        "local commit succeeded, bucket confirmation unavailable; check the transaction before retrying".into()));
-                }
-            }
             if probe && let Some(epoch) = epoch {
                 response.headers_mut().insert(
                     WRITER_PROBE,

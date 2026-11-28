@@ -6,7 +6,6 @@ mod cursor;
 mod databases;
 mod peers;
 mod service;
-mod sync;
 #[cfg(test)]
 mod tests;
 pub use crate::cluster::ClusterConfig;
@@ -55,14 +54,87 @@ pub(crate) type Failure = (StatusCode, String);
 
 pub(crate) const COMMIT_ID: &str = "x-limebase-commit-id";
 pub(crate) const COMMIT_REVISION: &str = "x-limebase-commit-revision";
+const DURABILITY: &str = "x-limebase-durability";
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) enum WritePolicy {
+    #[default]
+    Default,
+    BucketHeader,
+    DurableUrl,
+}
+
+impl WritePolicy {
+    pub(super) fn from_headers(headers: &HeaderMap, durable_url: bool) -> Result<Self, Failure> {
+        let mut values = headers.get_all(DURABILITY).iter();
+        let value = values.next().map(|h| h.as_bytes());
+        if values.next().is_none() {
+            match (durable_url, value) {
+                (true, None | Some(b"bucket")) => return Ok(Self::DurableUrl),
+                (false, None | Some(b"local")) => return Ok(Self::Default),
+                (false, Some(b"bucket")) => return Ok(Self::BucketHeader),
+                _ => {}
+            }
+        }
+        Err((
+            StatusCode::BAD_REQUEST,
+            "invalid durability for this connection URL".into(),
+        ))
+    }
+
+    async fn confirmation_error(
+        self,
+        db: &crate::Database,
+        receipt: Option<crate::Receipt>,
+    ) -> Option<Response> {
+        let receipt = receipt?;
+        if self == Self::Default || !db.has_local_commits() {
+            return None;
+        }
+        // The outbox advances only through contiguous, verified commits from this writer.
+        let confirms = |tip: crate::Receipt| tip == receipt || tip.revision > receipt.revision;
+        let synced = tokio::time::timeout(
+            Duration::from_secs(30),
+            db.wait_for_bucket_revision(receipt.revision),
+        )
+        .await;
+        if matches!(synced, Ok(Ok(tip)) if confirms(tip))
+            || db.synced_local_position().is_some_and(confirms)
+        {
+            return None;
+        }
+        Some(with_commit_receipt(
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "local commit succeeded. Bucket confirmation is unavailable. Check the transaction before retrying.",
+            ),
+            Some(receipt),
+        ))
+    }
+}
 
 fn standalone_router(db: crate::Database, token: String) -> Router {
-    let sync = sync::routes(sync::Target::Direct(Arc::new(db.clone())));
+    // Direct writes publish to the configured authority before returning. A
+    // managed writer or replica needs the cluster router to select the leader.
+    let authoritative =
+        !db.is_read_only() && db.writer_epoch.is_none() && db.pinned_history.is_none();
+    let mut routes = sql_routes();
+    if authoritative {
+        routes = routes.nest(
+            "/durable",
+            sql_routes().route_layer(middleware::from_fn(
+                |mut request: Request, next: Next| async move {
+                    let policy = WritePolicy::from_headers(request.headers(), true)?;
+                    request.extensions_mut().insert(policy);
+                    Ok::<_, Failure>(next.run(request).await)
+                },
+            )),
+        );
+    }
     let app = Server::new(db, String::new());
-    sql_routes()
+    routes
         .layer(Extension(app))
         .route_layer(middleware::from_fn_with_state(Arc::new(token), authorize))
-        .merge(sync)
 }
 
 pub(crate) fn sql_routes() -> Router {
@@ -140,24 +212,39 @@ impl Server {
             .ok_or((StatusCode::BAD_REQUEST, "invalid or expired baton".into()))
     }
 
-    fn take(&self, baton: Option<String>) -> Result<Session, Failure> {
+    fn take(&self, baton: Option<String>, policy: WritePolicy) -> Result<Session, Failure> {
         let Some(baton) = baton else {
             return Ok(Session::default());
         };
+        let invalid = || (StatusCode::BAD_REQUEST, "invalid or expired baton".into());
+        let suffix = baton.strip_prefix(&self.baton_prefix).ok_or_else(invalid)?;
+        if suffix.starts_with("durable.") != (policy == WritePolicy::DurableUrl) {
+            return Err(invalid());
+        }
         self.sessions
             .lock()
             .unwrap()
             .remove(&baton)
             .filter(|(expiry, _)| live(*expiry))
             .map(|(_, s)| s)
-            .ok_or((StatusCode::BAD_REQUEST, "invalid or expired baton".into()))
+            .ok_or_else(invalid)
     }
 
-    fn retain_until(&self, session: Session, expiry: Option<Instant>) -> Option<String> {
+    fn retain_until(
+        &self,
+        session: Session,
+        expiry: Option<Instant>,
+        policy: WritePolicy,
+    ) -> Option<String> {
         if session.autocommit() && session.stored.is_empty() {
             return None;
         }
-        let baton = format!("{}{}", self.baton_prefix, Uuid::new_v4());
+        let profile = if policy == WritePolicy::DurableUrl {
+            "durable."
+        } else {
+            ""
+        };
+        let baton = format!("{}{profile}{}", self.baton_prefix, Uuid::new_v4());
         self.sessions
             .lock()
             .unwrap()
@@ -165,14 +252,15 @@ impl Server {
         Some(baton)
     }
 
-    fn retain(&self, session: Session) -> Option<String> {
-        self.retain_until(session, Some(baton_expiry()))
+    fn retain(&self, session: Session, policy: WritePolicy) -> Option<String> {
+        self.retain_until(session, Some(baton_expiry()), policy)
     }
 }
 
 async fn pipeline(
     Extension(app): Extension<App>,
     head: Option<Extension<crate::snapshot::RoutedHead>>,
+    policy: Option<Extension<WritePolicy>>,
     Json(body): Json<p::PipelineReqBody>,
 ) -> Result<Response, Failure> {
     let close = matches!(body.requests.last(), Some(p::StreamRequest::Close(_)));
@@ -189,7 +277,8 @@ async fn pipeline(
         ));
     }
     let mut head = head.filter(|_| body.baton.is_none());
-    let mut session = app.take(body.baton)?;
+    let policy = policy.map(|Extension(policy)| policy).unwrap_or_default();
+    let mut session = app.take(body.baton, policy)?;
     let mut results = Vec::new();
     for request in body.requests {
         // The route's observation belongs only to this request's first
@@ -209,7 +298,14 @@ async fn pipeline(
         });
     }
     let receipt = session.take_committed_receipt();
-    let baton = if close { None } else { app.retain(session) };
+    if let Some(error) = policy.confirmation_error(&app.engine.db, receipt).await {
+        return Ok(error);
+    }
+    let baton = if close {
+        None
+    } else {
+        app.retain(session, policy)
+    };
     Ok(with_commit_receipt(
         Json(p::PipelineRespBody {
             baton,

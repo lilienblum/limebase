@@ -35,9 +35,11 @@ import {
   waitForMembers,
 } from "./cluster-scenarios";
 import {
+  authToken,
   buildTestServer,
   decodeCommit,
   eventually,
+  httpReceipt,
   workspace,
 } from "./fixtures";
 import { testClusterCoordination } from "./cluster-coordination";
@@ -161,13 +163,14 @@ describe.serial("RustFS", () => {
     }
   }, 60_000);
 
-  test("default commits return during a stalled bucket PUT and a bucket request waits for it", async () => {
+  function stallPublication() {
     const reachedSlot = Promise.withResolvers<void>();
     const releaseSlot = Promise.withResolvers<void>();
     let blockedPath: string | undefined;
     const gate = Bun.serve({
       hostname: "127.0.0.1",
       port: 0,
+      idleTimeout: 75,
       async fetch(request) {
         const url = new URL(request.url);
         if (request.method === "PUT" && url.pathname === blockedPath) {
@@ -186,12 +189,27 @@ describe.serial("RustFS", () => {
         );
       },
     });
-    let write: ReturnType<typeof execute> | undefined;
+    return {
+      env: { ...env, LIMEBASE_STORAGE_ENDPOINT: gate.url.origin },
+      block(key: string) {
+        blockedPath = "/" + bucket + "/" + key;
+      },
+      reached: reachedSlot.promise,
+      release: releaseSlot.resolve,
+      async stop() {
+        releaseSlot.resolve();
+        await gate.stop(true);
+      },
+    };
+  }
+
+  test("a durable connection reads the latest local write and waits for bucket publication on commit", async () => {
+    const gate = stallPublication();
     try {
       const { startNode, prefix } = await clusterWorkspace(
         "stream-publication",
         [],
-        { ...env, LIMEBASE_STORAGE_ENDPOINT: gate.url.origin },
+        gate.env,
         scope.prefix,
       );
       const urls = nodeAddresses(2);
@@ -199,22 +217,26 @@ describe.serial("RustFS", () => {
       const leader = await leaderOf(urls);
       const replica = urls.find((url) => url !== leader)!;
       const before = await execute(
-        leader,
+        leader + "/durable",
         "CREATE TABLE notes AS SELECT 'first' AS body",
       );
       await eventually(() => expectNotes(replica, ["first"], true));
       const next = BigInt(before.revision!) + 1n;
       const slot = prefix + "/commits/" + next.toString().padStart(20, "0");
-      blockedPath = "/" + bucket + "/" + slot;
-      write = execute(leader, "INSERT INTO notes VALUES ('second')");
-      expect((await write).revision).toBe(String(next));
-      await reachedSlot.promise;
+      gate.block(slot);
+      const local = await execute(
+        leader,
+        "INSERT INTO notes VALUES ('second')",
+      );
+      expect(local.revision).toBe(String(next));
+      await gate.reached;
       await expectNotes(leader, ["first", "second"]);
       const slots = await s3.send(
         new ListObjectsV2Command({ Bucket: bucket, Prefix: slot }),
       );
       expect(slots.KeyCount).toBe(0);
       await expectNotes(replica, ["first"], true);
+      await expectNotes(replica + "/durable", ["first", "second"]);
       await expect(
         execute(replica, selectNotes, {
           read: "replica",
@@ -224,35 +246,111 @@ describe.serial("RustFS", () => {
       // Forward the stronger request through the follower. Its data is locally
       // visible on the leader while the caller is still waiting for the bucket.
       let confirmed = false;
-      const strict = execute(replica, "INSERT INTO notes VALUES ('third')", {
-        durability: "bucket",
-      }).then((result) => {
+      const strict = execute(
+        replica + "/durable",
+        "INSERT INTO notes VALUES ('third')",
+      ).then((result) => {
         confirmed = true;
         return result;
       });
       await eventually(() => expectNotes(leader, ["first", "second", "third"]));
       expect(confirmed).toBe(false);
-      releaseSlot.resolve();
-      expect((await strict).revision).toBe(String(next + 1n));
+      gate.release();
+      const durableRevision = next + 1n;
+      expect((await strict).revision).toBe(String(durableRevision));
       const committed = await s3.send(
-        new GetObjectCommand({ Bucket: bucket, Key: slot }),
+        new GetObjectCommand({
+          Bucket: bucket,
+          Key:
+            prefix + "/commits/" + durableRevision.toString().padStart(20, "0"),
+        }),
       );
       expect(
         decodeCommit(await committed.Body!.transformToByteArray()).receipt
           .revision,
-      ).toBe(Number(next));
+      ).toBe(Number(durableRevision));
       await eventually(() =>
         expectNotes(replica, ["first", "second", "third"], true),
       );
     } finally {
-      releaseSlot.resolve();
-      try {
-        await write;
-      } finally {
-        await gate.stop(true);
-      }
+      await gate.stop();
     }
   }, 90_000);
+
+  test("a durable connection returns the recoverable receipt when bucket confirmation times out", async () => {
+    const gate = stallPublication();
+    try {
+      const { startNode, prefix, nodeDir } = await clusterWorkspace(
+        "confirmation-timeout",
+        [],
+        gate.env,
+        scope.prefix,
+      );
+      const urls = nodeAddresses(2);
+      const nodes = await Promise.all(urls.map((url) => startNode(url)));
+      const leader = await leaderOf(urls);
+      const follower = urls.find((url) => url !== leader)!;
+      const created = await execute(
+        leader + "/durable",
+        "CREATE TABLE notes (body TEXT)",
+      );
+      const revision = Number(created.revision!) + 1;
+      const slot = prefix + "/commits/" + String(revision).padStart(20, "0");
+      gate.block(slot);
+      // This insert is intentionally unsafe to retry. Recovery must contain it exactly once.
+      const pending = fetch(follower + "/durable/v1/pipeline", {
+        method: "POST",
+        headers: {
+          authorization: "Bearer " + authToken,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          requests: [
+            {
+              type: "execute",
+              stmt: { sql: "INSERT INTO notes VALUES ('paid')" },
+            },
+          ],
+        }),
+        signal: AbortSignal.timeout(60_000),
+      });
+      await gate.reached;
+      const response = await pending;
+      expect(response.status).toBe(503);
+      expect(await response.text()).toMatch(/local commit succeeded/i);
+      expect(response.headers.get("x-limebase-commit-revision")).toBe(
+        String(revision),
+      );
+      const id = response.headers.get("x-limebase-commit-id");
+      expect(id).toMatch(/^[0-9a-f-]{36}$/);
+      await expectNotes(leader, ["paid"]);
+      const slots = await s3.send(
+        new ListObjectsV2Command({ Bucket: bucket, Prefix: slot }),
+      );
+      expect(slots.KeyCount).toBe(0);
+      gate.release();
+      await eventually(async () => {
+        const stored = await s3.send(
+          new GetObjectCommand({ Bucket: bucket, Key: slot }),
+        );
+        const { receipt } = decodeCommit(
+          await stored.Body!.transformToByteArray(),
+        );
+        expect({ revision, id }).toEqual(httpReceipt(receipt));
+      });
+      // Recover on the same advertised URL with an empty disk and no surviving peers.
+      await Promise.all(nodes.map((node) => node.stop("SIGKILL")));
+      const replacement = await startNode(leader, {
+        cwd: nodeDir(leader) + "-empty",
+      });
+      await eventually(
+        () => expectNotes(replacement.url, ["paid"], true),
+        60_000,
+      );
+    } finally {
+      await gate.stop();
+    }
+  }, 120_000);
 
   test("a failed storage run cleans its objects and preserves a neighboring prefix", async () => {
     const neighbor = "limebase-bench/" + crypto.randomUUID() + "/control";

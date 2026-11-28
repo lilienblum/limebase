@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="800" height="568" viewBox="0 0 800 568" role="img" aria-labelledby="title description">
   <title id="title">How Limebase routes a SQL request</title>
-  <desc id="description">A load balancer sends the request to any cluster member. The base database URL runs SQL on the elected leader. At /replica/, a new request uses the receiving member’s verified snapshot if it meets the requested minimum revision. Otherwise the member opens a committed snapshot from S3 and caches verified ranges. During a bucket outage it can use a previously verified snapshot and cached ranges. It returns HTTP 503 if it cannot open a sufficiently recent snapshot. Replica SQL is read-only. An open transaction stays on its original member.</desc>
+  <desc id="description">A load balancer sends the request to any cluster member. The base and /durable/ URLs run SQL on the elected leader. The default waits for the local journal. Commits on /durable/ wait for the configured bucket. At /replica/, a new request uses the receiving member’s verified snapshot if it meets the requested minimum revision. Otherwise the member opens a committed snapshot from S3 and caches verified ranges. During a bucket outage it can use a previously verified snapshot and cached ranges. It returns HTTP 503 if it cannot open a sufficiently recent snapshot. Replica SQL is read-only. An open transaction stays on its original member.</desc>
   <defs>
     <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto" markerUnits="userSpaceOnUse">
       <path d="M1 1 9 5 1 9" fill="none" stroke="#b7cc9f" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
@@ -47,9 +47,9 @@
     <text class="question" x="171" y="173"><tspan class="mono">/replica/</tspan> URL?</text>
     <rect class="card" x="396" y="95" width="374" height="123" rx="10"/>
     <text class="outcome" x="414" y="123">Run SQL on the leader</text>
-    <text class="detail" x="414" y="148">A follower forwards once. If the leader cannot</text>
-    <text class="detail" x="414" y="170">verify ownership, it returns 503. Writes commit</text>
-    <text class="detail" x="414" y="192">to S3 before acknowledgment and replication.</text>
+    <text class="detail" x="414" y="148">A follower forwards to the current leader.</text>
+    <text class="detail" x="414" y="170">By default, commits wait for local disk.</text>
+    <text class="detail" x="414" y="192">On /durable/, commits wait for the bucket.</text>
   </g>
 
   <g>

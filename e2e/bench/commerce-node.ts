@@ -30,32 +30,30 @@ export async function measure(
     "invalid commit durability for this backend",
   );
   let node = await start();
-  let pipeline = node.url + "/v1/pipeline";
   const bucketAck = ack === "bucket";
-  const proxy =
-    addedRttMs || bucketAck
-      ? Bun.serve({
-          hostname: "127.0.0.1",
-          port: 0,
-          async fetch(request) {
-            const headers = new Headers(request.headers);
-            if (bucketAck) headers.set("x-limebase-durability", "bucket");
-            const response = await fetch(pipeline, {
-              method: "POST",
-              headers,
-              body: await request.arrayBuffer(),
-            });
-            if (addedRttMs) await Bun.sleep(addedRttMs);
-            return response;
-          },
-        })
-      : undefined;
+  const databaseUrl = () => node.url + (bucketAck ? "/durable" : "");
+  const pipelineUrl = () => databaseUrl() + "/v1/pipeline";
+  const proxy = addedRttMs
+    ? Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        async fetch(request) {
+          const response = await fetch(pipelineUrl(), {
+            method: "POST",
+            headers: request.headers,
+            body: await request.arrayBuffer(),
+          });
+          await Bun.sleep(addedRttMs);
+          return response;
+        },
+      })
+    : undefined;
   try {
     let drainMs = 0;
     let emptyDiskBrowse:
       { launchToResponseMs: number; firstRequestMs: number } | undefined;
     const result = await runCommerce({
-      url: proxy ? new URL("/v1/pipeline", proxy.url).href : pipeline,
+      url: proxy ? new URL("/v1/pipeline", proxy.url).href : pipelineUrl(),
       token: authToken,
       freshConnections: Bun.env.COMMERCE_FRESH_CONNECTIONS === "1",
       restartBeforeRequest:
@@ -65,9 +63,10 @@ export async function measure(
               await node.stop("SIGKILL");
               const launch = performance.now();
               node = await start();
-              pipeline = node.url + "/v1/pipeline";
               return {
-                url: proxy ? new URL("/v1/pipeline", proxy.url).href : pipeline,
+                url: proxy
+                  ? new URL("/v1/pipeline", proxy.url).href
+                  : pipelineUrl(),
                 readyMs: performance.now() - launch,
               };
             }
@@ -81,11 +80,10 @@ export async function measure(
         await node.stop("SIGKILL");
         const launch = performance.now();
         node = await start(true);
-        pipeline = node.url + "/v1/pipeline";
         if (waitForBackup) {
           const since = performance.now();
           const result = await query(
-            proxy ? proxy.url.origin : node.url,
+            proxy ? proxy.url.origin : databaseUrl(),
             browseSql,
             {
               args: [0, 1000],
@@ -102,7 +100,7 @@ export async function measure(
           (await query(node.url, "PRAGMA integrity_check")).rows,
           [["ok"]],
         );
-        return proxy ? new URL("/v1/pipeline", proxy.url).href : pipeline;
+        return proxy ? new URL("/v1/pipeline", proxy.url).href : pipelineUrl();
       },
     });
     console.log(

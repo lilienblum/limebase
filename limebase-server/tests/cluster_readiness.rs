@@ -682,8 +682,8 @@ async fn cold_node_reads_from_storage_and_keeps_batons_on_their_owner() -> Resul
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn unauthenticated_sync_confirms_a_forwarded_write_and_pulls_over_a_stalled_feed()
--> Result<()> {
+async fn durable_sql_on_a_stalled_follower_reads_the_writer_and_confirms_its_commits() -> Result<()>
+{
     use axum::{
         extract::Request,
         middleware::{self, Next},
@@ -719,11 +719,16 @@ async fn unauthenticated_sync_confirms_a_forwarded_write_and_pulls_over_a_stalle
     let primary_task = tokio::spawn(axum::serve(primary_listener, router).into_future());
     let client = Client::new();
     wait_ready(&client, &primary_url, "ready/leader").await?;
-    client.post(primary_url.join("v1/pipeline")?)
-        .bearer_auth("client")
-        .header("x-limebase-durability", "bucket")
-        .json(&json!({"requests":[{"type":"execute","stmt":{"sql":"CREATE TABLE notes(n INTEGER)"}}]}))
-        .send().await?.error_for_status()?;
+    sql(
+        &client,
+        &primary_url,
+        "CREATE TABLE notes(n INTEGER)",
+        "durable",
+        None,
+        None,
+    )
+    .await?
+    .error_for_status()?;
 
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let url = Url::parse(&format!("http://{}", listener.local_addr()?))?;
@@ -742,7 +747,7 @@ async fn unauthenticated_sync_confirms_a_forwarded_write_and_pulls_over_a_stalle
         &client,
         &url,
         "INSERT INTO notes VALUES (42)",
-        "leader",
+        "durable",
         None,
         None,
     )
@@ -754,28 +759,42 @@ async fn unauthenticated_sync_confirms_a_forwarded_write_and_pulls_over_a_stalle
             .parse()?,
         id: write.headers()["x-limebase-commit-id"].to_str()?.parse()?,
     };
-    let push = url.join("v1/push")?;
-    let reply = client
-        .post(push.clone())
-        .json(&receipt)
-        .send()
-        .await?
-        .error_for_status()?;
-    assert_eq!(reply.json::<Receipt>().await?, receipt);
     assert_eq!(
         database().receipt_at(receipt.revision).await?,
         Some(receipt)
     );
     assert!(follower.local_position().unwrap().revision < receipt.revision);
-    let pull = url.join("v1/pull")?;
-    let reply = client.post(pull).send().await?.error_for_status()?;
-    assert_eq!(reply.json::<Receipt>().await?, receipt);
+    let read: Value = sql(&client, &url, "SELECT n FROM notes", "durable", None, None)
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(
+        read["results"][0]["response"]["result"]["rows"][0][0]["value"],
+        "42"
+    );
+
+    for path in ["v1/push", "v1/pull"] {
+        assert_eq!(
+            client.post(url.join(path)?).send().await?.status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+    let peer_push = client
+        .post(primary_url.join("cluster/v1/push")?)
+        .bearer_auth("client")
+        .json(&receipt)
+        .send()
+        .await?;
+    assert_eq!(peer_push.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(follower.push_through(receipt).await?, receipt);
+    assert_eq!(follower.pull().await?, Some(receipt));
     assert_eq!(follower.local_position(), Some(receipt));
     let tx = follower.local_database().begin().await?;
     let mut rows = tx.query("SELECT n FROM notes", ()).await?;
     assert_eq!(rows.next().await?.unwrap().get::<i64>(0)?, 42);
     let rejected = client
-        .post(url.join("v1/pipeline")?)
+        .post(url.join("durable/v1/pipeline")?)
         .json(&json!({"requests":[]}))
         .send()
         .await?;
@@ -786,8 +805,11 @@ async fn unauthenticated_sync_confirms_a_forwarded_write_and_pulls_over_a_stalle
         id: Default::default(),
         ..receipt
     };
-    let reply = client.post(push).json(&other).send().await?;
-    assert_eq!(reply.status(), StatusCode::CONFLICT);
+    let mismatch = follower.push_through(other).await.unwrap_err();
+    assert!(matches!(
+        mismatch.downcast_ref(),
+        Some(limebase::cluster::SyncError::ReceiptMismatch)
+    ));
     task.abort();
     primary_task.abort();
     Ok(())

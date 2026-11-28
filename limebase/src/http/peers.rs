@@ -1,12 +1,12 @@
 //! Translate the cluster peer protocol into Limebase operations.
 use crate::{
     Receipt,
-    cluster::{Cluster, Coordinator},
+    cluster::{Cluster, Coordinator, SyncError},
 };
 use axum::{
     Json, Router,
     body::Body,
-    extract::{Query, State},
+    extract::{DefaultBodyLimit, Query, State},
     http::{StatusCode, header},
     middleware,
     response::{IntoResponse, Response},
@@ -115,7 +115,11 @@ pub(crate) fn database_routes(db: Cluster, token: Arc<String>) -> Router {
                         .ok_or(StatusCode::SERVICE_UNAVAILABLE)
                 }),
             )
-            .route("/cluster/v1/stream", post(subscribe));
+            .route("/cluster/v1/stream", post(subscribe))
+            .route(
+                "/cluster/v1/push",
+                post(push).layer(DefaultBodyLimit::max(1024)),
+            );
     }
     routes
         .route_layer(middleware::from_fn_with_state(
@@ -144,6 +148,19 @@ fn readiness(ready: bool) -> StatusCode {
         StatusCode::NO_CONTENT
     } else {
         StatusCode::SERVICE_UNAVAILABLE
+    }
+}
+
+async fn push(State(db): State<Cluster>, Json(target): Json<Option<Receipt>>) -> Response {
+    match db.push_request(target, true).await {
+        Ok(receipt) => Json(receipt).into_response(),
+        Err(error) => match error.downcast_ref::<SyncError>() {
+            Some(SyncError::Throttled) => {
+                (StatusCode::TOO_MANY_REQUESTS, [(header::RETRY_AFTER, "1")]).into_response()
+            }
+            Some(SyncError::ReceiptMismatch) => StatusCode::CONFLICT.into_response(),
+            None => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        },
     }
 }
 

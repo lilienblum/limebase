@@ -11,7 +11,7 @@ pub(super) fn server() -> App {
 async fn request(app: App, steps: Value) -> Response {
     let request =
         serde_json::from_value(json!({"baton": null, "batch": {"steps": steps}})).unwrap();
-    cursor(Extension(app), Json(request)).await.unwrap()
+    cursor(Extension(app), None, Json(request)).await.unwrap()
 }
 
 #[tokio::test]
@@ -39,7 +39,7 @@ async fn dropping_partially_consumed_report_releases_the_snapshot() -> Result<()
 
 async fn pipeline_baton(app: &App, baton: Option<&str>, requests: Value) -> Result<String> {
     let request = serde_json::from_value(json!({"baton":baton,"requests":requests}))?;
-    let response = super::super::pipeline(Extension(app.clone()), None, Json(request))
+    let response = super::super::pipeline(Extension(app.clone()), None, None, Json(request))
         .await
         .unwrap();
     let json: Value =
@@ -74,7 +74,9 @@ async fn stored_report_keeps_its_sql_when_the_client_uses_the_rotated_baton() ->
             "baton":baton,"batch":{"steps":[{"stmt":{"sql_id":7,"args":[{"type":"integer","value":limit.to_string()}]}}]}
         });
         let request = serde_json::from_slice(&serde_json::to_vec(&request)?)?;
-        let response = cursor(Extension(app.clone()), Json(request)).await.unwrap();
+        let response = cursor(Extension(app.clone()), None, Json(request))
+            .await
+            .unwrap();
         assert!(
             !response
                 .headers()
@@ -84,7 +86,7 @@ async fn stored_report_keeps_its_sql_when_the_client_uses_the_rotated_baton() ->
         let header: p::CursorRespBody = serde_json::from_slice(&body.next().await.unwrap()?)?;
         let rotated = header.baton.unwrap();
         assert_ne!(rotated, baton);
-        assert!(app.take(Some(baton)).is_err());
+        assert!(app.take(Some(baton), WritePolicy::Default).is_err());
         assert!(
             app.sessions.lock().unwrap()[&rotated].0.is_none(),
             "an active report has no idle timeout"
@@ -135,7 +137,7 @@ async fn stored_report_keeps_its_sql_when_the_client_uses_the_rotated_baton() ->
         assert!(app.engine.db.admission.try_write().is_ok());
         if round == 0 {
             assert!(
-                app.take(Some(rotated)).is_err(),
+                app.take(Some(rotated), WritePolicy::Default).is_err(),
                 "cancellation must not reinstate a consumed baton"
             );
         } else {
@@ -149,7 +151,7 @@ async fn stored_report_keeps_its_sql_when_the_client_uses_the_rotated_baton() ->
     // A stored write still completes before its revision header is emitted.
     let request =
         serde_json::from_value(json!({"baton":baton,"batch":{"steps":[{"stmt":{"sql_id":8}}]}}))?;
-    let response = cursor(Extension(app), Json(request)).await.unwrap();
+    let response = cursor(Extension(app), None, Json(request)).await.unwrap();
     assert!(
         response
             .headers()

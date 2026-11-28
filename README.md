@@ -2,7 +2,7 @@
 
 # Limebase
 
-Limebase is a self-hosted SQL database built on Turso. Run the `limebase` CLI or embed the `limebase` Rust crate in a Hyper or Axum application. Data lives in a local directory or an S3-compatible bucket. A bucket-backed server acknowledges commits after flushing its local journal and copies them to object storage in the background. Request bucket durability for transactions that must survive losing the writer and its disk immediately after acknowledgment.
+Limebase is a self-hosted SQL database built on Turso. Run the `limebase` CLI or embed the `limebase` Rust crate in a Hyper or Axum application. Data lives in a local directory or an S3-compatible bucket. A bucket-backed server acknowledges commits after flushing its local journal and copies them to object storage in the background. Use the `/durable/` connection URL for writes that must survive losing the writer and its disk immediately after acknowledgment.
 
 ## Start a local server
 
@@ -46,6 +46,8 @@ Local libSQL is our target for warm application requests. Eight shoppers sent SQ
 Queued orders now share a journal flush and reuse a verified writer image. This raised Limebase from 84 to 534 local write transactions/s. In a longer run, eight shoppers reached **562 writes/s** versus **529/s** for strong-mode libSQL. One shopper reached **147/s** versus **1,452/s**. Limebase fully flushes the Mac’s drive before acknowledgment. Both libSQL modes used WAL with `fullfsync` off. R2 caught up 24 s after the longer run, and an empty replacement recovered all 840 orders.
 
 After a retained-drive restart, the first catalog read took 5 ms p95 and the first local write took 23 ms p95 once the R2 leader was ready. Including startup and election, those responses took 19 s and 25 s p95 across three restarts per operation. [Method](docs/rustfs-testing.md#hot-comparison-with-local-libsql) · [Per-round results](docs/benchmarks/commerce-grouped-writes-2026-11-28.csv)
+
+With eight shoppers, real APAC R2 and 30 ms of added client delay, the default URL delivered **171 local write transactions/s at 53 ms p95**. The durable URL delivered **6.7–6.8 bucket-confirmed transactions/s at 1.27–1.69 s p95**. Hot catalog reads on the durable URL took 36–40 ms p95. The first durable run stopped on HTTP 503. Both subsequent runs recovered all 216 orders on an empty drive, with the first catalog response 14.9–15.6 s after launch. [Per-round measurements](docs/benchmarks/commerce-grouped-writes-2026-11-28.csv)
 
 ### Hot and cold shopping requests
 
@@ -123,25 +125,31 @@ Start the server with `limebase --s3` to use Amazon S3, Cloudflare R2, or RustFS
 
 On AWS, omit explicit credentials to use an EC2 instance profile, ECS task role, or EKS workload identity. The credential provider uses the role settings supplied by the platform.
 
-Keep the local writer directory on a persistent volume. It defaults to `./replica` and can be set with `--cluster-local-dir`, including on a single-node S3 server. Use `--commit-durability bucket` or `LIMEBASE_COMMIT_DURABILITY=bucket` to wait for object storage on every write. On a local-acknowledgment server, send `x-limebase-durability: bucket` on the HTTP request that commits a transaction to wait for that particular write. A timeout leaves the local commit in place. Check the application's transaction ID before retrying.
+Keep the local writer directory on a persistent volume. It defaults to `./replica` and can be set with `--cluster-local-dir`, including on a single-node S3 server. Use `--commit-durability bucket` or `LIMEBASE_COMMIT_DURABILITY=bucket` to wait for object storage on every write.
 
 The writer uploads in revision order. The database status route, `GET /cluster/v1/status`, reports `bucket_synced_revision` on the local-acknowledgment leader. Authenticate with the replication token for a cluster or the client token for a single-node server. Up to 1,024 revisions can be pending before new writes receive a retryable busy error. A clean shutdown attempts to sync pending commits across the served databases before leaving. A replacement with an empty disk can recover through the last revision confirmed in the bucket. Unuploaded writes can also be lost during failover if another machine takes over before the original journal is replayed.
 
 Limebase stores encrypted patches of up to 64 KiB inside the commit object. Concurrent transactions can share one conditional bucket PUT, each with its own durable receipt. Larger changes upload a separate payload before publication. [Storage format](docs/storage-format.md#commit-records)
 
-### Explicit push and pull
+### Choose durability by connection URL
 
-The library service exposes two unauthenticated POSTs under each database URL, including named mounts such as `/databases/orders/v1/push`. They return only the commit receipt `{"revision":42,"id":"…"}`, or JSON `null` for an empty store. SQL and peer requests still require their respective tokens. Anyone who can reach the sync routes can trigger storage work and observe the published revision.
+Use the same SQL client and bearer token for both URLs. For example, an orders service can keep two connections to the same bucket-backed database.
 
-| Request                             | When it succeeds                                                                                                                                                                                            |
-| ----------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `POST /v1/push` with an empty body  | The leader has published every commit through the head it observed for this call. A follower forwards the request to the leader.                                                                            |
-| `POST /v1/push` with a JSON receipt | The authoritative store contains that exact transaction. Use the `x-limebase-commit-revision` and `x-limebase-commit-id` from the write response. A different transaction at the same revision returns 409. |
-| `POST /v1/pull`                     | The receiving member has caught up through the returned storage snapshot. Missing pages can still load on demand. On a direct standalone store the call refreshes the published head.                       |
+| Base URL                     | Reads                   | Successful commit                                                                |
+| ---------------------------- | ----------------------- | -------------------------------------------------------------------------------- |
+| `/databases/orders/`         | Current leader snapshot | Flushed to the writer’s disk by default. Upload runs in the background.          |
+| `/databases/orders/durable/` | Current leader snapshot | Confirmed in the configured bucket, including earlier revisions in that history. |
 
-For example, after a group of writes, run `curl -X POST http://127.0.0.1:8080/v1/push`. To refresh a replica, call `/v1/pull` and pass its revision as `x-limebase-min-revision` on the next replica read, including when a load balancer selects another member. An already-open transaction keeps its pinned snapshot. For billing, set `x-limebase-durability: bucket` on the committing request to get the guarantee in a single round trip.
+Send a payment transaction through the durable URL from `BEGIN` through `COMMIT`. Each SQL request uses the usual `v1/pipeline` or `v1/cursor` endpoint. The committing request itself waits for backup. This example assumes that each payment ID is unique.
 
-Each database on each member admits one push and one pull at a time, with at least one second between starts in each direction. Excess requests receive 429 with `Retry-After: 1`. An unavailable store, leader, or 30-second sync deadline returns 503. A timed-out push can still reach storage through the background uploader. Retry with the same receipt to check it. Rust callers can use `push()`, `push_through(receipt)`, and `pull()` on `Cluster` or a direct `Database` handle with the `cluster` feature. Both `Limebase::router()` and `Limebase::hyper_service()` include the HTTP routes.
+```sh
+limebase query --url https://db.example.com/databases/orders/durable/ \
+  "INSERT INTO payments(id, amount_cents) VALUES ('payment-1042', 2500)"
+```
+
+A new read through either URL sees the leader’s committed state, which can include writes still waiting for upload. Only a committing request on the durable URL waits for upload. An open transaction keeps its snapshot. Continue its baton on the same connection URL. With a direct standalone store, commits wait for that store. A disk-only deployment persists to its local disk.
+
+The server waits up to 30 seconds for bucket confirmation after a local commit. If confirmation is unavailable, it returns HTTP 503 with the local commit ID and revision in the response headers. The CLI prints both. Look up the application’s transaction ID before retrying. Clients using the ordinary cluster URL can also request the same commit guarantee with `x-limebase-durability: bucket` on the committing request. Embedded Rust callers can still explicitly sync using `push()`, `push_through(receipt)` and `pull()`.
 
 ## Serve a cluster
 
@@ -161,11 +169,12 @@ The optional `--preferred-leader` flags favor node A, then node B, during electi
 | Cluster URL on the load balancer                              | Behavior                                                                             |
 | ------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
 | `/databases/main/`                                            | Routes reads and writes to the elected leader.                                       |
+| `/databases/main/durable/`                                    | Routes to the leader and confirms commits in the bucket.                             |
 | `/databases/main/replica/`                                    | Reads on the receiving member. Its snapshot can lag.                                 |
 | `/ready`                                                      | Returns 204 when the member can serve at least one declared database, otherwise 503. |
 | `/databases/main/ready/leader`, `/databases/main/ready/local` | Check the path to the writer or the local replica for this database.                 |
 
-Append `v1/pipeline` or `v1/cursor` to the database URL. For an unnamed database, use `/` and `/replica/` as the base paths. If the advertised URL includes a mount such as `/storage`, include it in the client and health-check paths and preserve it at the reverse proxy.
+Append `v1/pipeline` or `v1/cursor` to the database URL. For an unnamed database, use `/`, `/durable/`, or `/replica/` as the base path. If the advertised URL includes a mount such as `/storage`, include it in the client and health-check paths and preserve it at the reverse proxy.
 
 ![How requests reach the leader, the local replica, or a snapshot in storage.](docs/cluster-routing.svg)
 
@@ -173,7 +182,7 @@ Append `v1/pipeline` or `v1/cursor` to the database URL. For an unnamed database
 
 The SQL service uses row-level MVCC for autocommit `INSERT`, `UPDATE`, and `DELETE`. Use `BEGIN CONCURRENT` to let multi-statement transactions update independent rows at the same time. On `SQLITE_BUSY`, retry the whole transaction. Use `BEGIN IMMEDIATE` to reserve the writer for schema changes. For an imported SQLite table that has only SQLite’s AUTOINCREMENT sequence, standalone inserts use the exclusive writer automatically. Use `BEGIN IMMEDIATE` for explicit transactions that insert into that table.
 
-A successful HTTP commit returns `x-limebase-commit-revision`. Send it as `x-limebase-min-revision` on a replica read to request a snapshot at or beyond that position. Replicas stream bucket-confirmed commits while older checkpoint pages continue downloading. With local acknowledgment, a replica can temporarily return 503 until upload catches up. Use bucket durability when a read-your-writes guarantee must survive failover. A later leader can reuse the numeric position of a lost local-only write. A member can open the committed snapshot from the bucket when its local copy is behind. It returns 503 if the requested snapshot is unavailable. An open transaction stays on its original node and snapshot. Send its baton through the same leader or replica path. Requesting a newer revision inside that transaction returns 409.
+A successful HTTP commit returns `x-limebase-commit-revision`. Send it as `x-limebase-min-revision` on a replica read to request a snapshot at or beyond that position. Replicas stream bucket-confirmed commits while older checkpoint pages continue downloading. With local acknowledgment, a replica can temporarily return 503 until upload catches up. Use bucket durability when a read-your-writes guarantee must survive failover. A later leader can reuse the numeric position of a lost local-only write. A member can open the committed snapshot from the bucket when its local copy is behind. It returns 503 if the requested snapshot is unavailable. An open transaction stays on its original node and snapshot. Send its baton through the same connection URL. Requesting a newer revision inside that transaction returns 409.
 
 ### Retry an order after a lost response
 
