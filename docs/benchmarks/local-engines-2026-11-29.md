@@ -1,0 +1,34 @@
+# Local SQLite, Turso, PostgreSQL and Limebase
+
+On one Apple M1 Pro, eight shoppers committed **214–234 orders/s on three Limebase voters** and **321–325/s on PostgreSQL with synchronous replication**. Local Turso MVCC reached **516–527/s** with eight concurrent writers. The deciding factors for this workload were the disk flush, how many transactions could share it, and whether the acknowledgment waited for another process.
+
+| Deployment                                     | Hot catalog reads/s, 8 shoppers | Order writes/s, 1 shopper | Order writes/s, 8 shoppers | Write p95, 8 shoppers |
+| ---------------------------------------------- | ------------------------------: | ------------------------: | -------------------------: | --------------------: |
+| SQLite 3.54.1 WAL, local                       |                   34,513–35,416 |                   187–219 |                    154–206 |             50–101 ms |
+| Turso 0.8.4 WAL, local                         |                   32,378–33,610 |                   174–178 |                    165–167 |                 63 ms |
+| Turso MVCC, local, `BEGIN IMMEDIATE`           |                   29,914–30,524 |                   181–182 |                    166–179 |              60–61 ms |
+| Turso MVCC, local, `BEGIN CONCURRENT`          |                   29,233–30,487 |                   170–174 |                    516–527 |              23–25 ms |
+| PostgreSQL 18.7, local primary                 |                   25,215–26,275 |                   200–203 |                    949–959 |                 12 ms |
+| Limebase, local disk                           |                   18,742–20,090 |                   161–162 |                    636–649 |              16–17 ms |
+| PostgreSQL 18.7, primary + one of two standbys |                   24,164–26,767 |                    95–102 |                    321–325 |              35–36 ms |
+| Limebase, two of three voters required         |                     6,968–7,475 |                     31–38 |                    214–234 |              60–61 ms |
+
+Each range spans two separate runs on the same Mac and SSD. Each run verified all 840 committed orders against line items, stock and customer points. At each concurrency, the rate and nearest-rank p95 cover 384 individually acknowledged two-item transactions across three rounds. Each catalog rate covers 1,536 indexed five-row queries. Limebase's three-voter catalog result is for the strong `/` route. Its lag-tolerant `/replica/` served 13,729–13,919 catalog reads/s. [Per-run rates, latency and sample counts](local-engines-2026-11-29.csv) · [Shopping SQL and verification](../../e2e/bench/commerce.ts)
+
+### What changed the ranking
+
+SQLite and Turso used `synchronous=FULL`, `foreign_keys=ON` and `fullfsync=1` on every connection. The last setting requests a macOS device-cache flush. In a separate run with only `fullfsync` switched off, SQLite WAL reached **9,090 writes/s**, Turso WAL **1,928/s**, and Turso MVCC with concurrent writers **4,964/s** at eight shoppers. Comparing runs with different flush settings can reverse the conclusion. [SQLite fullfsync](https://sqlite.org/pragma.html#pragma_fullfsync)
+
+The embedded controls used the same release Rust HTTP adapter, eight connections, and freshly prepared statements. The immediate-transaction cases queued writes on one connection. The concurrent Turso case allowed checkouts on all eight and used `BEGIN CONCURRENT`. Each shopper touched separate product and customer rows during the concurrent phase. A workload in which shoppers contend for the same inventory can behave differently. [Turso concurrency](https://docs.turso.tech/tursodb/concurrent-writes)
+
+PostgreSQL ran natively with `fsync=on`, `full_page_writes=on`, `synchronous_commit=on` and `wal_sync_method=fsync_writethrough` on each instance. Its loopback HTTP adapter sent each SQL transaction in one PostgreSQL protocol message. For the replicated cohort, both standbys were streaming and `synchronous_standby_names='ANY 1 (peer1,peer2)'` required one standby WAL flush in addition to the primary. A separate Docker Linux control using `fdatasync` reached 1,661–1,691 replicated writes/s on the same laptop. That run used the VM storage stack. All PostgreSQL runs measured steady state. [PostgreSQL WAL settings](https://www.postgresql.org/docs/18/runtime-config-wal.html#GUC-SYNCHRONOUS-COMMIT)
+
+Limebase ran release build `14b9eb8` through its usual encrypted SQL, publication and HTTP paths. Its local-disk mode acknowledged on one volume. The three-voter run used a role-blind loopback proxy, separate voter directories and a blocked archive after bootstrap. It verified the ledger again after killing the leader. The standalone engine controls used plaintext databases. These are local performance measurements. The hosts, disks and links in a distributed deployment will affect the outcome. [Limebase quorum harness](../../e2e/bench/commerce-quorum.ts)
+
+### Where Limebase spends the write
+
+In a separate instrumented three-voter run with eight shoppers, the four SQL statements averaged **0.23 ms per order**. A publication averaged **22.1 ms per group** of about **7.2 orders**. On the ordered writer, statement execution accounted for about **6%** of the measured work and publication for about **80%**. The balance included opening the group, creating a transaction, committing its private SQL image, checkpointing and preparing the patch. These timings cover internal stages. The table reports full client latency, including queueing. [Ordered writer](../../limebase/src/sql/ordered.rs) · [Commit preparation and publication](../../limebase/src/publication.rs)
+
+For this checkout, cutting statement execution time by 40% would save roughly 2.4% of the measured writer time with grouping and publication held fixed. A storage-engine integration could also change checkpoint and patch costs. The experiment used the existing Turso-backed voter group. It does not establish throughput for a SQLite-backed Limebase cluster.
+
+A second trace matched 49 checkout-group proposals by Raft log index at eight shoppers. The median time from proposal to the later of the leader’s durable log append and the first successful follower append reply was **11.3 ms**. From that point to persistence of the leader’s committed index took another **7.9 ms**. Returning the result took a further **0.5 ms**. These are separate interval medians. The committed index tells recovery which log entries it can apply. Reducing this second wait while preserving recovery after writer loss is a more promising optimization than changing the SQL engine. [Raft log storage](../../limebase/src/quorum/disk/log.rs)

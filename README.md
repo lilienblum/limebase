@@ -49,6 +49,8 @@ curl http://127.0.0.1:8080/v1/pipeline \
 
 ## Performance
 
+The [local engine comparison](docs/benchmarks/local-engines-2026-11-29.md) measures the same two-item order on SQLite WAL, Turso WAL and MVCC, PostgreSQL, and Limebase. It includes local disk and synchronously replicated writes.
+
 ### Shopping workload against local libSQL (build `005e3f0`)
 
 Eight concurrent shoppers sent the same SQL over HTTP through a loopback proxy on one Apple M1 Pro. For Limebase, the proxy distributed requests across all live members. For native libSQL, it forwarded requests to a single server with WAL and `synchronous=FULL`. A write is one committed two-item order. Each cell shows operations per second and client-observed p95 latency.
