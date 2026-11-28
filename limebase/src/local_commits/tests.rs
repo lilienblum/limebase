@@ -20,6 +20,35 @@ async fn count(db: &Database) -> Result<i64> {
     Ok(rows.next().await?.unwrap().get(0)?)
 }
 
+#[tokio::test]
+async fn live_upload_uses_the_renewed_grant_and_expiry_requires_a_bucket_check() -> Result<()> {
+    let store = Arc::new(ThrottledStore::new(InMemory::new(), Default::default()));
+    let authority = Database::new(store.clone(), "orders".into(), [42; 32]);
+    let disk = tempfile::tempdir()?;
+    let allowed = Arc::new(AtomicBool::new(true));
+    let lease = grant(&authority, allowed.clone()).await?;
+    let (writer, _) = lease.adopt_local(&authority, disk.path()).await?;
+    let schema = writer.execute("CREATE TABLE items(n)", ()).await?;
+    store.config_mut(|c| c.wait_get_per_call = Duration::from_secs(60));
+    let synced = tokio::time::timeout(Duration::from_secs(2), writer.flush_local_commits())
+        .await
+        .expect("a warm inline commit issued a bucket GET")?;
+    assert_eq!(synced, schema);
+    let order = writer.execute("INSERT INTO items VALUES (1)", ()).await?;
+    allowed.store(false, Ordering::Release);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), writer.flush_local_commits())
+            .await
+            .is_err()
+    );
+    assert_eq!(writer.synced_local_position(), Some(schema));
+    store.config_mut(|c| *c = Default::default());
+    assert_eq!(authority.receipt_at(order.revision).await?, None);
+    assert_eq!(writer.flush_local_commits().await?, order);
+    assert_eq!(authority.receipt_at(order.revision).await?, Some(order));
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn local_acknowledgment_survives_stalled_bucket_and_restart() -> Result<()> {
     let remote = Arc::new(ThrottledStore::new(InMemory::new(), Default::default()));
@@ -145,6 +174,12 @@ async fn returning_writer_cannot_upload_over_a_successor_and_retains_divergent_t
         writer.flush_local_commits().await,
         Err(Error::Fenced { .. })
     ));
+    // Even a grant that still appears live cannot publish through the
+    // successor's immutable transfer slot or confirm the abandoned write.
+    allowed.store(true, Ordering::Release);
+    assert!(writer.flush_local_commits().await.is_err());
+    assert_eq!(writer.synced_local_position(), Some(epoch));
+    assert!(matches!(writer.begin().await, Err(Error::Fenced { .. })));
     assert_eq!(
         authority.receipt_at(old_receipt.revision).await?,
         Some(next_epoch)
@@ -187,6 +222,69 @@ async fn expired_during_local_fsync_returns_an_uncertain_outcome() -> Result<()>
     Ok(())
 }
 
+fn pause_next_bucket_append(
+    authority: &Database,
+) -> (
+    tokio::sync::oneshot::Receiver<()>,
+    std::sync::mpsc::Sender<()>,
+) {
+    let (started, waiting) = tokio::sync::oneshot::channel();
+    let started = std::sync::Mutex::new(Some(started));
+    let (release, released) = std::sync::mpsc::channel();
+    let released = std::sync::Mutex::new(released);
+    *authority.publications.local_sync_probe.lock().unwrap() = Some(Arc::new(move |path, _| {
+        if path.extension().is_some_and(|ext| ext == "log")
+            && let Some(started) = started.lock().unwrap().take()
+        {
+            let _ = started.send(());
+            released
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap();
+        }
+        Ok(())
+    }));
+    (waiting, release)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn next_bucket_group_includes_orders_committed_during_an_earlier_put() -> Result<()> {
+    let bucket = tempfile::tempdir()?;
+    let authority = Database::new_local(
+        Arc::new(crate::open_local_store(bucket.path())?),
+        "orders".into(),
+        [13; 32],
+    )
+    .with_paged_checkpoints();
+    let disk = tempfile::tempdir()?;
+    let lease = grant(&authority, Arc::new(AtomicBool::new(true))).await?;
+    let (writer, _) = lease.adopt_local(&authority, disk.path()).await?;
+    writer.execute("CREATE TABLE items(n)", ()).await?;
+    while writer.attempted_revision() < commit_group::WINDOW + 1 {
+        writer.execute("INSERT INTO items VALUES (0)", ()).await?;
+    }
+    let (started, release) = pause_next_bucket_append(&authority);
+    let flush = {
+        let writer = writer.clone();
+        tokio::spawn(async move { writer.flush_local_commits().await })
+    };
+    tokio::time::timeout(Duration::from_secs(10), started)
+        .await
+        .unwrap()
+        .unwrap();
+    let paid = writer.execute("INSERT INTO items VALUES (1)", ()).await?;
+    release.send(()).unwrap();
+    assert_eq!(flush.await.unwrap()?, paid);
+    let group = authority
+        .physical_group(authority.store.as_ref(), commit_group::WINDOW + 1)
+        .await?
+        .unwrap();
+    assert_eq!(group.end(), paid.revision);
+    assert_eq!(authority.receipt_at(paid.revision).await?, Some(paid));
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bucket_packs_whole_windows_and_reconciles_a_cancelled_put_of_another_size() -> Result<()> {
     let bucket = tempfile::tempdir()?;
@@ -206,23 +304,7 @@ async fn bucket_packs_whole_windows_and_reconciles_a_cancelled_put_of_another_si
     for n in 1..40 {
         receipts.push(writer.execute("INSERT INTO items VALUES (?)", [n]).await?);
     }
-    let (started, waiting) = tokio::sync::oneshot::channel();
-    let started = std::sync::Mutex::new(Some(started));
-    let (release, released) = std::sync::mpsc::channel();
-    let released = std::sync::Mutex::new(released);
-    *authority.publications.local_sync_probe.lock().unwrap() = Some(Arc::new(move |path, _| {
-        if path.extension().is_some_and(|ext| ext == "log")
-            && let Some(started) = started.lock().unwrap().take()
-        {
-            let _ = started.send(());
-            released
-                .lock()
-                .unwrap()
-                .recv_timeout(Duration::from_secs(10))
-                .unwrap();
-        }
-        Ok(())
-    }));
+    let (waiting, release) = pause_next_bucket_append(&authority);
     let interrupted = {
         let writer = writer.clone();
         tokio::spawn(async move { writer.upload_through(6).await })

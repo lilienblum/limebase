@@ -303,7 +303,7 @@ impl Database {
             // append, can outlive the task that delivered the notification.
             target = self.published_tip_after(group.end()).await?;
         }
-        self.upload_through(target).await
+        self.upload(target, true).await
     }
 }
 

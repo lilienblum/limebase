@@ -151,3 +151,13 @@ Limebase + R2,durable URL 30 ms client delay run 2,hot,8,browse,72,230.803,34.18
 Limebase + R2,durable URL 30 ms client delay run 2,hot,8,history,72,215.61,36.573,39.254,,216.486,220.737,209.885
 Limebase + R2,durable URL 30 ms client delay run 2,hot,8,checkout,72,6.833,1107.423,1273.637,,7.865,6.556,6.275
 Limebase + R2,durable URL 30 ms client delay run 2,hot,8,mixed,144,16.479,37.79,2442.243,,12.325,21.248,18.569
+Limebase + R2,durable URL 30 ms live grant and dispatch,hot,1,overhead,48,29.499,33.696,35.511,,29.342,29.857,29.306
+Limebase + R2,durable URL 30 ms live grant and dispatch,hot,1,browse,72,28.867,33.891,37.934,,29.659,27.968,29.025
+Limebase + R2,durable URL 30 ms live grant and dispatch,hot,1,history,72,29.311,33.321,36.75,,29.459,29.838,28.661
+Limebase + R2,durable URL 30 ms live grant and dispatch,hot,1,checkout,72,2.206,400.523,572.978,,2.363,1.889,2.456
+Limebase + R2,durable URL 30 ms live grant and dispatch,hot,1,mixed,144,7.53,36.322,460.624,,7.409,7.438,7.752
+Limebase + R2,durable URL 30 ms live grant and dispatch,hot,8,overhead,48,221.127,35.695,38.829,,223.709,216.579,223.239
+Limebase + R2,durable URL 30 ms live grant and dispatch,hot,8,browse,72,219.427,35.971,39.602,,222.433,216.513,219.416
+Limebase + R2,durable URL 30 ms live grant and dispatch,hot,8,history,72,215.063,36.683,39.876,,207.197,220.698,217.772
+Limebase + R2,durable URL 30 ms live grant and dispatch,hot,8,checkout,72,9.503,747.556,1014.385,,9.445,10.322,8.856
+Limebase + R2,durable URL 30 ms live grant and dispatch,hot,8,mixed,144,27.338,37.205,905.733,,29.3,24.431,28.837

@@ -69,6 +69,29 @@ The APAC R2 run used a local release leader, a real remote Standard bucket, and 
 
 A separate probe from the same Mac used the R2 S3 endpoint and 32 KiB objects. Across 20 warm samples, median GET took 199 ms, a GET for a missing key took 154 ms, and a conditional PUT took 355 ms. A missing-key GET alone exceeded the 100 ms read target on this network path. A compute deployment near the bucket still needs its own measurement. [Commerce results](benchmarks/commerce-2026-11-28.csv)
 
+### Where a bucket-confirmed write spends its time
+
+On November 28, 2026, a warm client on the shopping benchmark host timed a lease-sized GET followed by a create-only 32 KiB PUT to the APAC R2 bucket. Across 16 pairs the GET took 159 ms median, the PUT took 384 ms median, and the pair took 539 ms median. The PUT alone took 660 ms at p95. A second probe alternated 1 KiB and 128 KiB PUTs on unique keys. The smallest of the 12 measured 1 KiB PUTs took 308 ms. The 128 KiB PUTs took 414 ms median and 1.18 s at p95. The probes reused their connections, excluded warmup, consumed the GET body, and cleaned up the generated keys.
+
+Each small order first commits to the local journal. A live writer with a current conditional lease renewal can publish an inline group directly to its next immutable bucket slot. An expired grant requires a fresh bucket check. Recovery explicitly verifies ownership before replay. A competing transfer and an upload need the same immutable slot, so a writer that loses the slot cannot confirm its divergent order. Each client waits until its own revision is present in the contiguous published history.
+
+#### Occasional durable payments
+
+`bun test ./e2e/bench/payments-r2.ts` uses the release binary and configured APAC R2 bucket. It sends 456 cart quantity updates through the default URL and 24 payments through `/durable/` on loopback. A trigger posts both sides of each payment to the ledger in the same transaction. Cart edits arrive about 50 ms apart plus their response time. Most payments overlap incoming cart edits. The last payment follows the last edit. The test kills the writer immediately afterward and verifies the payments, postings and cart total from an empty replacement.
+
+For the November 28 trace, each request was timed from entry into SQL routing through response preparation. We recorded local commit time and the start and finish of each create-only bucket PUT. For each payment we subtracted only the time after its local commit spent waiting for an earlier PUT or for its own group’s PUT. This counts local SQL, disk flush, scheduling gaps and response preparation against Limebase’s 200 ms target. The 24 payments used inline commit data. The client timing includes the loopback HTTP request. Each percentile is computed per payment.
+
+| Mixed payment workload                           | Median |      p95 |
+| ------------------------------------------------ | -----: | -------: |
+| Limebase processing                              |  18 ms |    38 ms |
+| Waiting for earlier R2 PUTs                      | 196 ms |   590 ms |
+| Waiting for the payment’s R2 PUT                 | 404 ms |   581 ms |
+| Client-observed payment response                 | 664 ms | 1,327 ms |
+| Cart response on the default URL                 |  10 ms |    25 ms |
+| Time from a local cart commit to R2 confirmation | 677 ms | 1,356 ms |
+
+The slowest payment used 44 ms of Limebase processing. Including the wait behind earlier uploads, 15 of 24 exceeded 200 ms before accounting for their own R2 PUT. The uploader now includes newly committed writes when it prepares each group. Compared with freezing the cutoff at the beginning of a drain, payments caught behind two earlier uploads fell from 11 of 24 to 3 of 24 in these runs. The median queue wait fell from 432 ms to 196 ms. The uploader wakes on local publication with no deliberate batching delay. In separate all-durable shopping runs, adding waits of up to 25 or 40 ms produced inconsistent p95 improvements, so we kept immediate publication. A final run with timing probes removed measured 14 ms p95 for a cart edit and 1.76 s p95 for a payment (667 ms median). Each replacement recovered all 24 payments and 48 ledger entries. [Per-payment measurements](benchmarks/durable-payments-2026-11-28.csv)
+
 ### Hot comparison with local libSQL
 
 The November 28 libSQL comparison used the official native Apple Silicon `sqld` 0.24.32 release on the same M1 Pro as Limebase. The client ran the three commerce rounds over loopback HTTP, with 72 hot samples per browse or checkout at each concurrency. The libSQL server stored its files locally. The baseline and optimized Limebase builds uploaded to APAC R2 during the run. The final release build uses commit `6dd9bf2`. All clients used loopback without an artificial delay. These rates include HTTP handling and transaction scheduling. [libSQL release](https://github.com/tursodatabase/libsql/releases/tag/libsql-server-v0.24.32) · [Original benchmark](benchmarks/commerce-libsql-2026-11-28.csv)

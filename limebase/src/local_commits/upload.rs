@@ -119,16 +119,32 @@ impl Database {
     }
 
     pub(crate) async fn upload_through(&self, target: u64) -> Result<Receipt> {
+        self.upload(target, false).await
+    }
+
+    pub(super) async fn upload(&self, target: u64, live_writer: bool) -> Result<Receipt> {
         let outbox = self.local_commits.as_ref().expect("local writer");
         let mut history = outbox.upload.lock().await;
         let remote = &outbox.remote;
         let mut verified_grant = false;
         while history.revision() < target {
             let start = history.revision() + 1;
-            let Some(group) = self.local_batch(start, target).await? else {
+            // New commits may have landed during the preceding PUT. Fill this
+            // window at dispatch, but release the lock once the original target
+            // is covered. Explicit receipt pushes keep their requested cutoff.
+            let through = if live_writer {
+                target.max(self.attempted_revision())
+            } else {
+                target
+            };
+            let Some(group) = self.local_batch(start, through).await? else {
                 break;
             };
-            if !verified_grant {
+            // A running writer already holds a bounded grant from a successful
+            // conditional lease renewal. The create-only slot still competes
+            // with a successor's transfer. Recovery and drain verify remotely.
+            let granted_locally = live_writer && self.check_local_admission().is_ok();
+            if !verified_grant && !granted_locally {
                 self.cluster_leadership
                     .as_ref()
                     .expect("adopted writer")
