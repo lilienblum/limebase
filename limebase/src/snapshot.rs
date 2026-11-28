@@ -431,6 +431,15 @@ impl SnapshotEngine {
         receipt: Receipt,
         permit: Option<tokio::sync::OwnedRwLockReadGuard<()>>,
     ) -> Result<Transaction> {
+        // Turso serializes connect() and can fault an encrypted page while
+        // opening the connection. Do not pin a runtime worker behind its lock.
+        #[cfg(not(target_arch = "wasm32"))]
+        let connection = if self.image.paged && paged::supported() {
+            tokio::task::block_in_place(|| self.engine.connect())?
+        } else {
+            self.engine.connect()?
+        };
+        #[cfg(target_arch = "wasm32")]
         let connection = self.engine.connect()?;
         // Private SQL scratch data belongs to this connection, including temporary tables.
         connection.execute("PRAGMA temp_store = MEMORY", ()).await?;

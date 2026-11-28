@@ -111,6 +111,18 @@ pub(crate) struct PagedFile {
 }
 
 impl PagedFile {
+    fn locked_state(&self) -> std::sync::MutexGuard<'_, PageState> {
+        // A cold page read holds this lock while awaiting storage. A contending
+        // SQL caller must leave the executor free to drive the storage request.
+        self.state.try_lock().unwrap_or_else(|_| {
+            if supported() {
+                tokio::task::block_in_place(|| self.state.lock().unwrap())
+            } else {
+                self.state.lock().unwrap()
+            }
+        })
+    }
+
     pub(crate) fn resident_bytes(&self, len: u64) -> u64 {
         // Inherited pages enter MemoryIO only after hydration. Pages beyond
         // the preserved prefix may all have been written since this file opened.
@@ -170,7 +182,7 @@ impl PagedFile {
             let remaining = limit - out.len();
             let len = remaining.min((RANGE - offset % RANGE) as usize);
             let (local, preserved, next_dirty) = {
-                let state = self.state.lock().unwrap();
+                let state = self.locked_state();
                 (
                     state.loaded.contains(&index) || state.dirty.contains(&index),
                     state.preserved,
@@ -328,7 +340,7 @@ impl PagedFile {
     // The file remains based on its original immutable image. Start a fresh
     // write set for the next patch. A publication failure discards this image.
     pub(crate) fn finish_patch(&self) -> Result<()> {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.locked_state();
         state.patch_preserved = self.inner.size()?;
         state.dirty.clear();
         Ok(())
@@ -337,7 +349,7 @@ impl PagedFile {
     // A bulk insert into a new database should establish a ranged checkpoint.
     // Bound the inherited bytes a writer may need to fetch to produce it.
     pub(super) fn is_initial_bulk_load(&self) -> Result<bool> {
-        let state = self.state.lock().unwrap();
+        let state = self.locked_state();
         let len = self.inner.size()?;
         let dirty_pages = state.dirty.len() as u64;
         Ok(state.patch_preserved <= CHECKPOINT_RANGE
@@ -350,7 +362,7 @@ impl PagedFile {
         parent: crate::Receipt,
         io: &dyn IO,
     ) -> Result<(Patch, Vec<u8>, Vec<u8>)> {
-        let state = self.state.lock().unwrap();
+        let state = self.locked_state();
         let len = self.inner.size()?;
         let count = state.dirty.range(..len.div_ceil(RANGE)).count();
         let mut indices = Vec::with_capacity(count);
@@ -415,7 +427,7 @@ impl File for PagedFile {
         self.inner.sync(c, ty)
     }
     fn pread(&self, pos: u64, c: Completion) -> core::Result<Completion> {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.locked_state();
         self.hydrate(
             &mut state,
             pos,
@@ -429,14 +441,14 @@ impl File for PagedFile {
         self.inner.pread(pos, c)
     }
     fn pwrite(&self, pos: u64, buf: Arc<Buffer>, c: Completion) -> core::Result<Completion> {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.locked_state();
         let end = pos.saturating_add(buf.len() as u64);
         self.hydrate(&mut state, pos, end)?;
         state.dirty.extend(pos / RANGE..end.div_ceil(RANGE));
         self.inner.pwrite(pos, buf, c)
     }
     fn truncate(&self, len: u64, c: Completion) -> core::Result<Completion> {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.locked_state();
         if len < self.inner.size()? {
             // MemoryIO retains the tail of its last allocated page on truncate.
             // Clear it so shrinking and extending a dirty range cannot reveal

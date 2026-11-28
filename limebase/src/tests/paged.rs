@@ -1,5 +1,63 @@
 use super::*;
 
+#[test]
+fn concurrent_sql_reads_can_fault_pages_on_one_runtime_worker() -> Result<()> {
+    use std::{sync::mpsc, time::Duration};
+
+    use object_store::throttle::{ThrottleConfig, ThrottledStore};
+    use tokio::{runtime::Builder, sync::Barrier, task::JoinSet};
+
+    let runtime = Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()?;
+    let (tx, rx) = mpsc::channel();
+    runtime.spawn(async move {
+        let result: Result<()> = async {
+            let store = Arc::new(ThrottledStore::new(
+                InMemory::new(),
+                ThrottleConfig::default(),
+            ));
+            let db = database(store.clone()).with_paged_checkpoints();
+            let write = db.begin().await?;
+            write.execute("CREATE TABLE blobs(body BLOB)", ()).await?;
+            write
+                .execute("INSERT INTO blobs VALUES (zeroblob(262144))", ())
+                .await?;
+            write.commit().await?;
+            let cache = crate::snapshot::ReadCache::default();
+            let barrier = Arc::new(Barrier::new(9));
+            let mut tasks = JoinSet::new();
+            for _ in 0..8 {
+                let reader = db.begin_cached_read(&cache).await?;
+                let barrier = barrier.clone();
+                tasks.spawn(async move {
+                    barrier.wait().await;
+                    let mut rows = reader
+                        .query("SELECT hex(substr(body, -1)) FROM blobs", ())
+                        .await?;
+                    assert_eq!(rows.next().await?.unwrap().get::<String>(0)?, "00");
+                    Ok::<_, Error>(())
+                });
+            }
+            // The executor must drive the page fetch timer even while seven
+            // other SQL calls need the same page in the shared snapshot.
+            store.config_mut(|config| config.wait_get_per_call = Duration::from_millis(5));
+            barrier.wait().await;
+            while let Some(result) = tasks.join_next().await {
+                result.expect("reader task panicked")?;
+            }
+            Ok(())
+        }
+        .await;
+        let _ = tx.send(result);
+    });
+    // A blocked sole runtime worker cannot fire a Tokio timeout of its own.
+    let result = rx.recv_timeout(Duration::from_secs(10));
+    runtime.shutdown_background();
+    result.expect("concurrent SQL readers stalled the only I/O worker")
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) async fn paged_checkpoint_round_trip(
     store: Arc<dyn ObjectStore>,
