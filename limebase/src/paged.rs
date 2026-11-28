@@ -111,7 +111,6 @@ pub(crate) struct PagedFile {
 }
 
 impl PagedFile {
-    #[cfg(feature = "http")]
     pub(crate) fn resident_bytes(&self, len: u64) -> u64 {
         // Inherited pages enter MemoryIO only after hydration. Pages beyond
         // the preserved prefix may all have been written since this file opened.
@@ -422,6 +421,11 @@ impl File for PagedFile {
             pos,
             pos.saturating_add(c.as_read().buf().len() as u64),
         )?;
+        // The completion callback decrypts the page synchronously. Once the
+        // immutable image is hydrated, other readers can decrypt in parallel.
+        if self.db.is_read_only() {
+            drop(state);
+        }
         self.inner.pread(pos, c)
     }
     fn pwrite(&self, pos: u64, buf: Arc<Buffer>, c: Completion) -> core::Result<Completion> {

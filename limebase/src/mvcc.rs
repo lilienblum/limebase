@@ -1,6 +1,7 @@
-//! Concurrent transactions use one Turso MVStore. Only the numbered bucket
-//! slot makes a commit public. A failed publication retires the private engine.
+//! Concurrent transactions share a Turso MVStore. A durable publication can
+//! expose several ordered commits. An uncertain publication retires the engine.
 mod checkpoint;
+mod group;
 use checkpoint::WalCursor;
 use std::sync::{
     Arc,
@@ -25,8 +26,10 @@ pub(super) struct Writer {
     image: WorkingImage,
     output: WorkingImage,
     epoch: Option<Receipt>,
+    cluster_grant: Option<Receipt>,
     published: Mutex<Option<Published>>,
     paced_opens: AtomicU8,
+    commits: std::sync::Mutex<Option<group::Queue>>,
 }
 
 struct Published {
@@ -64,9 +67,14 @@ impl Database {
         if self.is_read_only() {
             return Err(Error::ReadOnly);
         }
+        let cluster_grant = self
+            .cluster_leadership
+            .as_ref()
+            .map(crate::ClusterLeadership::epoch);
         let mut cache = self.mvcc.lock().await;
         while let Some(writer) = cache.upgrade()
             && writer.epoch == self.writer_epoch
+            && writer.cluster_grant == cluster_grant
         {
             // After a Turso write conflict, briefly space out new snapshots.
             // A probe can still overlap publication of the preceding write.
@@ -81,7 +89,10 @@ impl Database {
                 && writer.published.try_lock().is_err()
                 && let Some(candidate) = self.attempted_revision().checked_add(2)
             {
-                Some((candidate, self.receipt_at(candidate).await))
+                Some((
+                    candidate,
+                    self.physical_group(self.store.as_ref(), candidate).await,
+                ))
             } else {
                 None
             };
@@ -183,8 +194,10 @@ impl Database {
             image,
             output,
             epoch,
+            cluster_grant,
             published: Mutex::new(Some(published)),
             paced_opens: AtomicU8::new(0),
+            commits: Default::default(),
         });
         *cache = Arc::downgrade(&writer);
         writer.begin(self, next, permit).await
@@ -208,17 +221,6 @@ async fn journal_mode(connection: &turso::Connection, sql: &str, expected: &str)
         ));
     }
     Ok(())
-}
-
-#[cfg(feature = "http")]
-impl WorkingImage {
-    fn resident_bytes(&self) -> Result<u64> {
-        let len = self.file.size()?;
-        Ok(self
-            .patch_file
-            .as_ref()
-            .map_or(len, |file| file.resident_bytes(len)))
-    }
 }
 
 impl Writer {
@@ -267,23 +269,14 @@ impl Writer {
         })
     }
 
-    pub(super) async fn commit(self: &Arc<Self>, mut tx: Transaction) -> Result<Receipt> {
-        if !tx.is_active()? {
-            return Err(Error::Invalid("concurrent transaction has ended".into()));
-        }
-        let mut guard = self.published.lock().await;
-        // Taking the cursor also invalidates the engine if this future is
-        // cancelled anywhere between Turso COMMIT and bucket confirmation.
-        let mut state = guard.take().ok_or(Error::Conflict(tx.receipt.revision))?;
-        tx.receipt.revision = state.next_revision()?;
-        if let Err(err) = tx.connection.execute("COMMIT", ()).await {
-            self.note_sql_error(&err);
-            if crate::sql::is_write_conflict(&err) {
-                *guard = Some(state);
-            }
-            return Err(err.into());
-        }
-
+    // The private SQL COMMIT and checkpoint must stay ordered per member so
+    // every receipt restores the exact SQL state at that logical revision.
+    async fn checkpoint_member(
+        &self,
+        tx: Transaction,
+        wal: &mut WalCursor,
+        parent: Option<Receipt>,
+    ) -> Result<crate::PreparedCommit> {
         let mut checkpoint = tx
             .connection
             .query("PRAGMA wal_checkpoint(PASSIVE)", ())
@@ -298,43 +291,13 @@ impl Writer {
         {
             return Err(Error::Invalid("incomplete MVCC checkpoint".into()));
         }
-        state.wal.apply(&self.image, &self.output, frames)?;
+        wal.apply(&self.image, &self.output, frames)?;
         self.output.set_wal_header(&tx.db.key)?;
-        let parent = state.history.last().map(|record| record.receipt);
         let payload = self.output.commit_payload(parent)?;
         if let Some(file) = &self.output.patch_file {
             file.finish_patch()?;
         }
-        let prepared = tx.prepare_payload(self.epoch, false, payload).await?;
-        let external = prepared.publish_slot().await?;
-        let record = external.unwrap_or(prepared.record);
-        let receipt = record.receipt;
-        let db = &prepared.db;
-        if let Some(index) = &db.publications.index.lock().unwrap().completed {
-            state.history.adopt_recovery_index(index);
-        }
-        db.read_cache
-            .lock()
-            .unwrap()
-            .follow_writer_parent(&state.history);
-        let index_due = Database::index_due(&record);
-        if state.history.push(record).is_err() {
-            return Ok(receipt);
-        }
-        let compacted = if index_due {
-            // Preserve the preceding interval in the worker's snapshot. Align
-            // the writer's base with this job so late completion can replace it.
-            db.schedule_recovery_index(&state.history);
-            state.history.compact_to_tip(db)
-        } else {
-            state.history.compact(db)
-        };
-        if compacted.is_err() {
-            // The slot is durable. Subsequent writers reopen the canonical log.
-            return Ok(receipt);
-        }
-        *guard = Some(state);
-        Ok(receipt)
+        tx.prepare_payload(self.epoch, false, payload).await
     }
 }
 

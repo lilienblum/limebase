@@ -100,7 +100,7 @@ impl Server {
                 let Some(app) = weak.upgrade() else { break };
                 // Active transactions retain their own generation. Release an
                 // idle tenant's private writer images with the session sweep.
-                app.engine.sweep_warm_writer();
+                app.engine.sweep_engines();
                 app.sessions
                     .lock()
                     .unwrap()

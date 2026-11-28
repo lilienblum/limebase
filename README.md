@@ -33,20 +33,18 @@ curl http://127.0.0.1:8080/v1/pipeline \
 
 ## Performance
 
-Client-observed HTTP latency on November 28, 2026, with two release-mode Limebase nodes and a local RustFS 1.0.7 container on an Apple M1 Pro with 16 GiB RAM. Each round started with 2,048 users and 16,384 orders.
+These are client-observed SQL operations per second, before and after group commit and verified read-snapshot reuse. Each write increments one row in its own durable transaction. Each read fetches one user by primary key through the default strongly consistent HTTP endpoint.
 
-| Operation                                                        |  Median |     p95 |
-| ---------------------------------------------------------------- | ------: | ------: |
-| Get a user profile by ID                                         |  3.0 ms |  4.6 ms |
-| Get a user and their five most recent orders in one indexed join |  3.4 ms |  5.0 ms |
-| Update a user's display name                                     | 10.8 ms | 25.6 ms |
-| Place an order                                                   | 10.9 ms | 19.2 ms |
+| Storage              |  Cold reads/s | Cold writes/s |        Hot reads/s | Hot writes/s |
+| -------------------- | ------------: | ------------: | -----------------: | -----------: |
+| Local directory      | 247 → **173** |   74 → **66** | 5,960 → **22,414** | 88 → **275** |
+| RustFS bucket leader | 179 → **269** |   34 → **62** |  1,535 → **3,651** | 66 → **266** |
 
-One client sent requests directly to the leader. Each row summarizes 300 requests after warm-up across three rounds. Write latency includes publishing the commit to the bucket.
+**Hot** used eight clients for three ten-second windows per operation. **Cold** used one first request per process after a forced restart with its drive retained, 20 samples per operation. Cold rates are the reciprocal of mean first-request latency after readiness. The release builds ran on an Apple M1 Pro with 16 GiB RAM, with loopback HTTP and a local RustFS 1.0.7 container. The baseline was `167e8f2`.
 
-With eight clients sending writes through the follower, the cluster reached **119 durable updates/s** on independent rows at **82 ms p95**, including retries. Updating one shared row reached **117 updates/s** at **85 ms p95**. Each workload ran for ten seconds per round.
+Local first-request latency increased to **6.6 ms p95 for reads and 15.9 ms for writes**. Including process startup, those figures were **12.0 ms and 21.7 ms**. The bucket leader answered its first read and write in **6.9 ms and 17.3 ms p95** after readiness. Local timing starts at socket readiness. Bucket readiness includes election and database adoption. Restarting the sole voting member took about **6.3 s** from launch to response. Regional cloud latency remains unmeasured.
 
-In a five-minute run, eight writers placed **28,041 individually committed orders** while two clients read from the follower. Write latency was **137 ms p95** and **180 ms p99**. An empty-disk replacement recovered every order after both nodes were killed. A separate one-minute run placing eight orders per transaction reached **512 orders/s** across **64 durable commits/s**. To reproduce locally, run `mise run bench s3` and `mise run bench sustained` with Docker running. [Benchmark method and SQL](docs/rustfs-testing.md#run-a-benchmark)
+Both backends recovered the expected counters for all **16,511 acknowledged updates** after a final forced restart and passed SQLite integrity checks. A separate one-minute, two-node run placed **185 individually committed orders/s** through a follower while two clients read that replica. Writes took **76 ms p95** and **102 ms p99**. After both nodes were killed, an empty-disk replacement recovered all **11,132 orders**. Reproduce these runs with Docker, `mise run bench rates` and `mise run bench sustained`. [Benchmark method and SQL](docs/rustfs-testing.md#retained-drive-throughput)
 
 ## Object storage
 
@@ -64,7 +62,7 @@ Start the server with `limebase --s3` to use Amazon S3, Cloudflare R2, or RustFS
 
 On AWS, omit explicit credentials to use an EC2 instance profile, ECS task role, or EKS workload identity. The credential provider uses the role settings supplied by the platform.
 
-Limebase stores small encrypted updates directly in the numbered commit object. A patch of up to 16 KiB takes one publication PUT. Larger changes use a separate payload object. [Storage format](docs/storage-format.md#commit-records)
+Limebase stores encrypted patches of up to 16 KiB inside the commit object. Concurrent transactions can share one conditional bucket PUT, each with its own durable receipt. Larger changes upload a separate payload before publication. [Storage format](docs/storage-format.md#commit-records)
 
 ## Serve a cluster
 

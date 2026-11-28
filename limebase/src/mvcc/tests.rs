@@ -491,7 +491,9 @@ async fn paced_open_can_probe_the_exact_successor_of_an_in_flight_publication() 
     let publishing = first.commit();
     tokio::pin!(publishing);
     assert!(futures_util::poll!(&mut publishing).is_pending());
-    assert!(writer.published.try_lock().is_err());
+    while writer.published.try_lock().is_ok() {
+        tokio::task::yield_now().await;
+    }
     let opening = db.begin_concurrent();
     tokio::pin!(opening);
     assert!(futures_util::poll!(&mut opening).is_pending());
@@ -603,4 +605,115 @@ async fn independently_published_slot_retires_speculative_writers() -> Result<()
     next.commit().await?;
     assert_eq!(values(&database(store)).await?, [77, 3]);
     Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn grouped_publication_is_one_object_with_independently_recoverable_receipts() -> Result<()> {
+    use crate::ReadReplica;
+    use object_store::ObjectStore;
+
+    let store = Arc::new(InMemory::new());
+    let db = database(store.clone());
+    seed(&db, 8).await?;
+    let first = db.begin_concurrent().await?;
+    let second = db.begin_concurrent().await?;
+    first
+        .execute("UPDATE accounts SET value=11 WHERE id=1", ())
+        .await?;
+    second
+        .execute("UPDATE accounts SET value=22 WHERE id=2", ())
+        .await?;
+    let outsider = database(store.clone()).begin().await?;
+    outsider.execute("UPDATE accounts SET value=99", ()).await?;
+
+    // Both application commits arrive while publication is occupied.
+    let writer = first.concurrent.clone().unwrap();
+    let guard = writer.published.lock().await;
+    let mut a = std::pin::pin!(first.commit());
+    let mut b = std::pin::pin!(second.commit());
+    assert!(futures_util::poll!(&mut a).is_pending());
+    assert!(futures_util::poll!(&mut b).is_pending());
+    drop(guard);
+    let (a, b) = tokio::try_join!(a, b)?;
+    let mut receipts = [a, b];
+    receipts.sort_by_key(|r| r.revision);
+    assert_eq!(receipts.map(|r| r.revision), [2, 3]);
+    assert!(store.head(&db.record_path(2)).await.is_ok());
+    assert!(matches!(
+        store.head(&db.record_path(3)).await,
+        Err(object_store::Error::NotFound { .. })
+    ));
+    assert!(matches!(outsider.commit().await, Err(Error::Conflict(2))));
+
+    // Start with a random access to the interior, without any cached start.
+    let cold = database(store.clone());
+    assert_eq!(cold.receipt_at(3).await?, Some(receipts[1]));
+    assert_eq!(cold.receipt_at(2).await?, Some(receipts[0]));
+    assert_eq!(values(&cold).await?, [11, 22]);
+    let mut replica = ReadReplica::open_for(&cold, Arc::new(InMemory::new())).await?;
+    for expected in 1..=3 {
+        let change = cold.change_after(replica.position()).await?.unwrap();
+        assert_eq!(replica.apply_change(change).await?.revision, expected);
+        if expected == 2 {
+            assert!(matches!(
+                values(replica.database()).await?.as_slice(),
+                [11, 0] | [0, 22]
+            ));
+        }
+    }
+    assert_eq!(values(replica.database()).await?, [11, 22]);
+    // A dump or index can stop inside the physical publication. Its next scan
+    // and each receipt lookup must read the group from storage again.
+    let mut partial = History::default();
+    db.scan_through(&mut partial, 2).await?;
+    assert_eq!(partial.last().unwrap().receipt, receipts[0]);
+    let path = db.record_path(2);
+    let mut bytes = store.get(&path).await?.bytes().await?.to_vec();
+    *bytes.last_mut().unwrap() ^= 1;
+    store.put(&path, bytes.into()).await?;
+    for handle in [&db, &cold, &database(store.clone())] {
+        assert!(matches!(handle.receipt_at(3).await, Err(Error::Invalid(_))));
+    }
+    assert!(matches!(
+        db.scan_through(&mut partial, 3).await,
+        Err(Error::Invalid(_))
+    ));
+    store.delete(&path).await?;
+    for handle in [&db, &cold] {
+        for receipt in receipts {
+            assert!(matches!(
+                handle.receipt_at(receipt.revision).await,
+                Err(Error::Invalid(_))
+            ));
+        }
+    }
+    assert!(matches!(
+        db.scan_through(&mut partial, 3).await,
+        Err(Error::Invalid(_))
+    ));
+    assert_eq!(partial.last().unwrap().receipt, receipts[0]);
+    Ok(())
+}
+
+#[test]
+fn live_writer_survives_replacement_of_the_submitters_runtime() -> Result<()> {
+    let db = database(Arc::new(InMemory::new()));
+    let rt = || tokio::runtime::Builder::new_current_thread().build();
+    let pending = rt()?.block_on(async {
+        seed(&db, 8).await?;
+        let tx = db.begin_concurrent().await?;
+        let later = db.begin_concurrent().await?;
+        tx.execute("UPDATE accounts SET value=1 WHERE id=1", ())
+            .await?;
+        tx.commit().await?;
+        Ok::<_, Error>(later)
+    })?;
+    rt()?.block_on(async {
+        pending
+            .execute("UPDATE accounts SET value=2 WHERE id=2", ())
+            .await?;
+        assert_eq!(pending.commit().await?.revision, 3);
+        assert_eq!(values(&db).await?, [1, 2]);
+        Ok(())
+    })
 }

@@ -30,7 +30,7 @@ pub(super) fn check_named_prefixes(databases: &BTreeMap<DatabaseName, Database>)
     let mut prefixes = Vec::new();
     let mut directories = Vec::new();
     for db in databases.values() {
-        let store = Arc::as_ptr(&db.store).cast::<()>();
+        let store = db.store_identity();
         prefixes.push((store, db.storage_prefix().parts().collect::<Vec<_>>()));
         if let Some(local) = &db.local_store {
             // Separate local store handles can name the same filesystem directory.

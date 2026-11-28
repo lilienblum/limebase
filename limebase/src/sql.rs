@@ -32,6 +32,7 @@ const WRITE_PERMITS: u32 = 1024;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Access {
     Snapshot,
+    Deferred,
     Concurrent,
     Exclusive,
 }
@@ -79,6 +80,7 @@ impl Drop for WriterPermit {
 
 pub struct Engine {
     pub db: Database,
+    readers: crate::snapshot::ReadCache,
     writers: Arc<Semaphore>,
     first_read: Option<Mutex<Option<Transaction>>>,
     #[cfg(feature = "http")]
@@ -106,6 +108,7 @@ impl Engine {
     pub fn with_snapshot(db: Database, first: Option<Transaction>) -> Self {
         Self {
             db,
+            readers: Default::default(),
             writers: Arc::new(Semaphore::new(WRITE_PERMITS as usize)),
             first_read: first.map(|tx| Mutex::new(Some(tx))),
             #[cfg(feature = "http")]
@@ -128,7 +131,8 @@ impl Engine {
     }
 
     #[cfg(feature = "http")]
-    pub(crate) fn sweep_warm_writer(&self) {
+    pub(crate) fn sweep_engines(&self) {
+        self.readers.sweep();
         if let Some(cache) = &self.warm_writer {
             let mut cache = cache.lock().unwrap();
             if std::mem::take(&mut cache.used_since_sweep) {
@@ -146,7 +150,9 @@ impl Engine {
         let permits = match access {
             Access::Concurrent => 1,
             Access::Exclusive => WRITE_PERMITS,
-            Access::Snapshot => unreachable!("readers do not reserve writer permits"),
+            Access::Snapshot | Access::Deferred => {
+                unreachable!("readers do not reserve writer permits")
+            }
         };
         let permit = self
             .writers
@@ -161,7 +167,7 @@ impl Engine {
     }
 
     async fn begin(&self, access: Access) -> Result<(Option<WriterPermit>, Transaction)> {
-        if access == Access::Snapshot {
+        if matches!(access, Access::Snapshot | Access::Deferred) {
             if let Some(tx) = self
                 .first_read
                 .as_ref()
@@ -169,7 +175,12 @@ impl Engine {
             {
                 return Ok((None, tx));
             }
-            return Ok((None, self.db.begin().await?));
+            let tx = if access == Access::Snapshot || self.db.is_read_only() {
+                self.db.begin_cached_read(&self.readers).await?
+            } else {
+                self.db.begin().await?
+            };
+            return Ok((None, tx));
         }
         let writer = self.reserve(access)?;
         // Waiting here would stop an admitted deferred transaction from reserving the writer.
@@ -238,7 +249,7 @@ impl Session {
                     Some(TransactionType::Immediate | TransactionType::Exclusive) => {
                         Access::Exclusive
                     }
-                    _ => Access::Snapshot,
+                    _ => Access::Deferred,
                 };
                 let (writer, tx) = engine.begin(access).await?;
                 self.transaction = Some(tx);

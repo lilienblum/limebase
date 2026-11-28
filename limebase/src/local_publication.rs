@@ -11,6 +11,10 @@ use object_store::{local::LocalFileSystem, path::Path as ObjectPath};
 use tempfile::NamedTempFile;
 
 use crate::Database;
+mod journal;
+mod journal_store;
+pub(crate) use journal::JournalIndex;
+pub(crate) use journal_store::JournalStore;
 
 /// Create or open a durable store root for [`Database::new_local`].
 /// Keep the store path, its ancestors, and Limebase-managed directories in place
@@ -53,7 +57,7 @@ pub(crate) type SyncProbe = std::sync::Arc<dyn Fn(&Path, &File) -> io::Result<()
 pub(crate) struct LocalObject {
     pub(crate) path: PathBuf,
     depth: usize,
-    #[cfg(unix)]
+    revision: Option<u64>,
     publications: std::sync::Arc<crate::PublicationProgress>,
     #[cfg(test)]
     probe: Option<SyncProbe>,
@@ -66,27 +70,40 @@ impl Database {
     ) -> object_store::Result<Option<LocalObject>> {
         self.local_store
             .as_ref()
-            .map(|store| {
-                Ok(LocalObject {
-                    path: store.path_to_filesystem(key)?,
-                    depth: key.parts().count(),
-                    #[cfg(unix)]
-                    publications: self.publications.clone(),
-                    #[cfg(test)]
-                    probe: self.publications.local_sync_probe.lock().unwrap().clone(),
-                })
-            })
+            .map(|store| LocalObject::new(store, &self.prefix, key, self.publications.clone()))
             .transpose()
     }
 }
 
 impl LocalObject {
+    fn new(
+        store: &LocalFileSystem,
+        prefix: &ObjectPath,
+        key: &ObjectPath,
+        publications: std::sync::Arc<crate::PublicationProgress>,
+    ) -> object_store::Result<Self> {
+        let revision = journal::slot_revision(prefix, key);
+        let mut path = store.path_to_filesystem(key)?;
+        if let Some(revision) = revision {
+            path.set_file_name(journal::segment_name(revision));
+        }
+        #[cfg(test)]
+        let probe = publications.local_sync_probe.lock().unwrap().clone();
+        Ok(Self {
+            path,
+            depth: key.parts().count(),
+            revision,
+            #[cfg(test)]
+            probe,
+            publications,
+        })
+    }
     // Only used for the fixed lease names and UUIDs below a local election prefix.
     pub(crate) fn child(&self, name: &str) -> Self {
         Self {
             path: self.path.join(name),
             depth: self.depth + 1,
-            #[cfg(unix)]
+            revision: None,
             publications: self.publications.clone(),
             #[cfg(test)]
             probe: self.probe.clone(),
@@ -117,6 +134,9 @@ impl LocalObject {
 
     pub(crate) async fn create(self, bytes: Bytes) -> object_store::Result<()> {
         self.blocking(move |object| {
+            if let Some(revision) = object.revision {
+                return object.append(revision, &bytes);
+            }
             let mut staging = object.stage()?;
             staging.write_all(&bytes)?;
             object.install(staging)
@@ -126,6 +146,12 @@ impl LocalObject {
 
     pub(crate) async fn confirm(self) -> object_store::Result<()> {
         self.blocking(|object| {
+            if let Some(revision) = object.revision {
+                return object.with_segment(false, |index, file| {
+                    index.frame(revision)?;
+                    index.confirm(object, file)
+                });
+            }
             let file = File::options()
                 .read(true)
                 .write(cfg!(windows))
@@ -140,10 +166,10 @@ impl LocalObject {
         self.sync_directories()
     }
 
-    async fn blocking(
+    async fn blocking<T: Send + 'static>(
         self,
-        action: impl FnOnce(&Self) -> io::Result<()> + Send + 'static,
-    ) -> object_store::Result<()> {
+        action: impl FnOnce(&Self) -> io::Result<T> + Send + 'static,
+    ) -> object_store::Result<T> {
         tokio::task::spawn_blocking(move || action(&self).map_err(|err| self.error(err))).await?
     }
 
@@ -172,6 +198,11 @@ impl LocalObject {
     fn error(&self, err: io::Error) -> object_store::Error {
         if err.kind() == io::ErrorKind::AlreadyExists {
             object_store::Error::AlreadyExists {
+                path: self.path.display().to_string(),
+                source: Box::new(err),
+            }
+        } else if err.kind() == io::ErrorKind::NotFound {
+            object_store::Error::NotFound {
                 path: self.path.display().to_string(),
                 source: Box::new(err),
             }

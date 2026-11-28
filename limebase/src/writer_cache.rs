@@ -51,12 +51,21 @@ impl SourceRange {
             return self.verify_bytes(bytes);
         }
         let revision = self.receipt.revision;
-        let path = if seed_slot {
-            ReplicaBase::slot_path(db, revision)
+        let slot = if seed_slot {
+            store
+                .get(&ReplicaBase::slot_path(db, revision))
+                .await?
+                .bytes()
+                .await?
         } else {
-            db.canonical_record_path(revision)
+            db.canonical_group(store, revision)
+                .await?
+                .ok_or_else(|| {
+                    Error::Invalid(format!("missing inline patch at revision {revision}"))
+                })?
+                .member(revision)?
+                .clone()
         };
-        let slot = store.get(&path).await?.bytes().await?;
         let record = Record::decode(&slot, revision)?;
         let payload = record
             .inline_payload()

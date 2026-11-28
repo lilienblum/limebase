@@ -97,6 +97,8 @@ struct Shared {
     local: Database,
     local_reader: Database,
     bucket_reader: Database,
+    local_reads: crate::snapshot::ReadCache,
+    bucket_reads: crate::snapshot::ReadCache,
     position: watch::Sender<Option<Receipt>>,
     seed_download_complete: std::sync::atomic::AtomicBool,
     feed_cache: feed_cache::FeedCache,
@@ -218,6 +220,8 @@ impl Cluster {
             local,
             local_reader,
             bucket_reader,
+            local_reads: Default::default(),
+            bucket_reads: Default::default(),
             position: watch::Sender::new(None),
             seed_download_complete: Default::default(),
             feed_cache: Default::default(),
@@ -285,12 +289,20 @@ impl Cluster {
     pub async fn open_replica_read(&self, minimum: u64) -> Result<(Database, crate::Transaction)> {
         let state = &self.0.state;
         if self.local_position().is_some_and(|p| p.revision >= minimum)
-            && let Ok(tx) = state.local_reader.begin().await
+            && let Ok(tx) = state
+                .local_reader
+                .begin_cached_read(&state.local_reads)
+                .await
             && tx.receipt().revision > minimum
         {
             return Ok((state.local_reader.clone(), tx));
         }
-        let tx = match tokio::time::timeout(FAILOVER, state.bucket_reader.begin()).await {
+        let tx = match tokio::time::timeout(
+            FAILOVER,
+            state.bucket_reader.begin_cached_read(&state.bucket_reads),
+        )
+        .await
+        {
             Ok(Ok(tx)) => tx,
             Ok(Err(crate::Error::Storage(_))) | Err(_) => {
                 let cached = state
@@ -299,7 +311,7 @@ impl Cluster {
                     .context(
                         "no verified snapshot at the requested revision during bucket outage",
                     )?;
-                let tx = cached.begin().await?;
+                let tx = cached.begin_cached_read(&state.bucket_reads).await?;
                 return Ok((cached, tx));
             }
             Ok(Err(err)) => return Err(err.into()),

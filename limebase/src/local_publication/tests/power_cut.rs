@@ -136,14 +136,14 @@ async fn power_cut_recovers_every_acknowledged_row_from_synced_inodes_and_links(
         reopen(&disk, root_inode, &receipts, &expected).await?;
     }
 
-    // Cut after linking the next slot, before persisting its directory.
+    // Cut after writing the next frame, before flushing its contents.
     // Reconciliation cannot flush anything else once this simulated disk is off.
-    disk.lock().unwrap().cut_at = Some(store.path_to_filesystem(&db.prefix.child("commits"))?);
+    disk.lock().unwrap().cut_at = Some(db.local_object(&db.record_path(5))?.unwrap().path);
     let err = db
         .execute("INSERT INTO events(value) VALUES ('interrupted')", ())
         .await
         .unwrap_err();
     assert!(matches!(err, Error::OutcomeUnknown { receipt, .. } if receipt.revision == 5));
-    assert!(db.record(5).await?.is_some());
+    assert!(db.record(5).await?.is_none());
     reopen(&disk, root_inode, &receipts, &expected).await
 }

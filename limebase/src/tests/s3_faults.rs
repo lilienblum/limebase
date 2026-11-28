@@ -588,3 +588,79 @@ async fn confirmed_local_writes_bound_strong_reads_and_evicted_writer_reopens() 
     faults.assert_consumed();
     Ok(())
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+#[ignore = "writes to the configured S3-compatible test bucket"]
+async fn s3_group_confirmation_reports_each_independent_outcome() -> Result<()> {
+    for (put_fault, lose_confirmation) in [
+        (Fault::LosePutReply, false),
+        (Fault::LosePutReply, true),
+        (Fault::Unavailable, true),
+    ] {
+        let faults = Faults::default();
+        let store = Arc::new(
+            s3_test_builder()
+                .with_http_connector(faults.clone())
+                .with_retry(RetryConfig {
+                    max_retries: 0,
+                    ..Default::default()
+                })
+                .build()?,
+        );
+        let prefix = s3_test_prefix();
+        let open = || Database::new(store.clone(), prefix.clone(), KEY);
+        let db = open();
+        let seed = db.begin().await?;
+        seed.execute("CREATE TABLE g(id INTEGER PRIMARY KEY, v INTEGER)", ())
+            .await?;
+        seed.execute("INSERT INTO g VALUES(1,0),(2,0)", ()).await?;
+        seed.commit().await?;
+        let first = db.begin_concurrent().await?;
+        let second = db.begin_concurrent().await?;
+        first.execute("UPDATE g SET v=1 WHERE id=1", ()).await?;
+        second.execute("UPDATE g SET v=1 WHERE id=2", ()).await?;
+        let ids = [first.receipt().id, second.receipt().id];
+        let slot = "/commits/00000000000000000002";
+        faults.inject("PUT", slot, put_fault);
+        if lose_confirmation {
+            faults.inject("GET", slot, Fault::Unavailable);
+        }
+        // Queue both clients before the current-thread runtime runs the worker.
+        let mut first = std::pin::pin!(first.commit());
+        let mut second = std::pin::pin!(second.commit());
+        assert!(futures_util::poll!(&mut first).is_pending());
+        assert!(futures_util::poll!(&mut second).is_pending());
+        let (a, b) = tokio::join!(first, second);
+        faults.assert_consumed();
+        let cold = open();
+        for (i, result) in [a, b].into_iter().enumerate() {
+            let receipt = Receipt {
+                id: ids[i],
+                revision: 2 + i as u64,
+            };
+            if lose_confirmation {
+                assert!(
+                    matches!(result, Err(Error::OutcomeUnknown { receipt: r, .. }) if r == receipt)
+                );
+            } else {
+                assert_eq!(result?, receipt);
+            }
+            assert_eq!(
+                cold.receipt_at(receipt.revision).await?,
+                matches!(put_fault, Fault::LosePutReply).then_some(receipt)
+            );
+        }
+        let tx = cold.begin().await?;
+        let mut rows = tx.query("SELECT sum(v) FROM g", ()).await?;
+        assert_eq!(
+            rows.next().await?.unwrap().get::<i64>(0)?,
+            if matches!(put_fault, Fault::LosePutReply) {
+                2
+            } else {
+                0
+            }
+        );
+    }
+    Ok(())
+}

@@ -15,6 +15,112 @@ fn engine() -> Engine {
     ))
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reads_share_only_the_verified_image_and_observe_independent_commits() -> Result<()> {
+    let store = Arc::new(InMemory::new());
+    let open =
+        || Database::new(store.clone(), "shared-reads".into(), [42; 32]).with_paged_checkpoints();
+    let server = Engine::new(open());
+    let peer = open();
+    peer.execute("CREATE TABLE counter AS SELECT 1 AS value", ())
+        .await?;
+    let ((_, old), (_, other)) = tokio::try_join!(
+        server.begin(super::Access::Snapshot),
+        server.begin(super::Access::Snapshot)
+    )?;
+    assert!(Arc::ptr_eq(&old.image.file, &other.image.file));
+    assert_ne!(old.receipt().id, other.receipt().id);
+    let third = server.begin(super::Access::Snapshot).await?.1;
+    assert!(
+        third
+            .execute("UPDATE counter SET value=7", ())
+            .await
+            .is_err()
+    );
+    drop(third);
+    assert!(old.is_active()?);
+    assert!(other.is_active()?);
+
+    peer.execute("UPDATE counter SET value=2", ()).await?;
+    let latest = server.begin(super::Access::Snapshot).await?.1;
+    assert!(!Arc::ptr_eq(&old.image.file, &latest.image.file));
+    for (tx, expected) in [(&old, 1), (&other, 1), (&latest, 2)] {
+        assert_eq!(
+            tx.run("SELECT value FROM counter", ()).await?.rows()[0].get::<i64>(0)?,
+            expected
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn replacing_an_engines_database_revalidates_the_same_receipt_with_its_new_key() -> Result<()>
+{
+    let mut server = engine();
+    server
+        .db
+        .execute("CREATE TABLE t AS SELECT 17 AS value", ())
+        .await?;
+    let mut session = Session::default();
+    let query = p::Stmt::new("SELECT value FROM t", true);
+    session.execute(&server, query.clone()).await?;
+    server.db = Database::new(server.db.store.clone(), server.db.prefix.clone(), [0; 32]);
+    assert!(session.execute(&server, query).await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_cached_read_still_rejects_an_invalid_successor() -> Result<()> {
+    let server = engine();
+    server.db.execute("CREATE TABLE t (x)", ()).await?;
+    let first = server.begin(super::Access::Snapshot).await?.1;
+    server
+        .db
+        .store
+        .put(
+            &server.db.canonical_record_path(2),
+            b"damaged".as_slice().into(),
+        )
+        .await?;
+    assert!(server.begin(super::Access::Snapshot).await.is_err());
+    assert!(first.run("SELECT * FROM t", ()).await?.rows().is_empty());
+    Ok(())
+}
+
+#[cfg(feature = "http")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_large_paged_read_keeps_its_hot_pages_and_releases_them_when_idle() -> Result<()> {
+    let db = engine()
+        .db
+        .with_read_cache_bytes(512 * 1024)
+        .with_paged_checkpoints();
+    db.execute("CREATE TABLE t AS SELECT zeroblob(1048576) AS value", ())
+        .await?;
+    let server = Engine::for_server(db);
+    let first = server.begin(super::Access::Snapshot).await?.1;
+    let second = server.begin(super::Access::Snapshot).await?.1;
+    assert!(Arc::ptr_eq(&first.image.file, &second.image.file));
+    server.sweep_engines();
+    server.sweep_engines();
+    let after_idle = server.begin(super::Access::Snapshot).await?.1;
+    assert!(!Arc::ptr_eq(&first.image.file, &after_idle.image.file));
+    assert_eq!(
+        second.run("SELECT length(value) FROM t", ()).await?.rows()[0].get::<i64>(0)?,
+        1048576
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_disabled_read_cache_retains_no_engine_between_requests() -> Result<()> {
+    let server = Engine::new(engine().db.with_read_cache_bytes(0));
+    server.db.execute("CREATE TABLE t (x)", ()).await?;
+    let first = server.begin(super::Access::Snapshot).await?.1;
+    let second = server.begin(super::Access::Snapshot).await?.1;
+    assert!(!Arc::ptr_eq(&first.image.file, &second.image.file));
+    Ok(())
+}
+
 #[cfg(feature = "http")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn server_reuses_sequential_writes_and_releases_its_idle_engine() -> Result<()> {
@@ -34,9 +140,9 @@ async fn server_reuses_sequential_writes_and_releases_its_idle_engine() -> Resul
         .await?;
     let first = db.mvcc.lock().await.clone();
     assert!(first.upgrade().is_some());
-    server.sweep_warm_writer();
+    server.sweep_engines();
     client.execute(&server, update.clone()).await?;
-    server.sweep_warm_writer();
+    server.sweep_engines();
     assert!(first.ptr_eq(&*db.mvcc.lock().await));
     assert!(first.upgrade().is_some());
 
@@ -45,9 +151,9 @@ async fn server_reuses_sequential_writes_and_releases_its_idle_engine() -> Resul
     assert!(first.upgrade().is_none());
     let latest = db.mvcc.lock().await.clone();
     assert!(latest.upgrade().is_some());
-    server.sweep_warm_writer();
+    server.sweep_engines();
     assert!(latest.upgrade().is_some());
-    server.sweep_warm_writer();
+    server.sweep_engines();
     assert!(latest.upgrade().is_none());
     let reader = open().begin().await?;
     let mut rows = reader.query("SELECT value FROM counters", ()).await?;

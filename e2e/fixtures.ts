@@ -1,6 +1,7 @@
 import { Root } from "protobufjs";
+import { createHash } from "node:crypto";
 import { beforeAll, onTestFinished } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -37,6 +38,55 @@ export function decodeDirectory(bytes: Uint8Array) {
     version: StoredReceipt;
     members: { id: Uint8Array; address?: string; voter: boolean }[];
   };
+}
+
+// Read local journal frames independently of the Rust recovery implementation.
+export async function localPublications(directory: string) {
+  const records = new Map<number, Uint8Array>();
+  for (const name of (await readdir(directory)).sort()) {
+    if (!/^\d{20}\.log$/.test(name))
+      throw new Error("Invalid journal segment name");
+    const bytes = await Bun.file(join(directory, name)).bytes();
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const extents = new Map<bigint, number>();
+    let generation = -1n;
+    for (const sector of [0, 4096, 8192, 12288]) {
+      if (view.getUint32(sector) !== 0x4c425731) continue;
+      const digest = createHash("sha256")
+        .update(bytes.subarray(sector, sector + 28))
+        .digest();
+      if (!digest.equals(bytes.subarray(sector + 28, sector + 60))) continue;
+      const candidate = view.getBigUint64(sector + 12);
+      const extent = Number(view.getBigUint64(sector + 20));
+      if (extents.has(candidate) && extents.get(candidate) !== extent) {
+        throw new Error("Disagreeing journal watermarks");
+      }
+      extents.set(candidate, extent);
+      if (candidate > generation) generation = candidate;
+    }
+    const committed = extents.get(generation);
+    if (
+      committed === undefined ||
+      committed < 16384 ||
+      committed > bytes.length
+    ) {
+      throw new Error("Invalid journal watermark");
+    }
+    let offset = 16384;
+    while (offset < committed) {
+      if (view.getUint32(offset) !== 0x4c424a31)
+        throw new Error("Invalid journal magic");
+      const revision = Number(view.getBigUint64(offset + 4));
+      const len = Number(view.getBigUint64(offset + 12));
+      const payload = offset + 84;
+      const end = payload + len;
+      if (end > committed || records.has(revision))
+        throw new Error("Invalid journal frame");
+      records.set(revision, bytes.slice(payload, end));
+      offset = Math.ceil(end / 4096) * 4096;
+    }
+  }
+  return records;
 }
 
 export function decodeCommit(bytes: Uint8Array) {

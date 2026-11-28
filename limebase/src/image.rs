@@ -112,6 +112,15 @@ impl WorkingImage {
         })
     }
 
+    pub(crate) fn resident_bytes(&self) -> Result<u64> {
+        let len = self.file.size()?;
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(file) = &self.patch_file {
+            return Ok(file.resident_bytes(len));
+        }
+        Ok(len)
+    }
+
     pub fn bytes(&self) -> Result<Vec<u8>> {
         self.read_range(&self.file, 0, self.file.size()?)
     }

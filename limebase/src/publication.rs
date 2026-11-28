@@ -191,58 +191,108 @@ impl PreparedCommit {
         Ok(self.record.receipt)
     }
 
-    /// Return the canonical checkpoint record if its flat range map was replaced by a signed root.
     pub(super) async fn publish_slot(&self) -> Result<Option<Record>> {
-        let receipt = self.record.receipt;
-        // Publish the immutable index blocks before exposing their signed root.
         let external = self.db.external_checkpoint(&self.record).await?;
-        let bytes = bytes::Bytes::from(external.as_ref().unwrap_or(&self.record).encode()?);
-        // A cached writer can outlive its cluster role, including while the
-        // successor is still restoring this database. Check immediately before
-        // the slot PUT. A racing takeover is ordered by the immutable slot.
-        if let Some(grant) = &self.db.cluster_leadership {
+        let record = external.as_ref().unwrap_or(&self.record);
+        let slot = bytes::Bytes::from(record.encode()?);
+        self.publish_bytes(self, &slot).await?;
+        self.confirmed_record(record, &slot).await;
+        self.db
+            .remember_publication(record.receipt.revision, record.receipt.revision);
+        Ok(external)
+    }
+
+    // Only the create at the first revision can make any member visible. A
+    // retry after an ambiguous failure confirms the exact complete publication.
+    async fn publish_bytes(&self, last: &PreparedCommit, bytes: &bytes::Bytes) -> Result<()> {
+        let db = &self.db;
+        if let Some(grant) = &db.cluster_leadership {
             grant.verify().await?;
         }
-        let _attempt = PublicationAttempt(self);
-        match self
-            .db
-            .create_immutable(&self.db.record_path(receipt.revision), bytes.clone())
-            .await
-        {
-            Ok(_) => {
-                #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
-                if self.db.cluster_leadership.is_some()
-                    && let Payload::Patch(patch) = &self.record.payload
-                    && patch.inline.is_some()
-                {
-                    *self.db.publications.last_inline.lock().unwrap() =
-                        Some(crate::replica::InlinePublication {
-                            parent: patch.parent,
-                            receipt,
-                            slot: bytes,
+        let path = db.record_path(self.record.receipt.revision);
+        let _attempt = PublicationAttempt(last);
+        if let Err(source) = db.create_immutable(&path, bytes.clone()).await {
+            let observed = db.store.get(&path).await;
+            if let Ok(object) = observed
+                && let Ok(observed) = object.bytes().await
+            {
+                if observed == *bytes {
+                    if let Err(source) = db.confirm_local_object(&path).await {
+                        return Err(Error::OutcomeUnknown {
+                            receipt: self.record.receipt,
+                            source,
                         });
+                    }
+                    return Ok(());
+                }
+                if let Ok(Some(existing)) = db.receipt_at(self.record.receipt.revision).await
+                    && existing != self.record.receipt
+                {
+                    return Err(Error::Conflict(self.record.receipt.revision));
                 }
             }
-            // A retry can observe a conflict after the original PUT succeeded.
-            // Read the slot before deciding what happened to this transaction.
-            Err(source) => match self.db.receipt_at(receipt.revision).await {
-                Ok(Some(existing)) if existing == receipt => {}
-                Ok(Some(_)) => return Err(Error::Conflict(receipt.revision)),
-                _ => return Err(Error::OutcomeUnknown { receipt, source }),
-            },
+            return Err(Error::OutcomeUnknown {
+                receipt: self.record.receipt,
+                source,
+            });
         }
-        if self.db.cluster_leadership.is_some() {
-            // The next route can start at our confirmed slot. It still probes
-            // the authority for a successor in case a different writer took over.
-            self.db
-                .epoch_cache
-                .lock()
-                .unwrap()
-                .follow_publication(external.as_ref().unwrap_or(&self.record));
+        Ok(())
+    }
+
+    async fn confirmed_record(&self, record: &Record, _slot: &bytes::Bytes) {
+        let db = &self.db;
+        if db.cluster_leadership.is_some() {
+            #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
+            if let Payload::Patch(patch) = &record.payload
+                && patch.inline.is_some()
+            {
+                *db.publications.last_inline.lock().unwrap() =
+                    Some(crate::replica::InlinePublication {
+                        parent: patch.parent,
+                        receipt: record.receipt,
+                        slot: _slot.clone(),
+                    });
+            }
+            db.epoch_cache.lock().unwrap().follow_publication(record);
         }
-        if self.db.paged && self.record.ranges.is_some() && self.record.is_checkpoint() {
-            CheckpointIndex::shared(&self.db).save(receipt).await;
+        if db.paged && record.ranges.is_some() && record.is_checkpoint() {
+            CheckpointIndex::shared(db).save(record.receipt).await;
         }
-        Ok(external)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) async fn publish_group(group: &mut [PreparedCommit]) -> Result<()> {
+        if group.len() == 1 {
+            if let Some(external) = group[0].publish_slot().await? {
+                group[0].record = external;
+            }
+            return Ok(());
+        }
+        let mut slots = Vec::with_capacity(group.len());
+        for item in &mut *group {
+            if let Some(external) = item.db.external_checkpoint(&item.record).await? {
+                item.record = external;
+            }
+            slots.push(bytes::Bytes::from(item.record.encode()?));
+        }
+        let first = &group[0];
+        let start = first.record.receipt.revision;
+        let bytes = crate::commit_group::encode(&first.db, start, &slots)?;
+        first
+            .publish_bytes(group.last().expect("nonempty group"), &bytes)
+            .await?;
+        for (item, slot) in group.iter().zip(&slots) {
+            item.confirmed_record(&item.record, slot).await;
+        }
+        first.db.remember_publication(
+            start,
+            group
+                .last()
+                .expect("nonempty group")
+                .record
+                .receipt
+                .revision,
+        );
+        Ok(())
     }
 }

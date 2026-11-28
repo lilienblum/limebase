@@ -2,7 +2,7 @@
 //!
 //! Open a [`Database`] with an object store, a prefix, and a 32-byte key.
 //! A transaction reads a pinned snapshot. [`Transaction::commit`] returns a
-//! [`Receipt`] once the numbered commit record is durable in the store.
+//! [`Receipt`] once its publication is durable in the store.
 //!
 //! ```
 //! use std::sync::Arc;
@@ -37,6 +37,7 @@ mod checkpoint_blocks;
 mod checkpoint_index;
 mod cleanup;
 mod cluster_lease;
+mod commit_group;
 pub use cleanup::CleanupReport;
 pub use cluster_lease::{
     ClusterDirectory, ClusterElection, ClusterElectionStatus, ClusterLeadership, ClusterMember,
@@ -129,6 +130,9 @@ pub struct Receipt {
 }
 
 struct PublicationProgress {
+    #[cfg(not(target_arch = "wasm32"))]
+    journal: Mutex<local_publication::JournalIndex>,
+    groups: Mutex<commit_group::Directory>,
     #[cfg(all(unix, not(target_arch = "wasm32")))]
     synced_directories: Mutex<local_publication::SyncedDirectories>,
     #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -177,7 +181,15 @@ impl Database {
 
     /// Whether both handles use the same configured object-store instance.
     pub fn shares_store_with(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.store, &other.store)
+        Arc::ptr_eq(&self.store, &other.store) || self.store_identity() == other.store_identity()
+    }
+
+    fn store_identity(&self) -> *const () {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(local) = &self.local_store {
+            return Arc::as_ptr(local).cast::<()>();
+        }
+        Arc::as_ptr(&self.store).cast::<()>()
     }
 
     /// Use one stable object prefix and one externally held key per database.
@@ -199,6 +211,9 @@ impl Database {
             mvcc: Arc::default(),
             cluster_leadership: None,
             publications: Arc::new(PublicationProgress {
+                #[cfg(not(target_arch = "wasm32"))]
+                journal: Mutex::default(),
+                groups: Mutex::default(),
                 #[cfg(all(unix, not(target_arch = "wasm32")))]
                 synced_directories: Mutex::default(),
                 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -240,12 +255,18 @@ impl Database {
         key: [u8; 32],
     ) -> Self {
         let mut db = Self::new(store.clone(), prefix, key);
+        db.store = Arc::new(local_publication::JournalStore::new(
+            store.clone(),
+            db.prefix.clone(),
+            db.publications.clone(),
+        ));
         db.local_store = Some(store);
         db
     }
 
     /// Set the cache budget for external checkpoint payloads (default 16 MiB).
-    /// Zero disables that cache. The history cursor also retains recent commit
+    /// The SQL service uses the same budget for its reusable read image per source.
+    /// Zero disables both caches. The history cursor also retains recent commit
     /// records, including up to 16 KiB of inline data per small patch.
     /// This handle starts with an empty cache and subsequent clones share it.
     pub fn with_read_cache_bytes(mut self, bytes: usize) -> Self {

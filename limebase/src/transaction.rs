@@ -78,7 +78,7 @@ impl Transaction {
         let tx = {
             let mut tx = self;
             if let Some(writer) = tx.concurrent.take() {
-                return writer.commit(tx).await;
+                return writer.submit(tx).await;
             }
             tx
         };

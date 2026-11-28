@@ -3,7 +3,13 @@ import { Database as SQLite } from "bun:sqlite";
 import { mkdir, readdir, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { execute } from "./cluster-scenarios";
-import { binary, buildTestServer, encryptionKey, workspace } from "./fixtures";
+import {
+  binary,
+  buildTestServer,
+  encryptionKey,
+  localPublications,
+  workspace,
+} from "./fixtures";
 
 buildTestServer();
 
@@ -26,7 +32,7 @@ test("dump restores a checkpoint and its patches into a standalone SQLite file",
   await server.stop();
   // The two notes changes live inside their slots; only the large update has a payload object.
   expect(await readdir(join(dir, "patches"))).toHaveLength(1);
-  expect(await readdir(join(dir, "commits"))).toHaveLength(4);
+  expect((await localPublications(join(dir, "commits"))).size).toBe(4);
 
   const file = join(root, "dump.sqlite");
   await Bun.$`${binary} dump --data-dir ${dir} ${file}`
@@ -68,8 +74,8 @@ test("competing and interrupted imports preserve the winning first revision", as
   expect(await read()).toEqual([[winner]]);
   const slots = join(store, prefix, "commits");
   const [slot] = await readdir(slots);
-  expect(slot).toBe("00000000000000000001");
-  // Both the numbered slot and its post-publication hint are absent if the
+  expect(slot).toBe("00000000000000000001.log");
+  // Both the journal frame and its post-publication hint are absent if the
   // importer is killed after staging its payload and before publishing.
   await rm(join(store, prefix, "checkpoint-hint-v1"));
   await rm(join(slots, slot));

@@ -22,13 +22,14 @@ Use a test bucket. The suites print a unique `limebase-e2e/<uuid>/` or `limebase
 
 ## Run a benchmark
 
-| Command                    | Measurement                                                                                                                                        |
-| -------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `mise run bench s3`        | Application requests, concurrent load, failover, and recovery on two local Limebase processes with a disposable RustFS bucket.                     |
-| `mise run bench aws`       | The same workload against the configured Amazon S3 test bucket. Run on a host in the bucket's region to measure regional latency.                  |
-| `mise run bench r2`        | The same workload against the configured Cloudflare R2 test bucket.                                                                                |
-| `mise run bench cold`      | Process launch to the first verified indexed replica row, plus storage requests and transferred bytes across 30 empty-disk replacements on RustFS. |
-| `mise run bench sustained` | Eight clients placing indexed orders through a follower while two clients read recent orders on that replica.                                      |
+| Command                    | Measurement                                                                                                                                                                        |
+| -------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `mise run bench s3`        | Application requests, concurrent load, failover, and recovery on two local Limebase processes with a disposable RustFS bucket.                                                     |
+| `mise run bench aws`       | The same workload against the configured Amazon S3 test bucket. Run on a host in the bucket's region to measure regional latency.                                                  |
+| `mise run bench r2`        | The same workload against the configured Cloudflare R2 test bucket.                                                                                                                |
+| `mise run bench rates`     | Independent point reads and durable updates on local storage and a RustFS leader. Measures warm throughput, first SQL after a retained-drive restart, and launch-to-response time. |
+| `mise run bench cold`      | Process launch to the first verified indexed replica row, plus storage requests and transferred bytes across 30 empty-disk replacements on RustFS.                                 |
+| `mise run bench sustained` | Eight clients placing indexed orders through a follower while two clients read recent orders on that replica.                                                                      |
 
 Each of the three application rounds starts a fresh release cluster and seeds 2,048 users with eight paid orders each. One client sends four parameterized SQL requests to the leader for each selected user. The reads fetch the profile by primary key and join it to the five most recent orders using an index on `orders(user_id, id DESC)`. The writes update the display name and insert a pending order. Reads run before writes, and each operation runs first in its pair half the time. [SQL and fixture](../e2e/bench/scenario.ts)
 
@@ -42,6 +43,14 @@ The sustained workload defaults to one minute and one order per transaction. It 
 LIMEBASE_BENCH_SECONDS=300 mise run bench sustained
 LIMEBASE_BENCH_ORDERS_PER_TRANSACTION=8 mise run bench sustained
 ```
+
+### Retained-drive throughput
+
+`mise run bench rates` uses the default SQL HTTP endpoint of a standalone server and a single elected bucket leader. Each point read looks up one user by primary key. Each write increments one user's loyalty points in its own autocommit request. The clients check each returned row, changed-row count and write revision.
+
+Cold samples alternate reads and writes across fresh processes. For each operation, the harness kills the previous process, retains the drive and measures both launch-to-response time and first SQL time after the listener or bucket leader is ready. The cold rate is the number of first requests divided by their total SQL response time. The operating system and object store keep their caches.
+
+Hot rates divide completions by elapsed wall time across three ten-second windows per operation, including the drain of in-flight requests. Eight closed-loop clients each own one write key. After a final forced restart, the harness compares all eight persisted counters with the acknowledged updates and runs `PRAGMA integrity_check`. The Apple Silicon workspace build uses runtime ARM crypto detection. Applications embedding the Rust crate supply their own Cargo build flags. [Benchmark workload](../e2e/bench/rates.ts) · [Workspace build flags](../.cargo/config.toml)
 
 ### Local results for small commits
 
@@ -65,4 +74,4 @@ Over five minutes, the updated release sustained 100.2 commits/s with 112 ms wri
 
 In a separate probe with 4 ms added to commit reads, the first strong SQL read after 96 updates went from 603 ms to 14–17 ms. It fetched one existing slot and checked for a successor. Both the triggering write and the next write finished while the probe held an index upload open for 300 ms. [Read and index regression tests](../e2e/rustfs.test.ts)
 
-The standalone local-directory backend pays for a file flush and a directory flush before acknowledging a small write. On this Mac, eight clients updating independent rows reached 87.6 commits/s at 100 ms p95 over 96 writes. The previous release reached 562 commits/s in the same test and could acknowledge before the data and directory entry reached stable storage. [Local publication](../limebase/src/local_publication.rs)
+Before group commit, the standalone local-directory backend flushed each small commit file and its directory before acknowledgement. On this Mac, eight clients updating independent rows reached 87.6 commits/s at 100 ms p95 over 96 writes. The previous release reached 562 commits/s in the same test and could acknowledge before the data and directory entry reached stable storage. [Local publication](../limebase/src/local_publication.rs)

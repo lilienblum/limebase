@@ -2,6 +2,10 @@
 
 use std::sync::Mutex;
 
+mod read_engine;
+pub(crate) use read_engine::ReadCache;
+use read_engine::SnapshotEngine;
+
 use object_store::path::Path;
 use uuid::Uuid;
 
@@ -12,6 +16,7 @@ use crate::paged;
 use crate::{
     Database, Error, Receipt, Result, Transaction,
     checkpoint_index::CheckpointIndex,
+    commit_group::{self, Group},
     image,
     replica_seed::ReplicaBase,
     storage::{History, Record},
@@ -33,7 +38,7 @@ impl Database {
             .child(format!("{revision:020}"))
     }
 
-    pub(super) async fn record_bytes(&self, revision: u64) -> Result<Option<bytes::Bytes>> {
+    async fn record_group(&self, revision: u64) -> Result<Option<Group>> {
         if self
             .replica_ready
             .as_ref()
@@ -41,41 +46,48 @@ impl Database {
         {
             return Err(Error::ReplicaWarming);
         }
-        let object = match self.store.get(&self.record_path(revision)).await {
-            Ok(object) => object,
-            Err(err @ object_store::Error::NotFound { .. })
-                if self
-                    .replica_base
-                    .get()
-                    .is_some_and(|base| base.contains(revision)) =>
-            {
-                return Err(err.into());
-            }
-            Err(object_store::Error::NotFound { .. }) => return Ok(None),
-            Err(err) => return Err(err.into()),
-        };
-        Ok(Some(object.bytes().await?))
+        if self
+            .replica_base
+            .get()
+            .is_some_and(|base| base.contains(revision))
+        {
+            let object = self.store.get(&self.record_path(revision)).await?;
+            return Ok(Some(Group::single(revision, object.bytes().await?)));
+        }
+        self.canonical_group(self.store.as_ref(), revision).await
+    }
+
+    pub(super) async fn record_bytes(&self, revision: u64) -> Result<Option<bytes::Bytes>> {
+        self.record_group(revision)
+            .await?
+            .map(|group| group.member(revision).cloned())
+            .transpose()
     }
 
     pub(super) async fn record(&self, revision: u64) -> Result<Option<Record>> {
         let Some(bytes) = self.record_bytes(revision).await? else {
             return Ok(None);
         };
-        let record = Record::decode(&bytes, revision)?;
+        Ok(Some(self.decode_record(&bytes, revision)?))
+    }
+
+    fn decode_record(&self, bytes: &[u8], revision: u64) -> Result<Record> {
+        let record = Record::decode(bytes, revision)?;
         if let Some(base) = self.replica_base.get() {
             base.check_record(&record)?;
         }
-        Ok(Some(record))
+        Ok(record)
     }
 
     /// Inspect an uncertain outcome. A vacant slot may still have a PUT in flight.
     pub async fn receipt_at(&self, revision: u64) -> Result<Option<Receipt>> {
-        let receipt = self.record(revision).await?.map(|r| r.receipt);
-        if receipt.is_some() {
-            self.confirm_local_object(&self.record_path(revision))
-                .await?;
-        }
-        Ok(receipt)
+        let Some(group) = self.record_group(revision).await? else {
+            return Ok(None);
+        };
+        let record = self.decode_record(group.member(revision)?, revision)?;
+        self.confirm_local_object(&self.record_path(group.start))
+            .await?;
+        Ok(Some(record.receipt))
     }
 
     /// Rebuild the latest published state into a new private Turso I/O backend.
@@ -97,7 +109,21 @@ impl Database {
         &self,
         permit: Option<tokio::sync::OwnedRwLockReadGuard<()>>,
     ) -> Result<Transaction> {
-        let result = self.load_snapshot(permit).await;
+        self.open_with_cache(permit, None).await
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) async fn begin_cached_read(&self, cache: &ReadCache) -> Result<Transaction> {
+        let permit = self.admission.clone().read_owned().await;
+        self.open_with_cache(Some(permit), Some(cache)).await
+    }
+
+    async fn open_with_cache(
+        &self,
+        permit: Option<tokio::sync::OwnedRwLockReadGuard<()>>,
+        cache: Option<&ReadCache>,
+    ) -> Result<Transaction> {
+        let result = self.load_snapshot(permit, cache).await;
         if let Some(ready) = &self.replica_ready
             && result
                 .as_ref()
@@ -111,17 +137,18 @@ impl Database {
     async fn load_snapshot(
         &self,
         permit: Option<tokio::sync::OwnedRwLockReadGuard<()>>,
+        cache: Option<&ReadCache>,
     ) -> Result<Transaction> {
         if let Some(pinned) = &self.pinned_history {
             return self
-                .restore_transaction(&mut (**pinned).clone(), permit)
+                .transaction_for(&mut (**pinned).clone(), permit, cache)
                 .await;
         }
         let (starting_checkpoint, mut history) = self.scan_history(&self.read_cache).await?;
         if self.replica_ready.is_some() && history.last().is_none() {
             return Err(Error::ReplicaWarming);
         }
-        let tx = self.restore_transaction(&mut history, permit).await?;
+        let tx = self.transaction_for(&mut history, permit, cache).await?;
         let checkpoint = history.checkpoint_receipt();
         self.read_cache.lock().unwrap().remember(history);
         if let Some(index) = &self.checkpoint_index
@@ -175,7 +202,9 @@ impl Database {
         // Short and warm histories need only their usual contiguous GETs. If
         // the reader is still behind after a window, pin a published revision
         // before the remaining walk so it cannot chase new commits forever.
-        let window_end = history.revision().saturating_add(SCAN_WINDOW);
+        // Stop at a physical group boundary even when recovery starts inside one.
+        let block = history.revision() - history.revision() % commit_group::WINDOW;
+        let window_end = block.saturating_add(SCAN_WINDOW);
         self.scan_through(&mut history, window_end).await?;
         if history.revision() == window_end {
             let tip = self.published_tip_after(window_end).await?;
@@ -186,11 +215,14 @@ impl Database {
 
     pub(super) async fn scan_through(&self, history: &mut History, end: u64) -> Result<()> {
         while history.revision() < end {
-            let Some(record) = self.record(history.revision() + 1).await? else {
+            let first = history.revision() + 1;
+            let Some(group) = self.record_group(first).await? else {
                 break;
             };
-            history.push(record)?;
-            history.compact(self)?;
+            for revision in first..=group.end().min(end) {
+                history.push(self.decode_record(group.member(revision)?, revision)?)?;
+                history.compact(self)?;
+            }
         }
         Ok(())
     }
@@ -200,35 +232,25 @@ impl Database {
     // sequential walk to that slot still checks every format, parent and epoch
     // and stops at the first gap. Probes alone never authorize a snapshot.
     pub(super) async fn published_tip_after(&self, start: u64) -> Result<u64> {
-        let occupied = async |revision| match self.store.head(&self.record_path(revision)).await {
-            Ok(_) => Ok(true),
-            Err(object_store::Error::NotFound { .. })
-                if !self
-                    .replica_base
-                    .get()
-                    .is_some_and(|base| base.contains(revision)) =>
-            {
-                Ok(false)
-            }
-            Err(err) => Err(Error::Storage(err)),
-        };
         let mut low = start;
         let mut step = 1u64;
         let mut high = loop {
-            let probe = start.saturating_add(step);
-            if !occupied(probe).await? {
+            let probe = start.saturating_add(step).max(low.saturating_add(1));
+            let Some(group) = self.record_group(probe).await? else {
                 break probe;
-            }
-            if probe == u64::MAX {
+            };
+            low = group.end();
+            if low == u64::MAX {
                 return Err(Error::Invalid("revision overflow".into()));
             }
-            low = probe;
             step = step.saturating_mul(2);
         };
-        while high - low > 1 {
+        // A publication can arrive across the previous upper bound. Its last
+        // member is a valid finite target for the subsequent contiguous walk.
+        while high.saturating_sub(low) > 1 {
             let middle = low + (high - low) / 2;
-            if occupied(middle).await? {
-                low = middle;
+            if let Some(group) = self.record_group(middle).await? {
+                low = group.end();
             } else {
                 high = middle;
             }
@@ -241,6 +263,15 @@ impl Database {
         history: &mut History,
         permit: Option<tokio::sync::OwnedRwLockReadGuard<()>>,
     ) -> Result<Transaction> {
+        self.transaction_for(history, permit, None).await
+    }
+
+    async fn transaction_for(
+        &self,
+        history: &mut History,
+        permit: Option<tokio::sync::OwnedRwLockReadGuard<()>>,
+        cache: Option<&ReadCache>,
+    ) -> Result<Transaction> {
         let receipt = Receipt {
             revision: history
                 .revision()
@@ -248,22 +279,27 @@ impl Database {
                 .ok_or_else(|| Error::Invalid("revision overflow".into()))?,
             id: Uuid::new_v4(),
         };
-        let name = receipt.id.to_string();
-        let image = self.working_image(&name, history)?;
-        let observed_epoch = history.last().and_then(|r| r.epoch);
-        history.restore(self, &image).await?;
-        let connection = self.open_engine(&name, &image, false).await?.connect()?;
+        let mut db = self.clone();
+        let snapshot =
+            if let (Some(cache), Some(parent)) = (cache, history.last().map(|r| r.receipt)) {
+                // Even an unexpected write-capable statement must never mutate a shared image.
+                db.read_only = true;
+                cache.engine(&db, history, parent, receipt.id).await?
+            } else {
+                SnapshotEngine::open(&db, history, receipt.id).await?
+            };
+        let connection = snapshot.engine.connect()?;
         // Private SQL scratch data belongs to this connection, including temporary tables.
         connection.execute("PRAGMA temp_store = MEMORY", ()).await?;
         connection.execute("BEGIN", ()).await?;
         Ok(Transaction {
-            db: self.clone(),
+            db,
             permit,
-            observed_epoch,
+            observed_epoch: history.last().and_then(|r| r.epoch),
             connection,
             #[cfg(not(target_arch = "wasm32"))]
             concurrent: None,
-            image,
+            image: snapshot.image,
             parent: history.last().map(|record| record.receipt),
             receipt,
         })

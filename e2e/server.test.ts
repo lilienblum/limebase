@@ -7,6 +7,7 @@ import {
   binary,
   encryptionKey,
   decodeCommit,
+  localPublications,
   workspace,
   buildTestServer,
 } from "./fixtures";
@@ -183,7 +184,7 @@ test("S3 is opt-in and takes its deployment settings from the environment", asyn
   });
   expect(created.exitCode).toBe(0);
   expect(await readdir(join(root, "limebase-data", "commits"))).toEqual([
-    "00000000000000000001",
+    "00000000000000000001.log",
   ]);
 });
 
@@ -255,8 +256,9 @@ describe.serial("SQL over HTTP", () => {
     await execute(url, "CREATE TABLE notes (body TEXT)");
     await execute(url, "INSERT INTO notes VALUES ('stored under databases')");
     expect(
-      await readdir(join(dir, "databases", "notes", "commits")),
-    ).toHaveLength(2);
+      (await localPublications(join(dir, "databases", "notes", "commits")))
+        .size,
+    ).toBe(2);
     expect(await notes(url)).toEqual(["stored under databases"]);
   });
 
@@ -288,8 +290,7 @@ describe.serial("SQL over HTTP", () => {
       "COMMIT",
     );
     const commits = join(dir, "notes", "commits");
-    const [first] = await readdir(commits);
-    const initial = await Bun.file(join(commits, first)).bytes();
+    const initial = (await localPublications(commits)).get(1);
     expect(await notes(url)).toEqual(["initial note"]);
     expect((await readdir(join(dir, "notes", "commits"))).length).toBe(1);
 
@@ -394,7 +395,7 @@ describe.serial("SQL over HTTP", () => {
       "after rollback",
     ]);
 
-    expect(await Bun.file(join(commits, first)).bytes()).toEqual(initial);
+    expect((await localPublications(commits)).get(1)).toEqual(initial);
     await restarted.stop();
   }, 30000);
 });
@@ -416,16 +417,9 @@ describe.serial("Filesystem object-store recovery", () => {
     );
     await execute(writer.url, "UPDATE counter SET value = 1");
 
-    const first = decodeCommit(
-      await Bun.file(
-        join(dir, "notes", "commits", "00000000000000000001"),
-      ).bytes(),
-    );
-    const second = decodeCommit(
-      await Bun.file(
-        join(dir, "notes", "commits", "00000000000000000002"),
-      ).bytes(),
-    );
+    const published = await localPublications(join(dir, "notes", "commits"));
+    const first = decodeCommit(published.get(1)!);
+    const second = decodeCommit(published.get(2)!);
     expect(first.sha256).toBeInstanceOf(Uint8Array);
     expect(first.sha256).toHaveLength(32);
     expect(first.checkpoint!.index!.inline_hashes).toBeInstanceOf(Uint8Array);
@@ -485,7 +479,7 @@ describe.serial("Filesystem object-store recovery", () => {
     await second.stop();
 
     const payloads = () => readdir(join(dir, "images"));
-    const snapshot = join(dir, "commits", "00000000000000000002");
+    const snapshot = join(dir, "commits", "00000000000000000001.log");
     const published = await Bun.file(snapshot).bytes();
     expect(await payloads()).toHaveLength(3);
     const cleanup = (args: string[] = []) =>
