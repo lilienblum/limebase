@@ -73,7 +73,12 @@ export async function verifyPaymentFailover(
   // Fail a second voter. A timed-out operation can still be committed later.
   // Retry by the same payment ID after restarting both surviving disks.
   await cluster.kill(b);
-  await expect(insert(c, 104, 4100)).rejects.toThrow();
+  await Promise.all([
+    expect(insert(c, 104, 4100)).rejects.toThrow(),
+    expect(
+      execute(c, "SELECT cents FROM payments WHERE id=101"),
+    ).rejects.toThrow(),
+  ]);
   await cluster.kill(c);
   await Promise.all([cluster.start(b), cluster.start(c)]);
   const recovered = await cluster.readyLeader();

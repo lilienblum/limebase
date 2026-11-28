@@ -396,10 +396,10 @@ impl Cluster {
             *state.prepared.borrow(),
             "database initialization in progress"
         );
-        if self.local_position().is_some_and(|p| p.revision >= minimum)
+        if let Some(position) = self.local_position().filter(|p| p.revision >= minimum)
             && let Ok(tx) = state
                 .local_reader
-                .begin_cached_read(&state.local_reads)
+                .begin_verified_replica_read(&state.local_reads, position)
                 .await
             && tx.receipt().revision > minimum
         {

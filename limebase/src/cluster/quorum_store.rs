@@ -77,7 +77,7 @@ impl QuorumStore {
         let campaign_delay_ticks = crate::quorum::campaign_delay_ticks(rank, ranked);
         let roster = serde_json::to_vec(&(&voters, authority.storage_prefix().as_ref()))?;
         let mut hash = Sha256::new();
-        hash.update(b"limebase/quorum-deployment\0");
+        hash.update(b"limebase/openraft-deployment\0");
         hash.update(authority.key);
         hash.update(roster);
         let configuration = hex::encode(hash.finalize());

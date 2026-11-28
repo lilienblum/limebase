@@ -17,10 +17,10 @@ impl Coordinator {
             .await
     }
 
-    /// Handle a binary POST to `/cluster/quorum/message` and reply with 204 on success.
+    /// Handle a binary POST to `/cluster/quorum/message` and return its binary reply.
     /// Custom transports must verify the cluster replication bearer token before
     /// invoking this method. SQL client tokens do not authorize peer traffic.
-    pub async fn receive_quorum_message(&self, body: &[u8]) -> Result<()> {
+    pub async fn receive_quorum_message(&self, body: &[u8]) -> Result<Vec<u8>> {
         self.quorum().await?.receive(body).await
     }
 

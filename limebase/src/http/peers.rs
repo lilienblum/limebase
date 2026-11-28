@@ -81,7 +81,7 @@ pub(crate) fn control_routes(
         routes = routes
             .route(
                 "/cluster/quorum/message",
-                post(quorum_message).layer(DefaultBodyLimit::max(crate::quorum::MAX_MESSAGE_BYTES)),
+                post(quorum_message).layer(DefaultBodyLimit::max(crate::quorum::MAX_PEER_BYTES)),
             )
             .route(
                 "/cluster/quorum/execute",
@@ -110,11 +110,11 @@ pub(crate) fn control_routes(
 async fn quorum_message(
     State(node): State<Coordinator>,
     data: bytes::Bytes,
-) -> Result<StatusCode, (StatusCode, String)> {
+) -> Result<bytes::Bytes, (StatusCode, String)> {
     node.receive_quorum_message(&data)
         .await
-        .map_err(quorum_unavailable)?;
-    Ok(StatusCode::NO_CONTENT)
+        .map(bytes::Bytes::from)
+        .map_err(quorum_unavailable)
 }
 
 async fn quorum_execute(

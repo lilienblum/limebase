@@ -1,255 +1,193 @@
-//! A Raft snapshot carries a small descriptor in memory. Its contents travel in
-//! ordered bounded chunks and are staged anonymously on disk. A partial snapshot
-//! can never replace the active state machine.
-use super::disk::Disk;
+//! Compaction and restart pin an immutable redb view. Its first transfer
+//! encodes an anonymous file, shared by every reader of that generation.
+use super::TypeConfig;
 use anyhow::{Context, Result, ensure};
-use protobuf::Message as _;
-use raft::eraftpb::{Message, MessageType, Snapshot};
-use serde::{Deserialize, Serialize};
+use openraft::type_config::alias::SnapshotMetaOf;
+use redb::{ReadOnlyTable, ReadableTable};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashMap,
     fs::File,
-    io::{BufReader, Read, Seek, SeekFrom, Write},
+    io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write},
     sync::{Arc, Mutex},
 };
-use uuid::Uuid;
 
-pub(super) const CHUNK: usize = 256 * 1024;
 const MAX_ROW: usize = super::driver::MAX_OBJECT + 65536;
+const DIGEST_BYTES: u64 = 32;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub(super) struct Descriptor {
-    pub id: Uuid,
-    pub length: u64,
-    digest: [u8; 32],
+type Objects = ReadOnlyTable<&'static str, (u64, &'static [u8])>;
+
+struct View {
+    group: [u8; 32],
+    meta: SnapshotMetaOf<TypeConfig>,
+    objects: Objects,
+}
+
+enum Source {
+    View(Box<View>),
+    File(File),
+}
+
+impl Source {
+    // Called only on a blocking worker under the generation's mutex. A canceled
+    // transfer can finish encoding once for its peers. An I/O failure retains
+    // the pinned view so a subsequent transfer can retry.
+    fn file(&mut self) -> Result<&mut File> {
+        if let Self::View(view) = self {
+            let mut writer = Writer::new(view.group, &view.meta)?;
+            for item in view.objects.iter()? {
+                let (key, row) = item?;
+                let (version, value) = row.value();
+                writer.push(key.value(), version, value)?;
+            }
+            *self = Self::File(writer.into_file()?);
+        }
+        match self {
+            Self::File(file) => Ok(file),
+            Self::View(_) => unreachable!(),
+        }
+    }
 }
 
 #[derive(Clone)]
-pub(super) struct Spool {
-    pub descriptor: Descriptor,
-    file: Arc<Mutex<File>>,
+pub(super) struct SnapshotFile(Arc<Mutex<Source>>);
+
+impl std::fmt::Debug for SnapshotFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SnapshotFile").finish_non_exhaustive()
+    }
 }
 
-impl Spool {
-    pub fn read_chunk(&self, offset: u64, bytes: &mut [u8]) -> Result<()> {
-        let mut file = self.file.lock().unwrap();
-        file.seek(SeekFrom::Start(offset))?;
-        file.read_exact(bytes)?;
-        Ok(())
+impl SnapshotFile {
+    pub(super) fn new(file: File) -> Self {
+        Self(Arc::new(Mutex::new(Source::File(file))))
     }
 
-    pub fn apply(&self, mut insert: impl FnMut(&str, u64, &[u8]) -> Result<()>) -> Result<()> {
-        let mut file = self.file.lock().unwrap();
+    pub(super) fn pinned(
+        group: [u8; 32],
+        meta: SnapshotMetaOf<TypeConfig>,
+        objects: Objects,
+    ) -> Self {
+        Self(Arc::new(Mutex::new(Source::View(Box::new(View {
+            group,
+            meta,
+            objects,
+        })))))
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_spooled(&self) -> bool {
+        matches!(*self.0.lock().unwrap(), Source::File(_))
+    }
+
+    pub(super) async fn len(&self) -> io::Result<u64> {
+        let spool = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut source = spool.0.lock().unwrap();
+            Ok(source.file().map_err(io::Error::other)?.metadata()?.len())
+        })
+        .await
+        .map_err(io::Error::other)?
+    }
+
+    pub(super) async fn read_chunk(&self, offset: u64, len: usize) -> io::Result<Vec<u8>> {
+        let spool = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut source = spool.0.lock().unwrap();
+            let file = source.file().map_err(io::Error::other)?;
+            file.seek(SeekFrom::Start(offset))?;
+            let mut bytes = vec![0; len];
+            file.read_exact(&mut bytes)?;
+            Ok(bytes)
+        })
+        .await
+        .map_err(io::Error::other)?
+    }
+
+    pub(super) fn apply(
+        &self,
+        group: [u8; 32],
+        meta: &SnapshotMetaOf<TypeConfig>,
+        mut insert: impl FnMut(&str, u64, &[u8]) -> Result<()>,
+    ) -> Result<()> {
+        let mut source = self.0.lock().unwrap();
+        let file = source.file()?;
         file.rewind()?;
-        let mut reader = BufReader::new(&mut *file);
-        let mut left = self.descriptor.length;
+        let mut left = file
+            .metadata()?
+            .len()
+            .checked_sub(DIGEST_BYTES)
+            .context("truncated snapshot")?;
+        let mut reader = BufReader::new(file);
+        let mut digest = checksum(group, meta)?;
+        let mut row = Vec::new();
         while left > 0 {
-            let mut size = [0; 4];
-            reader.read_exact(&mut size)?;
-            let size = u32::from_le_bytes(size) as usize;
+            let mut size_bytes = [0; 4];
+            reader.read_exact(&mut size_bytes)?;
+            let size = u32::from_le_bytes(size_bytes) as usize;
             ensure!(
-                size <= MAX_ROW && left >= size as u64 + 4,
-                "invalid snapshot row size"
+                size <= MAX_ROW && size as u64 + 4 <= left,
+                "invalid snapshot row length"
             );
-            let mut buf = vec![0; size];
-            reader.read_exact(&mut buf)?;
-            let (key, version, value): (&str, u64, &[u8]) = postcard::from_bytes(&buf)?;
+            row.resize(size, 0);
+            reader.read_exact(&mut row)?;
+            digest.update(size_bytes);
+            digest.update(&row);
+            let ((key, version, value), trailing): ((&str, u64, &[u8]), _) =
+                postcard::take_from_bytes(&row)?;
+            ensure!(trailing.is_empty(), "trailing snapshot row data");
             insert(key, version, value)?;
             left -= size as u64 + 4;
         }
+        let mut expected = [0; 32];
+        reader.read_exact(&mut expected)?;
+        ensure!(
+            <[u8; 32]>::from(digest.finalize()) == expected,
+            "snapshot checksum mismatch"
+        );
         Ok(())
     }
 }
 
+// Binding the metadata and deployment into the digest prevents a complete,
+// valid file from being installed under another applied position or membership.
+fn checksum(group: [u8; 32], meta: &SnapshotMetaOf<TypeConfig>) -> Result<Sha256> {
+    let mut digest = Sha256::new();
+    digest.update(b"limebase/openraft/snapshot/1");
+    digest.update(group);
+    digest.update(postcard::to_allocvec(meta)?);
+    Ok(digest)
+}
+
 pub(super) struct Writer {
-    file: File,
+    file: BufWriter<File>,
     digest: Sha256,
-    length: u64,
 }
 
 impl Writer {
-    pub fn new() -> Result<Self> {
+    pub(super) fn new(group: [u8; 32], meta: &SnapshotMetaOf<TypeConfig>) -> Result<Self> {
         Ok(Self {
-            file: tempfile::tempfile()?,
-            digest: Sha256::new(),
-            length: 0,
+            file: BufWriter::new(tempfile::tempfile()?),
+            digest: checksum(group, meta)?,
         })
     }
-    pub fn push(&mut self, key: &str, version: u64, value: &[u8]) -> Result<()> {
+    pub(super) fn push(&mut self, key: &str, version: u64, value: &[u8]) -> Result<()> {
         let row = postcard::to_allocvec(&(key, version, serde_bytes::Bytes::new(value)))?;
         ensure!(row.len() <= MAX_ROW, "snapshot row too large");
         for bytes in [&(row.len() as u32).to_le_bytes()[..], &row] {
             self.file.write_all(bytes)?;
             self.digest.update(bytes);
-            self.length += bytes.len() as u64;
         }
         Ok(())
     }
-    pub fn finish(self) -> Spool {
-        Spool {
-            descriptor: Descriptor {
-                id: Uuid::new_v4(),
-                length: self.length,
-                digest: self.digest.finalize().into(),
-            },
-            file: Arc::new(Mutex::new(self.file)),
-        }
+    #[cfg(test)]
+    pub(super) fn finish(self) -> Result<SnapshotFile> {
+        self.into_file().map(SnapshotFile::new)
     }
-}
 
-pub(super) enum Export {
-    Empty,
-    Building,
-    Ready(Box<Snapshot>, Spool),
-}
-
-#[derive(Serialize, Deserialize)]
-pub(super) struct Fragment<'a> {
-    #[serde(with = "serde_bytes", borrow)]
-    pub message: &'a [u8],
-    pub offset: u64,
-    #[serde(with = "serde_bytes", borrow)]
-    pub data: &'a [u8],
-}
-
-struct Receiving {
-    id: Uuid,
-    file: File,
-    written: u64,
-    digest: Sha256,
-}
-#[derive(Default)]
-pub(super) struct Inbox(Mutex<HashMap<u64, Receiving>>);
-impl Inbox {
-    pub fn push(
-        &self,
-        bytes: &[u8],
-        validate: impl FnOnce(&Message) -> Result<()>,
-    ) -> Result<Option<(Message, Spool)>> {
-        let fragment: Fragment = postcard::from_bytes(bytes)?;
-        ensure!(
-            fragment.data.len() <= CHUNK && fragment.message.len() < 8192,
-            "invalid snapshot chunk"
-        );
-        let message: Message = super::decode(fragment.message)?;
-        validate(&message)?;
-        ensure!(
-            message.get_msg_type() == MessageType::MsgSnapshot,
-            "snapshot message required"
-        );
-        let descriptor: Descriptor = postcard::from_bytes(&message.get_snapshot().data)?;
-        let finish = fragment
-            .offset
-            .checked_add(fragment.data.len() as u64)
-            .context("snapshot chunk overflow")?;
-        ensure!(
-            finish <= descriptor.length && (!fragment.data.is_empty() || descriptor.length == 0),
-            "invalid snapshot offset"
-        );
-        let mut pending = self.0.lock().unwrap();
-        if fragment.offset == 0 {
-            pending.insert(
-                message.from,
-                Receiving {
-                    id: descriptor.id,
-                    file: tempfile::tempfile()?,
-                    written: 0,
-                    digest: Sha256::new(),
-                },
-            );
-        }
-        let state = pending
-            .get_mut(&message.from)
-            .context("snapshot has no initial chunk")?;
-        ensure!(
-            state.id == descriptor.id && state.written == fragment.offset,
-            "snapshot chunk out of sequence"
-        );
-        state.file.write_all(fragment.data)?;
-        state.digest.update(fragment.data);
-        state.written = finish;
-        if finish == descriptor.length {
-            let state = pending.remove(&message.from).unwrap();
-            ensure!(
-                <[u8; 32]>::from(state.digest.finalize()) == descriptor.digest,
-                "snapshot checksum mismatch"
-            );
-            let spool = Spool {
-                descriptor,
-                file: Arc::new(Mutex::new(state.file)),
-            };
-            return Ok(Some((message, spool)));
-        }
-        Ok(None)
+    fn into_file(mut self) -> Result<File> {
+        self.file.write_all(&self.digest.finalize())?;
+        Ok(self.file.into_inner()?)
     }
-}
-
-pub(super) struct Outbound {
-    pub message: Message,
-    pub snapshot: Option<(Spool, Disk)>,
-}
-
-pub(super) async fn transfer(
-    outbound: Outbound,
-    client: &reqwest::Client,
-    url: &str,
-    token: &str,
-    group: [u8; 32],
-) -> Result<()> {
-    let message = outbound.message.write_to_bytes()?;
-    let post = |bytes: Vec<u8>| async move {
-        let bytes = super::envelope(group, &bytes)?;
-        client
-            .post(url)
-            .bearer_auth(token)
-            .timeout(std::time::Duration::from_secs(2))
-            .body(bytes)
-            .send()
-            .await?
-            .error_for_status()?;
-        Ok::<_, anyhow::Error>(())
-    };
-    if let Some((spool, disk)) = outbound.snapshot {
-        let mut offset = 0;
-        loop {
-            let len = (spool.descriptor.length - offset).min(CHUNK as u64) as usize;
-            let mut data = vec![0u8; len];
-            spool.read_chunk(offset, &mut data)?;
-            let chunk = postcard::to_allocvec(&Fragment {
-                message: &message,
-                offset,
-                data: &data,
-            })?;
-            let mut bytes = Vec::with_capacity(chunk.len() + 1);
-            bytes.push(1);
-            bytes.extend_from_slice(&chunk);
-            post(bytes).await?;
-            disk.snapshot_progress(outbound.message.to);
-            offset += len as u64;
-            if offset == spool.descriptor.length {
-                break;
-            }
-        }
-    } else {
-        let mut bytes = Vec::with_capacity(message.len() + 1);
-        bytes.push(0);
-        bytes.extend_from_slice(&message);
-        post(bytes).await?;
-    }
-    Ok(())
-}
-
-pub(super) fn queued(msg: Message, disk: &Disk) -> Result<Outbound> {
-    let snapshot = if msg.get_msg_type() == MessageType::MsgSnapshot {
-        Some((disk.spool(&msg.get_snapshot().data)?, disk.clone()))
-    } else {
-        None
-    };
-    Ok(Outbound {
-        message: msg,
-        snapshot,
-    })
 }
 
 #[cfg(test)]

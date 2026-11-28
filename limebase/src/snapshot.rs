@@ -125,6 +125,27 @@ impl Database {
         self.open_with_cache(Some(permit), Some(cache)).await
     }
 
+    #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
+    pub(crate) async fn begin_verified_replica_read(
+        &self,
+        cache: &ReadCache,
+        position: Receipt,
+    ) -> Result<Transaction> {
+        if !self.replica_available() {
+            return Err(Error::ReplicaWarming);
+        }
+        // The mirror verifies and installs each revision before announcing its
+        // receipt. At that exact position its history is already a pinned read.
+        let mut reader = self.clone();
+        {
+            let history = self.read_cache.lock().unwrap();
+            if history.last().is_some_and(|r| r.receipt == position) {
+                reader.pinned_history = Some(std::sync::Arc::new(history.clone()));
+            }
+        }
+        reader.begin_cached_read(cache).await
+    }
+
     #[cfg(all(feature = "http", not(target_arch = "wasm32")))]
     pub(crate) fn routed_head(&self, receipt: Receipt) -> RoutedHead {
         RoutedHead {

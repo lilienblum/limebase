@@ -4,25 +4,25 @@
 mod blob;
 pub(crate) use blob::{MAX_PARTS, PART_BYTES};
 mod disk;
+use disk::LogCommand;
 mod driver;
 mod peer;
 pub(crate) use driver::campaign_delay_ticks;
+#[cfg(feature = "http")]
+pub(crate) use peer::MAX_PEER_BYTES;
+#[cfg(test)]
+pub(crate) use peer::test_vote_packet;
+mod retention;
 mod snapshot;
 
-use std::{
-    path::Path,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
-    time::Duration,
-};
+use std::{fmt, path::Path, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, ensure};
+use openraft::{Instant, ReadPolicy, async_runtime::WatchReceiver};
 use reqwest::{Client, Url};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 pub const MAX_MESSAGE_BYTES: usize = 128 * 1024 * 1024;
@@ -36,7 +36,7 @@ pub enum Condition {
     Version(u64),
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub enum Command {
     Stage {
         #[serde(with = "serde_bytes")]
@@ -71,7 +71,39 @@ pub enum Command {
     },
 }
 
+impl fmt::Display for Command {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Stage { .. } => "stage",
+            Self::Assemble { .. } => "assemble",
+            Self::ReadPart { .. } => "read part",
+            Self::Put { .. } => "put",
+            Self::Delete { .. } => "delete",
+            Self::Get { .. } => "get",
+            Self::List { .. } => "list",
+        })
+    }
+}
+
+impl fmt::Debug for Command {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
+}
+
 impl Command {
+    fn payload_bytes(&self) -> usize {
+        match self {
+            Self::Stage { value } => value.len(),
+            Self::Put { key, value, .. } => key.len() + value.len(),
+            Self::Assemble { key, parts, .. } => {
+                key.len() + std::mem::size_of_val(parts.as_slice())
+            }
+            Self::Delete { key, .. } | Self::Get { key } | Self::ReadPart { key, .. } => key.len(),
+            Self::List { prefix, after } => prefix.len() + after.as_ref().map_or(0, String::len),
+        }
+    }
+
     // A deterministic request error must never enter Raft: every voter would
     // otherwise encounter the same invalid operation when replaying its log.
     fn validate(&self) -> Result<()> {
@@ -139,40 +171,31 @@ pub enum Outcome {
     Deleted,
 }
 
-type Reply = oneshot::Sender<Result<Outcome>>;
-enum Event {
-    Peer(raft::eraftpb::Message),
-    Install(raft::eraftpb::Message, snapshot::Spool),
-    Client(Uuid, Command, Reply),
-    Unreachable(u64),
-    Snapshot(u64, bool),
-}
+// SQL leases use the numeric Raft term as their fencing token. Each term
+// must therefore have at most one leader.
+openraft::declare_raft_types!(
+    TypeConfig:
+        D = LogCommand,
+        R = Outcome,
+        LeaderId = openraft::impls::leader_id_std::LeaderId<u64, u64>,
+);
+type LocalRaft = openraft::Raft<TypeConfig, disk::Disk>;
 
 struct Network {
+    retention: retention::Retention,
     group: [u8; 32],
     urls: Vec<String>,
     client: Client,
     token: String,
 }
 
-#[derive(Default)]
-struct Authority {
-    leader_id: AtomicU64,
-    local_term: AtomicU64,
-}
-
 struct Service {
-    inbox: snapshot::Inbox,
+    inbox: peer::Inbox,
     id: u64,
-    authority: Arc<Authority>,
+    raft: LocalRaft,
+    disk: disk::Disk,
     network: Arc<Network>,
-    events: mpsc::Sender<Event>,
-    task: tokio::task::JoinHandle<()>,
-}
-impl Drop for Service {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
+    requests: Semaphore,
 }
 
 #[derive(Clone)]
@@ -232,7 +255,7 @@ impl VoterDisk {
             .context("local node missing from quorum")? as u64
             + 1;
         let group: [u8; 32] = Sha256::digest(postcard::to_allocvec(&(
-            "limebase/raft/v1",
+            "limebase/openraft/v1",
             deployment,
             &urls,
         ))?)
@@ -250,7 +273,7 @@ impl VoterDisk {
         self.disk.incarnation
     }
 
-    pub(crate) fn join(
+    pub(crate) async fn join(
         self,
         token: String,
         client: Client,
@@ -263,31 +286,24 @@ impl VoterDisk {
             urls,
             group,
         } = self;
-        let authority = Arc::new(Authority::default());
-        let (events, rx) = mpsc::channel(MAILBOX);
         let network = Arc::new(Network {
+            retention: Default::default(),
             group,
             urls,
             client,
             token,
         });
-        let task = driver::start(
-            id,
-            disk,
-            rx,
-            events.downgrade(),
-            authority.clone(),
-            network.clone(),
-            campaign_delay_ticks,
-        )?;
-        Ok(Quorum(Arc::new(Service {
+        let raft = driver::start(id, &disk, network.clone(), campaign_delay_ticks).await?;
+        let service = Arc::new(Service {
             inbox: Default::default(),
             id,
-            authority,
+            raft,
+            disk,
             network,
-            events,
-            task,
-        })))
+            requests: Semaphore::new(MAILBOX),
+        });
+        tokio::spawn(retention::purge(Arc::downgrade(&service)));
+        Ok(Quorum(service))
     }
 }
 
@@ -297,19 +313,31 @@ impl Quorum {
     }
 
     pub fn leader_id(&self) -> Option<u64> {
-        match self.0.authority.leader_id.load(Ordering::Acquire) {
-            0 => None,
-            id => Some(id),
-        }
+        self.observed_leader().map(|(id, _)| id)
     }
 
-    /// Current local leader term, including during an unobserved partition. A
-    /// linearizable operation must still obtain a ReadIndex or commit a proposal.
+    /// Last observed local leadership. A linearizable operation must still
+    /// obtain a ReadIndex or commit a proposal.
     pub fn leader_term(&self) -> Option<u64> {
-        match self.0.authority.local_term.load(Ordering::Acquire) {
-            0 => None,
-            term => Some(term),
+        self.observed_leader()
+            .filter(|(id, _)| *id == self.node_id())
+            .map(|(_, term)| term)
+    }
+
+    fn observed_leader(&self) -> Option<(u64, u64)> {
+        let metrics = self.0.raft.metrics();
+        let current = metrics.borrow_watched();
+        current.running_state.as_ref().ok()?;
+        let leader = current.current_leader?;
+        if leader == self.node_id() {
+            // OpenRaft stops accepting writes when its quorum lease expires,
+            // but retains the Leader role. Stop advertising a SQL writer then.
+            let lease = Duration::from_millis(self.0.raft.config().election_timeout_max);
+            if !current.state.is_leader() || current.last_quorum_acked?.elapsed() >= lease {
+                return None;
+            }
         }
+        Some((leader, current.current_term))
     }
 
     pub async fn execute(&self, command: Command) -> Result<Outcome> {
@@ -318,8 +346,11 @@ impl Quorum {
             return self.execute_local(command).await;
         }
         command.validate()?;
-        let url = &self.0.network.urls[id as usize - 1];
-        let body = envelope(self.0.network.group, &postcard::to_allocvec(&command)?)?;
+        let url = id
+            .checked_sub(1)
+            .and_then(|i| self.0.network.urls.get(i as usize))
+            .context("unknown quorum leader")?;
+        let body = envelope(self.0.network.group, &command)?;
         let mut response = self
             .0
             .network
@@ -346,82 +377,47 @@ impl Quorum {
     /// outcome unknown; the caller must resolve it through its conditional receipt.
     pub async fn execute_local(&self, command: Command) -> Result<Outcome> {
         command.validate()?;
-        let (tx, rx) = oneshot::channel();
-        self.0
-            .events
-            .try_send(Event::Client(Uuid::new_v4(), command, tx))
-            .map_err(|_| anyhow::anyhow!("quorum service busy or stopped"))?;
-        tokio::time::timeout(REQUEST_TIMEOUT, rx)
-            .await
-            .context("quorum request timed out")?
-            .context("quorum stopped")?
+        // The mailbox admits up to 256 calls or 64 MiB of value payloads.
+        let value_bytes = command.payload_bytes();
+        let unit = 2 * driver::MAX_OBJECT / MAILBOX;
+        let permits = value_bytes.div_ceil(unit).max(1) as u32;
+        let _request = self
+            .0
+            .requests
+            .try_acquire_many(permits)
+            .context("quorum service busy")?;
+        tokio::time::timeout(REQUEST_TIMEOUT, async {
+            match command {
+                Command::Get { .. } | Command::List { .. } | Command::ReadPart { .. } => {
+                    self.0
+                        .raft
+                        .ensure_linearizable(ReadPolicy::ReadIndex)
+                        .await?;
+                    let disk = self.0.disk.clone();
+                    tokio::task::spawn_blocking(move || disk.query(&command)).await?
+                }
+                _ => Ok(self
+                    .0
+                    .raft
+                    .client_write(LogCommand::Inline(command))
+                    .await?
+                    .data),
+            }
+        })
+        .await
+        .context("quorum request timed out")?
     }
 
     pub async fn execute_rpc(&self, bytes: &[u8]) -> Result<Vec<u8>> {
         let command = postcard::from_bytes(payload(self.0.network.group, bytes)?)?;
         let out = self.execute_local(command).await?;
-        envelope(self.0.network.group, &postcard::to_allocvec(&out)?)
-    }
-
-    pub async fn receive(&self, bytes: &[u8]) -> Result<()> {
-        let data = payload(self.0.network.group, bytes)?;
-        let (tag, body) = data.split_first().context("missing quorum message type")?;
-        if *tag == 1 {
-            if let Some((msg, file)) = self.0.inbox.push(body, |msg| self.validate_peer(msg))? {
-                self.0
-                    .events
-                    .try_send(Event::Install(msg, file))
-                    .map_err(|_| anyhow::anyhow!("quorum busy installing snapshot"))?;
-            }
-            return Ok(());
-        }
-        ensure!(*tag == 0, "invalid quorum message");
-        let msg = decode::<raft::eraftpb::Message>(body)?;
-        self.validate_peer(&msg)?;
-        ensure!(
-            msg.get_msg_type() != raft::eraftpb::MessageType::MsgSnapshot,
-            "snapshot requires chunk protocol"
-        );
-        self.0
-            .events
-            .try_send(Event::Peer(msg))
-            .map_err(|_| anyhow::anyhow!("quorum service busy or stopped"))
-    }
-    fn validate_peer(&self, msg: &raft::eraftpb::Message) -> Result<()> {
-        use raft::eraftpb::MessageType::*;
-        ensure!(
-            msg.to == self.node_id()
-                && msg.from != msg.to
-                && (1..=self.0.network.urls.len() as u64).contains(&msg.from),
-            "quorum message addressed to different member"
-        );
-        ensure!(
-            matches!(
-                msg.get_msg_type(),
-                MsgAppend
-                    | MsgAppendResponse
-                    | MsgRequestVote
-                    | MsgRequestVoteResponse
-                    | MsgHeartbeat
-                    | MsgHeartbeatResponse
-                    | MsgRequestPreVote
-                    | MsgRequestPreVoteResponse
-                    | MsgSnapshot
-            ),
-            "invalid peer message type"
-        );
-        Ok(())
+        envelope(self.0.network.group, &out)
     }
 }
 
-fn envelope(group: [u8; 32], data: &[u8]) -> Result<Vec<u8>> {
-    ensure!(
-        32 + data.len() <= MAX_MESSAGE_BYTES,
-        "quorum message too large"
-    );
-    let mut out = Vec::with_capacity(32 + data.len());
-    out.extend_from_slice(&group);
-    out.extend_from_slice(data);
+fn envelope(group: [u8; 32], value: &impl Serialize) -> Result<Vec<u8>> {
+    let out = postcard::to_extend(value, group.to_vec())?;
+    ensure!(out.len() <= MAX_MESSAGE_BYTES, "quorum message too large");
     Ok(out)
 }
 
@@ -431,10 +427,4 @@ fn payload(group: [u8; 32], bytes: &[u8]) -> Result<&[u8]> {
         "invalid quorum deployment or message length"
     );
     Ok(&bytes[32..])
-}
-
-fn decode<M: protobuf::Message + Default>(bytes: &[u8]) -> protobuf::ProtobufResult<M> {
-    let mut msg = M::default();
-    msg.merge_from_bytes(bytes)?;
-    Ok(msg)
 }

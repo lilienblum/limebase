@@ -91,7 +91,8 @@ impl QuorumStore {
                 self.token.clone(),
                 self.client.clone(),
                 self.campaign_delay_ticks,
-            )?,
+            )
+            .await?,
             generation,
         ))
     }
@@ -138,6 +139,24 @@ mod tests {
         Database::new(Arc::new(InMemory::new()), "tenant".into(), [17; 32])
     }
 
+    // Dropping the last OpenRaft handle closes its control channel. Its worker
+    // finishes outstanding disk IO before releasing the file lock.
+    async fn wait_for_disk_close(directory: &DiskPath) -> AnyResult<()> {
+        let file = directory.join("quorum").join(VoterDisk::FILENAME);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                match redb::Database::open(&file) {
+                    Ok(_) => return Ok(()),
+                    Err(redb::DatabaseError::DatabaseAlreadyOpen) => {
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            }
+        })
+        .await?
+    }
+
     fn voter(dir: &DiskPath, bucket: &Database) -> AnyResult<QuorumStore> {
         let mut cfg = ClusterConfig::new("http://127.0.0.1:1".parse()?, dir, "peer-test-token");
         cfg.voters = (1..=3)
@@ -155,7 +174,7 @@ mod tests {
         let generation = first.archive_id().await?;
         let marker = std::fs::read(quorum.join("membership"))?;
         drop(first);
-        tokio::task::yield_now().await;
+        wait_for_disk_close(dir.path()).await?;
 
         // Registration succeeded but we crashed before publishing its local marker.
         std::fs::remove_file(quorum.join("membership"))?;
@@ -166,7 +185,7 @@ mod tests {
         assert_eq!(retry.archive_id().await?, generation);
         assert_eq!(std::fs::read(quorum.join("membership"))?, marker);
         drop(retry);
-        tokio::task::yield_now().await;
+        wait_for_disk_close(dir.path()).await?;
 
         // Preserve the discovery identity while losing all Raft state. A new
         // empty log would forget votes; this URL must never join with that log.
@@ -186,7 +205,7 @@ mod tests {
         let initial = voter(a.path(), &original)?;
         let generation = initial.archive_id().await?;
         drop(initial);
-        tokio::task::yield_now().await;
+        wait_for_disk_close(a.path()).await?;
 
         // Retained voters can restart without contacting their configured bucket.
         let retained = voter(a.path(), &other)?;
@@ -203,27 +222,12 @@ mod tests {
 
         // Send the same valid wire message to both local URLs. The enrollment
         // generation must be enforced on the receiving end of the peer protocol.
-        use protobuf::Message as _;
         let voters: Vec<_> = retained
             .voters
             .iter()
             .map(|url| url.trim_end_matches('/'))
             .collect();
-        let mut packet = Sha256::digest(postcard::to_allocvec(&(
-            "limebase/raft/v1",
-            generation,
-            voters,
-        ))?)
-        .to_vec();
-        packet.push(0);
-        let mut heartbeat = raft::eraftpb::Message {
-            to: 1,
-            from: 2,
-            term: 1,
-            ..Default::default()
-        };
-        heartbeat.set_msg_type(raft::eraftpb::MessageType::MsgHeartbeat);
-        packet.extend(heartbeat.write_to_bytes()?);
+        let packet = crate::quorum::test_vote_packet(generation, &voters, 2, 1)?;
         retained.node().await?.receive(&packet).await?;
         assert!(blank.node().await?.receive(&packet).await.is_err());
         Ok(())

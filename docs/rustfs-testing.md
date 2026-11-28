@@ -61,9 +61,9 @@ LIMEBASE_TEST_RELEASE=1 bun test ./e2e/quorum-r2.ts
 COMMERCE_READ_SAMPLES=4096 COMMERCE_CHECKOUT_SAMPLES=128 COMMERCE_URL=http://127.0.0.1:18080/v2/pipeline bun e2e/bench/commerce.ts
 ```
 
-Each service commits 840 two-item orders per run. Each read phase uses 4,096 requests per round for each concurrency level. The published catalog results pool 12,288 reads across three rounds, and the checkout results pool 384 timed writes. The extended read option requires loopback endpoints. The standard hosted workload uses 24 catalog and 24 history requests per round. Setup, verification and failover are outside the steady-state windows. The Limebase runner verifies the live ledger, kills the writer, commits a probe on the elected survivor and reconciles that same ledger again. It then runs the entire shopping workload with two live voters. The interrupted interval runs from the kill through the probe acknowledgment. The replica browse phase uses the same indexed catalog query against a warmed follower.
+Each service commits 840 two-item orders per run. Each read phase uses 4,096 requests per round for each concurrency level. The published catalog results pool 12,288 reads across three rounds, and the checkout results pool 384 timed writes. The extended read option requires loopback endpoints. The standard hosted workload uses 24 catalog and 24 history requests per round. Setup, verification and failover are outside the steady-state windows. The Limebase runner verifies the live ledger, kills the writer, commits a probe on the elected survivor and reconciles that same ledger again. It then runs the entire shopping workload with two live voters. The interrupted interval runs from the kill through the probe acknowledgment. The replica browse phase uses the same indexed catalog query. For the OpenRaft comparison the harness waits for the follower's local snapshot to become ready and verifies that an indexed query returns the seeded rows before it starts timing.
 
-The three-voter leader handled **7,561 catalog reads/s at 1.45 ms p95** and **215 order writes/s at 60.2 ms p95** with eight shoppers. The two survivors handled 7,543 reads/s at 1.44 ms p95 and 268 writes/s at 46.1 ms p95. The first acknowledged write after killing the leader took 2.08 s, including election, routing and readiness polling. The fresh native libSQL control handled 3,896 reads/s at 2.73 ms p95 and 618 writes/s at 15.6 ms p95. With a single shopper the three-voter Limebase leader committed 39 writes/s at 42.9 ms p95 and libSQL committed 1,293/s at 1.16 ms p95.
+Before the OpenRaft change, release `7112ab9` used raft-rs. Its three-voter leader handled **7,561 catalog reads/s at 1.45 ms p95** and **215 order writes/s at 60.2 ms p95** with eight shoppers. The two survivors handled 7,543 reads/s at 1.44 ms p95 and 268 writes/s at 46.1 ms p95. The first acknowledged write after killing the leader took 2.08 s, including election, routing and readiness polling. The fresh native libSQL control handled 3,896 reads/s at 2.73 ms p95 and 618 writes/s at 15.6 ms p95. With a single shopper the three-voter Limebase leader committed 39 writes/s at 42.9 ms p95 and libSQL committed 1,293/s at 1.16 ms p95.
 
 The healthy follower served **2,801 catalog reads/s at 3.40 ms p95**. Its three eight-client rounds measured 2,777, 2,803 and 2,822 reads/s. Earlier grouped runs with only 24 catalog queries per round ranged from 1,745 to 11,017 reads/s. The longer sampling window narrows the spread to 1.6% across the three follower rounds on the final release.
 
@@ -74,6 +74,28 @@ The payment regression stops a different follower for each of two consecutive pa
 The same five-payment interruption and clean export passed with the configured APAC Cloudflare R2 bucket. Its scoped loopback gateway made 89 requests to R2 during enrollment, backup and restore, and rejected five requests locally during the outage. The test removed its generated prefix and checked it was empty. [R2 regression](../e2e/quorum-r2.ts)
 
 The performance runs use RustFS. All voters share one Mac, one physical disk and one operating-system cache. These timings measure loopback peer latency. A deployment across independent hosts and disks still needs a separate performance and failure test. [Per-round measurements](benchmarks/commerce-quorum-2026-11-28.csv)
+
+#### OpenRaft comparison
+
+The same release-mode shopping harness ran against raft-rs (`7112ab9`), the OpenRaft candidate, and native libSQL 0.24.32 in strong mode. Each cluster used three local processes on one Apple M1 Pro. Every cohort verified 840 two-item orders. The archive returned HTTP 403 throughout the timed work. The per-round rates and pooled client p95s include both one and eight shoppers. [Per-round comparison](benchmarks/commerce-openraft.csv)
+
+After the initial correctness suite finished, OpenRaft, raft-rs and native libSQL ran sequentially. The final OpenRaft run used the same workload and host after the follower-read change. Eight-shopper results were as follows. Each cell gives completed operations per second and client p95.
+
+| Engine and live voters    |   Hot leader reads | Hot follower reads |     Order writes |
+| ------------------------- | -----------------: | -----------------: | ---------------: |
+| OpenRaft, all three       | 13,608/s · 0.75 ms | 23,456/s · 0.48 ms | 232/s · 54.72 ms |
+| raft-rs, all three        |  6,338/s · 2.10 ms |  2,773/s · 3.46 ms | 221/s · 62.14 ms |
+| OpenRaft, surviving pair  | 13,016/s · 0.76 ms | 25,738/s · 0.41 ms | 295/s · 36.07 ms |
+| raft-rs, surviving pair   |  7,526/s · 1.40 ms | 23,327/s · 0.45 ms | 275/s · 49.04 ms |
+| Native libSQL, one server |  4,060/s · 2.60 ms |                  — | 635/s · 14.88 ms |
+
+The first OpenRaft build recorded 78.2 ms write p95 with three voters. It flushed the applied view after the log and commit cursor were already durable. The revised storage path replays the durable prefix after interruption and lets the leader replicate while its local append flush is in flight. A follower sends a successful append response only after its own flush. [Log storage](../limebase/src/quorum/disk/log.rs) · [Crash and replay checks](../limebase/src/quorum/disk/tests.rs)
+
+The follower-read rerun addressed a separate source of variance. Previously a ready follower could read up to 15 earlier commit records looking for the next revision even when its verifier had already announced the exact receipt. The read-only route can now reuse the local history when its revision and UUID both match. A damaged mirror or a different receipt takes the existing recovery path. [Replica admission](../limebase/src/cluster.rs) · [Verified-receipt regression](../limebase/src/cluster/tests.rs)
+
+In a separate seven-kill test for each engine, the archive stayed blocked and the previous leader rejoined on its original disk before the next kill. The interval included election, SQL writer readiness and the first acknowledged insert. Raft-rs measured 1.65–2.42 seconds with a 2.07 s median. OpenRaft measured 1.56–2.70 seconds with a 1.98 s median. Each cluster recovered all seven inserts. Other local correctness tests ran concurrently during this drill.
+
+The APAC R2 regression on OpenRaft recovered the complete five-payment ledger and passed SQLite integrity checking from an independent export. The gateway forwarded 87 requests to R2 and rejected five locally while R2 was blocked. A separate large-backlog test prefetched 128 MiB of stored log commands in a fresh process. The increase in resident memory during prefetch was 2.3 MiB, and replay verified every staged byte. [Payment drill](../e2e/quorum-r2.ts) · [Backlog regression](../limebase/src/quorum/disk/tests.rs)
 
 ### Retained-drive throughput
 

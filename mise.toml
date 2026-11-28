@@ -1,5 +1,4 @@
 [tools]
-protoc = "35.1"
 bun = "1.4.4"
 hk = "2.14.0"
 sqlite = "3.54.0"

@@ -26,9 +26,17 @@ test(
           url,
           token: authToken,
           readyReplica: async (catalogQuery) => {
-            const follower =
-              [...live].find((voter) => voter !== leader)! + "/replica";
+            const node = [...live].find((voter) => voter !== leader)!;
+            const follower = node + "/replica";
             await eventually(async () => {
+              const ready = await fetch(node + "/ready/local", {
+                signal: AbortSignal.timeout(2000),
+              });
+              assert.equal(
+                ready.status,
+                204,
+                "waiting for the follower's local snapshot",
+              );
               const result = await query(follower, catalogQuery, {
                 args: [0, 1000],
               });

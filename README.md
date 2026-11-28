@@ -6,7 +6,7 @@ Limebase is a self-hosted SQL database built on Turso. Run the `limebase` CLI or
 
 ## Start a local server
 
-Building the server requires Rust and the Protocol Buffers compiler (`protoc`). The repository pins both with Mise. From the repository root, install the CLI and start a server. Generate the 32-byte encryption key once and save it for every restart.
+Building the server requires Rust. The repository pins the toolchain with Mise. From the repository root, install the CLI and start a server. Generate the 32-byte encryption key once and save it for every restart.
 
 ```sh
 cargo install --locked --path ./limebase-server
@@ -37,16 +37,17 @@ curl http://127.0.0.1:8080/v1/pipeline \
 
 Eight concurrent shoppers sent the same SQL over HTTP on one Apple M1 Pro. A write is a two-item order committed in one transaction. Each Limebase voter was a separate process with its own storage directory. The backup endpoint rejected requests throughout each timed run. Each result below shows operations per second and client-observed p95 latency.
 
-| Deployment                                              | Hot catalog reads | Committed order writes |
-| ------------------------------------------------------- | ----------------: | ---------------------: |
-| Native libSQL 0.24.32, WAL with synchronous FULL        | 3,896/s · 2.73 ms |        618/s · 15.6 ms |
-| Limebase, three live voters, leader URL                 | 7,561/s · 1.45 ms |        215/s · 60.2 ms |
-| Limebase, same cluster, read-only replica URL           | 2,801/s · 3.40 ms |              Read-only |
-| Limebase, two surviving voters after killing the leader | 7,543/s · 1.44 ms |        268/s · 46.1 ms |
+| Deployment                                             |  Hot catalog reads | Committed order writes |
+| ------------------------------------------------------ | -----------------: | ---------------------: |
+| Native libSQL 0.24.32, WAL with synchronous FULL       |  4,060/s · 2.60 ms |       635/s · 14.88 ms |
+| Limebase with raft-rs, three voters (previous release) |  6,338/s · 2.10 ms |       221/s · 62.14 ms |
+| Limebase with OpenRaft, three voters                   | 13,608/s · 0.75 ms |       232/s · 54.72 ms |
+| Limebase with OpenRaft, two surviving voters           | 13,016/s · 0.76 ms |       295/s · 36.07 ms |
+| Limebase with OpenRaft, read-only follower             | 23,456/s · 0.48 ms |              Read-only |
 
-Each read result covers 12,288 catalog queries across three rounds. Each write result covers 384 timed orders, and each cohort verified all 840 orders written by the full workload. With a single shopper the three-voter cluster delivered 39 writes/s at 42.9 ms p95. Native libSQL delivered 1,293/s at 1.16 ms. With eight shoppers, group commit reduced Limebase write p95 from 488 ms in the initial build to 60.2 ms. After a leader kill the survivors acknowledged their first new write in 2.08 seconds. All voters shared one host and physical disk. Cross-host latency and independent disk failures still need measurement. [Benchmark method and per-round results](docs/rustfs-testing.md#three-voter-shopping-workload-and-failover)
+Each row covers 12,288 catalog reads and each writer handled 384 timed orders. All cohorts verified all 840 orders from the full workload. With one shopper, OpenRaft committed 38 orders/s at 42.91 ms p95. Native libSQL committed 1,630 orders/s at 0.76 ms p95. After a leader kill, the first successful insert took a median of 1.98 s across seven OpenRaft elections. The voters shared one host and physical disk. Deployments across independent machines still need measurement. [Benchmark method and per-round results](docs/rustfs-testing.md#openraft-comparison)
 
-In a separate APAC R2 failure drill, a different follower persisted each of two consecutive payments. With the bucket blocked, the leader was killed and the two surviving disks recovered both payments. Once R2 returned and caught up, all voters were stopped and an independent export recovered the full five-payment ledger. [R2 failover test](e2e/quorum-r2.ts)
+In the APAC R2 failure drill, different followers persisted two consecutive payments. With the bucket blocked, the leader was killed and the surviving voters recovered both. Once R2 caught up, an independent export with all voters stopped recovered the full five-payment ledger and passed SQLite integrity checking. [R2 failover test](e2e/quorum-r2.ts)
 
 ## Object storage
 

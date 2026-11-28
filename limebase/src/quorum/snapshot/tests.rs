@@ -1,113 +1,113 @@
+use super::super::{Command, Outcome, disk::Disk};
 use super::*;
+use openraft::{
+    storage::RaftStateMachine,
+    type_config::alias::{CommittedLeaderIdOf, LogIdOf, MembershipOf, StoredMembershipOf},
+};
 
-#[test]
+const GROUP: [u8; 32] = [2; 32];
+
+fn meta(index: u64) -> SnapshotMetaOf<TypeConfig> {
+    let id = |term, index| {
+        LogIdOf::<TypeConfig>::new(CommittedLeaderIdOf::<TypeConfig>::new(term), index)
+    };
+    SnapshotMetaOf::<TypeConfig> {
+        last_log_id: Some(id(4, index)),
+        last_membership: StoredMembershipOf::<TypeConfig>::new(
+            Some(id(0, 0)),
+            MembershipOf::<TypeConfig>::new_with_defaults(vec![(1..=3).collect()], []),
+        ),
+    }
+}
+
+#[tokio::test]
 #[ignore = "uses a 129 MiB state machine to cross the full HTTP frame limit"]
-fn lagging_voter_installs_a_snapshot_larger_than_the_rpc_limit() -> Result<()> {
-    use super::super::{Command, Outcome};
-    use raft::eraftpb::{ConfState, HardState};
-    let mut writer = Writer::new()?;
+async fn lagging_voter_installs_a_snapshot_larger_than_the_rpc_limit() -> Result<()> {
+    let meta = meta(6000);
+    let mut writer = Writer::new(GROUP, &meta)?;
     let mut row = vec![0x77; 1024 * 1024];
     for n in 0..129u8 {
         row[0] = n;
-        writer.push(&format!("workspace/{n}"), n as u64 + 1, &row)?;
+        writer.push(&format!("workspace/{n}"), u64::from(n) + 1, &row)?;
     }
-    let source = writer.finish();
-    assert!(source.descriptor.length > super::super::MAX_MESSAGE_BYTES as u64);
-    let mut msg = Message {
-        from: 1,
-        to: 2,
-        ..Default::default()
-    };
-    msg.set_msg_type(MessageType::MsgSnapshot);
-    msg.mut_snapshot().data = postcard::to_allocvec(&source.descriptor)?;
-    msg.mut_snapshot().mut_metadata().term = 4;
-    msg.mut_snapshot().mut_metadata().index = 6000;
-    msg.mut_snapshot()
-        .mut_metadata()
-        .set_conf_state(ConfState::from((vec![1, 2, 3], Vec::<u64>::new())));
-    let encoded = msg.write_to_bytes()?;
-    let inbox = Inbox::default();
-    let dir = tempfile::tempdir()?;
-    let follower = Disk::open(dir.path(), 2, [2; 32], true, 3)?;
+    let source = writer.finish()?;
+    assert!(source.len().await? > super::super::MAX_MESSAGE_BYTES as u64);
+    let mut dest = tempfile::tempfile()?;
     let mut offset = 0;
-    let mut buf = vec![0; CHUNK];
-    while offset < source.descriptor.length {
-        let bytes = (source.descriptor.length - offset).min(CHUNK as u64) as usize;
-        source.read_chunk(offset, &mut buf[..bytes])?;
-        let part = postcard::to_allocvec(&Fragment {
-            message: &encoded,
-            offset,
-            data: &buf[..bytes],
-        })?;
-        let ready = inbox.push(&part, |_| Ok(()))?;
-        offset += bytes as u64;
-        if offset == source.descriptor.length {
-            let (msg, spool) = ready.context("last chunk failed to complete snapshot")?;
-            follower.install(Some(spool));
-            follower.persist(
-                &[],
-                Some(&HardState {
-                    term: 4,
-                    vote: 1,
-                    commit: 6000,
-                }),
-                msg.get_snapshot(),
-            )?;
-        } else {
-            assert!(ready.is_none());
-        }
+    let size = source.len().await?;
+    while offset < size {
+        let length = (size - offset).min(256 * 1024) as usize;
+        dest.write_all(&source.read_chunk(offset, length).await?)?;
+        offset += length as u64;
     }
-    assert_eq!(follower.applied()?, 6000);
+    let dir = tempfile::tempdir()?;
+    let mut follower = Disk::open(dir.path(), 2, GROUP, true, 3)?;
+    follower
+        .install_snapshot(&meta, SnapshotFile::new(dest))
+        .await?;
+    drop(follower);
+    let mut follower = Disk::open(dir.path(), 2, GROUP, false, 3)?;
+    assert_eq!(follower.applied_state().await?.0, meta.last_log_id);
     let Outcome::Object(obj) = follower.query(&Command::Get {
         key: "workspace/128".into(),
     })?
     else {
-        panic!("last snapshot object missing")
+        anyhow::bail!("last snapshot object missing")
     };
     assert_eq!(obj.version, 129);
     assert_eq!(obj.value, row);
     Ok(())
 }
 
-#[test]
-fn incomplete_reordered_and_corrupt_chunks_never_install_a_snapshot() -> Result<()> {
-    let expected = vec![27u8; CHUNK + 100];
-    let mut writer = Writer::new()?;
-    writer.push("cart", 8129, &expected)?;
-    let src = writer.finish();
-    let mut msg = Message::default();
-    msg.set_msg_type(MessageType::MsgSnapshot);
-    msg.from = 1;
-    msg.to = 2;
-    msg.mut_snapshot().data = postcard::to_allocvec(&src.descriptor)?;
-    let msg = msg.write_to_bytes()?;
-    let mut data = vec![0; src.descriptor.length as usize];
-    src.read_chunk(0, &mut data)?;
-    let inbox = Inbox::default();
-    let push = |offset: usize, data: &[u8]| {
-        inbox.push(
-            &postcard::to_allocvec(&Fragment {
-                message: &msg,
-                offset: offset as u64,
-                data,
-            })?,
-            |_| Ok(()),
-        )
-    };
-    assert!(push(CHUNK, &data[CHUNK..]).is_err());
-    assert!(push(0, &data[..CHUNK])?.is_none());
-    assert!(push(CHUNK - 1, &data[CHUNK..]).is_err());
-    let mut corrupt = data[CHUNK..].to_vec();
-    corrupt[0] ^= 1;
-    assert!(push(CHUNK, &corrupt).is_err());
-    assert!(push(0, &data[..CHUNK])?.is_none());
-    let (_, received) = push(CHUNK, &data[CHUNK..])?.context("missing snapshot")?;
-    let mut rows = 0;
-    received.apply(|key, version, value| {
-        assert_eq!((key, version, value), ("cart", 8129, expected.as_slice()));
-        rows += 1;
-        Ok(())
-    })?;
-    assert_eq!(rows, 1);
+#[tokio::test]
+async fn truncated_corrupt_reordered_and_metadata_mismatched_files_leave_applied_state_intact()
+-> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut disk = Disk::open(dir.path(), 1, GROUP, true, 3)?;
+    let initial = meta(10);
+    let mut writer = Writer::new(GROUP, &initial)?;
+    writer.push("old", 10, b"cart")?;
+    disk.install_snapshot(&initial, writer.finish()?).await?;
+    let next = meta(20);
+    let mut writer = Writer::new(GROUP, &next)?;
+    writer.push("a", 11, &[5; 100])?;
+    writer.push("b", 12, &[6; 100])?;
+    let src = writer.finish()?;
+    let bytes = src.read_chunk(0, src.len().await? as usize).await?;
+    let mut corrupt = bytes.clone();
+    corrupt[15] ^= 1;
+    let len = u32::from_le_bytes(bytes[..4].try_into()?) as usize + 4;
+    let mut reordered = bytes.clone();
+    reordered[..len * 2].rotate_left(len);
+    for (candidate, contents) in [
+        (next.clone(), &bytes[..bytes.len() - 1]),
+        (next.clone(), &corrupt),
+        (next.clone(), &reordered),
+        (meta(21), &bytes),
+    ] {
+        let mut file = tempfile::tempfile()?;
+        file.write_all(contents)?;
+        assert!(
+            disk.install_snapshot(&candidate, SnapshotFile::new(file))
+                .await
+                .is_err()
+        );
+        assert_eq!(disk.applied_state().await?.0, initial.last_log_id);
+        assert_eq!(disk.get_current_snapshot().await?.unwrap().meta, initial);
+        assert!(matches!(
+            disk.query(&Command::Get { key: "old".into() })?,
+            Outcome::Object(_)
+        ));
+        assert!(matches!(
+            disk.query(&Command::Get { key: "a".into() })?,
+            Outcome::Missing
+        ));
+    }
+    disk.install_snapshot(&next, src).await?;
+    assert_eq!(disk.applied_state().await?.0, next.last_log_id);
+    assert!(matches!(
+        disk.query(&Command::Get { key: "old".into() })?,
+        Outcome::Missing
+    ));
     Ok(())
 }

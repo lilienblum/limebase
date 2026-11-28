@@ -1,5 +1,75 @@
 use super::*;
 
+#[tokio::test]
+async fn replica_read_reuses_only_the_healthy_verified_position() -> Result<()> {
+    use object_store::{
+        memory::InMemory,
+        throttle::{ThrottleConfig, ThrottledStore},
+    };
+
+    let authority = Database::new(Arc::new(InMemory::new()), "data".into(), [3; 32]);
+    authority.execute("CREATE TABLE t (x)", ()).await?;
+    for _ in 0..6 {
+        authority.execute("INSERT INTO t VALUES (1)", ()).await?;
+    }
+    let disk = Arc::new(ThrottledStore::new(
+        InMemory::new(),
+        ThrottleConfig::default(),
+    ));
+    let local = crate::ReadReplica::on_demand_handle(&authority, disk.clone());
+    let mut replica = crate::ReadReplica::resume_for(&authority, local.clone()).await?;
+    while let Some(change) = authority.change_after(replica.position()).await? {
+        replica.apply_change(change).await?;
+    }
+    let position = replica.position().unwrap();
+    assert_eq!(position.revision, 7);
+    let (reader, _) = authority.replica_readers(&local)?;
+    let cache = Default::default();
+    drop(reader.begin_verified_replica_read(&cache, position).await?);
+
+    // The next slot is inside the publication window. A hot read needs no
+    // metadata probes, even when every GET on the mirror's disk is stalled.
+    disk.config_mut(|cfg| cfg.wait_get_per_call = Duration::from_secs(30));
+    let read = tokio::time::timeout(
+        Duration::from_secs(1),
+        reader.begin_verified_replica_read(&cache, position),
+    )
+    .await??;
+    assert_eq!(
+        read.query("SELECT count(*) FROM t", ())
+            .await?
+            .next()
+            .await?
+            .unwrap()
+            .get::<i64>(0)?,
+        6
+    );
+
+    // A different UUID at the same revision must take the normal scan.
+    disk.config_mut(|cfg| cfg.wait_get_per_call = Duration::ZERO);
+    disk.put(
+        &local.record_path(position.revision + 1),
+        b"damaged".as_slice().into(),
+    )
+    .await?;
+    let other = Receipt {
+        id: Uuid::new_v4(),
+        ..position
+    };
+    assert!(
+        reader
+            .begin_verified_replica_read(&cache, other)
+            .await
+            .is_err()
+    );
+    assert!(!local.replica_available());
+    assert!(matches!(
+        reader.begin_verified_replica_read(&cache, position).await,
+        Err(crate::Error::ReplicaWarming)
+    ));
+    Ok(())
+}
+
 #[test]
 fn preferred_leaders_validate_and_normalize_advertised_addresses() -> Result<()> {
     let directory = tempfile::tempdir()?;
