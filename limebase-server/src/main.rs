@@ -77,6 +77,9 @@ struct Serve {
     /// This node's directly reachable HTTP(S) base URL, including its mount path.
     #[arg(long)]
     node_url: Option<reqwest::Url>,
+    /// Prefer this member's advertised URL in elections. Repeat in priority order on every node.
+    #[arg(long = "preferred-leader", value_name = "URL", requires = "node_url")]
+    preferred_leaders: Vec<reqwest::Url>,
     /// Directory for this node's identity and local replica (default: ./replica).
     #[arg(long)]
     cluster_local_dir: Option<PathBuf>,
@@ -179,6 +182,7 @@ impl Serve {
         if let Some(peer) = &mut peer {
             peer.transport = Some(cli_peer_transport()?);
             peer.commit_durability = durability;
+            peer.preferred_leaders = self.preferred_leaders;
         } else {
             config.checkpoint_index = Some("limebase-checkpoint-index".into());
         }

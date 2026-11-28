@@ -1,13 +1,9 @@
 //! HTTP mounts for a node serving several named databases.
-use std::{
-    collections::BTreeMap,
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 
 use crate::{
     Database,
-    cluster::{Cluster, Coordinator, DatabaseName, MemberConfig},
+    cluster::{Cluster, ClusterConfig, Coordinator, DatabaseName},
 };
 use anyhow::{Context, Result, ensure};
 use axum::{Router, extract::State, http::StatusCode, routing::get};
@@ -55,12 +51,12 @@ pub(super) fn check_named_prefixes(databases: &BTreeMap<DatabaseName, Database>)
 pub(super) fn named_cluster_router(
     coordination: &Database,
     databases: BTreeMap<DatabaseName, Database>,
-    local_dir: &Path,
     client_token: &str,
-    config: MemberConfig,
+    config: ClusterConfig,
 ) -> Result<(Router, Vec<Cluster>)> {
+    let local_dir = config.replica_directory.clone();
     let single_node = config.single_node;
-    let peer_token = Arc::new(config.token.clone());
+    let peer_token = Arc::new(config.replication_token.clone());
     let first_name = databases
         .keys()
         .next()
@@ -68,14 +64,13 @@ pub(super) fn named_cluster_router(
     let coordinator = Coordinator::new(
         coordination,
         coordination.storage_prefix().clone(),
-        local_dir,
         config,
         Some(first_name.clone()),
     )?;
     let mut clusters = Vec::with_capacity(databases.len());
     let mut routes = Router::new();
     for (name, db) in databases {
-        let cluster = Cluster::attach(&coordinator, db, local_dir, Some(&name))?;
+        let cluster = Cluster::attach(&coordinator, db, &local_dir, Some(&name))?;
         routes = routes.nest(&name.mount_path(), cluster.router(client_token.to_owned())?);
         clusters.push(cluster);
     }

@@ -5,24 +5,42 @@ impl Coordinator {
     pub(crate) fn new(
         authority: &Database,
         deployment_prefix: object_store::path::Path,
-        root: &Path,
-        config: MemberConfig,
+        config: ClusterConfig,
         probe_mount: Option<DatabaseName>,
     ) -> Result<Self> {
-        let MemberConfig {
-            node: mut node_url,
-            token: replication_token,
+        let ClusterConfig {
+            mut node_url,
+            replica_directory,
+            preferred_leaders,
+            replication_token,
             transport,
-            durability,
+            commit_durability: durability,
             single_node,
         } = config;
         validate_token(&replication_token)?;
         discovery::normalize(&mut node_url)?;
+        ensure!(
+            !single_node || preferred_leaders.is_empty(),
+            "preferred leaders require a multi-node cluster"
+        );
+        let mut leader_ranks = std::collections::HashMap::new();
+        for (rank, mut url) in preferred_leaders.into_iter().enumerate() {
+            discovery::normalize(&mut url).context("invalid preferred leader URL")?;
+            ensure!(
+                leader_ranks.insert(url.clone(), rank).is_none(),
+                "duplicate preferred leader: {url}"
+            );
+        }
         let deployment = deployment_prefix.to_string();
         let election =
             ClusterElection::new(authority, deployment_prefix, node_url.to_string(), FAILOVER)?;
-        let id = discovery::node_id(root)?;
+        let transport = match transport {
+            Some(peer) => peer,
+            None => PeerTransport::from_builder(PeerTransport::direct_builder)?,
+        };
+        let id = discovery::node_id(&replica_directory)?;
         let state = Arc::new(Control {
+            preferred_leaders: leader_ranks,
             durability,
             single_node,
             probe_mount,

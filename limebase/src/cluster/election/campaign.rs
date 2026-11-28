@@ -23,6 +23,9 @@ struct FailureWindow {
 
 async fn approve(state: &Control, peer: &Url, window: &FailureWindow) -> Option<u64> {
     let status = state.peer_status(peer).await?;
+    if status.leaving {
+        return None;
+    }
     let offer = status.campaign?;
     let directory = state.authoritative_directory()?;
     if !state.is_active_voter(&directory)
@@ -184,13 +187,14 @@ async fn canvass(state: &Control, window: &FailureWindow) {
     peers.sort();
     let split = peers.partition_point(|p| p < &state.node);
     peers.rotate_left(split);
-    let best = std::sync::Mutex::new(None::<(u64, Url)>);
+    peers.sort_by_key(|peer| state.leader_rank(peer));
+    let best = std::sync::Mutex::new(None::<(usize, u64, Url)>);
     let sweep = async {
         loop {
             let mut checks = stream::iter(peers.clone())
                 .map(|peer| async move {
                     let score = approve(state, &peer, window).await?;
-                    Some((score, peer))
+                    Some((state.leader_rank(&peer), score, peer))
                 })
                 .buffer_unordered(8);
             while let Some(result) = checks.next().await {
@@ -208,11 +212,14 @@ async fn canvass(state: &Control, window: &FailureWindow) {
         loop {
             tokio::time::sleep(TICK).await;
             let preferred = best.lock().unwrap().clone();
-            if let Some((_, peer)) = preferred
+            if let Some((_, _, peer)) = preferred
                 && approve(state, &peer, window).await.is_none()
             {
                 let mut best = best.lock().unwrap();
-                if best.as_ref().is_some_and(|(_, current)| *current == peer) {
+                if best
+                    .as_ref()
+                    .is_some_and(|(_, _, current)| *current == peer)
+                {
                     *best = None;
                 }
             }
@@ -235,7 +242,7 @@ async fn preferred_replacement(
         return false;
     };
     state
-        .preferred_candidate(Some(leader), since + 2 * FAILOVER, |peer| {
+        .preferred_candidate(Some(leader), since + 2 * FAILOVER, score, |peer| {
             peer.directory_version == Some(version)
                 && peer.campaign.is_some_and(|c| {
                     c.majority
@@ -243,9 +250,6 @@ async fn preferred_replacement(
                         && c.proposal.incumbent == leader.as_str()
                         && c.proposal.candidate == peer.node
                 })
-                && peer
-                    .latency_us
-                    .is_some_and(|other| (other, peer.node.as_str()) < (score, state.node.as_str()))
         })
         .await
 }
@@ -261,6 +265,7 @@ pub(super) fn next_probe_at(scheduled: Instant, expiry: Option<Instant>) -> Inst
 pub(in crate::cluster) async fn elect(state: Arc<Control>, mut election: ClusterElection) {
     let started = Instant::now();
     let mut last_incumbent = started;
+    let mut vacancy_since = None;
     let mut hints = state.hints.subscribe();
     let mut next_probe = started;
     loop {
@@ -292,21 +297,25 @@ pub(in crate::cluster) async fn elect(state: Arc<Control>, mut election: Cluster
                     && !state.leaving.load(std::sync::atomic::Ordering::Acquire) =>
             {
                 election
-                    .tick_if_preferred(state.preferred_candidate(
-                        None,
-                        last_incumbent + FAILOVER,
-                        |peer| {
-                            peer.latency_us.is_some_and(|other| {
-                                (other, peer.node.as_str()) < (score, state.node.as_str())
-                            })
-                        },
-                    ))
+                    .tick_if_preferred(async {
+                        let since = if state.preferred_leaders.is_empty() {
+                            last_incumbent
+                        } else {
+                            *vacancy_since.get_or_insert_with(Instant::now)
+                        };
+                        state
+                            .preferred_candidate(None, since + FAILOVER, score, |_| true)
+                            .await
+                    })
                     .await
             }
             _ => election.tick(false).await,
         };
         match result {
             Ok(status) => {
+                if status.leader.is_some() {
+                    vacancy_since = None;
+                }
                 let sample = status.probe_latency.as_micros().min(u64::MAX as u128) as u64;
                 let latency_us = previous.map_or(sample, |prev| {
                     ((u128::from(prev) * 3 + u128::from(sample)) / 4) as u64

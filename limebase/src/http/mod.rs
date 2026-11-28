@@ -8,7 +8,8 @@ mod peers;
 mod service;
 #[cfg(test)]
 mod tests;
-pub use service::{ClusterConfig, Limebase, LimebaseConfig};
+pub use crate::cluster::ClusterConfig;
+pub use service::{Limebase, LimebaseConfig};
 
 use std::{
     collections::HashMap,

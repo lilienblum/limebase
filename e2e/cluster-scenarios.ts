@@ -30,7 +30,12 @@ export async function clusterWorkspace(
   const nodeDir = (url: string) => join(root, new URL(url).port);
   const startNode = async (
     url: string,
-    options: { listen?: string; env?: NodeJS.ProcessEnv; cwd?: string } = {},
+    options: {
+      listen?: string;
+      env?: NodeJS.ProcessEnv;
+      cwd?: string;
+      preferredLeaders?: string[];
+    } = {},
   ) => {
     const cwd = options.cwd ?? nodeDir(url);
     await mkdir(cwd, { recursive: true });
@@ -40,6 +45,10 @@ export async function clusterWorkspace(
         ...databases.flatMap((name) => ["--database", name]),
         "--node-url",
         url,
+        ...(options.preferredLeaders ?? []).flatMap((leader) => [
+          "--preferred-leader",
+          leader,
+        ]),
       ],
       {
         cwd,

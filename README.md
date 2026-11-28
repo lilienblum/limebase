@@ -94,10 +94,13 @@ Give every member the same bucket, prefix, encryption key, client token, and sep
 ```sh
 limebase --listen 0.0.0.0:8080 --s3 \
   --node-url https://node-a.example.com --cluster-local-dir ./replica \
+  --preferred-leader https://node-a.example.com --preferred-leader https://node-b.example.com \
   --prefix tenants --database main --database reports
 ```
 
 The example stores the databases under `tenants/main/` and `tenants/reports/`. They share one elected leader and client token, and each has its own SQL tables and commit revisions. Declare the same names on every member. An unnamed database uses the storage prefix itself. The same `--prefix` and `--database` flags work on a standalone server.
+
+The optional `--preferred-leader` flags favor node A, then node B, during elections. Supply the same order on every member, using each node’s advertised URL including its mount path. If both nodes are offline, other members can take over using the usual bucket-latency ranking. A returning preferred node rejoins as a follower while the current leader is healthy. Preferences are best effort during partitions and preserve the lease and voting rules. Embedded services can set `ClusterConfig::preferred_leaders` to the same ordered URLs.
 
 | Cluster URL on the load balancer                              | Behavior                                                                             |
 | ------------------------------------------------------------- | ------------------------------------------------------------------------------------ |

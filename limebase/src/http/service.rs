@@ -7,55 +7,13 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use axum::Router;
 use hyper_util::service::TowerToHyperService;
-use url::Url;
 
 use crate::{
     Database,
-    cluster::{
-        Cluster, CommitDurability, DatabaseName, MemberConfig, PeerTransport, validate_token,
-    },
+    cluster::{Cluster, ClusterConfig, DatabaseName, validate_token},
 };
 
 use super::databases::{check_named_prefixes, local_directory, named_cluster_router};
-
-/// Peer settings for a clustered service. The advertised URL includes the host application's mount.
-pub struct ClusterConfig {
-    pub node_url: Url,
-    pub replica_directory: PathBuf,
-    pub replication_token: String,
-    /// Supply a client configured by the host to override the direct peer transport.
-    pub transport: Option<PeerTransport>,
-    pub commit_durability: CommitDurability,
-    single_node: bool,
-}
-
-impl ClusterConfig {
-    pub fn new(
-        node_url: Url,
-        replica_directory: impl Into<PathBuf>,
-        replication_token: impl Into<String>,
-    ) -> Self {
-        Self {
-            node_url,
-            replica_directory: replica_directory.into(),
-            replication_token: replication_token.into(),
-            transport: None,
-            commit_durability: CommitDurability::Local,
-            single_node: false,
-        }
-    }
-    /// Run one bucket-backed server with a persistent writer directory and no peer connections.
-    pub fn single_node(directory: PathBuf) -> Result<Self> {
-        let id = crate::cluster::node_id(&directory)?;
-        let mut config = Self::new(
-            Url::parse(&format!("http://{id}.invalid/"))?,
-            directory,
-            uuid::Uuid::new_v4().to_string(),
-        );
-        config.single_node = true;
-        Ok(config)
-    }
-}
 
 /// Storage and authentication supplied by the embedding application.
 pub struct LimebaseConfig {
@@ -168,28 +126,11 @@ impl Limebase {
                 members: Vec::new(),
             });
         };
-        let transport = match cluster.transport {
-            Some(transport) => transport,
-            None => PeerTransport::from_builder(PeerTransport::direct_builder)?,
-        };
-        let member_config = MemberConfig {
-            node: cluster.node_url,
-            token: cluster.replication_token,
-            transport,
-            durability: cluster.commit_durability,
-            single_node: cluster.single_node,
-        };
         let (router, members) = if named.is_empty() {
-            let member = Cluster::open_member(database, &cluster.replica_directory, member_config)?;
+            let member = Cluster::open_configured(database, cluster)?;
             (member.router(client_token)?, vec![member])
         } else {
-            named_cluster_router(
-                &database,
-                named,
-                &cluster.replica_directory,
-                &client_token,
-                member_config,
-            )?
+            named_cluster_router(&database, named, &client_token, cluster)?
         };
         Ok(Self { router, members })
     }

@@ -1,5 +1,37 @@
 use super::*;
 
+#[test]
+fn preferred_leaders_validate_and_normalize_advertised_addresses() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let authority = Database::new(
+        Arc::new(crate::object_store::memory::InMemory::new()),
+        "notes".into(),
+        [7; 32],
+    );
+    let node = Url::parse("http://one.test/api/")?;
+    for (addresses, expected) in [
+        (
+            vec!["http://one.test/api", "http://one.test/api/"],
+            "duplicate preferred leader",
+        ),
+        (
+            vec!["http://one.test/api?tenant=other"],
+            "invalid preferred leader URL",
+        ),
+    ] {
+        let mut config = ClusterConfig::new(node.clone(), directory.path(), "peers");
+        config.preferred_leaders = addresses
+            .into_iter()
+            .map(Url::parse)
+            .collect::<Result<_, _>>()?;
+        let err = Cluster::open_configured(authority.clone(), config)
+            .err()
+            .expect("invalid list");
+        assert!(err.to_string().contains(expected), "{err}");
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn simultaneous_stream_failures_wake_the_shared_election_once() -> Result<()> {
     let directory = tempfile::tempdir()?;
@@ -73,16 +105,9 @@ async fn same_term_readoption_replaces_the_hrana_writer_and_expires_its_sessions
     let directory = tempfile::tempdir()?;
     let store = Arc::new(InMemory::new());
     let authority = Database::new(store.clone(), "notes".into(), [17; 32]);
-    let member = Cluster::open_member(
+    let member = Cluster::open_configured(
         authority.clone(),
-        directory.path(),
-        MemberConfig {
-            node: Url::parse("http://one.test/")?,
-            token: "peers".into(),
-            transport: PeerTransport::from_builder(PeerTransport::direct_builder)?,
-            durability: CommitDurability::Local,
-            single_node: true,
-        },
+        ClusterConfig::single_node(directory.path().to_owned())?,
     )?;
     let mut roles = member.0.state.elected.subscribe();
     let app = TowerToHyperService::new(member.router("client".into())?);

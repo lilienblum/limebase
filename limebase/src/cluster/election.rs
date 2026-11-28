@@ -225,43 +225,59 @@ impl Control {
         (reply.node == url.as_str() && reply.deployment == self.deployment).then_some(reply)
     }
 
-    /// Stop as soon as a higher-priority candidate responds. Start after our
-    /// own address so a simultaneous election spreads probes across members.
+    fn leader_rank(&self, address: &Url) -> usize {
+        self.preferred_leaders
+            .get(address)
+            .copied()
+            .unwrap_or(self.preferred_leaders.len())
+    }
+
+    /// Before the first election the directory can be empty. Configured URLs
+    /// can establish preference then, but confer no votes or lease authority.
     async fn preferred_candidate(
         &self,
         exclude: Option<&Url>,
         deadline: Instant,
-        outranks_us: impl Fn(PeerStatus) -> bool,
+        score: u64,
+        eligible: impl Fn(PeerStatus) -> bool,
     ) -> bool {
-        use futures_util::{StreamExt, stream::FuturesUnordered};
         if Instant::now() >= deadline {
             return true;
         }
-        let mut addresses: Vec<_> = self
-            .peer_addresses()
-            .into_iter()
-            .map(|(_, url)| url)
-            .collect();
-        addresses.sort();
-        let start = addresses.partition_point(|peer| peer < &self.node);
-        let mut peers = addresses[start..]
+        let rank = self.leader_rank(&self.node);
+        let mut peers: Vec<_> = self
+            .preferred_leaders
             .iter()
-            .chain(&addresses[..start])
-            .filter(|peer| Some(*peer) != exclude);
-        let mut replies: FuturesUnordered<_> = peers
-            .by_ref()
-            .take(8)
-            .map(|peer| self.peer_status(peer))
+            .filter(|(url, priority)| **priority < rank && Some(*url) != exclude)
+            .map(|(url, &priority)| (priority, url.clone()))
             .collect();
-        // A mostly unreachable membership must still let a single surviving
-        // node campaign when the existing preference grace period expires.
+        peers.sort_unstable_by_key(|(priority, _)| *priority);
+        if rank == self.preferred_leaders.len() {
+            let mut others: Vec<_> = self
+                .peer_addresses()
+                .into_iter()
+                .map(|(_, url)| url)
+                .filter(|url| Some(url) != exclude && !self.preferred_leaders.contains_key(url))
+                .collect();
+            others.sort();
+            let start = others.partition_point(|peer| peer < &self.node);
+            others.rotate_left(start);
+            peers.extend(others.into_iter().map(|url| (rank, url)));
+        }
+        let mut replies = stream::iter(peers)
+            .map(|(peer_rank, url)| async move {
+                let peer = self.peer_status(&url).await?;
+                let latency = peer.latency_us?;
+                let better = (peer_rank, latency, &url) < (rank, score, &self.node);
+                (better && !peer.leaving).then_some(peer)
+            })
+            .buffer_unordered(8);
+        // Even inconsistent preference lists or an unresponsive preferred
+        // candidate must eventually allow a survivor to acquire a vacant lease.
         tokio::time::timeout_at(deadline.into(), async {
             while let Some(reply) = replies.next().await {
-                if reply.is_some_and(&outranks_us) {
+                if reply.is_some_and(&eligible) {
                     return false;
-                }
-                if let Some(peer) = peers.next() {
-                    replies.push(self.peer_status(peer));
                 }
             }
             true
@@ -272,7 +288,9 @@ impl Control {
 
     pub(super) fn campaign(&self, view: &Elected) -> Option<Campaign> {
         let directory = self.authoritative_directory()?;
-        if !self.is_active_voter(&directory) {
+        if self.leaving.load(std::sync::atomic::Ordering::Acquire)
+            || !self.is_active_voter(&directory)
+        {
             return None;
         }
         let mut ballots = self.ballots.lock().unwrap();

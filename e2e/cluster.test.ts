@@ -8,12 +8,59 @@ import {
   leaderOf,
   nodeAddresses,
   testCluster,
+  waitForMembers,
 } from "./cluster-scenarios";
 import { buildTestServer, eventually, workspace } from "./fixtures";
 
 describe.serial("Filesystem cluster", () => {
   buildTestServer();
   testCluster(clusterWorkspace);
+
+  test("preferred leaders win in order and a returning member keeps the healthy leader", async () => {
+    const { startNode } = await clusterWorkspace("preferred-leaders");
+    const members = nodeAddresses(3).map((origin) => origin + "/storage");
+    const [primary, secondary, fallback] = members;
+    const options = { preferredLeaders: [primary + "/", secondary] };
+    const [first, second] = await Promise.all(
+      members.map((url) => startNode(url, options)),
+    );
+    expect(await leaderOf(members)).toBe(primary);
+    await waitForMembers(primary, members, true);
+    await execute(fallback, "CREATE TABLE notes(body TEXT)", {
+      durability: "bucket",
+    });
+
+    await first.stop("SIGKILL");
+    expect(await leaderOf([secondary, fallback])).toBe(secondary);
+    await eventually(() => expectNotes(fallback, []));
+    await execute(fallback, "INSERT INTO notes VALUES ('second')", {
+      durability: "bucket",
+    });
+    await second.stop("SIGKILL");
+    expect(await leaderOf([fallback])).toBe(fallback);
+    await eventually(() => expectNotes(fallback, ["second"]));
+
+    await startNode(primary, options);
+    await eventually(() => expectNotes(primary, ["second"], true));
+    expect(await leaderOf([primary, fallback])).toBe(fallback);
+    await execute(primary, "INSERT INTO notes VALUES ('returned')");
+    await expectNotes(fallback, ["second", "returned"]);
+  }, 120_000);
+
+  test("conflicting preferred leaders still converge on a writable cluster", async () => {
+    const { startNode } = await clusterWorkspace("conflicting-leaders");
+    const [a, b] = nodeAddresses(2);
+    await Promise.all([
+      startNode(a, { preferredLeaders: [b] }),
+      startNode(b, { preferredLeaders: [a] }),
+    ]);
+    const leader = await leaderOf([a, b]);
+    const follower = leader === a ? b : a;
+    await eventually(() => execute(follower, "SELECT 1"));
+    await execute(follower, "CREATE TABLE notes(body TEXT)");
+    await execute(follower, "INSERT INTO notes VALUES ('forwarded')");
+    await expectNotes(leader, ["forwarded"]);
+  }, 30_000);
 
   test("concurrent writers commit different rows and an empty node recovers both", async () => {
     const { startNode } = await clusterWorkspace("mvcc-recovery");

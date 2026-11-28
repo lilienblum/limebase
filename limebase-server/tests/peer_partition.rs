@@ -16,7 +16,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use limebase::{
-    Database,
+    ClusterConfig, Database,
     cluster::{Cluster, Route},
 };
 use object_store::{memory::InMemory, path::Path};
@@ -98,15 +98,14 @@ async fn one_way_majority_replaces_a_live_writer_but_a_single_voter_cannot() -> 
     let store = Arc::new(InMemory::new());
     let db = || Database::new(store.clone(), Path::from("partition"), [42; 32]);
     let open = |i: usize| {
-        Cluster::open(
-            db(),
-            root.path().join(i.to_string()),
-            urls[i].clone(),
-            "peers".into(),
-        )
+        let mut config =
+            ClusterConfig::new(urls[i].clone(), root.path().join(i.to_string()), "peers");
+        // B is first choice but cannot replace a live owner without a majority.
+        config.preferred_leaders = vec![urls[1].clone(), urls[2].clone()];
+        Cluster::open_configured(db(), config)
     };
     // Start the incumbent ahead of its followers so its identity is fixed.
-    let incumbent = open(0).await?;
+    let incumbent = open(0)?;
     let block_writer = Arc::new(AtomicBool::new(false));
     let incumbent_server = tokio::spawn(
         axum::serve(
@@ -120,7 +119,7 @@ async fn one_way_majority_replaces_a_live_writer_but_a_single_voter_cannot() -> 
         .execute("CREATE TABLE notes AS SELECT 42 AS answer", ())
         .await?;
     let original_epoch = writer.cluster_epoch().await?;
-    let voter = open(1).await?;
+    let voter = open(1)?;
     let block_voter = Arc::new(AtomicBool::new(false));
     let voter_server = tokio::spawn(
         axum::serve(
@@ -197,7 +196,7 @@ async fn one_way_majority_replaces_a_live_writer_but_a_single_voter_cannot() -> 
     // B can reach C, but C cannot reach B. C must collect B's vote along B's
     // outgoing path. Waiting for C to fetch B's observations would deadlock.
     block_writer.store(false, Ordering::Relaxed);
-    let candidate = open(2).await?;
+    let candidate = open(2)?;
     let block_candidate = Arc::new(AtomicBool::new(false));
     let candidate_server = tokio::spawn(
         axum::serve(

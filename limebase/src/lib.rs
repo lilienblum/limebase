@@ -26,10 +26,12 @@
 
 #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
 pub mod cluster;
+#[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
+pub use cluster::ClusterConfig;
 #[cfg(all(feature = "http", not(target_arch = "wasm32")))]
 pub mod http;
 #[cfg(all(feature = "http", not(target_arch = "wasm32")))]
-pub use http::{ClusterConfig, Limebase, LimebaseConfig};
+pub use http::{Limebase, LimebaseConfig};
 #[cfg(not(target_arch = "wasm32"))]
 pub mod sql;
 

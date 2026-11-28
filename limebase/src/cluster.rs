@@ -27,8 +27,6 @@ mod replication;
 mod stream;
 mod transport;
 pub use databases::DatabaseName;
-#[cfg(feature = "http")]
-pub(crate) use discovery::node_id;
 pub use discovery::{Arrival, Endorsement, PeerDirectory, Proposal};
 pub use election::{Vote, Writer};
 pub use maintenance::{Identity, Probe};
@@ -59,12 +57,47 @@ pub enum CommitDurability {
     Bucket,
 }
 
-pub(crate) struct MemberConfig {
-    pub node: Url,
-    pub token: String,
-    pub transport: PeerTransport,
-    pub durability: CommitDurability,
-    pub single_node: bool,
+/// Peer settings for a clustered service. The advertised URL includes the host application's mount.
+pub struct ClusterConfig {
+    pub node_url: Url,
+    /// Advertised member URLs in election preference order, highest first.
+    /// Use the same order on every member. A healthy leader keeps its lease.
+    pub preferred_leaders: Vec<Url>,
+    pub replica_directory: PathBuf,
+    pub replication_token: String,
+    /// Supply a client configured by the host to override the direct peer transport.
+    pub transport: Option<PeerTransport>,
+    pub commit_durability: CommitDurability,
+    pub(crate) single_node: bool,
+}
+
+impl ClusterConfig {
+    pub fn new(
+        node_url: Url,
+        replica_directory: impl Into<PathBuf>,
+        replication_token: impl Into<String>,
+    ) -> Self {
+        Self {
+            node_url,
+            preferred_leaders: Vec::new(),
+            replica_directory: replica_directory.into(),
+            replication_token: replication_token.into(),
+            transport: None,
+            commit_durability: CommitDurability::Local,
+            single_node: false,
+        }
+    }
+    /// Run one bucket-backed server with a persistent writer directory and no peer connections.
+    pub fn single_node(directory: PathBuf) -> Result<Self> {
+        let id = discovery::node_id(&directory)?;
+        let mut config = Self::new(
+            Url::parse(&format!("http://{id}.invalid/"))?,
+            directory,
+            uuid::Uuid::new_v4().to_string(),
+        );
+        config.single_node = true;
+        Ok(config)
+    }
 }
 
 struct Runtime<S> {
@@ -85,6 +118,7 @@ pub struct Coordinator(Arc<Runtime<Control>>);
 
 struct Control {
     durability: CommitDurability,
+    preferred_leaders: std::collections::HashMap<Url, usize>,
     single_node: bool,
     maintenance: maintenance::Observations,
     probe_mount: Option<DatabaseName>,
@@ -181,14 +215,10 @@ impl Cluster {
         node_url: Url,
         replication_token: String,
     ) -> Result<Self> {
-        Self::open_with_transport(
+        Self::open_configured(
             authority,
-            local_dir,
-            node_url,
-            replication_token,
-            PeerTransport::from_builder(PeerTransport::direct_builder)?,
+            ClusterConfig::new(node_url, local_dir.as_ref(), replication_token),
         )
-        .await
     }
 
     /// Start a member using the host's explicit peer transport.
@@ -218,31 +248,17 @@ impl Cluster {
         transport: PeerTransport,
         durability: CommitDurability,
     ) -> Result<Self> {
-        Self::open_member(
-            authority,
-            local_dir.as_ref(),
-            MemberConfig {
-                node: node_url,
-                token: replication_token,
-                transport,
-                durability,
-                single_node: false,
-            },
-        )
+        let mut config = ClusterConfig::new(node_url, local_dir.as_ref(), replication_token);
+        config.transport = Some(transport);
+        config.commit_durability = durability;
+        Self::open_configured(authority, config)
     }
 
-    pub(crate) fn open_member(
-        authority: Database,
-        local_dir: &Path,
-        config: MemberConfig,
-    ) -> Result<Self> {
-        let coordinator = Coordinator::new(
-            &authority,
-            authority.storage_prefix().clone(),
-            local_dir,
-            config,
-            None,
-        )?;
+    /// Start a member with cluster-wide election preferences and host-supplied settings.
+    pub fn open_configured(authority: Database, config: ClusterConfig) -> Result<Self> {
+        let local_dir = config.replica_directory.clone();
+        let coordinator =
+            Coordinator::new(&authority, authority.storage_prefix().clone(), config, None)?;
         Self::attach(&coordinator, authority, local_dir, None)
     }
 
