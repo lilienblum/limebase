@@ -1,0 +1,133 @@
+backend,run,state,clients,workload,samples,ops_per_s,p50_ms,p95_ms,launch_p95_ms,round1_ops_per_s,round2_ops_per_s,round3_ops_per_s
+libSQL 0.24.32,WAL NORMAL,hot,1,overhead,48,2453.596,0.362,0.517,,2418.166,2350.306,2606.323
+libSQL 0.24.32,WAL NORMAL,hot,1,browse,72,2382.528,0.38,0.543,,2493.021,2510.482,2175.251
+libSQL 0.24.32,WAL NORMAL,hot,1,history,72,2388.763,0.395,0.5,,2580.148,2288.384,2318.486
+libSQL 0.24.32,WAL NORMAL,hot,1,checkout,72,1319.229,0.649,0.866,,1527.953,1485.244,1056.753
+libSQL 0.24.32,WAL NORMAL,hot,1,mixed,144,1994.207,0.428,0.772,,1850.742,2058.036,2091.465
+libSQL 0.24.32,WAL NORMAL,hot,8,overhead,48,3134.54,2.126,3.511,,3249.226,3137.588,3024.837
+libSQL 0.24.32,WAL NORMAL,hot,8,browse,72,3101.994,2.241,4.572,,3690.793,3555.161,2410.253
+libSQL 0.24.32,WAL NORMAL,hot,8,history,72,3580.249,2.103,2.946,,3688.785,3491.269,3566.21
+libSQL 0.24.32,WAL NORMAL,hot,8,checkout,72,573.282,14.049,14.54,,558.865,564.392,598.135
+libSQL 0.24.32,WAL NORMAL,hot,8,mixed,144,2176.658,1.49,10.609,,2211.476,2153.887,2165.458
+libSQL 0.24.32,WAL NORMAL,fresh-connection,1,browse,20,1695.083,0.579,0.72,,1695.083,,
+libSQL 0.24.32,WAL NORMAL,fresh-connection,1,checkout,20,1325.593,0.71,0.975,,1325.593,,
+libSQL 0.24.32,WAL FULL,hot,1,overhead,48,2758.759,0.336,0.469,,2457.191,2613.045,3358.17
+libSQL 0.24.32,WAL FULL,hot,1,browse,72,2480.791,0.385,0.48,,2379.33,2422.112,2658.568
+libSQL 0.24.32,WAL FULL,hot,1,history,72,2154.213,0.429,0.634,,2153.207,2046.05,2275.573
+libSQL 0.24.32,WAL FULL,hot,1,checkout,72,1292.563,0.726,1.125,,1237.589,1283.291,1362.952
+libSQL 0.24.32,WAL FULL,hot,1,mixed,144,2092.177,0.384,0.829,,2005.585,2028.816,2260.361
+libSQL 0.24.32,WAL FULL,hot,8,overhead,48,3716.069,1.821,3.171,,3451.686,3989.569,3746.195
+libSQL 0.24.32,WAL FULL,hot,8,browse,72,3600.555,2.068,2.9,,3717.616,3665.731,3431.493
+libSQL 0.24.32,WAL FULL,hot,8,history,72,3584.192,2.073,2.832,,3637.535,3528.418,3588.293
+libSQL 0.24.32,WAL FULL,hot,8,checkout,72,528.92,14.825,15.681,,520.863,522.702,543.802
+libSQL 0.24.32,WAL FULL,hot,8,mixed,144,2022.936,1.104,13.141,,2044.652,1990.483,2034.498
+libSQL 0.24.32,WAL FULL,fresh-connection,1,browse,20,2073.46,0.459,0.555,,2073.46,,
+libSQL 0.24.32,WAL FULL,fresh-connection,1,checkout,20,1231.511,0.779,0.953,,1231.511,,
+libSQL 0.24.32,WAL FULL extended,hot,1,overhead,48,2946.653,0.313,0.399,,2638.323,2977.321,3298.119
+libSQL 0.24.32,WAL FULL extended,hot,1,browse,72,2648.588,0.336,0.454,,2172.2,2963.939,2985.725
+libSQL 0.24.32,WAL FULL extended,hot,1,history,72,2431.074,0.387,0.5,,2602.367,2420.768,2290.085
+libSQL 0.24.32,WAL FULL extended,hot,1,checkout,384,1452.425,0.668,0.894,,1307.111,1459.314,1625.458
+libSQL 0.24.32,WAL FULL extended,hot,1,mixed,144,2162.345,0.375,0.805,,2011.598,2195.632,2299.824
+libSQL 0.24.32,WAL FULL extended,hot,8,overhead,48,3758.233,1.629,3.324,,3813.951,3628.666,3839.232
+libSQL 0.24.32,WAL FULL extended,hot,8,browse,72,3709.858,1.938,2.851,,3797.944,3401.983,3977.571
+libSQL 0.24.32,WAL FULL extended,hot,8,history,72,3489.083,2.087,3.234,,3649.034,3280.35,3559.555
+libSQL 0.24.32,WAL FULL extended,hot,8,checkout,384,529.17,15.03,18.171,,523.168,521.738,543.139
+libSQL 0.24.32,WAL FULL extended,hot,8,mixed,144,1966.449,1.397,12.183,,1881.67,2007.966,2015.586
+Limebase + R2,baseline,hot,1,overhead,48,3362.571,0.222,0.773,,4025.368,3160.104,3055.257
+Limebase + R2,baseline,hot,1,browse,72,3544.804,0.261,0.318,,3269.365,3424.535,4025.298
+Limebase + R2,baseline,hot,1,history,72,2738.857,0.266,0.718,,2293.551,2890.101,3191.489
+Limebase + R2,baseline,hot,1,checkout,72,79.09,12.074,14.934,,79.705,81.515,76.233
+Limebase + R2,baseline,hot,1,mixed,144,271.819,1.345,12.485,,278.43,275.035,262.517
+Limebase + R2,baseline,hot,8,overhead,48,7008.364,0.534,2.108,,7745.213,5991.668,7572.918
+Limebase + R2,baseline,hot,8,browse,72,13792.881,0.443,0.764,,13495.778,14055.291,13839.17
+Limebase + R2,baseline,hot,8,history,72,7196.461,0.614,2.403,,7820.455,6997.68,6844.756
+Limebase + R2,baseline,hot,8,checkout,72,84.386,93.898,98.987,,84.937,84.214,84.012
+Limebase + R2,baseline,hot,8,mixed,144,324.206,1.505,92.751,,317.755,328.532,326.536
+Limebase standalone,baseline,hot,1,overhead,48,3378.646,0.222,0.457,,3163.436,3223.938,3822.074
+Limebase standalone,baseline,hot,1,browse,72,3764.148,0.211,0.357,,2859.27,4355.552,4594.291
+Limebase standalone,baseline,hot,1,history,72,2847.97,0.271,0.61,,2543.271,2948.448,3115.012
+Limebase standalone,baseline,hot,1,checkout,72,81.154,12.02,13.907,,82.205,79.913,81.378
+Limebase standalone,baseline,hot,1,mixed,144,269.657,1.497,11.97,,271.262,266.591,271.17
+Limebase standalone,baseline,hot,8,overhead,48,6312.501,0.572,2.119,,6723.983,5962.269,6297.043
+Limebase standalone,baseline,hot,8,browse,72,13993.261,0.441,0.788,,15083.667,12889.076,14182.997
+Limebase standalone,baseline,hot,8,history,72,7424.403,0.572,2.27,,8122.974,6894.571,7357.073
+Limebase standalone,baseline,hot,8,checkout,72,84.262,94.965,98.003,,85.677,83.035,84.115
+Limebase standalone,baseline,hot,8,mixed,144,326.029,1.736,92.332,,329.094,326.903,322.166
+Limebase standalone,baseline extended,hot,1,checkout,384,83.093,11.942,14.066,,80.049,83.56,85.88
+Limebase standalone,baseline extended,hot,8,checkout,384,84.344,94.843,105.935,,82.001,83.211,88.059
+Limebase standalone,ordering barrier only,hot,1,checkout,72,112.407,8.934,10.31,,106.195,116.737,114.866
+Limebase standalone,ordering barrier only,hot,8,checkout,72,118.985,64.79,71.296,,118.816,118.824,119.315
+Limebase standalone,grouped; separate images,hot,1,checkout,72,100.157,9.799,14.779,,105.249,101.928,93.978
+Limebase standalone,grouped; separate images,hot,8,checkout,72,231.938,28.952,53.005,,240.846,258.275,203.641
+Limebase standalone,one image per group,hot,1,checkout,72,111.285,8.962,12.177,,123.125,96.791,117.584
+Limebase standalone,one image per group,hot,8,checkout,72,418.609,14.863,30.901,,455.208,407.073,397.894
+Limebase + R2,one image per group,hot,1,checkout,72,110.401,8.957,10.123,,111.403,104.534,115.86
+Limebase + R2,one image per group,hot,8,checkout,72,406.179,15.262,26.58,,410.711,449.225,366.966
+Limebase standalone,optimized,hot,1,overhead,48,3556.225,0.211,0.28,,3963.993,3316.148,3451.065
+Limebase standalone,optimized,hot,1,browse,72,3506.558,0.244,0.469,,3010.71,4267.71,3459.314
+Limebase standalone,optimized,hot,1,history,72,2794.755,0.254,0.536,,2531.379,2910.929,2986.282
+Limebase standalone,optimized,hot,1,checkout,72,154.138,6.759,7.182,,152.405,155.578,154.467
+Limebase standalone,optimized,hot,1,mixed,144,419.774,1.651,6.359,,420.633,413.891,424.947
+Limebase standalone,optimized,hot,8,overhead,48,8143.241,0.407,2.053,,6521.737,18933.052,6163.228
+Limebase standalone,optimized,hot,8,browse,72,15712.517,0.404,0.758,,13452.598,18548.33,15953.469
+Limebase standalone,optimized,hot,8,history,72,6922.827,0.686,2.217,,7235.543,6650.195,6907.469
+Limebase standalone,optimized,hot,8,checkout,72,593.743,11.647,18.662,,626.388,576.87,580.47
+Limebase standalone,optimized,hot,8,mixed,144,1059.131,6.331,14.348,,1312.408,1020.913,916.56
+Limebase standalone,optimized,fresh-connection,1,browse,20,1908.389,0.361,0.442,,1908.389,,
+Limebase standalone,optimized,fresh-connection,1,checkout,20,139.963,6.91,7.046,,139.963,,
+Limebase standalone,optimized,retained-restart,1,browse,20,233.148,4.246,4.661,11.037,233.148,,
+Limebase standalone,optimized,retained-restart,1,checkout,20,67.808,14.299,16.985,24.081,67.808,,
+Limebase + R2,optimized,hot,1,overhead,48,3611.274,0.217,0.488,,2694.869,4988.763,3857.939
+Limebase + R2,optimized,hot,1,browse,72,3586.588,0.244,0.346,,2700.257,4828.124,3861.082
+Limebase + R2,optimized,hot,1,history,72,2569.456,0.278,0.946,,2002.886,2943.642,3043.513
+Limebase + R2,optimized,hot,1,checkout,72,153.601,6.084,7.135,,149.993,151.888,159.228
+Limebase + R2,optimized,hot,1,mixed,144,425.74,1.235,6.648,,407.068,435.994,435.474
+Limebase + R2,optimized,hot,8,overhead,48,8529.036,0.458,2.039,,6149.804,18402.269,7418.855
+Limebase + R2,optimized,hot,8,browse,72,14739.124,0.45,0.703,,12608.353,17107.725,15203.508
+Limebase + R2,optimized,hot,8,history,72,6426.634,0.591,2.873,,7816.528,5327.857,6614.606
+Limebase + R2,optimized,hot,8,checkout,72,539.975,12.037,20.464,,485.039,555.352,590.507
+Limebase + R2,optimized,hot,8,mixed,144,1058.466,6.174,13.538,,1047.129,1160.539,982.677
+Limebase + R2,optimized extended,hot,1,overhead,48,3583.472,0.224,0.332,,3103.683,4554.836,3384.871
+Limebase + R2,optimized extended,hot,1,browse,72,3334.819,0.268,0.372,,2787.47,3812.071,3590.329
+Limebase + R2,optimized extended,hot,1,history,72,2184.132,0.283,1.439,,1999.465,2086.405,2537.322
+Limebase + R2,optimized extended,hot,1,checkout,384,147.304,6.925,7.99,,148.266,145.027,148.674
+Limebase + R2,optimized extended,hot,1,mixed,144,407.473,1.512,6.936,,418.246,379.384,428.146
+Limebase + R2,optimized extended,hot,8,overhead,48,5693.979,0.54,2.864,,6497.792,4853.756,5989.894
+Limebase + R2,optimized extended,hot,8,browse,72,14436.692,0.438,0.795,,14426.684,15728.68,13349.405
+Limebase + R2,optimized extended,hot,8,history,72,6427.353,0.693,2.692,,7914.805,5814.776,5937.044
+Limebase + R2,optimized extended,hot,8,checkout,384,561.554,12.862,20.94,,565.173,582.067,539.102
+Limebase + R2,optimized extended,hot,8,mixed,144,1038.797,6.677,16.002,,949.776,1074.755,1105.422
+Limebase + R2,optimized restart probe,hot,1,overhead,48,3385.328,0.237,0.309,,3201.014,3295.94,3698.603
+Limebase + R2,optimized restart probe,hot,1,browse,72,3287.659,0.274,0.461,,2653.73,3570.344,3912.512
+Limebase + R2,optimized restart probe,hot,1,history,72,2481.856,0.296,0.841,,1951.775,2719.316,3042.484
+Limebase + R2,optimized restart probe,hot,1,checkout,72,154.227,6.728,7.096,,147.498,153.17,162.775
+Limebase + R2,optimized restart probe,hot,1,mixed,144,451.94,1.297,6.574,,437.953,470.396,448.667
+Limebase + R2,optimized restart probe,hot,8,overhead,48,6677.023,0.495,2.004,,6803.927,6437.984,6802.721
+Limebase + R2,optimized restart probe,hot,8,browse,72,14894.371,0.437,0.726,,13688.864,15315.079,15855.105
+Limebase + R2,optimized restart probe,hot,8,history,72,6492.409,0.709,2.915,,7170.243,5383.429,7306.864
+Limebase + R2,optimized restart probe,hot,8,checkout,72,536.334,11.979,20.829,,502.082,537.608,574.141
+Limebase + R2,optimized restart probe,hot,8,mixed,144,1110.015,5.905,16.419,,1235.472,1023.892,1090.996
+Limebase + R2,optimized restart probe,fresh-connection,1,browse,20,1934.306,0.435,0.568,,1934.306,,
+Limebase + R2,optimized restart probe,fresh-connection,1,checkout,20,139.593,6.41,7.075,,139.593,,
+Limebase + R2,optimized restart probe,retained-restart,1,browse,3,248.154,3.773,4.986,19040.168,248.154,,
+Limebase + R2,optimized restart probe,retained-restart,1,checkout,3,46.124,22.279,22.73,25313.615,46.124,,
+Limebase + R2,final repeat,hot,1,overhead,48,3006.452,0.224,0.493,,3212.341,3149.71,2709.549
+Limebase + R2,final repeat,hot,1,browse,72,2662.8,0.308,0.641,,2943.145,2137.751,3134.012
+Limebase + R2,final repeat,hot,1,history,72,2065.348,0.318,1.061,,2139.776,1911.646,2164.071
+Limebase + R2,final repeat,hot,1,checkout,72,148.603,6.752,7.576,,145.14,154.69,146.335
+Limebase + R2,final repeat,hot,1,mixed,144,417.391,1.427,6.572,,393.777,410.195,452.463
+Limebase + R2,final repeat,hot,8,overhead,48,6194.448,0.544,2.686,,7584.135,4855.29,6826.425
+Limebase + R2,final repeat,hot,8,browse,72,12676.893,0.502,0.86,,12238.654,12981.457,12835.364
+Limebase + R2,final repeat,hot,8,history,72,6167.749,1.129,2.31,,5619.293,5905.996,7187.869
+Limebase + R2,final repeat,hot,8,checkout,72,534.353,12.038,19.383,,513.558,503.656,594.677
+Limebase + R2,final repeat,hot,8,mixed,144,1001.503,6.767,14.73,,902.398,1046.078,1073.667
+Limebase + R2,final 30 ms client delay,hot,1,overhead,48,30.335,32.656,36.027,,29.73,31.073,30.231
+Limebase + R2,final 30 ms client delay,hot,1,browse,72,29.882,33.313,35.301,,29.622,30.202,29.827
+Limebase + R2,final 30 ms client delay,hot,1,history,72,30.004,32.741,36.522,,30.609,30.24,29.2
+Limebase + R2,final 30 ms client delay,hot,1,checkout,72,24.661,40.161,44.712,,24.538,24.592,24.855
+Limebase + R2,final 30 ms client delay,hot,1,mixed,144,27.504,35.521,42.062,,27.324,27.998,27.202
+Limebase + R2,final 30 ms client delay,hot,8,overhead,48,220.157,35.732,40.408,,216.647,229.853,214.581
+Limebase + R2,final 30 ms client delay,hot,8,browse,72,234.655,32.948,39.737,,223.611,244.93,236.414
+Limebase + R2,final 30 ms client delay,hot,8,history,72,219.042,35.612,39.478,,216.759,230.973,210.39
+Limebase + R2,final 30 ms client delay,hot,8,checkout,72,170.93,43.284,53.232,,167.122,176.053,169.857
+Limebase + R2,final 30 ms client delay,hot,8,mixed,144,212.282,36.634,42.981,,215.35,210.002,211.566

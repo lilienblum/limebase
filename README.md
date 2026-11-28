@@ -35,19 +35,21 @@ curl http://127.0.0.1:8080/v1/pipeline \
 
 ### Hot Limebase versus local libSQL
 
-Local libSQL is our target for warm application requests. Eight shoppers sent SQL over loopback HTTP to native libSQL Server (`sqld` 0.24.32) and Limebase. Each write is one two-item order transaction. Limebase counts it when the client receives the commit acknowledgment after the writer flushes its local journal. R2 backup runs in the background. Each cell shows **operations/s · p95 response time**.
+Local libSQL is our target for warm application requests. Eight shoppers sent SQL over loopback HTTP to native libSQL Server (`sqld` 0.24.32) and Limebase. Each write is one committed two-item order. Four SQL statements change six rows. Limebase counts it when the client receives the commit acknowledgment after the writer flushes its local journal. R2 backup runs in the background. Each cell shows **operations/s · p95 response time**.
 
 | Deployment                                   |    Catalog reads | Local write transactions |
 | -------------------------------------------- | ---------------: | -----------------------: |
 | Local libSQL, default (`synchronous=NORMAL`) |   3,102 · 4.6 ms |              573 · 15 ms |
 | Local libSQL, strong (`synchronous=FULL`)    |   3,601 · 2.9 ms |              529 · 16 ms |
-| Limebase + background R2, default            | 13,793 · 0.76 ms |             84.4 · 99 ms |
+| Limebase + background R2, default            | 12,677 · 0.86 ms |              534 · 19 ms |
 
-Limebase served 3.8× as many indexed reads as strong-mode libSQL and reached 16% of its local write throughput. Both libSQL runs used WAL with macOS `fullfsync` off. After timing ended, the uploader took another 7.6 s to catch up. An empty replacement then recovered all 216 Limebase orders. [Method](docs/rustfs-testing.md#hot-comparison-with-local-libsql) · [Per-round results](docs/benchmarks/commerce-libsql-2026-11-28.csv)
+Queued orders now share a journal flush and reuse a verified writer image. This raised Limebase from 84 to 534 local write transactions/s. In a longer run, eight shoppers reached **562 writes/s** versus **529/s** for strong-mode libSQL. One shopper reached **147/s** versus **1,452/s**. Limebase fully flushes the Mac’s drive before acknowledgment. Both libSQL modes used WAL with `fullfsync` off. R2 caught up 24 s after the longer run, and an empty replacement recovered all 840 orders.
+
+After a retained-drive restart, the first catalog read took 5 ms p95 and the first local write took 23 ms p95 once the R2 leader was ready. Including startup and election, those responses took 19 s and 25 s p95 across three restarts per operation. [Method](docs/rustfs-testing.md#hot-comparison-with-local-libsql) · [Per-round results](docs/benchmarks/commerce-grouped-writes-2026-11-28.csv)
 
 ### Hot and cold shopping requests
 
-We reran the same indexed catalog browse and two-item checkout on November 28 with Limebase `5626ea1`, SQLite 3.54.1, and Turso Cloud Free in Tokyo. Each hot cell shows **operations/s · p95 response time** with eight shoppers.
+The earlier November 28 comparison ran the same indexed catalog browse and two-item checkout with Limebase `5626ea1`, SQLite 3.54.1, and Turso Cloud Free in Tokyo. Each hot cell shows **operations/s · p95 response time** with eight shoppers.
 
 | Deployment                                        |       Hot browse |    Hot checkout |
 | ------------------------------------------------- | ---------------: | --------------: |
