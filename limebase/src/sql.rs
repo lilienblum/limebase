@@ -23,6 +23,7 @@ pub struct Session {
     writer: Option<WriterPermit>,
     dirty: bool,
     pub committed_revision: Option<u64>,
+    committed_id: Option<uuid::Uuid>,
     pub stored: HashMap<i32, String>,
 }
 
@@ -207,6 +208,19 @@ impl Engine {
 }
 
 impl Session {
+    fn record_commit(&mut self, receipt: crate::Receipt) {
+        self.committed_revision = Some(receipt.revision);
+        self.committed_id = Some(receipt.id);
+    }
+
+    /// Take the exact last commit, including the identity needed to confirm it after failover.
+    pub fn take_committed_receipt(&mut self) -> Option<crate::Receipt> {
+        Some(crate::Receipt {
+            revision: self.committed_revision.take()?,
+            id: self.committed_id.take()?,
+        })
+    }
+
     pub fn snapshot_revision(&self) -> Option<u64> {
         self.transaction
             .as_ref()
@@ -285,7 +299,7 @@ impl Session {
                 let _permit = self.writer.take();
                 let dirty = std::mem::take(&mut self.dirty);
                 if matches!(cmd, Cmd::Stmt(Stmt::Commit { .. })) && dirty {
-                    self.committed_revision = Some(tx.commit().await?.revision);
+                    self.record_commit(tx.commit().await?);
                 } else {
                     tx.rollback().await?;
                 }
@@ -337,7 +351,7 @@ impl Session {
         }
         let result = result?;
         if write {
-            self.committed_revision = Some(tx.commit().await?.revision);
+            self.record_commit(tx.commit().await?);
         }
         drop(permit);
         Ok(result)

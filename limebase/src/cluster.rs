@@ -25,6 +25,8 @@ mod feed_cache;
 mod maintenance;
 mod replication;
 mod stream;
+pub(crate) mod sync;
+pub use sync::SyncError;
 mod transport;
 pub use databases::DatabaseName;
 pub use discovery::{Arrival, Endorsement, PeerDirectory, Proposal};
@@ -156,6 +158,9 @@ struct Shared {
     local_reads: crate::snapshot::ReadCache,
     bucket_reads: crate::snapshot::ReadCache,
     position: watch::Sender<Option<Receipt>>,
+    pulls: tokio::sync::mpsc::Sender<sync::PullRequest>,
+    push_gate: sync::SyncGate,
+    pull_gate: sync::SyncGate,
     seed_download_complete: std::sync::atomic::AtomicBool,
     feed_cache: feed_cache::FeedCache,
     local_probe_started: std::sync::Mutex<Option<Instant>>,
@@ -291,7 +296,11 @@ impl Cluster {
             name.map_or_else(|| dir.to_owned(), |n| n.replica_directory(dir))
                 .join(".writer")
         });
+        let (pulls, requests) = tokio::sync::mpsc::channel(1);
         let state = Arc::new(Shared {
+            pulls,
+            push_gate: Default::default(),
+            pull_gate: Default::default(),
             writer_root,
             last_local_writer: Default::default(),
             coordinator: coordinator.clone(),
@@ -312,7 +321,7 @@ impl Cluster {
             tokio::spawn(adopt(state.clone(), authority.clone())),
             tokio::spawn(monitor_local_storage(state.clone())),
             tokio::spawn(warm_seed(state.clone())),
-            tokio::spawn(replicate(state.clone(), authority)),
+            tokio::spawn(replicate(state.clone(), authority, requests)),
         ];
         Ok(Self(Arc::new(Runtime { state, tasks })))
     }

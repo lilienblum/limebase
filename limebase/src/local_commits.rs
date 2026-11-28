@@ -224,6 +224,12 @@ fn journal_namespace(db: &Database, root: &Path) -> PathBuf {
 }
 
 impl Database {
+    pub(crate) fn commit_store(&self) -> &Database {
+        self.local_commits
+            .as_ref()
+            .map_or(self, |outbox| &outbox.remote)
+    }
+
     pub(crate) fn has_local_commits(&self) -> bool {
         self.local_commits.is_some()
     }

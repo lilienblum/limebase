@@ -301,3 +301,39 @@ async fn differing_bucket_winner_fences_the_local_writer_without_skipping_a_slot
     assert!(matches!(writer.begin().await, Err(Error::Fenced { .. })));
     Ok(())
 }
+
+#[tokio::test]
+async fn explicit_push_syncs_the_requested_receipt_and_retries_an_interrupted_upload()
+-> anyhow::Result<()> {
+    let remote = Arc::new(ThrottledStore::new(InMemory::new(), Default::default()));
+    let authority = Database::new(remote.clone(), "sync".into(), [42; 32]).with_paged_checkpoints();
+    let dir = tempfile::tempdir()?;
+    let grant = grant(&authority, Arc::new(AtomicBool::new(true))).await?;
+    let (writer, _) = grant.adopt_local(&authority, dir.path()).await?;
+    let target = writer.execute("CREATE TABLE items(n INTEGER)", ()).await?;
+    let later = writer.execute("INSERT INTO items VALUES (1)", ()).await?;
+    remote.config_mut(|c| c.wait_put_per_call = Duration::from_secs(60));
+    {
+        let mut stalled = Box::pin(writer.push_through(target));
+        tokio::select! {
+            biased;
+            result = &mut stalled => panic!("premature push result: {result:?}"),
+            _ = tokio::time::sleep(Duration::from_millis(20)) => (),
+        }
+        let error = writer.push().await.unwrap_err();
+        assert!(matches!(
+            error.downcast_ref(),
+            Some(crate::cluster::SyncError::Throttled)
+        ));
+    }
+    assert_eq!(authority.receipt_at(target.revision).await?, None);
+    remote.config_mut(|c| *c = Default::default());
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(writer.push_through(target).await?, target);
+    assert_eq!(authority.receipt_at(target.revision).await?, Some(target));
+    assert_eq!(authority.receipt_at(later.revision).await?, None);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(writer.push().await?, Some(later));
+    assert_eq!(authority.pull().await?, Some(later));
+    Ok(())
+}

@@ -180,7 +180,11 @@ pub(super) async fn warm_seed(state: Arc<Shared>) {
         .store(true, std::sync::atomic::Ordering::Release);
 }
 
-pub(super) async fn replicate(state: Arc<Shared>, authority: Database) {
+pub(super) async fn replicate(
+    state: Arc<Shared>,
+    authority: Database,
+    mut pulls: tokio::sync::mpsc::Receiver<super::sync::PullRequest>,
+) {
     let mut commits = authority.subscribe_publications();
     let mut roles = state.elected.subscribe();
     let mut delay = TICK;
@@ -204,40 +208,59 @@ pub(super) async fn replicate(state: Arc<Shared>, authority: Database) {
         }
     };
     loop {
-        let elected = {
-            let view = roles.borrow_and_update();
-            view.route(&state.node).zip(view.epoch)
-        };
-        let Some((route, epoch)) = elected else {
-            let _ = roles.changed().await;
-            continue;
-        };
-        // A paused peer or bucket read can hold a feed open after failover.
-        // Applying a frame is restartable from the replica's durable cursor.
-        let before = replica.position();
-        let result = tokio::select! {
-            biased;
-            _ = roles.wait_for(|view| view.ends_replication(&route, epoch)) => continue,
-            result = advance(&state, &authority, &route, &mut commits, &mut replica) => result,
-        };
-        if result.is_ok() || replica.position() != before {
-            delay = TICK;
-        }
-        if let Err(err) = result {
-            if matches!(route, Route::Remote(_)) {
-                state.control().hint();
-                // A disconnected or out-of-date peer cannot fill a gap. Use
-                // the durable log, then subscribe from our last verified slot.
-                if let Err(catchup) = replica.catch_up_from(&authority).await {
-                    eprintln!("Bucket catch-up paused for {}: {catchup}", state.node);
-                }
-                state.position.send_replace(replica.position());
+        let follow = async {
+            let elected = {
+                let view = roles.borrow_and_update();
+                view.route(&state.node).zip(view.epoch)
+            };
+            let Some((route, epoch)) = elected else {
+                let _ = roles.changed().await;
+                return;
+            };
+            // A paused peer or bucket read can hold a feed open after failover.
+            // Applying a frame is restartable from the replica's durable cursor.
+            let before = replica.position();
+            let result = tokio::select! {
+                biased;
+                _ = roles.wait_for(|view| view.ends_replication(&route, epoch)) => return,
+                result = advance(&state, &authority, &route, &mut commits, &mut replica) => result,
+            };
+            if result.is_ok() || replica.position() != before {
+                delay = TICK;
             }
-            eprintln!(
-                "Cluster replication paused at {:?}: {err:#}",
-                replica.position()
-            );
-            retry_after(&mut delay).await;
+            if let Err(err) = result {
+                if matches!(route, Route::Remote(_)) {
+                    state.control().hint();
+                    // A disconnected or out-of-date peer cannot fill a gap. Use
+                    // the durable log, then subscribe from our last verified slot.
+                    if let Err(catchup) = replica.catch_up_from(&authority).await {
+                        eprintln!("Bucket catch-up paused for {}: {catchup}", state.node);
+                    }
+                    state.position.send_replace(replica.position());
+                }
+                eprintln!(
+                    "Cluster replication paused at {:?}: {err:#}",
+                    replica.position()
+                );
+                retry_after(&mut delay).await;
+            }
+        };
+        tokio::select! {
+            biased;
+            Some(mut reply) = pulls.recv() => {
+                // One task owns the mutable replica cursor. Resume its normal stream
+                // from the last installed slot even if the requester disconnects.
+                let result = tokio::select! {
+                    biased;
+                    _ = reply.closed() => None,
+                    result = replica.catch_up_from(&authority) => Some(result),
+                };
+                state.position.send_replace(replica.position());
+                if let Some(result) = result {
+                    let _ = reply.send(result.map_err(Into::into));
+                }
+            }
+            _ = follow => (),
         }
     }
 }

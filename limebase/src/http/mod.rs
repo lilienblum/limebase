@@ -6,6 +6,7 @@ mod cursor;
 mod databases;
 mod peers;
 mod service;
+mod sync;
 #[cfg(test)]
 mod tests;
 pub use crate::cluster::ClusterConfig;
@@ -52,13 +53,16 @@ pub(crate) struct Server {
 pub(crate) type App = Arc<Server>;
 pub(crate) type Failure = (StatusCode, String);
 
+pub(crate) const COMMIT_ID: &str = "x-limebase-commit-id";
 pub(crate) const COMMIT_REVISION: &str = "x-limebase-commit-revision";
 
 fn standalone_router(db: crate::Database, token: String) -> Router {
+    let sync = sync::routes(sync::Target::Direct(Arc::new(db.clone())));
     let app = Server::new(db, String::new());
     sql_routes()
         .layer(Extension(app))
         .route_layer(middleware::from_fn_with_state(Arc::new(token), authorize))
+        .merge(sync)
 }
 
 pub(crate) fn sql_routes() -> Router {
@@ -204,22 +208,28 @@ async fn pipeline(
             },
         });
     }
-    let revision = session.committed_revision.take();
+    let receipt = session.take_committed_receipt();
     let baton = if close { None } else { app.retain(session) };
-    Ok(with_revision(
+    Ok(with_commit_receipt(
         Json(p::PipelineRespBody {
             baton,
             base_url: None,
             results,
         }),
-        revision,
+        receipt,
     ))
 }
 
-fn with_revision(reply: impl IntoResponse, revision: Option<u64>) -> Response {
+fn with_commit_receipt(reply: impl IntoResponse, receipt: Option<crate::Receipt>) -> Response {
     let mut reply = reply.into_response();
-    if let Some(revision) = revision {
-        reply.headers_mut().insert(COMMIT_REVISION, revision.into());
+    if let Some(receipt) = receipt {
+        reply
+            .headers_mut()
+            .insert(COMMIT_REVISION, receipt.revision.into());
+        reply.headers_mut().insert(
+            COMMIT_ID,
+            receipt.id.to_string().parse().expect("UUID header"),
+        );
     }
     reply
 }

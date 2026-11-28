@@ -87,6 +87,20 @@ The writer uploads in revision order. The database status route, `GET /cluster/v
 
 Limebase stores encrypted patches of up to 64 KiB inside the commit object. Concurrent transactions can share one conditional bucket PUT, each with its own durable receipt. Larger changes upload a separate payload before publication. [Storage format](docs/storage-format.md#commit-records)
 
+### Explicit push and pull
+
+The library service exposes two unauthenticated POSTs under each database URL, including named mounts such as `/databases/orders/v1/push`. They return only the commit receipt `{"revision":42,"id":"…"}`, or JSON `null` for an empty store. SQL and peer requests still require their respective tokens. Anyone who can reach the sync routes can trigger storage work and observe the published revision.
+
+| Request                             | When it succeeds                                                                                                                                                                                            |
+| ----------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `POST /v1/push` with an empty body  | The leader has published every commit through the head it observed for this call. A follower forwards the request to the leader.                                                                            |
+| `POST /v1/push` with a JSON receipt | The authoritative store contains that exact transaction. Use the `x-limebase-commit-revision` and `x-limebase-commit-id` from the write response. A different transaction at the same revision returns 409. |
+| `POST /v1/pull`                     | The receiving member has caught up through the returned storage snapshot. Missing pages can still load on demand. On a direct standalone store the call refreshes the published head.                       |
+
+For example, after a group of writes, run `curl -X POST http://127.0.0.1:8080/v1/push`. To refresh a replica, call `/v1/pull` and pass its revision as `x-limebase-min-revision` on the next replica read, including when a load balancer selects another member. An already-open transaction keeps its pinned snapshot. For billing, set `x-limebase-durability: bucket` on the committing request to get the guarantee in a single round trip.
+
+Each database on each member admits one push and one pull at a time, with at least one second between starts in each direction. Excess requests receive 429 with `Retry-After: 1`. An unavailable store, leader, or 30-second sync deadline returns 503. A timed-out push can still reach storage through the background uploader. Retry with the same receipt to check it. Rust callers can use `push()`, `push_through(receipt)`, and `pull()` on `Cluster` or a direct `Database` handle with the `cluster` feature. Both `Limebase::router()` and `Limebase::hyper_service()` include the HTTP routes.
+
 ## Serve a cluster
 
 Give every member the same bucket, prefix, encryption key, client token, and separate `LIMEBASE_REPLICATION_TOKEN` for peer traffic. Each member needs its own replica directory and a URL that peers can reach directly. For example, run this on the first member behind an HTTPS proxy, then start the others with their own advertised URLs.

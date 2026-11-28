@@ -138,6 +138,10 @@ pub struct Receipt {
 
 struct PublicationProgress {
     #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
+    push_gate: cluster::sync::SyncGate,
+    #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
+    pull_gate: cluster::sync::SyncGate,
+    #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
     journal_lease: OnceLock<std::fs::File>,
     #[cfg(not(target_arch = "wasm32"))]
     journal: Mutex<local_publication::JournalIndex>,
@@ -224,6 +228,10 @@ impl Database {
             #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
             local_commits: None,
             publications: Arc::new(PublicationProgress {
+                #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
+                push_gate: Default::default(),
+                #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
+                pull_gate: Default::default(),
                 #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
                 journal_lease: OnceLock::new(),
                 #[cfg(not(target_arch = "wasm32"))]

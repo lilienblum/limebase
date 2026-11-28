@@ -56,7 +56,11 @@ impl Cluster {
         } else {
             self.peer_router()
         };
-        Ok(cluster_router(self.clone(), auth_token).merge(operational))
+        Ok(cluster_router(self.clone(), auth_token)
+            .merge(operational)
+            .merge(super::sync::routes(super::sync::Target::Member(
+                self.clone(),
+            ))))
     }
 
     /// Mount authenticated peer traffic when the host provides its own SQL interface.
@@ -260,6 +264,7 @@ impl ClusterSql {
         let status = upstream.status();
         let content_type = upstream.headers().get(header::CONTENT_TYPE).cloned();
         let revision = upstream.headers().get(COMMIT_REVISION).cloned();
+        let id = upstream.headers().get(http::COMMIT_ID).cloned();
         let mut response = Response::new(Body::new(reqwest::Body::from(upstream)));
         *response.status_mut() = status;
         if let Some(content_type) = content_type {
@@ -269,6 +274,9 @@ impl ClusterSql {
         }
         if let Some(revision) = revision {
             response.headers_mut().insert(COMMIT_REVISION, revision);
+        }
+        if let Some(id) = id {
+            response.headers_mut().insert(http::COMMIT_ID, id);
         }
         Ok(response)
     }

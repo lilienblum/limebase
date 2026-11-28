@@ -680,3 +680,115 @@ async fn cold_node_reads_from_storage_and_keeps_batons_on_their_owner() -> Resul
     slow_task.abort();
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unauthenticated_sync_confirms_a_forwarded_write_and_pulls_over_a_stalled_feed()
+-> Result<()> {
+    use axum::{
+        extract::Request,
+        middleware::{self, Next},
+    };
+    use limebase::Receipt;
+
+    let root = tempfile::tempdir()?;
+    let store = Arc::new(InMemory::new());
+    let database = || Database::new(store.clone(), Path::from("sync"), [42; 32]);
+    let primary_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let primary_url = Url::parse(&format!("http://{}", primary_listener.local_addr()?))?;
+    let primary = Cluster::open(
+        database(),
+        root.path().join("a"),
+        primary_url.clone(),
+        "peers".into(),
+    )
+    .await?;
+    let stalled = Arc::new(tokio::sync::Notify::new());
+    let signal = stalled.clone();
+    let router = primary.router("client".into())?.layer(middleware::from_fn(
+        move |req: Request, next: Next| {
+            let signal = signal.clone();
+            async move {
+                if req.uri().path() == "/cluster/v1/stream" {
+                    signal.notify_one();
+                    std::future::pending::<()>().await;
+                }
+                next.run(req).await
+            }
+        },
+    ));
+    let primary_task = tokio::spawn(axum::serve(primary_listener, router).into_future());
+    let client = Client::new();
+    wait_ready(&client, &primary_url, "ready/leader").await?;
+    client.post(primary_url.join("v1/pipeline")?)
+        .bearer_auth("client")
+        .header("x-limebase-durability", "bucket")
+        .json(&json!({"requests":[{"type":"execute","stmt":{"sql":"CREATE TABLE notes(n INTEGER)"}}]}))
+        .send().await?.error_for_status()?;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let url = Url::parse(&format!("http://{}", listener.local_addr()?))?;
+    let follower = Cluster::open(
+        database(),
+        root.path().join("b"),
+        url.clone(),
+        "peers".into(),
+    )
+    .await?;
+    let task = member(listener, &follower).await?;
+    timeout(Duration::from_secs(25), stalled.notified()).await?;
+    wait_ready(&client, &url, "ready/local").await?;
+
+    let write = sql(
+        &client,
+        &url,
+        "INSERT INTO notes VALUES (42)",
+        "leader",
+        None,
+        None,
+    )
+    .await?
+    .error_for_status()?;
+    let receipt = Receipt {
+        revision: write.headers()["x-limebase-commit-revision"]
+            .to_str()?
+            .parse()?,
+        id: write.headers()["x-limebase-commit-id"].to_str()?.parse()?,
+    };
+    let push = url.join("v1/push")?;
+    let reply = client
+        .post(push.clone())
+        .json(&receipt)
+        .send()
+        .await?
+        .error_for_status()?;
+    assert_eq!(reply.json::<Receipt>().await?, receipt);
+    assert_eq!(
+        database().receipt_at(receipt.revision).await?,
+        Some(receipt)
+    );
+    assert!(follower.local_position().unwrap().revision < receipt.revision);
+    let pull = url.join("v1/pull")?;
+    let reply = client.post(pull).send().await?.error_for_status()?;
+    assert_eq!(reply.json::<Receipt>().await?, receipt);
+    assert_eq!(follower.local_position(), Some(receipt));
+    let tx = follower.local_database().begin().await?;
+    let mut rows = tx.query("SELECT n FROM notes", ()).await?;
+    assert_eq!(rows.next().await?.unwrap().get::<i64>(0)?, 42);
+    let rejected = client
+        .post(url.join("v1/pipeline")?)
+        .json(&json!({"requests":[]}))
+        .send()
+        .await?;
+    assert_eq!(rejected.status(), StatusCode::UNAUTHORIZED);
+
+    sleep(Duration::from_millis(1100)).await;
+    let other = Receipt {
+        id: Default::default(),
+        ..receipt
+    };
+    let reply = client.post(push).json(&other).send().await?;
+    assert_eq!(reply.status(), StatusCode::CONFLICT);
+    task.abort();
+    primary_task.abort();
+    Ok(())
+}

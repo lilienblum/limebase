@@ -16,7 +16,7 @@ use libsql_hrana::proto as p;
 use serde::Serialize;
 use tokio::sync::mpsc;
 
-use super::{App, Failure, Sessions, baton_expiry, with_revision};
+use super::{App, Failure, Sessions, baton_expiry, with_commit_receipt};
 use crate::sql::{
     ResultRows, Session,
     hrana::{Batch, sql_error},
@@ -32,14 +32,14 @@ pub(super) async fn cursor(
 ) -> Result<Response, Failure> {
     let batch = Batch::new(request.batch).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
     let mut session = app.take(request.baton)?;
-    let (body, revision) = if let Some(mut reader) = batch.read_session(&session) {
+    let (body, receipt) = if let Some(mut reader) = batch.read_session(&session) {
         let (tx, rx) = mpsc::channel(1);
         let chunks = stream::unfold(rx, |mut rx| async {
             rx.recv().await.map(|bytes| (Ok::<_, io::Error>(bytes), rx))
         });
         // Poll the producer as part of the response body. Dropping the body
         // also drops any pending SQL operation, its rows and its transaction.
-        let revision = session.committed_revision.take();
+        let receipt = session.take_committed_receipt();
         let baton = app.retain_until(session, None);
         let lease = baton.as_ref().map(|id| ReadBaton {
             id: id.clone(),
@@ -54,7 +54,7 @@ pub(super) async fn cursor(
         .filter_map(|result| async move { result.err().map(Err) });
         (
             response_body(baton, stream::select(chunks, producer)),
-            revision,
+            receipt,
         )
     } else {
         let mut writer = CursorWriter::new(Destination::Spool(None));
@@ -63,20 +63,20 @@ pub(super) async fn cursor(
             writer.into_spool_body().await
         }
         .await;
-        let revision = session.committed_revision.take();
+        let receipt = session.take_committed_receipt();
         let entries = match entries {
             Ok(entries) => entries,
             // A prior step may already have committed before the spool filled.
-            Err(error) => return Ok(with_revision(failure(error), revision)),
+            Err(error) => return Ok(with_commit_receipt(failure(error), receipt)),
         };
         (
             response_body(app.retain(session), entries.into_data_stream()),
-            revision,
+            receipt,
         )
     };
-    Ok(with_revision(
+    Ok(with_commit_receipt(
         ([(header::CONTENT_TYPE, "application/x-ndjson")], body),
-        revision,
+        receipt,
     ))
 }
 

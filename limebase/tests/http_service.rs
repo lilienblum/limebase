@@ -155,3 +155,63 @@ async fn named_databases_reject_separate_clients_for_one_local_history() -> anyh
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn named_embedded_service_mounts_public_throttled_sync_controls() -> anyhow::Result<()> {
+    let root = database(&Arc::new(InMemory::new()), "test");
+    let config = LimebaseConfig::new(root, "client")
+        .with_database_names(["notes".parse()?, "orders".parse()?])?;
+    let service = Limebase::open(config).await?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let app = Router::new().nest("/app", service.router());
+    let server = tokio::spawn(axum::serve(listener, app).into_future());
+    let client = Client::new();
+    let base = format!("http://{addr}/app/databases/notes");
+    let calls = (0..16).map(|_| client.post(format!("{base}/v1/push")).send());
+    let mut accepted = 0;
+    for reply in futures_util::future::try_join_all(calls).await? {
+        match reply.status() {
+            reqwest::StatusCode::OK => {
+                accepted += 1;
+                assert_eq!(reply.json::<Value>().await?, Value::Null);
+            }
+            reqwest::StatusCode::TOO_MANY_REQUESTS => {
+                assert_eq!(reply.headers()["retry-after"], "1")
+            }
+            other => panic!("unexpected sync status {other}"),
+        }
+    }
+    assert_eq!(accepted, 1);
+    assert!(
+        client
+            .post(format!("{base}/v1/pull"))
+            .send()
+            .await?
+            .status()
+            .is_success()
+    );
+    assert!(
+        client
+            .post(format!("http://{addr}/app/databases/orders/v1/push"))
+            .send()
+            .await?
+            .status()
+            .is_success()
+    );
+    assert_eq!(
+        client
+            .post(format!("{base}/v1/push"))
+            .body("invalid receipt")
+            .send()
+            .await?
+            .status(),
+        400
+    );
+    assert_eq!(
+        client.get(format!("{base}/v1/pull")).send().await?.status(),
+        405
+    );
+    server.abort();
+    Ok(())
+}
