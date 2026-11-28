@@ -1,7 +1,6 @@
 #[cfg(feature = "s3")]
 mod bucket;
 #[cfg(feature = "bench-s3-trace")]
-#[path = "../../e2e/bench/query_trace.rs"]
 mod query_trace;
 mod shutdown;
 mod tools;
