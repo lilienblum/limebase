@@ -57,6 +57,7 @@ struct Observed {
 }
 
 struct LeaseStore {
+    owner: Database,
     store: Arc<dyn ObjectStore>,
     path: Path,
     directories: Path,
@@ -85,6 +86,7 @@ impl LeaseStore {
     }
 
     async fn write(&self, before: Option<&Observed>, next: &Lease) -> Result<UpdateVersion> {
+        self.owner.claim_direct_storage().await?;
         let bytes = wire::encode_lease(next);
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(local) = &self.local {
@@ -136,7 +138,27 @@ pub struct ClusterLeadership {
     store: Arc<LeaseStore>,
     epoch: Receipt,
     #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
-    pub(crate) local_admission: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    pub(crate) incarnation: Option<std::sync::Weak<()>>,
+}
+
+#[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
+impl Database {
+    // A re-adoption can reuse the same epoch after a transient lease failure.
+    // Outstanding requests still belong to the previous writer instance.
+    pub(crate) fn check_writer_incarnation(&self) -> Result<()> {
+        if self
+            .cluster_leadership
+            .as_ref()
+            .and_then(|lease| lease.incarnation.as_ref())
+            .is_some_and(|active| active.upgrade().is_none())
+        {
+            return Err(Error::Fenced {
+                expected: self.writer_epoch,
+                current: None,
+            });
+        }
+        Ok(())
+    }
 }
 
 impl ClusterLeadership {
@@ -168,6 +190,12 @@ impl ClusterLeadership {
             return Err(Error::ReadOnly);
         }
         let mut writer = db.clone();
+        // A later adoption in the same election term must never pick up an
+        // engine retained by transactions of the previous SQL incarnation.
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            writer.mvcc = Arc::default();
+        }
         writer.cluster_leadership = Some(Arc::new(self.clone()));
         // A surviving replica can have an old bucket-SQL cursor even when its
         // disk is caught up. Recover this writer independently, then verify the
@@ -198,7 +226,9 @@ impl ClusterLeadership {
                     self.verify().await?;
                     return Ok((writer.with_primary_epoch(epoch), epoch));
                 }
-                if grant.revision >= self.epoch.revision {
+                if grant.revision >= self.epoch.revision
+                    && db.restored_epoch.get() != Some(&Some(epoch))
+                {
                     return Err(Error::Fenced {
                         expected: Some(self.epoch),
                         current: Some(grant),
@@ -248,10 +278,16 @@ impl ClusterElection {
         if !valid_node(&node) || timeout.is_zero() {
             return Err(Error::Invalid("invalid election address or timeout".into()));
         }
+        let mut owner = authority.clone();
+        if owner.prefix != deployment_prefix {
+            owner.prefix = deployment_prefix.clone();
+            owner.direct_storage = Default::default();
+        }
         let prefix = deployment_prefix.child("cluster").child("v1");
         let path = prefix.child("lease");
         Ok(Self {
             store: Arc::new(LeaseStore {
+                owner,
                 store: authority.store.clone(),
                 #[cfg(not(target_arch = "wasm32"))]
                 local: authority.local_object(&prefix)?,
@@ -327,7 +363,7 @@ impl ClusterElection {
                     store: self.store.clone(),
                     epoch: l.epoch,
                     #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
-                    local_admission: None,
+                    incarnation: None,
                 }
             }),
             probe_latency,
@@ -370,6 +406,39 @@ impl ClusterElection {
             }
         }
         Ok(self.status(start.elapsed()))
+    }
+
+    #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
+    pub(crate) async fn tick_quorum(&mut self, term: Option<u64>) -> Result<ClusterElectionStatus> {
+        // The data quorum already chose the leader. Publish its exact term to
+        // fence SQL handles; waiting for a second election adds an outage.
+        let Some(term) = term else {
+            self.campaign = None;
+            return self.tick(false).await;
+        };
+        let start = Instant::now();
+        let observed = self.store.read().await?;
+        self.observe(observed).await?;
+        let epoch = match self.lease() {
+            Some(lease) if lease.epoch.revision > term => {
+                self.campaign = None;
+                return Ok(self.status(start.elapsed()));
+            }
+            Some(lease) if lease.epoch.revision == term => {
+                if lease.node != self.node {
+                    return Err(Error::Invalid("two SQL leaders in one Raft term".into()));
+                }
+                lease.epoch
+            }
+            _ => Receipt {
+                revision: term,
+                id: Uuid::new_v4(),
+            },
+        };
+        self.campaign = Some(epoch);
+        // A delayed publication cannot rewind authority. It must match the
+        // linearizable version just read, and the CAS is itself a Raft write.
+        self.publish(epoch).await
     }
 
     /// Observe, renew, or campaign if preferred and the observed grant is silent.

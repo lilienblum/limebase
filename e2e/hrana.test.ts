@@ -338,7 +338,7 @@ test("malformed Hrana requests preserve the active transaction", async () => {
   await stop();
 }, 30000);
 
-test("a forwarded durable cursor commits a named transaction and streams its results", async () => {
+test("a forwarded cursor commits a named transaction and streams its results", async () => {
   const { startNode } = await clusterWorkspace("forward-cursor", ["orders"]);
   const [primary, secondary] = nodeAddresses(2).map((url) => url + "/storage");
   const writer = primary + "/databases/orders";
@@ -348,16 +348,20 @@ test("a forwarded durable cursor commits a named transaction and streams its res
   await startNode(secondary);
   expect(await leaderOf([writer, follower])).toBe(writer);
 
-  const durable = hrana(follower + "/durable");
-  const begin = await durable.pipeline([execute("BEGIN IMMEDIATE")]);
+  const connection = hrana(follower);
+  const begin = await connection.pipeline([execute("BEGIN IMMEDIATE")]);
   expect(begin.status).toBe(200);
   const transaction = await begin.json();
   expect(transaction.baton).toBeTruthy();
   expect(
-    (await hrana(follower).pipeline([execute("COMMIT")], transaction.baton))
-      .status,
+    (
+      await hrana(follower + "/replica").pipeline(
+        [execute("COMMIT")],
+        transaction.baton,
+      )
+    ).status,
   ).toBe(400);
-  const created = await durable.cursor(
+  const created = await connection.cursor(
     [
       { stmt: statement("CREATE TABLE items(id INTEGER PRIMARY KEY)") },
       {

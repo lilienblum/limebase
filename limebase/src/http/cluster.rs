@@ -16,14 +16,13 @@ use uuid::Uuid;
 
 use crate::{
     cluster::{Cluster, Route},
-    http::{self, App, COMMIT_REVISION, Failure, Server, WritePolicy},
+    http::{self, App, COMMIT_REVISION, Failure, Server},
 };
 
 use crate::cluster::{FORWARDED, WRITER_PROBE};
 const MIN_REVISION: &str = "x-limebase-min-revision";
 
 /// Hrana routes for one cluster peer. A new stream defaults to the leader.
-/// A durable connection uses the leader and confirms writes in storage.
 /// A replica connection opens a read-only stream on a ready copy.
 /// Batons retain the stream's node and read mode.
 fn cluster_router(cluster: Cluster, token: String) -> Router {
@@ -41,7 +40,6 @@ fn cluster_router(cluster: Cluster, token: String) -> Router {
     };
     routes(SqlEndpoint::Leader)
         .nest("/replica", routes(SqlEndpoint::Replica))
-        .nest("/durable", routes(SqlEndpoint::Durable))
         .route_layer(middleware::from_fn_with_state(
             Arc::new(token),
             http::authorize,
@@ -91,14 +89,13 @@ enum Destination {
 enum SqlEndpoint {
     Replica,
     Leader,
-    Durable,
 }
 
 impl SqlEndpoint {
     fn baton_owner(self) -> &'static str {
         match self {
             Self::Replica => "replica",
-            Self::Leader | Self::Durable => "leader",
+            Self::Leader => "leader",
         }
     }
 }
@@ -191,12 +188,16 @@ impl ClusterSql {
                 }
                 let verified = head.map(|tip| (epoch, db.routed_head(tip)));
                 let mut leader = self.leader.lock().unwrap();
-                // A renewed term can install a new outbox after a transient error.
+                // A renewed term can install a new writer after a transient error.
                 // Validate under the cache lock so a delayed request cannot put a retired engine back.
-                db.check_local_admission().map_err(|_| unavailable())?;
+                db.check_writer_incarnation().map_err(|_| unavailable())?;
                 if let Some((current, app)) = &*leader {
                     if *current == epoch
-                        && Arc::ptr_eq(&db.publications, &app.engine.db.publications)
+                        && db
+                            .cluster_leadership
+                            .as_ref()
+                            .zip(app.engine.db.cluster_leadership.as_ref())
+                            .is_some_and(|(a, b)| Arc::ptr_eq(a, b))
                     {
                         return Ok(Destination::Here(app.clone(), verified));
                     }
@@ -232,14 +233,8 @@ impl ClusterSql {
         {
             let mut segments = peer.path_segments_mut().expect("HTTP base URL");
             segments.pop_if_empty();
-            match mode {
-                SqlEndpoint::Replica => {
-                    segments.push("replica");
-                }
-                SqlEndpoint::Durable => {
-                    segments.push("durable");
-                }
-                SqlEndpoint::Leader => {}
+            if mode == SqlEndpoint::Replica {
+                segments.push("replica");
             }
             segments.extend(path.trim_start_matches('/').split('/'));
         }
@@ -253,7 +248,6 @@ impl ClusterSql {
             header::AUTHORIZATION.as_str(),
             header::CONTENT_TYPE.as_str(),
             MIN_REVISION,
-            http::DURABILITY,
         ] {
             if let Some(value) = headers.get(name) {
                 request = request.header(name, value);
@@ -333,13 +327,6 @@ async fn route_query(
         );
         return Ok(response);
     }
-    let policy = WritePolicy::from_headers(&parts.headers, mode == SqlEndpoint::Durable)?;
-    if mode == SqlEndpoint::Replica && matches!(policy, WritePolicy::BucketHeader) {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "bucket durability requires the writer".into(),
-        ));
-    }
     let minimum = parts
         .headers
         .get(MIN_REVISION)
@@ -365,7 +352,6 @@ async fn route_query(
                 parts.extensions.insert(head);
                 epoch
             });
-            parts.extensions.insert(policy);
             parts.extensions.insert(app);
             let mut response = next.run(Request::from_parts(parts, Body::from(body))).await;
             if probe && let Some(epoch) = epoch {

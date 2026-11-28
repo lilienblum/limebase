@@ -1,0 +1,205 @@
+backend,run,live_voters,state,clients,workload,samples,ops_per_s,p50_ms,p95_ms,round1_ops_per_s,round2_ops_per_s,round3_ops_per_s
+libSQL 0.24.32,"WAL FULL, earlier control",,hot,1,overhead,48,2889.521,0.321,0.379,2584.588,3133.926,3009.9
+libSQL 0.24.32,"WAL FULL, earlier control",,hot,1,browse,72,2793.594,0.332,0.399,2559.443,2971.753,2884.557
+libSQL 0.24.32,"WAL FULL, earlier control",,hot,1,history,72,2455.03,0.377,0.506,2521.538,2361.207,2488.271
+libSQL 0.24.32,"WAL FULL, earlier control",,hot,1,checkout,384,1531.394,0.621,0.821,1479.048,1549.953,1568.117
+libSQL 0.24.32,"WAL FULL, earlier control",,hot,1,mixed,144,2317.107,0.345,0.729,2193.818,2351.548,2417.563
+libSQL 0.24.32,"WAL FULL, earlier control",,hot,8,overhead,48,3708.903,1.941,2.759,3936.443,3355.5,3893.93
+libSQL 0.24.32,"WAL FULL, earlier control",,hot,8,browse,72,3571.347,2.058,3.063,3801.604,3392.186,3543.874
+libSQL 0.24.32,"WAL FULL, earlier control",,hot,8,history,72,3362.908,2.118,3.167,3673.961,3473.751,3011.812
+libSQL 0.24.32,"WAL FULL, earlier control",,hot,8,checkout,384,620.537,12.718,15.729,609.495,617.812,634.838
+libSQL 0.24.32,"WAL FULL, earlier control",,hot,8,mixed,144,2250.251,1.154,10.528,2157.029,2300.122,2299.778
+Limebase,"Grouped quorum, lease takeover (archive blocked)",3,hot,1,overhead,48,1425.183,0.556,0.763,1728.468,1670.793,1077.671
+Limebase,"Grouped quorum, lease takeover (archive blocked)",3,hot,1,browse,72,1654.973,0.592,0.795,1539.136,1974.449,1523.153
+Limebase,"Grouped quorum, lease takeover (archive blocked)",3,hot,1,history,72,1512.855,0.6,1.483,1444.942,1705.368,1419.341
+Limebase,"Grouped quorum, lease takeover (archive blocked)",3,hot,1,checkout,384,38.992,23.881,40.01,37.0,40.11,40.031
+Limebase,"Grouped quorum, lease takeover (archive blocked)",3,hot,1,mixed,144,135.333,4.784,19.195,135.475,134.86,135.666
+Limebase,"Grouped quorum, lease takeover (archive blocked)",3,hot,8,overhead,48,1290.282,2.932,10.92,1150.7,1320.581,1431.036
+Limebase,"Grouped quorum, lease takeover (archive blocked)",3,hot,8,browse,72,2651.185,2.682,3.646,2606.288,2685.227,2663.301
+Limebase,"Grouped quorum, lease takeover (archive blocked)",3,hot,8,history,72,2339.853,2.704,5.802,2886.668,2265.808,2022.784
+Limebase,"Grouped quorum, lease takeover (archive blocked)",3,hot,8,checkout,384,218.58,29.89,61.071,206.063,214.579,237.43
+Limebase,"Grouped quorum, lease takeover (archive blocked)",3,hot,8,mixed,144,378.506,16.151,47.762,390.758,425.745,331.35
+Limebase,"Grouped quorum, lease takeover (archive blocked)",3,hot-replica,1,browse,72,1289.14,0.408,2.024,1282.522,980.185,1896.796
+Limebase,"Grouped quorum, lease takeover (archive blocked)",3,hot-replica,8,browse,72,8428.939,0.579,1.656,10035.719,6989.443,8833.948
+Limebase,"Grouped quorum, lease takeover (archive blocked)",2,hot,1,overhead,48,1348.469,0.57,0.658,1714.186,1788.284,924.059
+Limebase,"Grouped quorum, lease takeover (archive blocked)",2,hot,1,browse,72,1528.303,0.617,0.767,1553.151,1653.718,1399.754
+Limebase,"Grouped quorum, lease takeover (archive blocked)",2,hot,1,history,72,1413.691,0.508,1.63,1154.191,1485.961,1716.058
+Limebase,"Grouped quorum, lease takeover (archive blocked)",2,hot,1,checkout,384,48.381,20.109,30.017,47.353,46.237,51.916
+Limebase,"Grouped quorum, lease takeover (archive blocked)",2,hot,1,mixed,144,157.968,4.966,17.048,158.468,148.161,168.598
+Limebase,"Grouped quorum, lease takeover (archive blocked)",2,hot,8,overhead,48,1420.623,2.424,9.249,1361.326,1369.184,1546.049
+Limebase,"Grouped quorum, lease takeover (archive blocked)",2,hot,8,browse,72,3352.3,2.157,2.691,3453.217,3229.007,3382.604
+Limebase,"Grouped quorum, lease takeover (archive blocked)",2,hot,8,history,72,2795.908,2.241,4.814,3386.502,2673.884,2476.972
+Limebase,"Grouped quorum, lease takeover (archive blocked)",2,hot,8,checkout,384,243.91,27.079,46.214,242.763,255.422,234.452
+Limebase,"Grouped quorum, lease takeover (archive blocked)",2,hot,8,mixed,144,395.833,15.715,40.803,340.721,375.306,505.178
+Limebase,"Grouped quorum, lease takeover (archive blocked)",2,hot-replica,1,browse,72,2608.731,0.277,1.133,2958.625,2245.211,2727.789
+Limebase,"Grouped quorum, lease takeover (archive blocked)",2,hot-replica,8,browse,72,9474.256,0.452,2.153,5173.622,15250.199,17305.092
+Limebase,Ungrouped quorum (archive blocked),3,hot,1,overhead,48,1298.963,0.507,0.882,1461.393,1195.725,1267.519
+Limebase,Ungrouped quorum (archive blocked),3,hot,1,browse,72,1609.875,0.574,0.785,1461.069,1717.557,1675.475
+Limebase,Ungrouped quorum (archive blocked),3,hot,1,history,72,1559.971,0.482,1.44,1373.017,1548.903,1820.924
+Limebase,Ungrouped quorum (archive blocked),3,hot,1,checkout,384,29.072,32.041,56.774,27.504,29.479,30.383
+Limebase,Ungrouped quorum (archive blocked),3,hot,1,mixed,144,106.049,4.753,30.335,108.349,103.457,106.455
+Limebase,Ungrouped quorum (archive blocked),3,hot,8,overhead,48,1531.035,2.657,8.638,1379.395,1705.098,1543.148
+Limebase,Ungrouped quorum (archive blocked),3,hot,8,browse,72,2924.67,2.547,2.868,2803.998,2924.11,3056.806
+Limebase,Ungrouped quorum (archive blocked),3,hot,8,history,72,2604.394,2.548,5.024,3224.398,2461.549,2296.129
+Limebase,Ungrouped quorum (archive blocked),3,hot,8,checkout,384,27.119,272.064,488.328,31.029,29.455,22.499
+Limebase,Ungrouped quorum (archive blocked),3,hot,8,mixed,144,118.044,11.664,208.705,108.835,124.64,121.907
+Limebase,Ungrouped quorum (archive blocked),2,hot,1,overhead,48,737.528,0.652,2.395,595.678,818.151,857.183
+Limebase,Ungrouped quorum (archive blocked),2,hot,1,browse,72,936.685,0.687,1.994,533.761,1553.126,1458.948
+Limebase,Ungrouped quorum (archive blocked),2,hot,1,history,72,768.942,0.688,3.044,411.094,1279.034,1455.42
+Limebase,Ungrouped quorum (archive blocked),2,hot,1,checkout,384,29.453,30.921,50.147,25.508,31.249,32.624
+Limebase,Ungrouped quorum (archive blocked),2,hot,1,mixed,144,90.401,8.458,33.626,61.692,110.623,126.002
+Limebase,Ungrouped quorum (archive blocked),2,hot,8,overhead,48,831.974,5.602,17.179,696.231,782.082,1122.41
+Limebase,Ungrouped quorum (archive blocked),2,hot,8,browse,72,1777.734,2.569,9.479,1292.9,1627.339,3337.931
+Limebase,Ungrouped quorum (archive blocked),2,hot,8,history,72,2015.654,2.912,7.525,1499.672,2419.954,2449.136
+Limebase,Ungrouped quorum (archive blocked),2,hot,8,checkout,384,26.473,261.908,526.078,21.888,26.469,33.493
+Limebase,Ungrouped quorum (archive blocked),2,hot,8,mixed,144,114.307,14.693,258.661,106.715,102.134,141.18
+Limebase,"Grouped quorum, lease takeover (repeat, archive blocked)",3,hot,1,overhead,48,1405.653,0.535,0.819,1901.272,1709.12,977.345
+Limebase,"Grouped quorum, lease takeover (repeat, archive blocked)",3,hot,1,browse,72,1528.262,0.626,0.863,1530.738,1555.176,1499.879
+Limebase,"Grouped quorum, lease takeover (repeat, archive blocked)",3,hot,1,history,72,1406.74,0.62,1.379,1244.714,1560.95,1452.312
+Limebase,"Grouped quorum, lease takeover (repeat, archive blocked)",3,hot,1,checkout,384,38.543,24.06,41.245,36.086,38.687,41.196
+Limebase,"Grouped quorum, lease takeover (repeat, archive blocked)",3,hot,1,mixed,144,129.423,4.89,19.9,130.47,129.105,128.708
+Limebase,"Grouped quorum, lease takeover (repeat, archive blocked)",3,hot,8,overhead,48,1564.527,2.716,9.392,1313.386,2664.243,1280.768
+Limebase,"Grouped quorum, lease takeover (repeat, archive blocked)",3,hot,8,browse,72,2717.434,2.743,3.054,2704.492,2794.909,2656.508
+Limebase,"Grouped quorum, lease takeover (repeat, archive blocked)",3,hot,8,history,72,2447.797,2.501,5.83,2858.774,2222.428,2348.337
+Limebase,"Grouped quorum, lease takeover (repeat, archive blocked)",3,hot,8,checkout,384,218.566,28.917,59.237,215.34,223.308,217.208
+Limebase,"Grouped quorum, lease takeover (repeat, archive blocked)",3,hot,8,mixed,144,390.669,15.195,43.765,394.931,319.541,495.65
+Limebase,"Grouped quorum, lease takeover (repeat, archive blocked)",3,hot-replica,1,browse,72,1246.616,0.323,2.096,837.95,1908.416,1451.101
+Limebase,"Grouped quorum, lease takeover (repeat, archive blocked)",3,hot-replica,8,browse,72,4132.192,2.363,3.027,3517.579,10184.414,2910.943
+Limebase,"Grouped quorum, lease takeover (repeat, archive blocked)",2,hot,1,overhead,48,1248.563,0.547,0.931,2124.681,1057.036,1014.134
+Limebase,"Grouped quorum, lease takeover (repeat, archive blocked)",2,hot,1,browse,72,1534.655,0.579,1.059,1746.841,1665.876,1278.625
+Limebase,"Grouped quorum, lease takeover (repeat, archive blocked)",2,hot,1,history,72,1339.087,0.576,1.541,1449.596,1437.431,1169.866
+Limebase,"Grouped quorum, lease takeover (repeat, archive blocked)",2,hot,1,checkout,384,49.661,19.657,30.925,54.193,47.061,48.29
+Limebase,"Grouped quorum, lease takeover (repeat, archive blocked)",2,hot,1,mixed,144,143.008,4.731,19.101,135.769,141.584,152.684
+Limebase,"Grouped quorum, lease takeover (repeat, archive blocked)",2,hot,8,overhead,48,1470.232,2.405,9.122,1481.024,1604.56,1347.595
+Limebase,"Grouped quorum, lease takeover (repeat, archive blocked)",2,hot,8,browse,72,3133.284,2.306,2.888,3105.188,3296.741,3011.23
+Limebase,"Grouped quorum, lease takeover (repeat, archive blocked)",2,hot,8,history,72,2391.888,2.449,6.001,2939.495,2259.391,2121.125
+Limebase,"Grouped quorum, lease takeover (repeat, archive blocked)",2,hot,8,checkout,384,235.52,28.2,52.946,248.35,239.966,220.073
+Limebase,"Grouped quorum, lease takeover (repeat, archive blocked)",2,hot,8,mixed,144,453.694,10.976,40.118,552.241,343.764,528.371
+Limebase,"Grouped quorum, lease takeover (repeat, archive blocked)",2,hot-replica,1,browse,72,853.073,1.175,2.461,892.996,842.785,826.22
+Limebase,"Grouped quorum, lease takeover (repeat, archive blocked)",2,hot-replica,8,browse,72,3559.503,2.025,4.129,6789.089,2051.341,4806.93
+Limebase,"Grouped quorum, direct election before immutable manifests (archive blocked)",3,hot,1,overhead,48,1330.817,0.56,0.884,1708.596,1255.021,1146.553
+Limebase,"Grouped quorum, direct election before immutable manifests (archive blocked)",3,hot,1,browse,72,1598.776,0.59,0.756,1624.301,1665.187,1514.57
+Limebase,"Grouped quorum, direct election before immutable manifests (archive blocked)",3,hot,1,history,72,585.712,0.629,6.31,271.78,1283.932,1506.784
+Limebase,"Grouped quorum, direct election before immutable manifests (archive blocked)",3,hot,1,checkout,384,40.672,23.085,38.978,36.433,43.042,43.326
+Limebase,"Grouped quorum, direct election before immutable manifests (archive blocked)",3,hot,1,mixed,144,135.231,4.97,20.278,127.701,145.001,134.104
+Limebase,"Grouped quorum, direct election before immutable manifests (archive blocked)",3,hot,8,overhead,48,1296.334,2.812,10.408,1538.936,1209.571,1193.774
+Limebase,"Grouped quorum, direct election before immutable manifests (archive blocked)",3,hot,8,browse,72,2824.12,2.604,3.035,2945.628,2841.666,2696.251
+Limebase,"Grouped quorum, direct election before immutable manifests (archive blocked)",3,hot,8,history,72,2602.735,2.37,6.068,2913.446,2616.695,2340.626
+Limebase,"Grouped quorum, direct election before immutable manifests (archive blocked)",3,hot,8,checkout,384,205.008,32.678,60.313,186.46,213.658,217.859
+Limebase,"Grouped quorum, direct election before immutable manifests (archive blocked)",3,hot,8,mixed,144,423.8,8.317,44.08,424.848,414.021,432.957
+Limebase,"Grouped quorum, direct election before immutable manifests (archive blocked)",3,hot-replica,1,browse,72,1819.072,0.206,1.754,844.163,4765.805,3925.284
+Limebase,"Grouped quorum, direct election before immutable manifests (archive blocked)",3,hot-replica,8,browse,72,5726.955,0.428,4.678,2454.688,16811.62,17552.405
+Limebase,"Grouped quorum, direct election before immutable manifests (archive blocked)",2,hot,1,overhead,48,302.709,0.63,15.576,123.993,1161.159,1015.951
+Limebase,"Grouped quorum, direct election before immutable manifests (archive blocked)",2,hot,1,browse,72,807.887,0.61,3.712,398.269,1672.59,1653.856
+Limebase,"Grouped quorum, direct election before immutable manifests (archive blocked)",2,hot,1,history,72,1010.109,0.585,2.378,619.105,1349.901,1628.807
+Limebase,"Grouped quorum, direct election before immutable manifests (archive blocked)",2,hot,1,checkout,384,50.113,19.101,30.089,50.936,49.331,50.097
+Limebase,"Grouped quorum, direct election before immutable manifests (archive blocked)",2,hot,1,mixed,144,158.286,4.184,16.618,148.19,161.122,166.709
+Limebase,"Grouped quorum, direct election before immutable manifests (archive blocked)",2,hot,8,overhead,48,1395.795,2.503,10.059,1248.103,1437.067,1533.191
+Limebase,"Grouped quorum, direct election before immutable manifests (archive blocked)",2,hot,8,browse,72,3421.186,2.181,2.523,3334.897,3460.124,3471.95
+Limebase,"Grouped quorum, direct election before immutable manifests (archive blocked)",2,hot,8,history,72,2527.036,2.446,5.391,2814.383,2511.161,2306.158
+Limebase,"Grouped quorum, direct election before immutable manifests (archive blocked)",2,hot,8,checkout,384,258.547,26.946,44.099,266.418,276.754,236.045
+Limebase,"Grouped quorum, direct election before immutable manifests (archive blocked)",2,hot,8,mixed,144,439.107,9.528,41.987,495.239,396.132,436.984
+Limebase,"Grouped quorum, direct election before immutable manifests (archive blocked)",2,hot-replica,1,browse,72,1436.746,0.543,1.801,1043.446,1670.897,1882.501
+Limebase,"Grouped quorum, direct election before immutable manifests (archive blocked)",2,hot-replica,8,browse,72,4677.058,1.438,3.434,8669.997,5612.831,2874.18
+Limebase,Immutable manifests before bounded control transport (archive blocked),3,hot,1,overhead,48,1183.528,0.548,0.821,1740.478,964.693,1082.672
+Limebase,Immutable manifests before bounded control transport (archive blocked),3,hot,1,browse,72,1545.374,0.615,0.789,1507.49,1660.67,1479.822
+Limebase,Immutable manifests before bounded control transport (archive blocked),3,hot,1,history,72,1302.41,0.67,1.503,1288.069,1251.88,1373.122
+Limebase,Immutable manifests before bounded control transport (archive blocked),3,hot,1,checkout,384,39.503,24.017,40.178,37.399,40.677,40.615
+Limebase,Immutable manifests before bounded control transport (archive blocked),3,hot,1,mixed,144,134.716,4.886,19.275,138.751,136.346,129.406
+Limebase,Immutable manifests before bounded control transport (archive blocked),3,hot,8,overhead,48,1549.535,2.638,10.313,1395.455,2741.76,1169.968
+Limebase,Immutable manifests before bounded control transport (archive blocked),3,hot,8,browse,72,2740.165,2.686,2.992,2865.643,2733.913,2630.978
+Limebase,Immutable manifests before bounded control transport (archive blocked),3,hot,8,history,72,2447.287,2.536,5.594,2732.305,2281.857,2371.825
+Limebase,Immutable manifests before bounded control transport (archive blocked),3,hot,8,checkout,384,225.025,29.021,58.028,218.295,218.039,240.121
+Limebase,Immutable manifests before bounded control transport (archive blocked),3,hot,8,mixed,144,408.294,13.138,46.739,350.922,378.241,539.317
+Limebase,Immutable manifests before bounded control transport (archive blocked),3,hot-replica,1,browse,72,2274.367,0.232,1.998,1522.714,2311.072,4354.894
+Limebase,Immutable manifests before bounded control transport (archive blocked),3,hot-replica,8,browse,72,11017.456,0.419,1.956,8206.882,9932.061,20095.588
+Limebase,Immutable manifests before bounded control transport (archive blocked),2,hot,1,overhead,48,1133.524,0.58,3.043,1236.098,1054.844,1124.089
+Limebase,Immutable manifests before bounded control transport (archive blocked),2,hot,1,browse,72,1502.713,0.56,1.522,1161.906,1718.105,1806.039
+Limebase,Immutable manifests before bounded control transport (archive blocked),2,hot,1,history,72,1127.772,0.617,1.611,771.953,1403.851,1532.873
+Limebase,Immutable manifests before bounded control transport (archive blocked),2,hot,1,checkout,384,50.052,19.047,29.204,48.49,48.058,54.034
+Limebase,Immutable manifests before bounded control transport (archive blocked),2,hot,1,mixed,144,158.239,4.595,17.103,158.453,151.322,165.586
+Limebase,Immutable manifests before bounded control transport (archive blocked),2,hot,8,overhead,48,1407.417,2.511,10.484,1215.24,1386.572,1702.188
+Limebase,Immutable manifests before bounded control transport (archive blocked),2,hot,8,browse,72,3326.775,2.214,2.622,3412.444,3159.506,3422.033
+Limebase,Immutable manifests before bounded control transport (archive blocked),2,hot,8,history,72,2586.145,2.389,4.949,2742.975,2511.577,2516.966
+Limebase,Immutable manifests before bounded control transport (archive blocked),2,hot,8,checkout,384,252.492,26.996,46.228,258.021,255.155,244.695
+Limebase,Immutable manifests before bounded control transport (archive blocked),2,hot,8,mixed,144,438.19,12.188,39.789,511.771,411.131,406.498
+Limebase,Immutable manifests before bounded control transport (archive blocked),2,hot-replica,1,browse,72,1787.037,0.397,1.247,1359.578,2349.505,1931.946
+Limebase,Immutable manifests before bounded control transport (archive blocked),2,hot-replica,8,browse,72,3840.444,2.783,3.563,3672.603,2405.191,10740.461
+libSQL 0.24.32,"WAL FULL, paired with immutable-manifest run",,hot,1,overhead,48,3022.718,0.316,0.394,2890.739,2972.251,3224.696
+libSQL 0.24.32,"WAL FULL, paired with immutable-manifest run",,hot,1,browse,72,2564.673,0.355,0.532,2570.534,2636.445,2491.177
+libSQL 0.24.32,"WAL FULL, paired with immutable-manifest run",,hot,1,history,72,2371.125,0.396,0.509,2293.459,2341.578,2486.714
+libSQL 0.24.32,"WAL FULL, paired with immutable-manifest run",,hot,1,checkout,384,1498.45,0.634,0.842,1454.128,1513.7,1529.665
+libSQL 0.24.32,"WAL FULL, paired with immutable-manifest run",,hot,1,mixed,144,2197.083,0.372,0.759,2125.987,2200.207,2269.763
+libSQL 0.24.32,"WAL FULL, paired with immutable-manifest run",,hot,8,overhead,48,3624.192,2.049,2.955,3751.978,3743.968,3399.644
+libSQL 0.24.32,"WAL FULL, paired with immutable-manifest run",,hot,8,browse,72,3662.67,1.99,2.988,3692.639,3497.183,3812.121
+libSQL 0.24.32,"WAL FULL, paired with immutable-manifest run",,hot,8,history,72,3529.448,2.086,2.915,3414.831,3558.433,3621.503
+libSQL 0.24.32,"WAL FULL, paired with immutable-manifest run",,hot,8,checkout,384,531.004,14.986,18.07,524.732,528.711,539.798
+libSQL 0.24.32,"WAL FULL, paired with immutable-manifest run",,hot,8,mixed,144,2039.459,1.908,10.95,2190.472,1917.475,2028.658
+Limebase,"Bounded Raft control transport, 24 catalog samples (archive blocked)",3,hot,1,overhead,48,1293.898,0.54,0.732,1913.513,1164.363,1067.079
+Limebase,"Bounded Raft control transport, 24 catalog samples (archive blocked)",3,hot,1,browse,72,1636.106,0.563,0.768,1600.667,1701.343,1610.018
+Limebase,"Bounded Raft control transport, 24 catalog samples (archive blocked)",3,hot,1,history,72,1336.118,0.636,1.609,1319.134,1418.38,1278.432
+Limebase,"Bounded Raft control transport, 24 catalog samples (archive blocked)",3,hot,1,checkout,384,39.324,24.01,40.558,38.084,40.009,39.942
+Limebase,"Bounded Raft control transport, 24 catalog samples (archive blocked)",3,hot,1,mixed,144,130.9,4.572,21.924,149.758,117.52,129.338
+Limebase,"Bounded Raft control transport, 24 catalog samples (archive blocked)",3,hot,8,overhead,48,1688.026,2.953,7.715,1517.061,2019.405,1605.499
+Limebase,"Bounded Raft control transport, 24 catalog samples (archive blocked)",3,hot,8,browse,72,2988.89,2.351,2.998,2882.883,3129.703,2964.518
+Limebase,"Bounded Raft control transport, 24 catalog samples (archive blocked)",3,hot,8,history,72,2435.676,2.664,5.498,3046.491,2217.867,2209.648
+Limebase,"Bounded Raft control transport, 24 catalog samples (archive blocked)",3,hot,8,checkout,384,211.949,30.972,58.557,205.979,218.355,211.874
+Limebase,"Bounded Raft control transport, 24 catalog samples (archive blocked)",3,hot,8,mixed,144,365.512,10.651,51.499,397.98,323.019,384.736
+Limebase,"Bounded Raft control transport, 24 catalog samples (archive blocked)",3,hot-replica,1,browse,72,561.536,1.304,5.366,452.283,451.967,1088.222
+Limebase,"Bounded Raft control transport, 24 catalog samples (archive blocked)",3,hot-replica,8,browse,72,1744.811,2.995,7.783,1621.06,1323.596,2881.96
+Limebase,"Bounded Raft control transport, 24 catalog samples (archive blocked)",2,hot,1,overhead,48,1387.135,0.495,0.659,1999.979,1155.165,1254.627
+Limebase,"Bounded Raft control transport, 24 catalog samples (archive blocked)",2,hot,1,browse,72,1726.108,0.541,0.816,1668.095,1841.998,1678.87
+Limebase,"Bounded Raft control transport, 24 catalog samples (archive blocked)",2,hot,1,history,72,1464.336,0.49,1.579,1338.542,1508.106,1566.06
+Limebase,"Bounded Raft control transport, 24 catalog samples (archive blocked)",2,hot,1,checkout,384,48.056,20.109,32.273,48.569,48.2,47.415
+Limebase,"Bounded Raft control transport, 24 catalog samples (archive blocked)",2,hot,1,mixed,144,142.905,5.529,19.796,141.555,149.269,138.326
+Limebase,"Bounded Raft control transport, 24 catalog samples (archive blocked)",2,hot,8,overhead,48,1697.998,2.115,7.788,1613.886,1855.171,1644.385
+Limebase,"Bounded Raft control transport, 24 catalog samples (archive blocked)",2,hot,8,browse,72,4091.888,1.724,2.277,4114.316,4088.354,4073.204
+Limebase,"Bounded Raft control transport, 24 catalog samples (archive blocked)",2,hot,8,history,72,2871.997,2.145,4.899,3393.585,2569.777,2771.949
+Limebase,"Bounded Raft control transport, 24 catalog samples (archive blocked)",2,hot,8,checkout,384,232.718,28.107,52.037,223.367,248.844,227.499
+Limebase,"Bounded Raft control transport, 24 catalog samples (archive blocked)",2,hot,8,mixed,144,300.818,19.633,61.926,500.19,174.063,448.724
+Limebase,"Bounded Raft control transport, 24 catalog samples (archive blocked)",2,hot-replica,1,browse,72,2026.442,0.255,1.492,2312.046,3331.521,1337.352
+Limebase,"Bounded Raft control transport, 24 catalog samples (archive blocked)",2,hot-replica,8,browse,72,6103.743,0.564,3.814,15761.394,10679.72,2990.251
+libSQL 0.24.32,"WAL FULL, paired 24-sample catalog reads (bounded transport)",,hot,1,overhead,48,2756.047,0.336,0.469,2794.8,2865.672,2619.515
+libSQL 0.24.32,"WAL FULL, paired 24-sample catalog reads (bounded transport)",,hot,1,browse,72,2305.226,0.406,0.584,2380.342,2294.446,2244.931
+libSQL 0.24.32,"WAL FULL, paired 24-sample catalog reads (bounded transport)",,hot,1,history,72,2032.602,0.454,0.682,2295.79,2012.072,1840.397
+libSQL 0.24.32,"WAL FULL, paired 24-sample catalog reads (bounded transport)",,hot,1,checkout,384,1329.908,0.721,1.008,1397.004,1356.369,1245.772
+libSQL 0.24.32,"WAL FULL, paired 24-sample catalog reads (bounded transport)",,hot,1,mixed,144,2026.418,0.393,0.867,2324.118,1760.94,2073.419
+libSQL 0.24.32,"WAL FULL, paired 24-sample catalog reads (bounded transport)",,hot,8,overhead,48,3557.148,1.955,3.441,3562.549,3561.756,3547.18
+libSQL 0.24.32,"WAL FULL, paired 24-sample catalog reads (bounded transport)",,hot,8,browse,72,3538.446,2.085,2.995,3420.854,3559.621,3641.973
+libSQL 0.24.32,"WAL FULL, paired 24-sample catalog reads (bounded transport)",,hot,8,history,72,3670.52,2.013,3.012,3462.558,3663.866,3912.618
+libSQL 0.24.32,"WAL FULL, paired 24-sample catalog reads (bounded transport)",,hot,8,checkout,384,608.006,13.061,15.634,604.742,608.131,611.181
+libSQL 0.24.32,"WAL FULL, paired 24-sample catalog reads (bounded transport)",,hot,8,mixed,144,2217.4,1.448,10.005,2212.993,2258.753,2181.802
+Limebase,"Bounded Raft control transport, 4096 read samples (archive blocked)",3,hot,1,overhead,12288,2265.465,0.362,0.627,2462.953,1832.017,2685.515
+Limebase,"Bounded Raft control transport, 4096 read samples (archive blocked)",3,hot,1,browse,12288,2272.879,0.404,0.561,2369.189,2113.21,2355.088
+Limebase,"Bounded Raft control transport, 4096 read samples (archive blocked)",3,hot,1,history,12288,2073.879,0.445,0.596,2153.017,1984.671,2091.007
+Limebase,"Bounded Raft control transport, 4096 read samples (archive blocked)",3,hot,1,checkout,384,38.702,24.289,42.897,37.785,38.824,39.539
+Limebase,"Bounded Raft control transport, 4096 read samples (archive blocked)",3,hot,1,mixed,144,143.845,4.771,17.101,149.54,132.232,151.373
+Limebase,"Bounded Raft control transport, 4096 read samples (archive blocked)",3,hot,8,overhead,12288,6971.507,1.013,1.804,7164.709,6325.843,7537.594
+Limebase,"Bounded Raft control transport, 4096 read samples (archive blocked)",3,hot,8,browse,12288,7561.189,1,1.447,7192.533,7587.931,7940.185
+Limebase,"Bounded Raft control transport, 4096 read samples (archive blocked)",3,hot,8,history,12288,7083.89,1.023,1.546,6715.77,7260.663,7306.502
+Limebase,"Bounded Raft control transport, 4096 read samples (archive blocked)",3,hot,8,checkout,384,214.574,31.207,60.197,209.419,188.891,255.622
+Limebase,"Bounded Raft control transport, 4096 read samples (archive blocked)",3,hot,8,mixed,144,254.525,21.787,63.08,279.528,222.103,269.777
+Limebase,"Bounded Raft control transport, 4096 read samples (archive blocked)",3,hot-replica,1,browse,12288,976.932,0.947,1.448,1072.752,974.363,899.003
+Limebase,"Bounded Raft control transport, 4096 read samples (archive blocked)",3,hot-replica,8,browse,12288,2800.505,2.823,3.396,2777.036,2803.301,2821.535
+Limebase,"Bounded Raft control transport, 4096 read samples (archive blocked)",2,hot,1,overhead,12288,2766.086,0.347,0.437,2769.549,2734.398,2794.982
+Limebase,"Bounded Raft control transport, 4096 read samples (archive blocked)",2,hot,1,browse,12288,2376.207,0.396,0.509,2365.346,2327.507,2438.424
+Limebase,"Bounded Raft control transport, 4096 read samples (archive blocked)",2,hot,1,history,12288,1947.058,0.437,0.59,2260.104,1590.661,2129.204
+Limebase,"Bounded Raft control transport, 4096 read samples (archive blocked)",2,hot,1,checkout,384,48.565,19.39,32.877,49.363,47.627,48.738
+Limebase,"Bounded Raft control transport, 4096 read samples (archive blocked)",2,hot,1,mixed,144,162.794,2.912,16.586,147.304,161.184,183.977
+Limebase,"Bounded Raft control transport, 4096 read samples (archive blocked)",2,hot,8,overhead,12288,7147.115,1.033,1.622,7281.848,6603.73,7634.028
+Limebase,"Bounded Raft control transport, 4096 read samples (archive blocked)",2,hot,8,browse,12288,7543.487,1.032,1.435,7542.801,7483.286,7605.363
+Limebase,"Bounded Raft control transport, 4096 read samples (archive blocked)",2,hot,8,history,12288,7018.438,1.053,1.532,7383.95,6745.07,6956.026
+Limebase,"Bounded Raft control transport, 4096 read samples (archive blocked)",2,hot,8,checkout,384,267.594,26.038,46.122,275.89,262.91,264.354
+Limebase,"Bounded Raft control transport, 4096 read samples (archive blocked)",2,hot,8,mixed,144,396.616,18.107,40.883,436.333,342.52,425.058
+Limebase,"Bounded Raft control transport, 4096 read samples (archive blocked)",2,hot-replica,1,browse,12288,957.623,0.96,1.486,1048.153,938.065,898.735
+Limebase,"Bounded Raft control transport, 4096 read samples (archive blocked)",2,hot-replica,8,browse,12288,2651.967,2.961,3.639,2608.356,2710.144,2639.439
+libSQL 0.24.32,"WAL FULL, paired 4096-sample reads",,hot,1,overhead,12288,2344.832,0.386,0.603,2475.529,2361.949,2212.015
+libSQL 0.24.32,"WAL FULL, paired 4096-sample reads",,hot,1,browse,12288,2200.187,0.421,0.643,2198.117,2247.409,2156.897
+libSQL 0.24.32,"WAL FULL, paired 4096-sample reads",,hot,1,history,12288,2145.865,0.424,0.658,2222.306,2159.862,2061.59
+libSQL 0.24.32,"WAL FULL, paired 4096-sample reads",,hot,1,checkout,384,1293.236,0.722,1.161,1297.203,1240.516,1346.336
+libSQL 0.24.32,"WAL FULL, paired 4096-sample reads",,hot,1,mixed,144,1775.875,0.466,0.962,1737.412,1871.877,1725.576
+libSQL 0.24.32,"WAL FULL, paired 4096-sample reads",,hot,8,overhead,12288,3969.633,1.996,2.689,3897.135,3989.345,4024.615
+libSQL 0.24.32,"WAL FULL, paired 4096-sample reads",,hot,8,browse,12288,3896.468,2.028,2.727,3909.143,3888.191,3892.134
+libSQL 0.24.32,"WAL FULL, paired 4096-sample reads",,hot,8,history,12288,3884.966,2.015,2.734,3809.16,3921.272,3926.756
+libSQL 0.24.32,"WAL FULL, paired 4096-sample reads",,hot,8,checkout,384,617.536,12.769,15.561,606.408,613.378,633.454
+libSQL 0.24.32,"WAL FULL, paired 4096-sample reads",,hot,8,mixed,144,2294.47,1.103,10.619,2213.04,2345.616,2329.39

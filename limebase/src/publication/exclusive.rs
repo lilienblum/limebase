@@ -38,7 +38,7 @@ impl Database {
             return Err(Error::ReadOnly);
         }
         #[cfg(feature = "cluster")]
-        self.check_local_admission()?;
+        self.check_writer_incarnation()?;
         let (starting_checkpoint, mut history) = self.scan_history(&self.read_cache).await?;
         let epoch = history.last().and_then(|r| r.epoch);
         if epoch != self.writer_epoch {
@@ -102,7 +102,7 @@ impl<'db> ExclusiveGroup<'db> {
         // image. A failed or cancelled member seals the group at its prior prefix.
         self.pending = Some(receipt);
         #[cfg(feature = "cluster")]
-        self.db.check_local_admission()?;
+        self.db.check_writer_incarnation()?;
         let tx = self
             .snapshot
             .transaction(self.db.clone(), &self.history, receipt, None)

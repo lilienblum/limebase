@@ -4,13 +4,14 @@ Run commands from the repository root. Mise supplies the pinned Rust, Bun, and S
 
 ## Run the tests
 
-| Command               | What it checks                                                                                                                             |
-| --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
-| `mise run test`       | Formatting, Clippy, TypeScript, Rust workspace tests, HTTP requests, and the filesystem and RustFS end-to-end suites.                      |
-| `mise run e2e rustfs` | S3-compatible publication, failure recovery, failover, replica reads, and SQLite transfers on local RustFS.                                |
-| `mise run e2e scale`  | A 100-process local cluster. Pauses and interrupts replica streams, kills the leader, and verifies data across all members after takeover. |
-| `mise run e2e s3`     | Storage and cluster scenarios against an existing Amazon S3 bucket.                                                                        |
-| `mise run e2e r2`     | The cloud storage scenarios against an existing Cloudflare R2 bucket.                                                                      |
+| Command                  | What it checks                                                                                                                                      |
+| ------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `mise run test`          | Formatting, Clippy, TypeScript, Rust workspace tests, HTTP requests, and the filesystem and RustFS end-to-end suites.                               |
+| `mise run e2e rustfs`    | S3-compatible publication, failure recovery, failover, replica reads, and SQLite transfers on local RustFS.                                         |
+| `mise run e2e scale`     | A 100-process local cluster. Pauses and interrupts replica streams, kills the leader, and verifies data across all members after takeover.          |
+| `mise run e2e s3`        | Storage and cluster scenarios against an existing Amazon S3 bucket.                                                                                 |
+| `mise run e2e r2`        | The cloud storage scenarios against an existing Cloudflare R2 bucket.                                                                               |
+| `mise run e2e quorum-r2` | Consecutive payments acknowledged by different followers, leader loss with R2 blocked, and independent archive recovery after connectivity returns. |
 
 For a focused Rust check, run `cargo test --locked --workspace --test http_service` for the Axum and Hyper embedding paths or `bun test ./e2e/sqlite-file.test.ts` for checkpoint and patch export. [Embedding tests](../limebase/tests/http_service.rs) · [SQLite file tests](../e2e/sqlite-file.test.ts)
 
@@ -22,19 +23,20 @@ Use a test bucket. The suites print a unique `limebase-e2e/<uuid>/` or `limebase
 
 ## Run a benchmark
 
-| Command                         | Measurement                                                                                                                                                                        |
-| ------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `mise run bench s3`             | Application requests, concurrent load, failover, and recovery on two local Limebase processes with a disposable RustFS bucket.                                                     |
-| `mise run bench aws`            | The same workload against the configured Amazon S3 test bucket. Run on a host in the bucket's region to measure regional latency.                                                  |
-| `mise run bench r2`             | The same workload against the configured Cloudflare R2 test bucket.                                                                                                                |
-| `mise run bench rates`          | Independent point reads and durable updates on local storage and a RustFS leader. Measures warm throughput, first SQL after a retained-drive restart, and launch-to-response time. |
-| `mise run bench commerce-local` | Catalog browse, customer order history, two-item checkout, and a mixed workload on local disk and an elected RustFS leader.                                                        |
-| `mise run bench cold`           | Process launch to the first verified indexed replica row, plus storage requests and transferred bytes across 30 empty-disk replacements on RustFS.                                 |
-| `mise run bench sustained`      | Eight clients placing indexed orders through a follower while two clients read recent orders on that replica.                                                                      |
+| Command                          | Measurement                                                                                                                                                                        |
+| -------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `mise run bench s3`              | Application requests, concurrent load, failover, and recovery on two local Limebase processes with a disposable RustFS bucket.                                                     |
+| `mise run bench aws`             | The same workload against the configured Amazon S3 test bucket. Run on a host in the bucket's region to measure regional latency.                                                  |
+| `mise run bench r2`              | The same workload against the configured Cloudflare R2 test bucket.                                                                                                                |
+| `mise run bench rates`           | Independent point reads and durable updates on local storage and a RustFS leader. Measures warm throughput, first SQL after a retained-drive restart, and launch-to-response time. |
+| `mise run bench commerce-local`  | Catalog browse, customer order history, two-item checkout, and a mixed workload on local disk and an elected RustFS leader.                                                        |
+| `mise run bench commerce-quorum` | The shopping workload on three persistent voters and the two survivors after failover, with archive access blocked.                                                                |
+| `mise run bench cold`            | Process launch to the first verified indexed replica row, plus storage requests and transferred bytes across 30 empty-disk replacements on RustFS.                                 |
+| `mise run bench sustained`       | Eight clients placing indexed orders through a follower while two clients read recent orders on that replica.                                                                      |
 
 Each of the three application rounds starts a fresh release cluster and seeds 2,048 users with eight paid orders each. One client sends four parameterized SQL requests to the leader for each selected user. The reads fetch the profile by primary key and join it to the five most recent orders using an index on `orders(user_id, id DESC)`. The writes update the display name and insert a pending order. Reads run before writes, and each operation runs first in its pair half the time. [SQL and fixture](../e2e/bench/scenario.ts)
 
-Each round visits five users for warm-up and 100 more for measurement. The README reports nearest-rank p50 and p95 across all 300 timed HTTP round trips per operation. Timings include reading and decoding the response. Both writes must return a commit revision. [Local results](../README.md#performance)
+Each round visits five users for warm-up and 100 more for measurement. The harness reports nearest-rank p50 and p95 across all 300 timed HTTP round trips per operation. Timings include reading and decoding the response. Both writes must return a commit revision. [Application workload](../e2e/bench/workload.ts)
 
 The remaining phases measure forwarded writes, replica reads, and 32-row updates. Separate ten-second windows run eight clients reading loyalty points, updating one shared user's points, or updating one user per client. Writers retry `SQLITE_BUSY`. The harness kills the leader, writes through the surviving peer, then starts a replacement with an empty disk. It checks the recovered names, new order details, and loyalty points against acknowledged writes. [Benchmark implementation](../e2e/bench/workload.ts)
 
@@ -44,6 +46,34 @@ The sustained workload defaults to one minute and one order per transaction. It 
 LIMEBASE_BENCH_SECONDS=300 mise run bench sustained
 LIMEBASE_BENCH_ORDERS_PER_TRANSACTION=8 mise run bench sustained
 ```
+
+### Three-voter shopping workload and failover
+
+Run the same commerce workload against the release binary and a native libSQL server. Limebase runs on three loopback HTTP addresses with separate process working directories. A Docker RustFS instance supplies S3 storage during bootstrap. A proxy then rejects every archive request with HTTP 403 throughout the workload, failover and recovery. Native `sqld` 0.24.32 runs on the same Mac with WAL and `synchronous=FULL` and reports `fullfsync=0`.
+
+```sh
+cargo build --locked --release -p limebase-server --target-dir target
+COMMERCE_READ_SAMPLES=4096 COMMERCE_CHECKOUT_SAMPLES=128 bun test ./e2e/bench/commerce-quorum.ts
+LIMEBASE_TEST_RELEASE=1 bun test ./e2e/quorum.test.ts
+# With the R2 test credentials configured in .env
+LIMEBASE_TEST_RELEASE=1 bun test ./e2e/quorum-r2.ts
+# On the fresh, strong-mode libSQL server described below
+COMMERCE_READ_SAMPLES=4096 COMMERCE_CHECKOUT_SAMPLES=128 COMMERCE_URL=http://127.0.0.1:18080/v2/pipeline bun e2e/bench/commerce.ts
+```
+
+Each service commits 840 two-item orders per run. Each read phase uses 4,096 requests per round for each concurrency level. The published catalog results pool 12,288 reads across three rounds, and the checkout results pool 384 timed writes. The extended read option requires loopback endpoints. The standard hosted workload uses 24 catalog and 24 history requests per round. Setup, verification and failover are outside the steady-state windows. The Limebase runner verifies the live ledger, kills the writer, commits a probe on the elected survivor and reconciles that same ledger again. It then runs the entire shopping workload with two live voters. The interrupted interval runs from the kill through the probe acknowledgment. The replica browse phase uses the same indexed catalog query against a warmed follower.
+
+The three-voter leader handled **7,561 catalog reads/s at 1.45 ms p95** and **215 order writes/s at 60.2 ms p95** with eight shoppers. The two survivors handled 7,543 reads/s at 1.44 ms p95 and 268 writes/s at 46.1 ms p95. The first acknowledged write after killing the leader took 2.08 s, including election, routing and readiness polling. The fresh native libSQL control handled 3,896 reads/s at 2.73 ms p95 and 618 writes/s at 15.6 ms p95. With a single shopper the three-voter Limebase leader committed 39 writes/s at 42.9 ms p95 and libSQL committed 1,293/s at 1.16 ms p95.
+
+The healthy follower served **2,801 catalog reads/s at 3.40 ms p95**. Its three eight-client rounds measured 2,777, 2,803 and 2,822 reads/s. Earlier grouped runs with only 24 catalog queries per round ranged from 1,745 to 11,017 reads/s. The longer sampling window narrows the spread to 1.6% across the three follower rounds on the final release.
+
+The initial quorum build serialized orders and reached 27 writes/s at 488 ms p95 under eight clients. Enabling group commit reduced write p95 to 59–61 ms in two earlier runs. Those builds used a second lease for SQL writer takeover and recorded 5.72 s and 7.90 s interruptions. The first build to use the Raft election directly recorded a 2.08 s interruption. After immutable manifests, the earlier transport recorded a 2.09 s interruption and 225 writes/s at 58.0 ms p95. The final bounded control transport recorded 1.76 s with the short catalog sample and 2.08 s with the extended sample. Each interruption is one observation.
+
+The payment regression stops a different follower for each of two consecutive payments, then kills the leader on receipt of the second acknowledgment. The two survivors elect a writer, show both payments, accept a third and recover from a simultaneous restart while the archive remains blocked. Once the archive catches up, the test kills all voters and checks the complete five-payment ledger and SQLite integrity in a fresh export. A separate pause-and-resume test checks that a former leader cannot commit its old transaction. A 34 MiB checkpoint test checks the restored blob byte for byte and attempts a direct CLI write to the cluster-owned archive. [Payment failover test](../e2e/quorum-payments.ts) · [Additional fault tests](../e2e/quorum.test.ts)
+
+The same five-payment interruption and clean export passed with the configured APAC Cloudflare R2 bucket. Its scoped loopback gateway made 89 requests to R2 during enrollment, backup and restore, and rejected five requests locally during the outage. The test removed its generated prefix and checked it was empty. [R2 regression](../e2e/quorum-r2.ts)
+
+The performance runs use RustFS. All voters share one Mac, one physical disk and one operating-system cache. These timings measure loopback peer latency. A deployment across independent hosts and disks still needs a separate performance and failure test. [Per-round measurements](benchmarks/commerce-quorum-2026-11-28.csv)
 
 ### Retained-drive throughput
 
@@ -73,11 +103,11 @@ A separate probe from the same Mac used the R2 S3 endpoint and 32 KiB objects. A
 
 On November 28, 2026, a warm client on the shopping benchmark host timed a lease-sized GET followed by a create-only 32 KiB PUT to the APAC R2 bucket. Across 16 pairs the GET took 159 ms median, the PUT took 384 ms median, and the pair took 539 ms median. The PUT alone took 660 ms at p95. A second probe alternated 1 KiB and 128 KiB PUTs on unique keys. The smallest of the 12 measured 1 KiB PUTs took 308 ms. The 128 KiB PUTs took 414 ms median and 1.18 s at p95. The probes reused their connections, excluded warmup, consumed the GET body, and cleaned up the generated keys.
 
-Each small order first commits to the local journal. A live writer with a current conditional lease renewal can publish an inline group directly to its next immutable bucket slot. An expired grant requires a fresh bucket check. Recovery explicitly verifies ownership before replay. A competing transfer and an upload need the same immutable slot, so a writer that loses the slot cannot confirm its divergent order. Each client waits until its own revision is present in the contiguous published history.
+In the measured local-acknowledgment build, each small order first committed to the local journal. A live writer with a current conditional lease renewal can publish an inline group directly to its next immutable bucket slot. An expired grant requires a fresh bucket check. Recovery explicitly verifies ownership before replay. A competing transfer and an upload need the same immutable slot, so a writer that loses the slot cannot confirm its divergent order. Each client waits until its own revision is present in the contiguous published history.
 
 #### Occasional durable payments
 
-`bun test ./e2e/bench/payments-r2.ts` uses the release binary and configured APAC R2 bucket. It sends 456 cart quantity updates through the default URL and 24 payments through `/durable/` on loopback. A trigger posts both sides of each payment to the ledger in the same transaction. Cart edits arrive about 50 ms apart plus their response time. Most payments overlap incoming cart edits. The last payment follows the last edit. The test kills the writer immediately afterward and verifies the payments, postings and cart total from an empty replacement.
+This November 28 run used the older two-durability build. It sent 456 cart quantity updates through its default URL and 24 payments through its bucket-confirmed URL on loopback. The current `bun test ./e2e/bench/payments-r2.ts` workload sends both types of writes through the same writer URL. A trigger posts both sides of each payment to the ledger in the same transaction. Cart edits arrive about 50 ms apart plus their response time. Most payments overlap incoming cart edits. The last payment follows the last edit. The test kills the writer immediately afterward and verifies the payments, postings and cart total from an empty replacement.
 
 For the November 28 trace, each request was timed from entry into SQL routing through response preparation. We recorded local commit time and the start and finish of each create-only bucket PUT. For each payment we subtracted only the time after its local commit spent waiting for an earlier PUT or for its own group’s PUT. This counts local SQL, disk flush, scheduling gaps and response preparation against Limebase’s 200 ms target. The 24 payments used inline commit data. The client timing includes the loopback HTTP request. Each percentile is computed per payment.
 
@@ -122,7 +152,7 @@ Turso reported 5,427 rows read and 6,244 written across 890 HTTP requests includ
 
 The initial R2 attempt exceeded the original 20-minute test limit during the restart series. Its measurements were discarded and its isolated bucket prefix was cleaned. The completed R2 run used 10 browse restarts followed by 10 checkout restarts, and its empty replacement verified all 246 new orders. The history grows across restarts, so the difference between browse and checkout launch times also includes sequence effects. Three independent empty-disk catalog probes took 21.49 s from launch on loopback, 13.52 s with 30 ms added and local acknowledgment, and 15.06 s with 30 ms added and bucket acknowledgment. The corresponding first requests after readiness took 1.8, 38.0 and 35.2 ms. Each configuration contributed one empty-disk probe.
 
-Run each command separately from the repository root after building the release binary and installing the e2e dependencies. For hosted Turso, provide the database URL in `COMMERCE_URL` and its token in a private file. R2 uses the existing `LIMEBASE_STORAGE_*` settings.
+These are historical measurements of revision `5626ea1`. To reproduce them, use its release binary and benchmark harness together. For hosted Turso, provide the database URL in `COMMERCE_URL` and its token in a private file. R2 uses the existing `LIMEBASE_STORAGE_*` settings.
 
 ```sh
 export COMMERCE_FRESH_CONNECTIONS=1 COMMERCE_RETAINED_RESTARTS=1
@@ -137,9 +167,9 @@ LIMEBASE_BENCH_HTTP_DELAY_MS=30 bun test ./e2e/bench/commerce-r2.ts
 LIMEBASE_BENCH_HTTP_DELAY_MS=30 LIMEBASE_BENCH_COMMIT_DURABILITY=bucket bun test ./e2e/bench/commerce-r2.ts
 ```
 
-### Local acknowledgments on APAC R2
+### Historical local acknowledgments on APAC R2
 
-`mise run bench commerce-r2` runs the release binary and existing commerce fixture against the configured bucket under a unique prefix. The leader and client run on the same Mac, and the bucket is remote. The three short rounds include background uploads. After the timed work, the harness reconciles the live ledger, waits for the bucket watermark to reach the last acknowledged revision, kills the leader, and verifies the same ledger and SQLite integrity on a new machine directory. It cleans the test prefix. The optional `LIMEBASE_BENCH_HTTP_DELAY_MS=32` adds a fixed client delay informed by the Tokyo probe. It leaves the real storage path intact. This is a controlled latency comparison, not a regional deployment measurement.
+This earlier build acknowledged a write on one local disk and uploaded it in the background. The leader and client ran on the same Mac with a remote bucket. After the timed work, the harness reconciled the live ledger, waited for the bucket watermark to reach the last acknowledged revision, killed the leader, and verified the same ledger and SQLite integrity in a fresh machine directory. The optional `LIMEBASE_BENCH_HTTP_DELAY_MS=32` added a fixed client delay informed by the Tokyo probe.
 
 The first local-acknowledgment run reached 81.8 checkouts/s on loopback but the uploader needed another 87.5 seconds after verification. Packing whole local publications into the bucket's existing 16-revision windows reduced the remaining drain to 6.3 seconds in the first packed run. On the final release-build rerun the drain took 9.3 seconds with loopback clients and 1.5 seconds with a fixed 32 ms client delay. Both empty-disk replacements recovered all 216 checkouts and passed the integrity check. Time waiting for the final watermark is reported separately from application checkout latency. Neither number specifies a maximum recovery point or sustained write capacity.
 

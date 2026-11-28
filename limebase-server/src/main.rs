@@ -12,7 +12,7 @@ use base64::prelude::{BASE64_STANDARD, Engine as _};
 use clap::{Parser, Subcommand};
 use limebase::{
     ClusterConfig, Database, Limebase, LimebaseConfig,
-    cluster::{CommitDurability, DatabaseName, PeerTransport},
+    cluster::{DatabaseName, PeerTransport},
 };
 use object_store::{local::LocalFileSystem, path::Path};
 use std::{env, net::SocketAddr, path::PathBuf, sync::Arc};
@@ -80,12 +80,12 @@ struct Serve {
     /// Prefer this member's advertised URL in elections. Repeat in priority order on every node.
     #[arg(long = "preferred-leader", value_name = "URL", requires = "node_url")]
     preferred_leaders: Vec<reqwest::Url>,
+    /// A data-bearing Raft voter URL. Repeat for all voters, including this server.
+    #[arg(long = "voter", value_name = "URL", requires = "node_url")]
+    voters: Vec<reqwest::Url>,
     /// Directory for this node's identity and local replica (default: ./replica).
     #[arg(long)]
     cluster_local_dir: Option<PathBuf>,
-    /// Acknowledge bucket-backed writes on local disk (default) or after bucket publication.
-    #[arg(long, value_parser = ["local", "bucket"])]
-    commit_durability: Option<String>,
 }
 
 #[derive(clap::Args)]
@@ -155,15 +155,6 @@ impl Serve {
         let token = env_setting("LIMEBASE_AUTH_TOKEN")?;
         let mut config = LimebaseConfig::new(connection.open(prefix), token)
             .with_database_names(self.databases)?;
-        let durability = match self
-            .commit_durability
-            .or_else(|| env::var("LIMEBASE_COMMIT_DURABILITY").ok())
-            .as_deref()
-        {
-            None | Some("local") => CommitDurability::Local,
-            Some("bucket") => CommitDurability::Bucket,
-            _ => anyhow::bail!("commit durability must be local or bucket"),
-        };
         let directory = self.cluster_local_dir.unwrap_or_else(|| "replica".into());
         let mut peer = if let Some(url) = self.node_url {
             let secret = env::var("LIMEBASE_REPLICATION_TOKEN")
@@ -181,8 +172,8 @@ impl Serve {
         };
         if let Some(peer) = &mut peer {
             peer.transport = Some(cli_peer_transport()?);
-            peer.commit_durability = durability;
             peer.preferred_leaders = self.preferred_leaders;
+            peer.voters = self.voters;
         } else {
             config.checkpoint_index = Some("limebase-checkpoint-index".into());
         }

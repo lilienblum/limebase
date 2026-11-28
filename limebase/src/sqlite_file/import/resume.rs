@@ -243,6 +243,7 @@ impl Database {
             .map(|bytes| Record::decode(bytes, 1))
             .transpose()?;
         if let Some(winner) = self.record(1).await? {
+            self.claim_direct_storage().await?;
             if let Some(record) = &prepared
                 && record.receipt == winner.receipt
             {
@@ -276,6 +277,7 @@ impl Database {
             None => journal.prepare(snapshot).await?,
         };
         let mut image = Image::open(state_dir, &record)?;
+        self.claim_direct_storage().await?;
         self.ensure_import_intent(&record).await?;
         let path = record.path(&self.prefix);
         if let Some(local) = self.local_object(&path)? {

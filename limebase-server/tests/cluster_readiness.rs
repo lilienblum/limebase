@@ -4,7 +4,7 @@ use std::{sync::Arc, time::Duration};
 use anyhow::{Result, anyhow};
 use limebase::{
     Database, ReadReplica,
-    cluster::{Cluster, CommitDurability, PeerTransport, Route},
+    cluster::{Cluster, PeerTransport, Route},
 };
 use object_store::{
     ObjectStore,
@@ -75,14 +75,14 @@ async fn bucket_durability_rejects_sql_when_its_epoch_check_stalls() -> Result<(
     db.execute("CREATE TABLE notes (id INTEGER)", ()).await?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let url = Url::parse(&format!("http://{}", listener.local_addr()?))?;
-    let cluster = Cluster::open_with_durability(
+    let cluster = Cluster::open_with_transport(
         db,
         root.path(),
         url.clone(),
         "peers".into(),
         PeerTransport::from_builder(PeerTransport::direct_builder)?,
-        CommitDurability::Bucket,
-    )?;
+    )
+    .await?;
     let server = member(listener, &cluster).await?;
     let client = Client::new();
     wait_ready(&client, &url, "ready/leader").await?;
@@ -112,6 +112,8 @@ async fn bucket_durability_rejects_sql_when_its_epoch_check_stalls() -> Result<(
     assert_eq!(rejected.0.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(rejected.1.status(), StatusCode::SERVICE_UNAVAILABLE);
 
+    store.config_mut(|cfg| *cfg = ThrottleConfig::default());
+    wait_ready(&client, &url, "ready/leader").await?;
     // Healthy metadata reads can exceed a health probe's one-second budget.
     // Slow payload and commit-slot uploads also get to finish after admission.
     store.config_mut(|cfg| {
@@ -148,7 +150,7 @@ async fn bucket_durability_rejects_sql_when_its_epoch_check_stalls() -> Result<(
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn local_acknowledgments_stop_when_lease_renewals_stall() -> Result<()> {
+async fn leader_sql_stops_when_lease_renewals_stall() -> Result<()> {
     let root = tempfile::tempdir()?;
     let store = Arc::new(ThrottledStore::new(
         InMemory::new(),
@@ -175,7 +177,7 @@ async fn local_acknowledgments_stop_when_lease_renewals_stall() -> Result<()> {
     store.config_mut(|cfg| cfg.wait_put_per_call = Duration::from_secs(60));
     let warm = sql(&client, &url, "SELECT id FROM notes", "leader", None, None).await?;
     assert_eq!(warm.status(), StatusCode::OK);
-    timeout(Duration::from_secs(6), async {
+    timeout(Duration::from_secs(10), async {
         while cluster.leader_ready().await {
             sleep(Duration::from_millis(40)).await;
         }
@@ -682,8 +684,8 @@ async fn cold_node_reads_from_storage_and_keeps_batons_on_their_owner() -> Resul
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn durable_sql_on_a_stalled_follower_reads_the_writer_and_confirms_its_commits() -> Result<()>
-{
+async fn forwarded_sql_on_a_stalled_follower_reads_the_writer_and_confirms_its_commits()
+-> Result<()> {
     use axum::{
         extract::Request,
         middleware::{self, Next},
@@ -723,7 +725,7 @@ async fn durable_sql_on_a_stalled_follower_reads_the_writer_and_confirms_its_com
         &client,
         &primary_url,
         "CREATE TABLE notes(n INTEGER)",
-        "durable",
+        "leader",
         None,
         None,
     )
@@ -747,7 +749,7 @@ async fn durable_sql_on_a_stalled_follower_reads_the_writer_and_confirms_its_com
         &client,
         &url,
         "INSERT INTO notes VALUES (42)",
-        "durable",
+        "leader",
         None,
         None,
     )
@@ -764,7 +766,7 @@ async fn durable_sql_on_a_stalled_follower_reads_the_writer_and_confirms_its_com
         Some(receipt)
     );
     assert!(follower.local_position().unwrap().revision < receipt.revision);
-    let read: Value = sql(&client, &url, "SELECT n FROM notes", "durable", None, None)
+    let read: Value = sql(&client, &url, "SELECT n FROM notes", "leader", None, None)
         .await?
         .error_for_status()?
         .json()
@@ -780,36 +782,6 @@ async fn durable_sql_on_a_stalled_follower_reads_the_writer_and_confirms_its_com
             StatusCode::NOT_FOUND
         );
     }
-    let peer_push = client
-        .post(primary_url.join("cluster/v1/push")?)
-        .bearer_auth("client")
-        .json(&receipt)
-        .send()
-        .await?;
-    assert_eq!(peer_push.status(), StatusCode::UNAUTHORIZED);
-    assert_eq!(follower.push_through(receipt).await?, receipt);
-    assert_eq!(follower.pull().await?, Some(receipt));
-    assert_eq!(follower.local_position(), Some(receipt));
-    let tx = follower.local_database().begin().await?;
-    let mut rows = tx.query("SELECT n FROM notes", ()).await?;
-    assert_eq!(rows.next().await?.unwrap().get::<i64>(0)?, 42);
-    let rejected = client
-        .post(url.join("durable/v1/pipeline")?)
-        .json(&json!({"requests":[]}))
-        .send()
-        .await?;
-    assert_eq!(rejected.status(), StatusCode::UNAUTHORIZED);
-
-    sleep(Duration::from_millis(1100)).await;
-    let other = Receipt {
-        id: Default::default(),
-        ..receipt
-    };
-    let mismatch = follower.push_through(other).await.unwrap_err();
-    assert!(matches!(
-        mismatch.downcast_ref(),
-        Some(limebase::cluster::SyncError::ReceiptMismatch)
-    ));
     task.abort();
     primary_task.abort();
     Ok(())

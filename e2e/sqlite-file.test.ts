@@ -111,6 +111,9 @@ test("a foreign object, invalid source or late corrupt page cannot replace a dat
   expect((await cli("import", invalid, "--prefix", "new")).exitCode).not.toBe(
     0,
   );
+  expect(await Bun.file(join(store, "new", "storage-owner")).exists()).toBe(
+    false,
+  );
   expect((await cli("import", source, "--prefix", "new")).exitCode).toBe(0);
   const dir = join(store, "new", "images");
   const image = join(dir, (await readdir(dir))[0]);

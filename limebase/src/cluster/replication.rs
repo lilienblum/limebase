@@ -30,60 +30,28 @@ pub(super) async fn adopt(state: Arc<Shared>, authority: Database) {
             writer: None,
             adoption_failed: false,
         });
-        if let Some(lease) = lease {
+        let incarnation = Arc::new(());
+        if let Some(mut lease) = lease {
             let recover = async {
                 // An old SQL session must stay fenced even if this same bucket
                 // term is later re-adopted after a transient election failure.
-                let incarnation = Arc::new(());
-                // A live owner can be replaced by a quorum. Its last successful
-                // renewal may still authorize local I/O for one bounded interval.
-                if state.writer_root.is_some() && lease.epoch().revision > 1 {
-                    tokio::time::sleep(super::LOCAL_GRANT).await;
-                }
+                lease.incarnation = Some(Arc::downgrade(&incarnation));
                 let mut delay = TICK;
                 loop {
                     // Adoption still verifies against the bucket. Once fenced,
                     // this writer can reuse the same local bytes as replica SQL.
-                    let writer = match &state.writer_root {
-                        Some(root) => {
-                            let control = Arc::downgrade(&state.coordinator.0.state);
-                            let active = Arc::downgrade(&incarnation);
-                            let term = lease.epoch();
-                            let guarded = lease.clone().with_local_admission(Arc::new(move || {
-                                active.upgrade().is_some()
-                                    && control
-                                        .upgrade()
-                                        .is_some_and(|control| control.admits_local(term))
-                            }));
-                            match authority.clone().with_replica_cache(&state.local) {
-                                Ok(db)
-                                    if state.control().durability
-                                        == super::CommitDurability::Local =>
-                                {
-                                    guarded.adopt_local(&db, root).await
-                                }
-                                Ok(db) => guarded.adopt_after_draining(&db, root).await,
-                                Err(err) => Err(err),
-                            }
-                        }
-                        None => lease.adopt(&authority).await.and_then(|(db, epoch)| {
-                            Ok((db.with_replica_cache(&state.local)?, epoch))
-                        }),
-                    };
+                    let writer = lease
+                        .adopt(&authority)
+                        .await
+                        .and_then(|(db, epoch)| Ok((db.with_replica_cache(&state.local)?, epoch)));
                     match writer {
                         Ok(writer) => {
-                            if writer.0.has_local_commits() {
-                                *state.last_local_writer.lock().unwrap() = Some(writer.0.clone());
-                            }
                             state.elected.send_replace(DatabaseRole {
                                 leader,
                                 epoch,
-                                writer: Some(writer.clone()),
+                                writer: Some(writer),
                                 adoption_failed: false,
                             });
-                            if writer.0.has_local_commits() {
-                                sync_bucket(&writer.0).await;
-                            }
                             break;
                         }
                         Err(err) => {
@@ -106,24 +74,6 @@ pub(super) async fn adopt(state: Arc<Shared>, authority: Database) {
             }
         }
         let _ = roles.changed().await;
-    }
-}
-
-// The on-disk log owns pending work. Notifications only shorten the interval
-// before an upload; coalesced notifications and restarts lose no queued slots.
-async fn sync_bucket(writer: &Database) {
-    let mut commits = writer.subscribe_publications();
-    let mut delay = TICK;
-    loop {
-        commits.borrow_and_update();
-        if let Err(err) = writer.flush_local_commits().await {
-            eprintln!("Bucket sync paused for {}: {err}", writer.storage_prefix());
-            retry_after(&mut delay).await;
-            continue;
-        }
-        delay = TICK;
-        // A cancelled local append may have landed without waking this task.
-        let _ = tokio::time::timeout(IDLE_INTERVAL, commits.changed()).await;
     }
 }
 
@@ -180,11 +130,7 @@ pub(super) async fn warm_seed(state: Arc<Shared>) {
         .store(true, std::sync::atomic::Ordering::Release);
 }
 
-pub(super) async fn replicate(
-    state: Arc<Shared>,
-    authority: Database,
-    mut pulls: tokio::sync::mpsc::Receiver<super::sync::PullRequest>,
-) {
+pub(super) async fn replicate(state: Arc<Shared>, authority: Database) {
     let mut commits = authority.subscribe_publications();
     let mut roles = state.elected.subscribe();
     let mut delay = TICK;
@@ -208,59 +154,42 @@ pub(super) async fn replicate(
         }
     };
     loop {
-        let follow = async {
-            let elected = {
-                let view = roles.borrow_and_update();
-                view.route(&state.node).zip(view.epoch)
-            };
-            let Some((route, epoch)) = elected else {
-                let _ = roles.changed().await;
-                return;
-            };
-            // A paused peer or bucket read can hold a feed open after failover.
-            // Applying a frame is restartable from the replica's durable cursor.
-            let before = replica.position();
-            let result = tokio::select! {
-                biased;
-                _ = roles.wait_for(|view| view.ends_replication(&route, epoch)) => return,
-                result = advance(&state, &authority, &route, &mut commits, &mut replica) => result,
-            };
-            if result.is_ok() || replica.position() != before {
-                delay = TICK;
-            }
-            if let Err(err) = result {
-                if matches!(route, Route::Remote(_)) {
-                    state.control().hint();
-                    // A disconnected or out-of-date peer cannot fill a gap. Use
-                    // the durable log, then subscribe from our last verified slot.
-                    if let Err(catchup) = replica.catch_up_from(&authority).await {
-                        eprintln!("Bucket catch-up paused for {}: {catchup}", state.node);
-                    }
-                    state.position.send_replace(replica.position());
-                }
-                eprintln!(
-                    "Cluster replication paused at {:?}: {err:#}",
-                    replica.position()
-                );
-                retry_after(&mut delay).await;
-            }
+        let elected = {
+            let view = roles.borrow_and_update();
+            view.route(&state.node).zip(view.epoch)
         };
-        tokio::select! {
-            biased;
-            Some(mut reply) = pulls.recv() => {
-                // One task owns the mutable replica cursor. Resume its normal stream
-                // from the last installed slot even if the requester disconnects.
-                let result = tokio::select! {
-                    biased;
-                    _ = reply.closed() => None,
-                    result = replica.catch_up_from(&authority) => Some(result),
-                };
-                state.position.send_replace(replica.position());
-                if let Some(result) = result {
-                    let _ = reply.send(result.map_err(Into::into));
-                }
+        let Some((route, epoch)) = elected else {
+            if roles.changed().await.is_err() {
+                return;
             }
-            _ = follow => (),
+            continue;
+        };
+        // A paused peer or bucket read can hold a feed open after failover.
+        // Applying a frame is restartable from the replica's durable cursor.
+        let before = replica.position();
+        let result = tokio::select! {
+            biased;
+            _ = roles.wait_for(|view| view.ends_replication(&route, epoch)) => continue,
+            result = advance(&state, &authority, &route, &mut commits, &mut replica) => result,
+        };
+        if result.is_ok() || replica.position() != before {
+            delay = TICK;
+        }
+        if let Err(err) = result {
+            if matches!(route, Route::Remote(_)) {
+                state.control().hint();
+                // A disconnected or out-of-date peer cannot fill a gap. Use
+                // the durable log, then subscribe from our last verified slot.
+                if let Err(catchup) = replica.catch_up_from(&authority).await {
+                    eprintln!("Bucket catch-up paused for {}: {catchup}", state.node);
+                }
+                state.position.send_replace(replica.position());
+            }
+            eprintln!(
+                "Cluster replication paused at {:?}: {err:#}",
+                replica.position()
+            );
+            retry_after(&mut delay).await;
         }
     }
 }
@@ -289,15 +218,6 @@ async fn advance(
         Route::Local { db, .. } => {
             commits.borrow_and_update();
             let after = replica.position();
-            // A follower's durable history must survive a lost writer disk.
-            // Advance this stream only through commits confirmed in the bucket.
-            if db
-                .synced_local_position()
-                .is_some_and(|synced| after.is_some_and(|r| r.revision >= synced.revision))
-            {
-                let _ = commits.changed().await;
-                return Ok(());
-            }
             if let Some(change) = db.change_for_local_mirror(after).await? {
                 let position = replica.apply_change(change.clone()).await?;
                 state.feed_cache.remember(after, change);

@@ -132,6 +132,7 @@ impl Database {
         self.check_import_destination().await?;
         let mut snapshot = Snapshot::open(path, self.key).await?;
         let mut record = new_record();
+        self.claim_direct_storage().await?;
         self.track_upload(&record).await?;
         if let Some(local) = self.local_object(&record.path(&self.prefix))? {
             let (digests, len) = tokio::task::spawn_blocking(move || -> Result<_> {

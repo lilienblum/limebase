@@ -5,7 +5,8 @@ import { readFileSync } from "node:fs";
 
 type Operation = "overhead" | "browse" | "history" | "checkout";
 type Phase = Operation | "mixed";
-type CacheState = "hot" | "fresh-connection" | "retained-restart";
+type CacheState =
+  "hot" | "hot-replica" | "fresh-connection" | "retained-restart";
 type PhaseEvent = {
   state: "start" | "end";
   phase: Phase;
@@ -17,6 +18,7 @@ type Options = {
   token?: string;
   rounds?: 1 | 2 | 3;
   freshConnections?: boolean;
+  readyReplica?: (catalogQuery: string) => Promise<string>;
   restartBeforeRequest?: (
     lastCommit: number,
   ) => Promise<{ url: string; readyMs: number }>;
@@ -59,7 +61,7 @@ type Order = {
   total: number;
 };
 
-const limits = {
+const defaultLimits = {
   httpRequests: 2900,
   jsonBytes: 6 * 1024 * 1024,
   rowsRead: 240000,
@@ -103,6 +105,9 @@ function rows(result: Result): (string | number)[][] {
     }),
   );
 }
+function isLoopback(url: URL) {
+  return ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
+}
 function endpoint(input: string) {
   const u = new URL(input.replace(/^(?:libsql|turso):\/\//, "https://"));
   assert(
@@ -113,7 +118,7 @@ function endpoint(input: string) {
       !u.hash,
     "invalid database endpoint",
   );
-  const loopback = ["localhost", "127.0.0.1", "[::1]"].includes(u.hostname);
+  const loopback = isLoopback(u);
   assert(u.protocol === "https:" || loopback, "remote databases require HTTPS");
   if (!/\/v[12]\/pipeline$/.test(u.pathname))
     u.pathname =
@@ -163,7 +168,11 @@ function transaction(statements: Statement[]) {
   };
 }
 
-function connection(target: () => URL, token?: string) {
+function connection(
+  target: () => URL,
+  limits: typeof defaultLimits,
+  token?: string,
+) {
   // Limebase's v1 results serialize protocol defaults for these optional metrics.
   const reportsSqlMetrics = target().pathname.endsWith("/v2/pipeline");
   const usage = {
@@ -204,7 +213,13 @@ function connection(target: () => URL, token?: string) {
     statements: Statement[],
     atomic = false,
     freshConnection = false,
+    location = target(),
   ) {
+    if (limits !== defaultLimits)
+      assert(
+        isLoopback(location),
+        "extended reads require a loopback endpoint",
+      );
     const op = atomic
       ? transaction(statements)
       : { type: "execute", stmt: statements[0] };
@@ -219,7 +234,7 @@ function connection(target: () => URL, token?: string) {
         `No confirmed ${atomic ? "transaction" : "query"} response${detail}; request was not replayed`,
       );
     try {
-      const response = await fetch(target(), {
+      const response = await fetch(location, {
         method: "POST",
         headers,
         body,
@@ -332,6 +347,7 @@ export async function runCommerce({
   afterVerification,
   rounds = 3,
   freshConnections = false,
+  readyReplica,
   restartBeforeRequest,
 }: Options) {
   assert([1, 2, 3].includes(rounds), "rounds must be 1, 2, or 3");
@@ -349,6 +365,31 @@ export async function runCommerce({
     checkout: checkoutSamples,
     mixed: 48,
   };
+  let limits = defaultLimits;
+  if (Bun.env.COMMERCE_READ_SAMPLES !== undefined) {
+    const readSamples = Number(Bun.env.COMMERCE_READ_SAMPLES);
+    assert(
+      Number.isInteger(readSamples) && readSamples >= 1 && readSamples <= 4096,
+      "COMMERCE_READ_SAMPLES must be between 1 and 4096",
+    );
+    assert(
+      isLoopback(endpoint(url)),
+      "extended reads require a loopback endpoint",
+    );
+    // Each round runs both concurrency settings. Only browse also runs on a replica.
+    const extraReads =
+      2 *
+      rounds *
+      (Math.max(0, readSamples - counts.overhead) +
+        (readyReplica ? 3 : 2) * Math.max(0, readSamples - counts.browse));
+    counts.overhead = counts.history = counts.browse = readSamples;
+    limits = {
+      ...defaultLimits,
+      httpRequests: defaultLimits.httpRequests + extraReads,
+      jsonBytes: defaultLimits.jsonBytes + extraReads * 4096,
+      rowsRead: defaultLimits.rowsRead + extraReads * 64,
+    };
+  }
   const orderIdStride = Math.max(64, checkoutSamples);
   const restartSamples = Number(Bun.env.COMMERCE_RESTART_SAMPLES ?? 20);
   assert(
@@ -363,7 +404,7 @@ export async function runCommerce({
       target.protocol === "http:",
       "recovery requires a local HTTP fixture",
     );
-  const db = connection(() => target, token);
+  const db = connection(() => target, limits, token);
   const prefix = "shop_" + randomUUID().replaceAll("-", "");
   assert(/^shop_[a-f0-9]{32}$/.test(prefix));
   const c = prefix + "_customers",
@@ -598,6 +639,15 @@ export async function runCommerce({
       clients: i % 2 ? [8, 1] : [1, 8],
       phases: operations,
     }));
+    if (readyReplica)
+      schedule.push(
+        ...series(rounds).map((i) => ({
+          round: i + 1,
+          state: "hot-replica" as const,
+          clients: i % 2 ? [8, 1] : [1, 8],
+          phases: ["browse" as const],
+        })),
+      );
     if (freshConnections)
       schedule.push({
         round: rounds + 1,
@@ -612,7 +662,12 @@ export async function runCommerce({
         clients: [1],
         phases: ["browse", "checkout"],
       });
+    let replica: URL | undefined;
     for (const { round, state, clients, phases } of schedule) {
+      if (state === "hot-replica" && !replica) {
+        replica = endpoint(await readyReplica!(browseSql));
+      }
+      const hot = state === "hot" || state === "hot-replica";
       for (const concurrency of clients) {
         for (const phase of phases) {
           phaseName = `${phase} c${concurrency} r${round}`;
@@ -632,6 +687,7 @@ export async function runCommerce({
           const start = performance.now();
           const samplesInRound = {
             hot: counts[phase],
+            "hot-replica": counts[phase],
             "fresh-connection": freshConnectionSamples,
             "retained-restart": restartSamples,
           }[state];
@@ -733,7 +789,12 @@ export async function runCommerce({
                         : op === "history"
                           ? stmt(historySql, customer)
                           : stmt("SELECT 1");
-                    const r = await db.request([s], false, state !== "hot");
+                    const r = await db.request(
+                      [s],
+                      false,
+                      !hot,
+                      state === "hot-replica" ? replica : undefined,
+                    );
                     result.samples.push({
                       operation: op,
                       ms: performance.now() - since,
@@ -774,7 +835,7 @@ export async function runCommerce({
             }),
           );
           result.seconds.push(
-            state === "hot"
+            hot
               ? (performance.now() - start) / 1000
               : result.samples.reduce((s, sample) => s + sample.ms, 0) / 1000,
           );

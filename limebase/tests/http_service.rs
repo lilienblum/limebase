@@ -157,7 +157,7 @@ async fn named_databases_reject_separate_clients_for_one_local_history() -> anyh
 }
 
 #[tokio::test]
-async fn named_durable_sql_uses_the_configured_authority() -> anyhow::Result<()> {
+async fn named_sql_uses_the_configured_authority() -> anyhow::Result<()> {
     let store = Arc::new(InMemory::new());
     let root = database(&store, "test");
     let authority = database(&store, "notes");
@@ -188,15 +188,16 @@ async fn named_durable_sql_uses_the_configured_authority() -> anyhow::Result<()>
         assert_eq!(
             client
                 .post(format!("{base}/durable/v1/{path}"))
+                .bearer_auth("client")
                 .send()
                 .await?
                 .status(),
-            401
+            404
         );
     }
     let sql = |statement: &str| {
         client
-            .post(format!("{base}/durable/v1/pipeline"))
+            .post(format!("{base}/v1/pipeline"))
             .bearer_auth("client")
             .json(&json!({"requests":[{"type":"execute","stmt":{"sql":statement}}]}))
     };
@@ -240,7 +241,7 @@ async fn named_durable_sql_uses_the_configured_authority() -> anyhow::Result<()>
 }
 
 #[tokio::test]
-async fn durable_and_default_connections_keep_their_own_transactions() -> anyhow::Result<()> {
+async fn standalone_replica_is_read_only_and_cannot_consume_a_writer_baton() -> anyhow::Result<()> {
     let db = database(&Arc::new(InMemory::new()), "batons");
     db.execute("CREATE TABLE events(n INTEGER)", ()).await?;
     let service = Limebase::open(LimebaseConfig::new(db, "client")).await?;
@@ -258,63 +259,43 @@ async fn durable_and_default_connections_keep_their_own_transactions() -> anyhow
         {"type":"execute","stmt":{"sql":"BEGIN"}},
         {"type":"execute","stmt":{"sql":"INSERT INTO events VALUES (1)"}}
     ]});
-    for (profile, wrong) in [("/durable", ""), ("", "/durable")] {
-        let opened: Value = post(profile, "pipeline", begin.clone())
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
-        assert!(
-            opened["results"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .all(|r| r["type"] == "ok")
-        );
-        let baton = opened["baton"].as_str().unwrap();
-        let commit = json!({"baton":baton,"batch":{"steps":[{"stmt":{"sql":"COMMIT"}}]}});
-        assert_eq!(
-            post(wrong, "cursor", commit.clone()).send().await?.status(),
-            400
-        );
-        let committed = post(profile, "cursor", commit)
-            .send()
-            .await?
-            .error_for_status()?;
-        assert!(committed.headers().contains_key("x-limebase-commit-id"));
-    }
-    let write =
-        json!({"requests":[{"type":"execute","stmt":{"sql":"INSERT INTO events VALUES (3)"}}]});
-    for override_value in ["local", "unknown"] {
-        let reply = post("/durable", "pipeline", write.clone())
-            .header("x-limebase-durability", override_value)
-            .send()
-            .await?;
-        assert_eq!(reply.status(), 400);
-    }
-    let duplicate = post("/durable", "pipeline", write)
-        .header("x-limebase-durability", "bucket")
-        .header("x-limebase-durability", "bucket")
+    let opened: Value = post("", "pipeline", begin)
         .send()
+        .await?
+        .error_for_status()?
+        .json()
         .await?;
-    assert_eq!(duplicate.status(), 400);
-    let count: Value = post(
-        "/durable",
+    let baton = opened["baton"].as_str().unwrap();
+    let commit = json!({"baton":baton,"batch":{"steps":[{"stmt":{"sql":"COMMIT"}}]}});
+    assert_eq!(
+        post("/replica", "cursor", commit.clone())
+            .send()
+            .await?
+            .status(),
+        400
+    );
+    let committed = post("", "cursor", commit)
+        .send()
+        .await?
+        .error_for_status()?;
+    assert!(committed.headers().contains_key("x-limebase-commit-id"));
+    let reply: Value = post(
+        "/replica",
         "pipeline",
         json!({"requests":[
+            {"type":"execute","stmt":{"sql":"INSERT INTO events VALUES (2)"}},
             {"type":"execute","stmt":{"sql":"SELECT count(*) FROM events"}}
         ]}),
     )
-    .header("x-limebase-durability", "bucket")
     .send()
     .await?
     .error_for_status()?
     .json()
     .await?;
+    assert_eq!(reply["results"][0]["error"]["code"], "SQLITE_READONLY");
     assert_eq!(
-        count["results"][0]["response"]["result"]["rows"][0][0]["value"],
-        "2"
+        reply["results"][1]["response"]["result"]["rows"][0][0]["value"],
+        "1"
     );
     service.shutdown().await?;
     server.abort();

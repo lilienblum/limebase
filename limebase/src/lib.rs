@@ -27,6 +27,8 @@
 #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
 pub mod cluster;
 #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
+mod quorum;
+#[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
 pub use cluster::ClusterConfig;
 #[cfg(all(feature = "http", not(target_arch = "wasm32")))]
 pub mod http;
@@ -45,8 +47,6 @@ pub use cluster_lease::{
     ClusterDirectory, ClusterElection, ClusterElectionStatus, ClusterLeadership, ClusterMember,
 };
 mod image;
-#[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
-mod local_commits;
 #[cfg(not(target_arch = "wasm32"))]
 mod local_publication;
 #[cfg(not(target_arch = "wasm32"))]
@@ -72,6 +72,7 @@ mod mvcc;
 mod publication;
 mod snapshot;
 mod storage;
+mod storage_owner;
 mod transaction;
 pub use transaction::Rows;
 mod writer_cache;
@@ -117,9 +118,6 @@ pub enum Error {
     },
     #[error("another transaction committed revision {0}")]
     Conflict(u64),
-    #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
-    #[error("waiting for pending local commits to reach the bucket")]
-    UploadBacklog,
     #[error("publication outcome unknown for {receipt:?}: {source}")]
     OutcomeUnknown {
         receipt: Receipt,
@@ -137,12 +135,6 @@ pub struct Receipt {
 }
 
 struct PublicationProgress {
-    #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
-    push_gate: cluster::sync::SyncGate,
-    #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
-    pull_gate: cluster::sync::SyncGate,
-    #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
-    journal_lease: OnceLock<std::fs::File>,
     #[cfg(not(target_arch = "wasm32"))]
     journal: Mutex<local_publication::JournalIndex>,
     groups: Mutex<commit_group::Directory>,
@@ -165,12 +157,14 @@ pub struct Database {
     local_store: Option<Arc<object_store::local::LocalFileSystem>>,
     prefix: Path,
     key: [u8; 32],
+    direct_storage: Arc<tokio::sync::OnceCell<()>>,
     writer_epoch: Option<Receipt>,
     #[cfg(not(target_arch = "wasm32"))]
     mvcc: Arc<tokio::sync::Mutex<std::sync::Weak<mvcc::Writer>>>,
     cluster_leadership: Option<Arc<ClusterLeadership>>,
-    #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
-    local_commits: Option<Arc<local_commits::Outbox>>,
+    // Only the exact database epoch restored from the archive may be superseded
+    // by a fresh quorum's first lease, whose term counter starts over.
+    restored_epoch: Arc<OnceLock<Option<Receipt>>>,
     publications: Arc<PublicationProgress>,
     admission: Arc<tokio::sync::RwLock<()>>,
     read_only: bool,
@@ -189,6 +183,16 @@ pub struct Database {
 }
 
 impl Database {
+    #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
+    fn on_replicated_store(&self, store: Arc<dyn ObjectStore>) -> Self {
+        let mut db = Self::new(store, self.prefix.clone(), self.key)
+            .with_read_cache_bytes(self.read_cache_bytes);
+        db.track_uploads = self.track_uploads;
+        db.paged = self.paged;
+        db.checkpoint_index = self.checkpoint_index.clone();
+        db
+    }
+
     /// Object-store namespace containing this database's durable history.
     pub fn storage_prefix(&self) -> &Path {
         &self.prefix
@@ -221,19 +225,13 @@ impl Database {
             local_store: None,
             prefix,
             key,
+            direct_storage: Default::default(),
             writer_epoch: None,
             #[cfg(not(target_arch = "wasm32"))]
             mvcc: Arc::default(),
             cluster_leadership: None,
-            #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
-            local_commits: None,
+            restored_epoch: Default::default(),
             publications: Arc::new(PublicationProgress {
-                #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
-                push_gate: Default::default(),
-                #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
-                pull_gate: Default::default(),
-                #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
-                journal_lease: OnceLock::new(),
                 #[cfg(not(target_arch = "wasm32"))]
                 journal: Mutex::default(),
                 groups: Mutex::default(),

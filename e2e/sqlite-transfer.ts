@@ -101,7 +101,7 @@ export function testSqliteTransfer(
     const node = origin + "/debug/sql";
     // The dump opens the bucket independently after the CLI write returns.
     await startNode(node, {
-      env: { ...env, LIMEBASE_COMMIT_DURABILITY: "bucket" },
+      env,
     });
     const url = node + "/databases/catalog";
     await leaderOf([url]);

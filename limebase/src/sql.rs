@@ -128,7 +128,9 @@ impl Engine {
     #[cfg(feature = "http")]
     pub(crate) fn for_server(db: Database) -> Self {
         let cache_writes = !db.is_read_only();
-        let ordered_writes = cache_writes && db.local_store.is_some() && db.paged;
+        // Both disk-backed and quorum-backed publications atomically create a
+        // complete group. Concurrent clients can share that single durable commit.
+        let ordered_writes = cache_writes && db.paged;
         let mut engine = Self::new(db);
         // A server engine is permanently bound to this writable database handle.
         // Public Engine constructors allow its caller to replace the database.

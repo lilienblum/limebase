@@ -14,8 +14,6 @@ use crate::Database;
 mod journal;
 mod journal_store;
 pub(crate) use journal::JournalIndex;
-#[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
-pub(crate) use journal::slot_revision;
 pub(crate) use journal_store::JournalStore;
 
 /// Create or open a durable store root for [`Database::new_local`].

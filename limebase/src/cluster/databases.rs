@@ -25,6 +25,10 @@ impl FromStr for DatabaseName {
 }
 
 impl DatabaseName {
+    pub(super) fn as_str(&self) -> &str {
+        &self.0
+    }
+
     pub fn storage_prefix(&self, parent: &Path) -> Path {
         parent.child(self.0.as_str())
     }

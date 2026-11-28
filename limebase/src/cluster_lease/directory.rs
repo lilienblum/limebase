@@ -119,6 +119,7 @@ impl LeaseStore {
     }
 
     async fn stage_directory(&self, directory: &ClusterDirectory) -> Result<()> {
+        self.owner.claim_direct_storage().await?;
         let version = directory.version;
         let bytes = super::wire::encode_directory(directory);
         if bytes.len() as u64 > MAX_DIRECTORY_BYTES {

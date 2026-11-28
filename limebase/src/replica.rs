@@ -267,6 +267,7 @@ impl ReadReplica {
     /// Resume from the last complete local slot. Missing or damaged durable
     /// data fails recovery in exactly the same way as a standalone database.
     pub async fn open(mut db: Database) -> Result<Self> {
+        db.claim_direct_storage().await?;
         db.read_only = true;
         // Verify through private state. No concurrent reader of a cluster
         // handle can observe staged or mismatched data during a resume.

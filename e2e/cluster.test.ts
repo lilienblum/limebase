@@ -26,16 +26,12 @@ describe.serial("Filesystem cluster", () => {
     );
     expect(await leaderOf(members)).toBe(primary);
     await waitForMembers(primary, members, true);
-    await execute(fallback, "CREATE TABLE notes(body TEXT)", {
-      durability: "bucket",
-    });
+    await execute(fallback, "CREATE TABLE notes(body TEXT)");
 
     await first.stop("SIGKILL");
     expect(await leaderOf([secondary, fallback])).toBe(secondary);
     await eventually(() => expectNotes(fallback, []));
-    await execute(fallback, "INSERT INTO notes VALUES ('second')", {
-      durability: "bucket",
-    });
+    await execute(fallback, "INSERT INTO notes VALUES ('second')");
     await second.stop("SIGKILL");
     expect(await leaderOf([fallback])).toBe(fallback);
     await eventually(() => expectNotes(fallback, ["second"]));
@@ -143,15 +139,14 @@ describe.serial("Filesystem cluster", () => {
     await expect(
       execute(database, insert, { read: "replica", baton: pending.baton }),
     ).rejects.toThrow(/^HTTP 400: .*baton/);
-    await expect(
-      execute(database + "/durable", insert, { baton: pending.baton }),
-    ).rejects.toThrow(/^HTTP 400: .*baton/);
     await execute(database, "ROLLBACK", { baton: pending.baton });
-    await expect(
-      execute(database + "/durable", insert, { durability: "local" }),
-    ).rejects.toThrow(/^HTTP 400:/);
 
-    for (const suffix of ["/local", "/read/local", "/read/replica"]) {
+    for (const suffix of [
+      "/durable",
+      "/local",
+      "/read/local",
+      "/read/replica",
+    ]) {
       await expect(execute(database + suffix, insert)).rejects.toThrow(
         /^HTTP 404:/,
       );

@@ -90,15 +90,6 @@ async fn remote_query(mut url: reqwest::Url, sql: String) -> Result<p::StmtResul
         })
         .send()
         .await?;
-    if response.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE
-        && let Some(receipt) = local_commit_receipt(response.headers())
-    {
-        bail!(
-            "HTTP 503. Local commit succeeded (revision {}, ID {}). Bucket confirmation is unavailable. Check the transaction before retrying.",
-            receipt.revision,
-            receipt.id
-        );
-    }
     let response = response
         .error_for_status()?
         .json::<p::PipelineRespBody>()
@@ -125,12 +116,4 @@ async fn remote_query(mut url: reqwest::Url, sql: String) -> Result<p::StmtResul
         "invalid close response"
     );
     Ok(statement)
-}
-
-fn local_commit_receipt(headers: &reqwest::header::HeaderMap) -> Option<limebase::Receipt> {
-    let value = |name: &'static str| headers.get(name)?.to_str().ok();
-    Some(limebase::Receipt {
-        revision: value("x-limebase-commit-revision")?.parse().ok()?,
-        id: value("x-limebase-commit-id")?.parse().ok()?,
-    })
 }

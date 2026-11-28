@@ -13,8 +13,6 @@ pub fn sql_error(err: anyhow::Error) -> p::Error {
     let code = match err.downcast_ref::<crate::Error>() {
         Some(crate::Error::ReadOnly) => "SQLITE_READONLY",
         Some(crate::Error::Conflict(_)) => "SQLITE_BUSY",
-        #[cfg(feature = "cluster")]
-        Some(crate::Error::UploadBacklog) => "SQLITE_BUSY",
         Some(crate::Error::Sql(error)) if crate::sql::is_write_conflict(error) => "SQLITE_BUSY",
         Some(crate::Error::Fenced { .. }) => "WRITER_FENCED",
         Some(crate::Error::OutcomeUnknown { .. }) => "COMMIT_OUTCOME_UNKNOWN",

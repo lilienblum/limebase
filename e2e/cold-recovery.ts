@@ -327,7 +327,6 @@ export function testColdRecovery(
         execute(
           c,
           "UPDATE catalog SET label='acknowledged on C' WHERE id=1731",
-          { durability: "bucket" },
         ),
       60_000,
     );

@@ -2,19 +2,69 @@
 use super::*;
 
 impl Coordinator {
+    /// Whether this transport needs to register the two authenticated quorum peer routes.
+    pub fn has_quorum(&self) -> bool {
+        self.0.state.quorum.is_some()
+    }
+
+    pub(crate) async fn quorum(&self) -> anyhow::Result<&crate::quorum::Quorum> {
+        self.0
+            .state
+            .quorum
+            .as_ref()
+            .context("quorum is not configured")?
+            .node()
+            .await
+    }
+
+    /// Handle a binary POST to `/cluster/quorum/message` and reply with 204 on success.
+    /// Custom transports must verify the cluster replication bearer token before
+    /// invoking this method. SQL client tokens do not authorize peer traffic.
+    pub async fn receive_quorum_message(&self, body: &[u8]) -> Result<()> {
+        self.quorum().await?.receive(body).await
+    }
+
+    /// Handle a binary POST to `/cluster/quorum/execute` and return its binary reply.
+    /// This is an internal voter RPC. Require the cluster replication bearer token.
+    pub async fn execute_quorum_request(&self, body: &[u8]) -> Result<Vec<u8>> {
+        self.quorum().await?.execute_rpc(body).await
+    }
+
     pub(crate) fn new(
         authority: &Database,
         deployment_prefix: object_store::path::Path,
-        config: ClusterConfig,
+        mut config: ClusterConfig,
         probe_mount: Option<DatabaseName>,
     ) -> Result<Self> {
+        let transport = match config.transport.as_ref() {
+            Some(peer) => peer.clone(),
+            None => PeerTransport::from_builder(PeerTransport::direct_builder)?,
+        };
+        let mut leader_ranks = std::collections::HashMap::new();
+        for (rank, url) in config.preferred_leaders.iter_mut().enumerate() {
+            discovery::normalize(url).context("invalid preferred leader URL")?;
+            ensure!(
+                leader_ranks.insert(url.clone(), rank).is_none(),
+                "duplicate preferred leader: {url}"
+            );
+        }
+        let quorum = if config.voters.is_empty() {
+            None
+        } else {
+            ensure!(!config.single_node, "single node cannot configure a quorum");
+            Some(Arc::new(quorum_store::QuorumStore::new(
+                &config,
+                authority,
+                transport.control.clone(),
+            )?))
+        };
         let ClusterConfig {
             mut node_url,
             replica_directory,
             preferred_leaders,
             replication_token,
-            transport,
-            commit_durability: durability,
+            transport: _,
+            voters: _,
             single_node,
         } = config;
         validate_token(&replication_token)?;
@@ -23,32 +73,30 @@ impl Coordinator {
             !single_node || preferred_leaders.is_empty(),
             "preferred leaders require a multi-node cluster"
         );
-        let mut leader_ranks = std::collections::HashMap::new();
-        for (rank, mut url) in preferred_leaders.into_iter().enumerate() {
-            discovery::normalize(&mut url).context("invalid preferred leader URL")?;
-            ensure!(
-                leader_ranks.insert(url.clone(), rank).is_none(),
-                "duplicate preferred leader: {url}"
-            );
-        }
         let deployment = deployment_prefix.to_string();
-        let election =
-            ClusterElection::new(authority, deployment_prefix, node_url.to_string(), FAILOVER)?;
-        let transport = match transport {
-            Some(peer) => peer,
-            None => PeerTransport::from_builder(PeerTransport::direct_builder)?,
-        };
+        let coordination = quorum.as_ref().map(|store| {
+            authority.on_replicated_store(Arc::new(PrefixStore::new(
+                store.clone() as Arc<dyn ObjectStore>,
+                object_store::path::Path::from("coordination"),
+            )))
+        });
+        let election = ClusterElection::new(
+            coordination.as_ref().unwrap_or(authority),
+            deployment_prefix,
+            node_url.to_string(),
+            FAILOVER,
+        )?;
         let id = discovery::node_id(&replica_directory)?;
         let state = Arc::new(Control {
+            authority_root: authority.clone(),
+            quorum,
             preferred_leaders: leader_ranks,
-            durability,
             single_node,
             probe_mount,
             id,
             maintenance: Default::default(),
             changes: Default::default(),
             leaving: Default::default(),
-            draining: Default::default(),
             deployment,
             directory: Default::default(),
             hints: watch::Sender::new(()),

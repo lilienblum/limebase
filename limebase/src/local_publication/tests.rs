@@ -29,6 +29,7 @@ async fn local_checkpoint_flushes_payload_pack_and_slot_in_order() -> Result<()>
     assert!(!record.ranges.as_ref().unwrap().blocks.is_empty());
     let mut expected = Vec::new();
     for key in [
+        db.storage_owner_path(),
         record.path(&db.prefix),
         pack_path(&db, receipt),
         db.record_path(1),

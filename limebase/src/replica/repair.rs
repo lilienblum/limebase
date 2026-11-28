@@ -9,6 +9,7 @@ use crate::{Database, Error, History, ReadReplica, Record, ReplicaBase, Result};
 
 impl ReadReplica {
     pub(crate) async fn resume_cluster(authority: &Database, local: Database) -> Result<Self> {
+        local.claim_direct_storage().await?;
         let opened = Self::open(local.clone()).await;
         // A gap ends the ordinary sequential scan. Detect a later local slot
         // before releasing readers, so a damaged tail cannot masquerade as EOF.

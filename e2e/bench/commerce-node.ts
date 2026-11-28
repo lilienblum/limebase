@@ -1,10 +1,6 @@
 import assert from "node:assert/strict";
 import { join } from "node:path";
-import {
-  clusterWorkspace,
-  nodeAddresses,
-  waitForBucketSync,
-} from "../cluster-scenarios";
+import { clusterWorkspace, nodeAddresses } from "../cluster-scenarios";
 import { authToken, eventually, repo } from "../fixtures";
 import { runCommerce } from "./commerce";
 import { query } from "./workload";
@@ -20,19 +16,12 @@ export async function measure(
   backend: string,
   start: (emptyDisk?: boolean) => Promise<Node>,
   addedStorageRttMs = 0,
-  waitForBackup = false,
+  verifyEmptyDiskBrowse = false,
 ) {
   const addedRttMs = Number(Bun.env.LIMEBASE_BENCH_HTTP_DELAY_MS ?? 0);
   assert(Number.isFinite(addedRttMs) && addedRttMs >= 0, "invalid HTTP delay");
-  const ack = Bun.env.LIMEBASE_BENCH_COMMIT_DURABILITY ?? "local";
-  assert(
-    ack === "local" || (ack === "bucket" && waitForBackup),
-    "invalid commit durability for this backend",
-  );
   let node = await start();
-  const bucketAck = ack === "bucket";
-  const databaseUrl = () => node.url + (bucketAck ? "/durable" : "");
-  const pipelineUrl = () => databaseUrl() + "/v1/pipeline";
+  const pipelineUrl = () => node.url + "/v1/pipeline";
   const proxy = addedRttMs
     ? Bun.serve({
         hostname: "127.0.0.1",
@@ -49,7 +38,6 @@ export async function measure(
       })
     : undefined;
   try {
-    let drainMs = 0;
     let emptyDiskBrowse:
       { launchToResponseMs: number; firstRequestMs: number } | undefined;
     const result = await runCommerce({
@@ -58,8 +46,7 @@ export async function measure(
       freshConnections: Bun.env.COMMERCE_FRESH_CONNECTIONS === "1",
       restartBeforeRequest:
         Bun.env.COMMERCE_RETAINED_RESTARTS === "1"
-          ? async (revision) => {
-              if (waitForBackup) await waitForBucketSync(node.url, revision);
+          ? async () => {
               await node.stop("SIGKILL");
               const launch = performance.now();
               node = await start();
@@ -71,19 +58,14 @@ export async function measure(
               };
             }
           : undefined,
-      afterVerification: async (revision, browseSql) => {
-        if (waitForBackup) {
-          const since = performance.now();
-          await waitForBucketSync(node.url, revision);
-          drainMs = Math.round(performance.now() - since);
-        }
+      afterVerification: async (_revision, browseSql) => {
         await node.stop("SIGKILL");
         const launch = performance.now();
         node = await start(true);
-        if (waitForBackup) {
+        if (verifyEmptyDiskBrowse) {
           const since = performance.now();
           const result = await query(
-            proxy ? proxy.url.origin : databaseUrl(),
+            proxy ? proxy.url.origin : node.url,
             browseSql,
             {
               args: [0, 1000],
@@ -107,9 +89,7 @@ export async function measure(
       JSON.stringify({
         backend,
         addedRttMs,
-        ...(bucketAck && { commitDurability: "bucket" }),
         addedStorageRttMs,
-        drainMs,
         emptyDiskBrowse,
         ...result,
       }),

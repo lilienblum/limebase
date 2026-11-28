@@ -65,7 +65,7 @@ impl Database {
 
     async fn open_concurrent(&self, permit: OwnedRwLockReadGuard<()>) -> Result<Transaction> {
         #[cfg(feature = "cluster")]
-        self.check_local_admission()?;
+        self.check_writer_incarnation()?;
         if self.is_read_only() {
             return Err(Error::ReadOnly);
         }

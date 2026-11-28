@@ -282,35 +282,59 @@ pub(in crate::cluster) async fn elect(state: Arc<Control>, mut election: Cluster
             last_incumbent = Instant::now();
         }
         let directory = state.authoritative_directory().map(|d| d.version);
-        let renewal_started = (Instant::now(), std::time::SystemTime::now());
-        let result = match (previous, incumbent.as_ref(), epoch, directory) {
-            _ if state.single_node => election.tick(true).await,
-            (Some(score), Some(leader), Some(epoch), Some(version))
-                if preferred_replacement(&state, leader, epoch, version, score).await =>
-            {
-                election
-                    .replace_unreachable(epoch, version, async { state.majority(epoch, version) })
-                    .await
-            }
-            (Some(score), _, _, _)
-                if started.elapsed() >= 2 * TICK
-                    && !state.leaving.load(std::sync::atomic::Ordering::Acquire) =>
-            {
-                election
-                    .tick_if_preferred(async {
-                        let since = if state.preferred_leaders.is_empty() {
-                            last_incumbent
-                        } else {
-                            *vacancy_since.get_or_insert_with(Instant::now)
-                        };
-                        state
-                            .preferred_candidate(None, since + FAILOVER, score, |_| true)
-                            .await
-                    })
-                    .await
-            }
-            _ => election.tick(false).await,
+        // A stalled request must not keep the controller asleep after the
+        // authority recovers. A candidate also needs time for peer preference.
+        let budget = if incumbent.as_ref() == Some(&state.node) {
+            FAILOVER
+        } else {
+            3 * FAILOVER
         };
+        let tick = async {
+            match (previous, incumbent.as_ref(), epoch, directory) {
+                _ if state.quorum.is_some() => {
+                    let active = state.quorum.as_ref().and_then(|store| store.active());
+                    election
+                        .tick_quorum(active.and_then(|node| node.leader_term()))
+                        .await
+                }
+                _ if state.single_node => election.tick(true).await,
+                (Some(score), Some(leader), Some(epoch), Some(version))
+                    if preferred_replacement(&state, leader, epoch, version, score).await =>
+                {
+                    election
+                        .replace_unreachable(epoch, version, async {
+                            state.majority(epoch, version)
+                        })
+                        .await
+                }
+                (Some(score), _, _, _)
+                    if started.elapsed() >= 2 * TICK
+                        && !state.leaving.load(std::sync::atomic::Ordering::Acquire) =>
+                {
+                    election
+                        .tick_if_preferred(async {
+                            let since = if state.preferred_leaders.is_empty() {
+                                last_incumbent
+                            } else {
+                                *vacancy_since.get_or_insert_with(Instant::now)
+                            };
+                            state
+                                .preferred_candidate(None, since + FAILOVER, score, |_| true)
+                                .await
+                        })
+                        .await
+                }
+                _ => election.tick(false).await,
+            }
+        };
+        let result = tokio::time::timeout(budget, tick)
+            .await
+            .unwrap_or_else(|_| {
+                Err(
+                    std::io::Error::new(std::io::ErrorKind::TimedOut, "election request timed out")
+                        .into(),
+                )
+            });
         match result {
             Ok(status) => {
                 if status.leader.is_some() {
@@ -332,7 +356,6 @@ pub(in crate::cluster) async fn elect(state: Arc<Control>, mut election: Cluster
                     leadership: status.leadership,
                     latency_us: Some(latency_us),
                     last_sample: Some(Instant::now()),
-                    renewal_started: Some(renewal_started),
                 });
             }
             Err(err) => {

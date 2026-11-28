@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="800" height="568" viewBox="0 0 800 568" role="img" aria-labelledby="title description">
   <title id="title">How Limebase routes a SQL request</title>
-  <desc id="description">A load balancer sends the request to any cluster member. The base and /durable/ URLs run SQL on the elected leader. The default waits for the local journal. Commits on /durable/ wait for the configured bucket. At /replica/, a new request uses the receiving member’s verified snapshot if it meets the requested minimum revision. Otherwise the member opens a committed snapshot from S3 and caches verified ranges. During a bucket outage it can use a previously verified snapshot and cached ranges. It returns HTTP 503 if it cannot open a sufficiently recent snapshot. Replica SQL is read-only. An open transaction stays on its original member.</desc>
+  <desc id="description">A load balancer sends the request to any cluster member. The base URL routes SQL to the elected writer and confirms commits on the authoritative store. At /replica/, a new request uses the receiving member’s verified snapshot if it meets the requested minimum revision. Otherwise the member opens a snapshot from the authoritative store and caches verified ranges. When that store is unavailable it can use a previously verified snapshot and cached ranges. It returns HTTP 503 if it cannot open a sufficiently recent snapshot. Replica SQL is read-only. An open transaction stays on its original member.</desc>
   <defs>
     <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto" markerUnits="userSpaceOnUse">
       <path d="M1 1 9 5 1 9" fill="none" stroke="#b7cc9f" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
@@ -48,8 +48,8 @@
     <rect class="card" x="396" y="95" width="374" height="123" rx="10"/>
     <text class="outcome" x="414" y="123">Run SQL on the leader</text>
     <text class="detail" x="414" y="148">A follower forwards to the current leader.</text>
-    <text class="detail" x="414" y="170">By default, commits wait for local disk.</text>
-    <text class="detail" x="414" y="192">On /durable/, commits wait for the bucket.</text>
+    <text class="detail" x="414" y="170">A committed transaction has a receipt.</text>
+    <text class="detail" x="414" y="192">A voter cluster waits for a disk majority.</text>
   </g>
 
   <g>
@@ -59,17 +59,17 @@
     <rect class="card" x="396" y="236" width="374" height="94" rx="10"/>
     <text class="outcome" x="414" y="264">Read on this member</text>
     <text class="detail" x="414" y="290">Read cached ranges from disk. Fetch and</text>
-    <text class="detail" x="414" y="312">verify missing ranges from S3.</text>
+    <text class="detail" x="414" y="312">verify missing ranges from storage.</text>
   </g>
 
   <g>
     <path class="decision" d="M50 375H292L312 410 292 445H50L30 410Z"/>
     <text class="question" x="171" y="405">Requested snapshot</text>
-    <text class="question" x="171" y="428">in S3 or verified cache?</text>
+    <text class="question" x="171" y="428">in storage or cache?</text>
     <rect class="card" x="396" y="364" width="374" height="94" rx="10"/>
     <text class="outcome" x="414" y="392">Open the snapshot on this member</text>
     <text class="detail" x="414" y="418">Use cached ranges. Fetch missing ranges</text>
-    <text class="detail" x="414" y="440">from S3, verify them, and save them to disk.</text>
+    <text class="detail" x="414" y="440">from storage, verify them, and cache them.</text>
   </g>
 
   <rect x="30" y="499" width="282" height="44" rx="8" fill="#30231e" stroke="#936e57"/>

@@ -104,23 +104,15 @@ impl Control {
         });
     }
 
-    pub(super) fn admits_local(&self, term: Receipt) -> bool {
-        let view = self.elected.borrow();
-        !self.draining.load(std::sync::atomic::Ordering::Acquire)
-            && view
-                .leadership
-                .as_ref()
-                .is_some_and(|lease| lease.epoch() == term)
-            && view.renewal_started.is_some_and(|(mono, wall)| {
-                mono.elapsed() < LOCAL_GRANT && wall.elapsed().is_ok_and(|age| age < LOCAL_GRANT)
-            })
-    }
-
-    fn owned_epoch(&self) -> Option<Receipt> {
+    pub(super) fn owned_leadership(&self) -> Option<ClusterLeadership> {
         let view = self.elected.borrow();
         view.last_sample
             .filter(|sample| sample.elapsed() < FAILOVER)?;
-        Some(view.leadership.as_ref()?.epoch())
+        view.leadership.clone()
+    }
+
+    fn owned_epoch(&self) -> Option<Receipt> {
+        self.owned_leadership().map(|lease| lease.epoch())
     }
 
     pub(super) fn status(&self, database: Option<&Shared>, brief: bool) -> PeerStatus {
@@ -158,18 +150,7 @@ impl Control {
             latency_us: view.latency_us.filter(|_| fresh),
             local_ready: position.is_some(),
             applied_revision: position.map(|receipt| receipt.revision),
-            bucket_synced_revision: database.and_then(|db| {
-                let lease = view.leadership.as_ref().filter(|_| fresh)?;
-                let role = db.elected.borrow();
-                if role.epoch != Some(lease.epoch()) {
-                    return None;
-                }
-                role.writer
-                    .as_ref()?
-                    .0
-                    .synced_local_position()
-                    .map(|r| r.revision)
-            }),
+            archived_revision: database.and_then(|db| db.archived.borrow().map(|r| r.revision)),
             seed_download_complete: database.map(|db| {
                 db.seed_download_complete
                     .load(std::sync::atomic::Ordering::Acquire)

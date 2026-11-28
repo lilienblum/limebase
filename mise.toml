@@ -1,4 +1,5 @@
 [tools]
+protoc = "35.1"
 bun = "1.4.4"
 hk = "2.14.0"
 sqlite = "3.54.0"
@@ -16,7 +17,7 @@ run = [
 
 [tasks.bench]
 description = "Benchmark application queries, hot/cold throughput, sustained writes, or cold recovery"
-usage = 'arg "[backend]" default="s3" { choices "s3" "aws" "r2" "cold" "sustained" "rates" "commerce-local" "commerce-r2" }'
+usage = 'arg "[backend]" default="s3" { choices "s3" "aws" "r2" "cold" "sustained" "rates" "commerce-local" "commerce-r2" "commerce-quorum" }'
 run = '''
 set -eu
 if [ "${usage_backend?}" = cold ]; then
@@ -30,7 +31,7 @@ exec bun test "./e2e/bench/${usage_backend?}.ts"
 
 [tasks.e2e]
 description = "Run storage correctness, recovery, or 100-node streaming tests"
-usage = 'arg "[backend]" default="rustfs" { choices "rustfs" "s3" "r2" "scale" }'
+usage = 'arg "[backend]" default="rustfs" { choices "rustfs" "s3" "r2" "quorum-r2" "scale" }'
 run = [
   "bun install --cwd e2e --frozen-lockfile",
   '''

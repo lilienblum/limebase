@@ -16,7 +16,7 @@ use libsql_hrana::proto as p;
 use serde::Serialize;
 use tokio::sync::mpsc;
 
-use super::{App, Failure, Sessions, WritePolicy, baton_expiry, with_commit_receipt};
+use super::{App, Failure, Sessions, baton_expiry, with_commit_receipt};
 use crate::sql::{
     ResultRows, Session,
     hrana::{Batch, sql_error},
@@ -28,12 +28,10 @@ const CHUNK_BYTES: usize = 32 * 1024;
 
 pub(super) async fn cursor(
     Extension(app): Extension<App>,
-    policy: Option<Extension<WritePolicy>>,
     Json(request): Json<p::CursorReqBody>,
 ) -> Result<Response, Failure> {
     let batch = Batch::new(request.batch).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
-    let policy = policy.map(|Extension(policy)| policy).unwrap_or_default();
-    let mut session = app.take(request.baton, policy)?;
+    let mut session = app.take(request.baton)?;
     let (body, receipt) = if let Some(mut reader) = batch.read_session(&session) {
         let (tx, rx) = mpsc::channel(1);
         let chunks = stream::unfold(rx, |mut rx| async {
@@ -42,10 +40,7 @@ pub(super) async fn cursor(
         // Poll the producer as part of the response body. Dropping the body
         // also drops any pending SQL operation, its rows and its transaction.
         let receipt = session.take_committed_receipt();
-        if let Some(error) = policy.confirmation_error(&app.engine.db, receipt).await {
-            return Ok(error);
-        }
-        let baton = app.retain_until(session, None, policy);
+        let baton = app.retain_until(session, None);
         let lease = baton.as_ref().map(|id| ReadBaton {
             id: id.clone(),
             sessions: app.sessions.clone(),
@@ -69,16 +64,13 @@ pub(super) async fn cursor(
         }
         .await;
         let receipt = session.take_committed_receipt();
-        if let Some(error) = policy.confirmation_error(&app.engine.db, receipt).await {
-            return Ok(error);
-        }
         let entries = match entries {
             Ok(entries) => entries,
             // A prior step may already have committed before the spool filled.
             Err(error) => return Ok(with_commit_receipt(failure(error), receipt)),
         };
         (
-            response_body(app.retain(session, policy), entries.into_data_stream()),
+            response_body(app.retain(session), entries.into_data_stream()),
             receipt,
         )
     };

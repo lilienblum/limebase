@@ -1,7 +1,7 @@
 //! Translate the cluster peer protocol into Limebase operations.
 use crate::{
     Receipt,
-    cluster::{Cluster, Coordinator, SyncError},
+    cluster::{Cluster, Coordinator},
 };
 use axum::{
     Json, Router,
@@ -77,6 +77,18 @@ pub(crate) fn control_routes(
                 },
             ),
         );
+    if node.has_quorum() {
+        routes = routes
+            .route(
+                "/cluster/quorum/message",
+                post(quorum_message).layer(DefaultBodyLimit::max(crate::quorum::MAX_MESSAGE_BYTES)),
+            )
+            .route(
+                "/cluster/quorum/execute",
+                post(quorum_execute).layer(DefaultBodyLimit::max(crate::quorum::MAX_MESSAGE_BYTES)),
+            )
+            .route("/cluster/quorum/status", get(quorum_status));
+    }
     if include_status {
         routes = routes.route(
             "/cluster/v1/status",
@@ -93,6 +105,39 @@ pub(crate) fn control_routes(
             crate::http::authorize,
         ))
         .with_state(node)
+}
+
+async fn quorum_message(
+    State(node): State<Coordinator>,
+    data: bytes::Bytes,
+) -> Result<StatusCode, (StatusCode, String)> {
+    node.receive_quorum_message(&data)
+        .await
+        .map_err(quorum_unavailable)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn quorum_execute(
+    State(node): State<Coordinator>,
+    data: bytes::Bytes,
+) -> Result<bytes::Bytes, (StatusCode, String)> {
+    node.execute_quorum_request(&data)
+        .await
+        .map(bytes::Bytes::from)
+        .map_err(quorum_unavailable)
+}
+
+async fn quorum_status(
+    State(node): State<Coordinator>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let raft = node.quorum().await.map_err(quorum_unavailable)?;
+    Ok(Json(
+        serde_json::json!({ "node_id": raft.node_id(), "leader_id": raft.leader_id(), "local_leader_term": raft.leader_term() }),
+    ))
+}
+
+fn quorum_unavailable(error: anyhow::Error) -> (StatusCode, String) {
+    (StatusCode::SERVICE_UNAVAILABLE, format!("{error:#}"))
 }
 
 pub(crate) fn database_routes(db: Cluster, token: Arc<String>) -> Router {
@@ -115,11 +160,7 @@ pub(crate) fn database_routes(db: Cluster, token: Arc<String>) -> Router {
                         .ok_or(StatusCode::SERVICE_UNAVAILABLE)
                 }),
             )
-            .route("/cluster/v1/stream", post(subscribe))
-            .route(
-                "/cluster/v1/push",
-                post(push).layer(DefaultBodyLimit::max(1024)),
-            );
+            .route("/cluster/v1/stream", post(subscribe));
     }
     routes
         .route_layer(middleware::from_fn_with_state(
@@ -148,19 +189,6 @@ fn readiness(ready: bool) -> StatusCode {
         StatusCode::NO_CONTENT
     } else {
         StatusCode::SERVICE_UNAVAILABLE
-    }
-}
-
-async fn push(State(db): State<Cluster>, Json(target): Json<Option<Receipt>>) -> Response {
-    match db.push_request(target, true).await {
-        Ok(receipt) => Json(receipt).into_response(),
-        Err(error) => match error.downcast_ref::<SyncError>() {
-            Some(SyncError::Throttled) => {
-                (StatusCode::TOO_MANY_REQUESTS, [(header::RETRY_AFTER, "1")]).into_response()
-            }
-            Some(SyncError::ReceiptMismatch) => StatusCode::CONFLICT.into_response(),
-            None => StatusCode::SERVICE_UNAVAILABLE.into_response(),
-        },
     }
 }
 

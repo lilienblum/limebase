@@ -32,6 +32,35 @@ fn preferred_leaders_validate_and_normalize_advertised_addresses() -> Result<()>
     Ok(())
 }
 
+#[test]
+fn voter_preferences_require_members_and_bound_the_campaign_delay() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = Database::new(
+        Arc::new(crate::object_store::memory::InMemory::new()),
+        "db".into(),
+        [7; 32],
+    );
+    let voters =
+        ["http://a.test/", "http://b.test/", "http://c.test/"].map(|u| Url::parse(u).unwrap());
+    let mut config = ClusterConfig::new(voters[0].clone(), dir.path(), "peers");
+    config.voters = voters.to_vec();
+    config.preferred_leaders = vec![Url::parse("http://outside.test/")?];
+    let err = Cluster::open_configured(db, config)
+        .err()
+        .expect("nonvoter preference");
+    assert!(err.to_string().contains("must be a configured voter"));
+    use crate::quorum::campaign_delay_ticks;
+    assert_eq!(campaign_delay_ticks(0, 0), 0);
+    assert_eq!(
+        (0..=2)
+            .map(|rank| campaign_delay_ticks(rank, 2))
+            .collect::<Vec<_>>(),
+        [0, 10, 20]
+    );
+    assert_eq!(campaign_delay_ticks(100, 100), 20);
+    Ok(())
+}
+
 #[tokio::test]
 async fn simultaneous_stream_failures_wake_the_shared_election_once() -> Result<()> {
     let directory = tempfile::tempdir()?;
@@ -111,13 +140,10 @@ async fn same_term_readoption_replaces_the_hrana_writer_and_expires_its_sessions
     )?;
     let mut roles = member.0.state.elected.subscribe();
     let app = TowerToHyperService::new(member.router("client".into())?);
-    let pipeline = |stmt: &str, baton: Option<&str>, bucket: bool| {
-        let mut request = Request::post("/v1/pipeline")
+    let pipeline = |stmt: &str, baton: Option<&str>| {
+        let request = Request::post("/v1/pipeline")
             .header("authorization", "Bearer client")
             .header("content-type", "application/json");
-        if bucket {
-            request = request.header("x-limebase-durability", "bucket");
-        }
         let body = json!({"baton":baton,"requests":[{"type":"execute","stmt":{"sql":stmt}}]});
         app.call(request.body(Body::from(body.to_string())).unwrap())
     };
@@ -127,9 +153,9 @@ async fn same_term_readoption_replaces_the_hrana_writer_and_expires_its_sessions
             let ready = roles.wait_for(|role| role.writer.is_some()).await?;
             (ready.epoch, ready.writer.clone().unwrap())
         };
-        let schema = pipeline("CREATE TABLE items(id INTEGER)", None, true).await?;
+        let schema = pipeline("CREATE TABLE items(id INTEGER)", None).await?;
         assert!(schema.headers().contains_key("x-limebase-commit-revision"));
-        let opened = pipeline("BEGIN", None, false).await?;
+        let opened = pipeline("BEGIN", None).await?;
         let session: Value =
             serde_json::from_slice(&axum::body::to_bytes(opened.into_body(), 4096).await?)?;
         assert_eq!(session["results"][0]["type"], "ok");
@@ -149,7 +175,10 @@ async fn same_term_readoption_replaces_the_hrana_writer_and_expires_its_sessions
             let (new, recovered) = ready.writer.as_ref().unwrap();
             assert_eq!(ready.epoch, term);
             assert_eq!(*recovered, epoch);
-            assert!(!Arc::ptr_eq(&old.publications, &new.publications));
+            assert!(!Arc::ptr_eq(
+                old.cluster_leadership.as_ref().unwrap(),
+                new.cluster_leadership.as_ref().unwrap()
+            ));
         }
 
         // A request that resolved the old writer before the renewal failure
@@ -158,11 +187,11 @@ async fn same_term_readoption_replaces_the_hrana_writer_and_expires_its_sessions
             old.begin_concurrent().await,
             Err(crate::Error::Fenced { .. })
         ));
-        let rejected = pipeline("COMMIT", Some(baton), false).await?;
+        let rejected = pipeline("COMMIT", Some(baton)).await?;
         assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
-        let local = pipeline("INSERT INTO items VALUES (1)", None, false).await?;
+        let local = pipeline("INSERT INTO items VALUES (1)", None).await?;
         assert!(local.headers().contains_key("x-limebase-commit-revision"));
-        let backed = pipeline("INSERT INTO items VALUES (2)", None, true).await?;
+        let backed = pipeline("INSERT INTO items VALUES (2)", None).await?;
         let confirmed = backed.headers()["x-limebase-commit-revision"]
             .to_str()?
             .parse::<u64>()?;

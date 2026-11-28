@@ -81,8 +81,17 @@ impl Database {
     #[cfg(not(target_arch = "wasm32"))]
     pub async fn check_import_destination(&self) -> Result<()> {
         let occupied = || Error::Invalid("import requires an empty destination database".into());
+        let owner = self.storage_owner_path();
         let mut entries = self.store.list(Some(&self.prefix));
         while let Some(entry) = entries.try_next().await? {
+            if entry.location == owner {
+                // Inspect an existing claim without reserving an unused destination.
+                // The importer claims the prefix after validating the source.
+                if self.read_owner().await?.is_none_or(|id| !id.is_nil()) {
+                    return Err(occupied());
+                }
+                continue;
+            }
             let name = entry.location.filename().ok_or_else(occupied)?;
             let raw = name
                 .strip_prefix("1-")
@@ -111,6 +120,9 @@ impl Database {
     pub async fn cleanup_uploads(&self, apply: bool) -> Result<CleanupReport> {
         if apply && self.is_read_only() {
             return Err(Error::ReadOnly);
+        }
+        if apply {
+            self.claim_direct_storage().await?;
         }
         let mut report = CleanupReport::default();
         let directory = self.prefix.child("upload-intents");

@@ -323,7 +323,7 @@ impl Database {
         cache: Option<&ReadCache>,
     ) -> Result<Transaction> {
         #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
-        self.check_local_admission()?;
+        self.check_writer_incarnation()?;
         let receipt = Receipt {
             revision: history
                 .revision()

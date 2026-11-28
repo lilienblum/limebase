@@ -93,6 +93,13 @@ impl Limebase {
         if let Some(cluster) = &cluster {
             check_replica_directory(&cluster.replica_directory, &database, &named)?;
         }
+        if cluster.is_none() {
+            for db in std::iter::once(&database).chain(named.values()) {
+                if !db.is_read_only() {
+                    db.claim_direct_storage().await?;
+                }
+            }
+        }
         let index = checkpoint_index.or_else(|| {
             cluster
                 .as_ref()
@@ -150,16 +157,7 @@ impl Limebase {
     /// Standalone services have no peer state to release. Drop the routes when the listener stops.
     pub async fn shutdown(&self) -> Result<()> {
         if let Some(member) = self.members.first() {
-            member.stop_local_admission();
-            tokio::time::timeout(
-                Duration::from_secs(120),
-                futures_util::future::try_join_all(
-                    self.members.iter().map(Cluster::drain_local_writer),
-                ),
-            )
-            .await
-            .context("timed out syncing local commits before departure")??;
-            tokio::time::timeout(Duration::from_secs(5), member.depart())
+            tokio::time::timeout(Duration::from_secs(5), member.leave())
                 .await
                 .context("cluster leave timed out")??;
         }

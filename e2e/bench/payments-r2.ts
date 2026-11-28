@@ -7,7 +7,7 @@ import { binary, timeout } from "./commerce-node";
 import { query, summarize } from "./workload";
 
 test(
-  "occasional durable payments alongside locally acknowledged cart edits on R2",
+  "payments and cart edits share one R2-backed writer",
   async () => {
     const settings = cloudSettings("Cloudflare R2");
     const { client, env } = storageConnection(settings);
@@ -32,7 +32,6 @@ test(
         assert.equal((await fetch(url + "/ready/leader")).status, 204);
       }, 120_000);
     const writer = await cluster.startNode(first);
-    const durable = first + "/durable";
     const rounds = 24;
     const cartsPerPayment = 19;
     const samples: Record<string, number[]> = { cart: [], payment: [] };
@@ -53,7 +52,7 @@ test(
     async function pay(id: number) {
       const start = performance.now();
       const result = await query(
-        durable,
+        first,
         "INSERT INTO payments VALUES (?, ?, ?)",
         { args: [id, id % 17, 1000 + id] },
       );
@@ -68,7 +67,7 @@ test(
         "CREATE TABLE ledger(payment_id INTEGER NOT NULL, account TEXT NOT NULL, cents INTEGER NOT NULL, PRIMARY KEY(payment_id,account))",
         "CREATE TRIGGER post_payment AFTER INSERT ON payments BEGIN INSERT INTO ledger VALUES(new.id,'buyer',-new.cents),(new.id,'merchant',new.cents); END",
       ])
-        await query(durable, sql);
+        await query(first, sql);
       for (let id = 1; id <= rounds; id++) {
         const before = id === rounds ? cartsPerPayment : 9;
         await editCarts(before);
