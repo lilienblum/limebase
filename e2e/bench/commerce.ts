@@ -5,6 +5,7 @@ import { readFileSync } from "node:fs";
 
 type Operation = "overhead" | "browse" | "history" | "checkout";
 type Phase = Operation | "mixed";
+type CacheState = "hot" | "fresh-connection" | "retained-restart";
 type PhaseEvent = {
   state: "start" | "end";
   phase: Phase;
@@ -15,7 +16,14 @@ type Options = {
   url: string;
   token?: string;
   rounds?: 1 | 2 | 3;
-  afterVerification?: (lastCommit: number) => Promise<string | void>;
+  freshConnections?: boolean;
+  restartBeforeRequest?: (
+    lastCommit: number,
+  ) => Promise<{ url: string; readyMs: number }>;
+  afterVerification?: (
+    lastCommit: number,
+    browseSql: string,
+  ) => Promise<string | void>;
   onPhase?: (event: PhaseEvent) => void | Promise<void>;
 };
 type Statement = {
@@ -68,6 +76,7 @@ const counts: Record<Phase, number> = {
   checkout: 24,
   mixed: 48,
 };
+const freshConnectionSamples = 20;
 const series = (n: number) => Array.from({ length: n }, (_, i) => i);
 const price = (id: number) => 1000 + ((id * 173) % 3000);
 const category = (id: number) => (id - 1) % 8;
@@ -198,7 +207,11 @@ function connection(target: () => URL, token?: string) {
       "reported row budget reached",
     );
   }
-  async function request(statements: Statement[], atomic = false) {
+  async function request(
+    statements: Statement[],
+    atomic = false,
+    freshConnection = false,
+  ) {
     const op = atomic
       ? transaction(statements)
       : { type: "execute", stmt: statements[0] };
@@ -213,6 +226,7 @@ function connection(target: () => URL, token?: string) {
         method: "POST",
         headers,
         body,
+        keepalive: !freshConnection,
         redirect: "error",
         signal: AbortSignal.timeout(45000),
       });
@@ -319,8 +333,17 @@ export async function runCommerce({
   onPhase,
   afterVerification,
   rounds = 3,
+  freshConnections = false,
+  restartBeforeRequest,
 }: Options) {
   assert([1, 2, 3].includes(rounds), "rounds must be 1, 2, or 3");
+  const restartSamples = Number(Bun.env.COMMERCE_RESTART_SAMPLES ?? 20);
+  assert(
+    Number.isInteger(restartSamples) &&
+      restartSamples >= 1 &&
+      restartSamples <= 20,
+    "COMMERCE_RESTART_SAMPLES must be between 1 and 20",
+  );
   let target = endpoint(url);
   if (afterVerification)
     assert(
@@ -445,7 +468,14 @@ export async function runCommerce({
   ];
   const resultSet = new Map<
     string,
-    { phase: Phase; concurrency: number; samples: Sample[]; seconds: number[] }
+    {
+      phase: Phase;
+      state: CacheState;
+      concurrency: number;
+      samples: Sample[];
+      seconds: number[];
+      launchToResponseMs: number[];
+    }
   >();
   let owned = false;
   let schemaUnconfirmed = false;
@@ -543,14 +573,41 @@ export async function runCommerce({
       "checkout",
       "mixed",
     ];
-    for (let round = 1; round <= rounds; round++) {
-      for (const concurrency of round % 2 ? [1, 8] : [8, 1]) {
-        for (const phase of operations) {
+    const schedule: {
+      round: number;
+      state: CacheState;
+      clients: number[];
+      phases: Phase[];
+    }[] = series(rounds).map((i) => ({
+      round: i + 1,
+      state: "hot",
+      clients: i % 2 ? [8, 1] : [1, 8],
+      phases: operations,
+    }));
+    if (freshConnections)
+      schedule.push({
+        round: rounds + 1,
+        state: "fresh-connection",
+        clients: [1],
+        phases: ["browse", "checkout"],
+      });
+    if (restartBeforeRequest)
+      schedule.push({
+        round: rounds + 2,
+        state: "retained-restart",
+        clients: [1],
+        phases: ["browse", "checkout"],
+      });
+    for (const { round, state, clients, phases } of schedule) {
+      for (const concurrency of clients) {
+        for (const phase of phases) {
           phaseName = `${phase} c${concurrency} r${round}`;
-          const key = phase + concurrency;
+          const key = state + phase + concurrency;
           const result = resultSet.get(key) ?? {
             phase,
+            state,
             concurrency,
+            launchToResponseMs: [],
             samples: [],
             seconds: [],
           };
@@ -559,12 +616,17 @@ export async function runCommerce({
           await onPhase?.({ state: "start", ...context });
           let stop = false;
           const start = performance.now();
+          const samplesInRound = {
+            hot: counts[phase],
+            "fresh-connection": freshConnectionSamples,
+            "retained-restart": restartSamples,
+          }[state];
           const workers = await Promise.allSettled(
             series(concurrency).map(async (worker) => {
               try {
                 for (
                   let i = worker;
-                  i < counts[phase] && !stop;
+                  i < samplesInRound && !stop;
                   i += concurrency
                 ) {
                   const sequence = Math.floor(i / concurrency);
@@ -601,12 +663,23 @@ export async function runCommerce({
                       64 +
                     i;
                   const sale = order(id, customer, a, b, 1 + (salt % 3));
+                  let readyMs = 0;
+                  if (state === "retained-restart") {
+                    const next = await restartBeforeRequest!(db.lastCommit());
+                    target = endpoint(next.url);
+                    assert.equal(target.protocol, "http:");
+                    readyMs = next.readyMs;
+                  }
                   const since = performance.now();
                   let sqlMs: number | null;
                   if (op === "checkout") {
                     for (let attempt = 0; ; attempt++) {
                       try {
-                        const r = await db.request(checkout(sale), true);
+                        const r = await db.request(
+                          checkout(sale),
+                          true,
+                          state !== "hot",
+                        );
                         assert.deepEqual(
                           r.results.map((x) => x.affected_row_count),
                           [2, 1, 1, 2],
@@ -646,7 +719,7 @@ export async function runCommerce({
                         : op === "history"
                           ? stmt(historySql, customer)
                           : stmt("SELECT 1");
-                    const r = await db.request([s]);
+                    const r = await db.request([s], false, state !== "hot");
                     result.samples.push({
                       operation: op,
                       ms: performance.now() - since,
@@ -675,6 +748,10 @@ export async function runCommerce({
                           : [[1]];
                     assert.deepEqual(rows(r.results[0]), expected);
                   }
+                  if (state === "retained-restart")
+                    result.launchToResponseMs.push(
+                      readyMs + result.samples.at(-1)!.ms,
+                    );
                 }
               } catch (e) {
                 stop = true;
@@ -682,7 +759,11 @@ export async function runCommerce({
               }
             }),
           );
-          result.seconds.push((performance.now() - start) / 1000);
+          result.seconds.push(
+            state === "hot"
+              ? (performance.now() - start) / 1000
+              : result.samples.reduce((s, sample) => s + sample.ms, 0) / 1000,
+          );
           await onPhase?.({ state: "end", ...context });
           for (const worker of workers)
             if (worker.status === "rejected") throw worker.reason;
@@ -693,7 +774,7 @@ export async function runCommerce({
     await verifyState();
     if (afterVerification) {
       phaseName = "verify recovered data";
-      const replacement = await afterVerification(db.lastCommit());
+      const replacement = await afterVerification(db.lastCommit(), browseSql);
       if (replacement) {
         const next = endpoint(replacement);
         assert(
@@ -757,11 +838,17 @@ export async function runCommerce({
     });
     return {
       phase: r.phase,
+      state: r.state,
+      ...(r.launchToResponseMs.length > 0 && {
+        launchToResponse: latency(r.launchToResponseMs),
+      }),
       concurrency: r.concurrency,
       ...summarize(r.samples),
       elapsedSeconds: seconds,
       opsPerSecond: r.samples.length / seconds,
-      roundOpsPerSecond: r.seconds.map((s) => counts[r.phase] / s),
+      roundOpsPerSecond: r.seconds.map(
+        (s) => r.samples.length / r.seconds.length / s,
+      ),
       byOperation: Object.fromEntries(
         [...new Set(r.samples.map((v) => v.operation))].map((op) => {
           const samples = r.samples.filter((v) => v.operation === op);
@@ -782,6 +869,8 @@ export async function runCommerce({
       seedLines: seedOrders * 2,
       rounds,
       counts,
+      ...(freshConnections && { freshConnectionSamples }),
+      ...(restartBeforeRequest && { restartSamples }),
       concurrency: [1, 8],
       queryPlans: { browse: browsePlan, history: historyPlan },
     },
@@ -817,7 +906,11 @@ if (import.meta.main) {
         : readFileSync(Number(fd), "utf8").trim();
     console.log(
       JSON.stringify(
-        await runCommerce({ url: Bun.env.COMMERCE_URL, token }),
+        await runCommerce({
+          url: Bun.env.COMMERCE_URL,
+          token,
+          freshConnections: Bun.env.COMMERCE_FRESH_CONNECTIONS === "1",
+        }),
         null,
         2,
       ),

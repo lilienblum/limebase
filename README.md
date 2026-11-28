@@ -33,7 +33,35 @@ curl http://127.0.0.1:8080/v1/pipeline \
 
 ## Performance
 
-### Shopping workload
+### Hot and cold shopping requests
+
+We reran the same indexed catalog browse and two-item checkout on November 28 with Limebase `5626ea1`, SQLite 3.54.1, and Turso Cloud Free in Tokyo. Each hot cell shows **operations/s · p95 response time** with eight shoppers.
+
+| Deployment                                        |       Hot browse |    Hot checkout |
+| ------------------------------------------------- | ---------------: | --------------: |
+| SQLite WAL/FULL, loopback                         | 25,091 · 0.36 ms |  5,926 · 2.3 ms |
+| SQLite WAL/FULL, macOS fullfsync on, loopback     | 15,436 · 0.66 ms |     219 · 63 ms |
+| Limebase standalone, loopback                     | 14,244 · 0.80 ms |    85.6 · 96 ms |
+| Limebase + R2, local acknowledgment, loopback     | 14,998 · 0.69 ms |   83.8 · 103 ms |
+| Limebase + R2, local acknowledgment, 30 ms added  |      234 · 35 ms |   77.4 · 123 ms |
+| Limebase + R2, bucket acknowledgment, 30 ms added |      228 · 38 ms | 6.31 · 1,703 ms |
+| Turso Cloud Free, Tokyo, real network             |      222 · 43 ms | 8.98 · 1,126 ms |
+
+The added delay approximates the 30.2 ms median `SELECT 1` response from Tokyo. R2 traffic crossed the real network in both modes. With that client delay, local acknowledgment delivered **8.6× Turso's checkout throughput**. Waiting for R2 on every checkout delivered **70% of Turso's throughput**. The local mode can lose acknowledged writes if the writer's disk disappears before upload.
+
+Cold throughput below counts **first requests/s** for one shopper. Each pair gives **browse / checkout**. Fresh connections go to a running service. The restart columns use a freshly launched server with its previous drive.
+
+| Deployment                                    | Fresh connection, ops/s | After restart and readiness, ops/s | Launch to response, p95 |
+| --------------------------------------------- | ----------------------: | ---------------------------------: | ----------------------: |
+| SQLite WAL/FULL, loopback                     |           9,179 / 4,854 |                          823 / 692 |          16.7 / 16.2 ms |
+| SQLite WAL/FULL, macOS fullfsync on, loopback |             2,384 / 194 |                          722 / 178 |          34.7 / 25.8 ms |
+| Limebase standalone, loopback                 |            1,886 / 75.7 |                         310 / 68.7 |          10.3 / 22.1 ms |
+| Limebase + R2, local acknowledgment, loopback |            1,978 / 73.4 |                         239 / 40.6 |       **26.6 / 34.2 s** |
+| Turso Cloud Free, Tokyo                       |             7.59 / 4.20 |                        Unavailable |             Unavailable |
+
+Once the R2 leader was ready, its first browse took **6 ms p95** and its first checkout **29 ms p95**. Startup dominated the outage. Separate runs with empty replacement drives took **13.5–21.5 s** from launch to the first successful catalog read. All three replacements recovered every checkout after the backup watermark was confirmed. Turso’s fresh HTTPS connection took **166 / 286 ms p95** for browse / checkout. Its managed server could not be restarted for this comparison. [Method and reproduction](docs/rustfs-testing.md#hot-and-cold-shopping-requests) · [Full results (CSV)](docs/benchmarks/commerce-hot-cold-5626ea1.csv)
+
+### Earlier TurboLite and HaQLite comparison
 
 Eight clients browsed an indexed catalog, fetched recent orders, or checked out two items in one transaction. The mixed workload was 50% browse, 25% order history and 25% checkout. Each cell shows **completed operations/s · p95 response time** over three short rounds. All R2 configurations used the same APAC bucket and Mac.
 

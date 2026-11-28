@@ -69,6 +69,37 @@ The APAC R2 run used a local release leader, a real remote Standard bucket, and 
 
 A separate probe from the same Mac used the R2 S3 endpoint and 32 KiB objects. Across 20 warm samples, median GET took 199 ms, a GET for a missing key took 154 ms, and a conditional PUT took 355 ms. A missing-key GET alone exceeded the 100 ms read target on this network path. A compute deployment near the bucket still needs its own measurement. [Commerce results](benchmarks/commerce-2026-11-28.csv)
 
+### Hot and cold shopping requests
+
+The November 28 rerun compared release `5626ea1`, native SQLite 3.54.1, and the Tokyo Turso Cloud Free testbed. The same Bun 1.4.4 HTTP client ran on an Apple M1 Pro with 16 GiB RAM. SQLite used the native file VFS, one connection, WAL and `synchronous=FULL`. We ran it twice with the macOS `fullfsync` setting off and on. Limebase used its normal SQL endpoint and a local journal, with either standalone storage or a real APAC R2 bucket. The client connected to SQLite and Limebase over loopback and to Turso over HTTPS. [SQLite fullfsync](https://sqlite.org/pragma.html#pragma_fullfsync)
+
+| Measurement            | Client and server state                                                                                                                                             | How to read the result                                                                                                                                                                                                 |
+| ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Hot                    | Reused connections, three seeded rounds at one and eight shoppers                                                                                                   | Completed operations divided by elapsed time, including the last response. Each browse or checkout cell has 72 samples.                                                                                                |
+| Fresh connection       | One shopper opens a new connection for each of 20 browses and 20 checkouts against a running service                                                                | First-request p95 includes TCP and, for Turso, TLS. Turso's server-side cache state is unknown.                                                                                                                        |
+| Retained-drive restart | One shopper makes the first SQL request after each forced restart on the same drive. SQLite and standalone Limebase used 20 restarts per operation, and R2 used 10. | Request p95 starts at readiness. Launch-to-response p95 includes startup and, for R2, leader election and adoption. OS and storage caches remain available. With 10 samples, the reported p95 is the maximum observed. |
+
+For both cold cases, operations/s is the reciprocal of the mean first-request time. On R2, each restart follows confirmation that the preceding revision has reached the bucket. The final empty-disk replacement must recover the full ledger and pass `PRAGMA integrity_check`. The benchmark uses a small indexed catalog and disjoint shopper keys. Higher write contention, larger working sets and sustained loads need separate measurements. [Per-round rates and latency (CSV)](benchmarks/commerce-hot-cold-5626ea1.csv)
+
+Turso reported 5,427 rows read and 6,244 written across 890 HTTP requests including setup and cleanup. Its live ledger verified all 236 new orders. Its managed server stayed online throughout. Each 30 ms R2 run restored all 216 new orders from the bucket. At the end of the local-acknowledgment run, the uploader needed another 1.26 s to reach the final revision. With per-request bucket acknowledgment, the watermark check took 1 ms. These are the final drain times for this workload.
+
+The initial R2 attempt exceeded the original 20-minute test limit during the restart series. Its measurements were discarded and its isolated bucket prefix was cleaned. The completed R2 run used 10 browse restarts followed by 10 checkout restarts, and its empty replacement verified all 246 new orders. The history grows across restarts, so the difference between browse and checkout launch times also includes sequence effects. Three independent empty-disk catalog probes took 21.49 s from launch on loopback, 13.52 s with 30 ms added and local acknowledgment, and 15.06 s with 30 ms added and bucket acknowledgment. The corresponding first requests after readiness took 1.8, 38.0 and 35.2 ms. Each configuration contributed one empty-disk probe.
+
+Run each command separately from the repository root after building the release binary and installing the e2e dependencies. For hosted Turso, provide the database URL in `COMMERCE_URL` and its token in a private file. R2 uses the existing `LIMEBASE_STORAGE_*` settings.
+
+```sh
+export COMMERCE_FRESH_CONNECTIONS=1 COMMERCE_RETAINED_RESTARTS=1
+TURBOLITE_BENCH_SQLITE=/path/to/libsqlite3.dylib bun e2e/bench/turbolite.ts sqlite wal
+LIMEBASE_BENCH_FULLFSYNC=1 TURBOLITE_BENCH_SQLITE=/path/to/libsqlite3.dylib bun e2e/bench/turbolite.ts sqlite wal
+COMMERCE_TOKEN_FD=0 bun e2e/bench/commerce.ts < /path/to/token
+bun test ./e2e/bench/commerce-local.ts -t 'standalone local disk'
+COMMERCE_RESTART_SAMPLES=10 bun test ./e2e/bench/commerce-r2.ts
+
+unset COMMERCE_FRESH_CONNECTIONS COMMERCE_RETAINED_RESTARTS
+LIMEBASE_BENCH_HTTP_DELAY_MS=30 bun test ./e2e/bench/commerce-r2.ts
+LIMEBASE_BENCH_HTTP_DELAY_MS=30 LIMEBASE_BENCH_COMMIT_DURABILITY=bucket bun test ./e2e/bench/commerce-r2.ts
+```
+
 ### Local acknowledgments on APAC R2
 
 `mise run bench commerce-r2` runs the release binary and existing commerce fixture against the configured bucket under a unique prefix. The leader and client run on the same Mac, and the bucket is remote. The three short rounds include background uploads. After the timed work, the harness reconciles the live ledger, waits for the bucket watermark to reach the last acknowledged revision, kills the leader, and verifies the same ledger and SQLite integrity on a new machine directory. It cleans the test prefix. The optional `LIMEBASE_BENCH_HTTP_DELAY_MS=32` adds a fixed client delay informed by the Tokyo probe. It leaves the real storage path intact. This is a controlled latency comparison, not a regional deployment measurement.

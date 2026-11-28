@@ -9,15 +9,18 @@ import { runCommerce } from "./commerce";
 
 const [storage, ack] = process.argv.slice(2);
 assert(
-  (storage === "local" || storage === "r2") &&
+  (storage === "local" || storage === "r2" || storage === "sqlite") &&
     (ack === "wal" || ack === "checkpoint"),
-  "usage: bun e2e/bench/turbolite.ts {local|r2} {wal|checkpoint}",
+  "usage: bun e2e/bench/turbolite.ts {local|r2|sqlite} {wal|checkpoint}",
 );
+const sqlite = storage === "sqlite";
 assert(
-  process.env.TURBOLITE_BENCH_EXTENSION,
-  "set TURBOLITE_BENCH_EXTENSION to the full path to the loadable extension",
+  sqlite || process.env.TURBOLITE_BENCH_EXTENSION,
+  "TurboLite requires TURBOLITE_BENCH_EXTENSION",
 );
-const extension = await realpath(process.env.TURBOLITE_BENCH_EXTENSION);
+const extension = sqlite
+  ? undefined
+  : await realpath(process.env.TURBOLITE_BENCH_EXTENSION!);
 const settings = storage === "r2" ? cloudSettings("Cloudflare R2") : undefined;
 const client = settings && storageConnection(settings).client;
 const scope =
@@ -29,6 +32,8 @@ const env = {
   HOME: process.env.HOME,
   TMPDIR: process.env.TMPDIR,
   TURBOLITE_BENCH_TOKEN: token,
+  LIMEBASE_BENCH_ENGINE: sqlite ? "sqlite" : "turbolite",
+  LIMEBASE_BENCH_FULLFSYNC: process.env.LIMEBASE_BENCH_FULLFSYNC,
   TURBOLITE_BENCH_EXTENSION: extension,
   TURBOLITE_BENCH_SQLITE: process.env.TURBOLITE_BENCH_SQLITE,
   TURBOLITE_BENCH_ACK: ack,
@@ -92,6 +97,16 @@ try {
   const result = await runCommerce({
     url,
     token,
+    freshConnections: Bun.env.COMMERCE_FRESH_CONNECTIONS === "1",
+    restartBeforeRequest:
+      Bun.env.COMMERCE_RETAINED_RESTARTS === "1"
+        ? async () => {
+            await terminate();
+            const launch = performance.now();
+            const next = await start("original");
+            return { url: next, readyMs: performance.now() - launch };
+          }
+        : undefined,
     afterVerification: async () => {
       if (storage === "r2" && ack === "wal") {
         const started = performance.now();
@@ -108,9 +123,10 @@ try {
   });
   console.log(
     JSON.stringify({
-      backend: "TurboLite",
+      backend: sqlite ? "SQLite WAL FULL" : "TurboLite",
       storage,
       ack,
+      ...(sqlite && { fullfsync: env.LIMEBASE_BENCH_FULLFSYNC === "1" }),
       finalCheckpointMs,
       reopenToReadyMs,
       ...result,
