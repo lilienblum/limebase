@@ -32,3 +32,34 @@ In a separate instrumented three-voter run with eight shoppers, the four SQL sta
 For this checkout, cutting statement execution time by 40% would save roughly 2.4% of the measured writer time with grouping and publication held fixed. A storage-engine integration could also change checkpoint and patch costs. The experiment used the existing Turso-backed voter group. It does not establish throughput for a SQLite-backed Limebase cluster.
 
 A second trace matched 49 checkout-group proposals by Raft log index at eight shoppers. The median time from proposal to the later of the leader’s durable log append and the first successful follower append reply was **11.3 ms**. From that point to persistence of the leader’s committed index took another **7.9 ms**. Returning the result took a further **0.5 ms**. These are separate interval medians. The committed index tells recovery which log entries it can apply. Reducing this second wait while preserving recovery after writer loss is a more promising optimization than changing the SQL engine. [Raft log storage](../../limebase/src/quorum/disk/log.rs)
+
+### Single-server write profile
+
+Two release-build traces on the same Mac matched each of **768 eight-shopper orders** to its client response, private transaction and durable journal frame. They covered 102 commit groups, averaging **7.53 orders per flush**. Ninety groups contained all eight shoppers. With one shopper, every order required its own flush. The traced eight-shopper runs reached 633–647 orders/s at 17.1–18.2 ms p95. [Ordered SQL writer](../../limebase/src/sql/ordered.rs)
+
+| Where one eight-shopper order spent its time                  |         Mean |
+| ------------------------------------------------------------- | -----------: |
+| Waiting for admission and the start of its own transaction    |      3.42 ms |
+| Executing and preparing its own transaction                   |      0.47 ms |
+| Waiting for the rest of its group to finish staging           |      1.60 ms |
+| Publishing the group's journal frame                          |      6.13 ms |
+| Client, HTTP handling and reply delivery outside those stages |      0.47 ms |
+| **Client total**                                              | **12.10 ms** |
+
+Across groups, the final device flush averaged **3.62 ms** and the preceding write-ordering barrier **0.51 ms**. Opening and checking the writer's snapshot cost **1.64 ms per group**. Within each order, the four SQL statements averaged **0.179 ms** and the WAL checkpoint **0.047 ms**. Turso's encryption and decryption calls together averaged **0.100 ms per order**, already counted in the stage timings. The trace kept encryption and journal synchronization enabled throughout. [Commit preparation](../../limebase/src/publication.rs) · [Local journal](../../limebase/src/local_publication/journal.rs)
+
+**Creating a new journal segment accounted for most of the slowest writes.** The first append to each new 256-revision segment also flushes the initialized file and its directory entries. Four such groups accounted for **32 of the slowest 39 orders**. Their publications took **16.4–18.9 ms**. The other 736 orders had a client p95 of **13.3 ms**, compared with **18.1 ms** across all 768.
+
+#### How much of the PostgreSQL gap can we close?
+
+| Single-server build or fixture               | Order writes/s, 8 shoppers | Client write p95 |
+| -------------------------------------------- | -------------------------: | ---------------: |
+| Current Limebase                             |                    648–666 |     15.7–17.1 ms |
+| Hardware SHA-256                             |                    960–999 |     12.3–14.1 ms |
+| Next journal segments prepared before timing |                    692–697 |          13.0 ms |
+| Hardware SHA-256 and prepared segments       |                  993–1,055 |      8.9–10.0 ms |
+| Local PostgreSQL, earlier comparison         |                    949–959 |     11.8–12.0 ms |
+
+Each Limebase range spans three uninstrumented runs. We varied the run order. Every run verified all 840 acknowledged orders after killing the process and reopening the same disk. The SHA-only build enabled RustCrypto's `sha2/asm` feature on the M1 Pro. This accelerates the SHA-256 checksums and keyed hashes used in commit records, group verification and journal frames. Median throughput rose from **652 to 980 orders/s**, a **50% increase**. With one shopper the increase was smaller, from **157 to 170/s**, against PostgreSQL's earlier **200–203/s**. [Individual trials](local-write-profile-2026-11-29.csv)
+
+The segment fixture created and synced the next three empty files and their directory entries during untimed schema setup. Each timed publication still waited for its data barrier and final flush. These measurements establish how much rollover adds to checkout latency on this machine. A production implementation would need to prepare the next segment during sustained traffic and test power cuts during creation, installation and first use. The shipping build currently uses neither experiment.
