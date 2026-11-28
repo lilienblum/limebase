@@ -99,3 +99,13 @@ Limebase,RustFS,checkout fixes,32,8,browse,8,72,124.495,64.255,67.237,123.708,12
 Limebase,RustFS,checkout fixes,32,8,history,8,72,125.368,62.805,69.027,127.483,120.527,128.397
 Limebase,RustFS,checkout fixes,32,8,checkout,8,72,17.851,425.211,458.288,18.155,17.826,17.58
 Limebase,RustFS,checkout fixes,32,8,mixed,8,144,72.933,68.542,215.437,72.555,75.346,71.029
+Limebase,"local compute, APAC R2",a8ea37d,0,0,overhead,1,48,5.806,153.514,201.7,6.43,6.238,4.978
+Limebase,"local compute, APAC R2",a8ea37d,0,0,browse,1,72,5.859,165.422,218.177,5.842,5.82,5.915
+Limebase,"local compute, APAC R2",a8ea37d,0,0,history,1,72,6.122,158.72,216.962,6.002,6.394,5.986
+Limebase,"local compute, APAC R2",a8ea37d,0,0,checkout,1,72,0.884,1076.607,1535.237,0.933,0.836,0.889
+Limebase,"local compute, APAC R2",a8ea37d,0,0,mixed,1,144,2.245,293.051,892.437,2.201,2.321,2.216
+Limebase,"local compute, APAC R2",a8ea37d,0,0,overhead,8,48,22.2,170.084,652.924,17.802,34.751,19.927
+Limebase,"local compute, APAC R2",a8ea37d,0,0,browse,8,72,42.642,153.279,208.45,39.116,41.982,47.691
+Limebase,"local compute, APAC R2",a8ea37d,0,0,history,8,72,39.704,155.145,213.389,44.301,36.432,39.156
+Limebase,"local compute, APAC R2",a8ea37d,0,0,checkout,8,72,1.081,5260.311,13177.779,1.082,1.087,1.074
+Limebase,"local compute, APAC R2",a8ea37d,0,0,mixed,8,144,4.085,499.937,5391.011,4.282,4.127,3.869

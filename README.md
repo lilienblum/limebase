@@ -37,14 +37,14 @@ curl http://127.0.0.1:8080/v1/pipeline \
 
 Eight clients browsed an indexed catalog, fetched a customer's four newest orders, or checked out two items in one durable transaction. Each cell shows **completed operations/s · client p95** over three short rounds. The mixed workload used 50% browse, 25% history and 25% checkout.
 
-| Workload       | Turso Free, Tokyo | Limebase, 32 ms client + 8 ms per bucket call | Limebase, 32 ms client only | Limebase, loopback |
-| -------------- | ----------------: | --------------------------------------------: | --------------------------: | -----------------: |
-| Browse catalog |       232 · 45 ms |                                   157 · 55 ms |                 215 · 41 ms |     5,185 · 1.7 ms |
-| Order history  |       202 · 64 ms |                                   159 · 55 ms |                 206 · 41 ms |     3,793 · 3.1 ms |
-| Checkout       |    8.3 · 1,166 ms |                                 17.9 · 446 ms |               74.8 · 134 ms |       89.9 · 98 ms |
-| Mixed          |     52.6 · 452 ms |                                 71.3 · 277 ms |                 185 · 59 ms |        366 · 78 ms |
+| Workload       | Turso Free, Tokyo | Limebase, APAC R2 | Limebase, local RustFS |
+| -------------- | ----------------: | ----------------: | ---------------------: |
+| Browse catalog |       232 · 45 ms |     42.6 · 208 ms |         5,185 · 1.7 ms |
+| Order history  |       202 · 64 ms |     39.7 · 213 ms |         3,793 · 3.1 ms |
+| Checkout       |    8.3 · 1,166 ms |  1.08 · 13,178 ms |           89.9 · 98 ms |
+| Mixed          |     52.6 · 452 ms |   4.09 · 5,391 ms |            366 · 78 ms |
 
-Turso was a live Tokyo database. Limebase used local RustFS on an Apple M1 Pro. The two delay models add 32 ms to each client response. One also adds 8 ms to every object-storage request, including lease checks and missing-object lookups. These are sensitivity tests. Regional Limebase and paid Turso plans remain unmeasured.
+Turso served SQL from its Tokyo region. Both Limebase leaders ran on the client’s Mac. One used a real Cloudflare R2 Standard bucket in APAC over the Internet, the other used a local RustFS container. The APAC R2 run recovered all 216 acknowledged checkouts on an empty-disk replacement. Reads exceeded 200 ms p95 on this path. Deployment with compute near the bucket remains unmeasured.
 
 Against `a3b3583`, the bucket leader improved from **21.2 to 89.9 checkouts/s** on loopback. A bounded writer queue eliminated 240 busy retries across the workload, and every traced checkout fit in one durable commit PUT. Checkout p95 fell from 608 to 98 ms. Queuing raised p50 from 26 to 85 ms. An empty-disk replacement recovered all 216 acknowledged checkouts and passed SQLite's integrity check. [Method, per-round data and local-disk results](docs/rustfs-testing.md#commerce-comparison-with-turso-cloud)
 

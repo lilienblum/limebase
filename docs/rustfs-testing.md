@@ -65,6 +65,10 @@ To reproduce hosted results, set `COMMERCE_URL` to the Turso database URL or the
 
 Run `mise run bench commerce-local` for loopback timings. Set `LIMEBASE_BENCH_HTTP_DELAY_MS=32` to add a fixed 32 ms to each client response. Set `LIMEBASE_TEST_BUCKET_DELAY_MS=8` as well to add 8 ms to every request to RustFS, including background traffic. An independent Tokyo probe measured 31.7 ms median across 12 warm `SELECT 1` calls. Its first request took 680 ms including connection setup. The hosted database cache state was unknown. RustFS storage stays on the benchmark host in every local run. Actual regional latency requires a deployed Limebase measurement.
 
+The APAC R2 run used a local release leader, a real remote Standard bucket, and the same three commerce rounds. The client reached Limebase over loopback. At eight clients, catalog and history reads reached 42.6/s and 39.7/s, with p95 of 208 and 213 ms. Checkout reached 1.08/s at 13.18 s p95. The run recorded 22 busy retries. A replacement with an empty drive recovered all 216 checkouts and passed the ledger reconciliation and SQLite integrity check. Cleanup removed the benchmark prefix.
+
+A separate probe from the same Mac used the R2 S3 endpoint and 32 KiB objects. Across 20 warm samples, median GET took 199 ms, a GET for a missing key took 154 ms, and a conditional PUT took 355 ms. A missing-key GET alone exceeded the 100 ms read target on this network path. A compute deployment near the bucket still needs its own measurement. [Commerce results](benchmarks/commerce-2026-11-28.csv)
+
 With **one client**, results were as follows. Each cell gives operations/s and client p95.
 
 | Workload       | Turso Free, Tokyo | Limebase, 32 ms client + 8 ms per bucket call | Limebase, 32 ms client only | Limebase local disk, loopback |

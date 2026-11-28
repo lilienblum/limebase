@@ -1,3 +1,4 @@
 /target/
 /limebase-data/
 /.limebase-demo/
+/.env
