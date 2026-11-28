@@ -49,7 +49,7 @@ curl http://127.0.0.1:8080/v1/pipeline \
 
 ## Performance
 
-The [local engine comparison](docs/benchmarks/local-engines-2026-11-29.md) measures the same two-item order on SQLite WAL, Turso WAL and MVCC, PostgreSQL, and Limebase. It includes local disk and synchronously replicated writes.
+On one M1 Pro with eight concurrent shoppers, standalone Limebase committed **970 two-item orders/s at 12.6 ms write p95** using its default ARM64 hardware SHA-256 support. The previous build reached 657/s at 16.9 ms. These are medians across four runs per build on the same encrypted local workload. [Local engine comparison and hash trials](docs/benchmarks/local-engines-2026-11-29.md#default-arm64-build-and-alternative-hashes)
 
 ### Shopping workload against local libSQL (build `005e3f0`)
 

@@ -54,7 +54,7 @@ Across groups, the final device flush averaged **3.62 ms** and the preceding wri
 
 | Single-server build or fixture               | Order writes/s, 8 shoppers | Client write p95 |
 | -------------------------------------------- | -------------------------: | ---------------: |
-| Current Limebase                             |                    648–666 |     15.7–17.1 ms |
+| Limebase before ARM SHA-256 acceleration     |                    648–666 |     15.7–17.1 ms |
 | Hardware SHA-256                             |                    960–999 |     12.3–14.1 ms |
 | Next journal segments prepared before timing |                    692–697 |          13.0 ms |
 | Hardware SHA-256 and prepared segments       |                  993–1,055 |      8.9–10.0 ms |
@@ -62,4 +62,20 @@ Across groups, the final device flush averaged **3.62 ms** and the preceding wri
 
 Each Limebase range spans three uninstrumented runs. We varied the run order. Every run verified all 840 acknowledged orders after killing the process and reopening the same disk. The SHA-only build enabled RustCrypto's `sha2/asm` feature on the M1 Pro. This accelerates the SHA-256 checksums and keyed hashes used in commit records, group verification and journal frames. Median throughput rose from **652 to 980 orders/s**, a **50% increase**. With one shopper the increase was smaller, from **157 to 170/s**, against PostgreSQL's earlier **200–203/s**. [Individual trials](local-write-profile-2026-11-29.csv)
 
-The segment fixture created and synced the next three empty files and their directory entries during untimed schema setup. Each timed publication still waited for its data barrier and final flush. These measurements establish how much rollover adds to checkout latency on this machine. A production implementation would need to prepare the next segment during sustained traffic and test power cuts during creation, installation and first use. The shipping build currently uses neither experiment.
+The segment fixture created and synced the next three empty files and their directory entries during untimed schema setup. Each timed publication still waited for its data barrier and final flush. Segment preparation remains an experiment. A production implementation would need to prepare the next segment during sustained traffic and test power cuts during creation, installation and first use.
+
+### Default ARM64 build and alternative hashes
+
+The library and server now automatically select hardware SHA-256 on supported ARM64 macOS and Linux CPUs. The implementation produces the existing SHA-256 digests and HMAC-SHA-256 tags. In a bidirectional compatibility check, each release recovered all 840 orders written by the other after a process kill. The accelerated backend also passed standard SHA-256 and HMAC-SHA-256 test vectors on ARM64 macOS and Linux.
+
+| Standalone build, eight shoppers | Median orders/s | Median write p95 |
+| -------------------------------- | --------------: | ---------------: |
+| Before acceleration (`47871cf`)  |             657 |          16.9 ms |
+| Default hardware SHA-256         |             970 |          12.6 ms |
+| BLAKE3 experiment                |             958 |          13.6 ms |
+
+These are medians of four interleaved release runs per configuration on the same M1 Pro. Each run timed 384 orders at each concurrency, used the original journal rollover and disk flushes, and recovered all 840 acknowledged orders after restart. Eight-shopper throughput rose **48%** with hardware SHA-256. With one shopper it rose from **158 to 169 orders/s**, with p95 near **8.3 ms** in both builds. [Per-run throughput and p95](hardware-hashing-2026-11-29.csv)
+
+The BLAKE3 build used an unkeyed digest for journal frame payloads and a keyed BLAKE3 tag for commit groups. Other hashes, including the published record digests, still used hardware SHA-256. The two builds’ checkout throughput ranges overlapped. In a separate single-threaded test, hashing a 192 KiB buffer took **91 µs with hardware SHA-256** and **107 µs with BLAKE3**. Changing the stored digest and tag would require a format change without a measured checkout gain on this host. [BLAKE3 Rust implementation and keyed mode](https://github.com/BLAKE3-team/BLAKE3)
+
+With three live voters, eight shoppers and the local backup archive blocked, hardware SHA-256 achieved **246–249 orders/s at 51–54 ms p95**. The earlier build achieved **236–245/s at 52–53 ms** under the same conditions. Each build ran twice. After killing the leader and verifying all 840 acknowledged orders, the two survivors ran the workload again. They reached **313–320/s at 37–38 ms p95** with acceleration and **300/s at 35–36 ms** with the earlier build. Replicated writes saw a smaller throughput gain and no consistent latency improvement. All three processes shared the Mac and its SSD. [Quorum shopping and failover fixture](../../e2e/bench/commerce-quorum.ts)

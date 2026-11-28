@@ -13,6 +13,7 @@ base64 = "0.22"
 hex = "0.4"
 object_store = "0.12.5"
 serde_json = "1"
+sha2 = "0.10"
 tokio = "1"
 turso = { version = "=0.8.4", default-features = false, features = [
   "pure-rust-crypto",
