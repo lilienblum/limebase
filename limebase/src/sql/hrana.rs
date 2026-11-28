@@ -2,7 +2,12 @@
 use crate::sql::{Engine, Session};
 use anyhow::{Result, bail, ensure};
 use libsql_hrana::proto as p;
-use turso_parser::parser::Parser;
+use turso_parser::{
+    ast::{Cmd, Stmt, TransactionType},
+    parser::Parser,
+};
+
+const MAX_BATCH_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 pub fn sql_error(err: anyhow::Error) -> p::Error {
     let code = match err.downcast_ref::<crate::Error>() {
@@ -105,28 +110,47 @@ impl Batch {
 }
 
 /// Skipped steps have neither outcome and satisfy neither kind of reference.
-pub(crate) struct BatchSteps {
+pub(crate) struct BatchSteps<'a> {
     steps: std::iter::Enumerate<std::vec::IntoIter<p::BatchStep>>,
     outcomes: Vec<Option<bool>>,
+    admission: BatchAdmission<'a>,
 }
 
-impl BatchSteps {
-    pub(crate) fn next(&mut self, session: &Session) -> Option<(usize, p::Stmt)> {
+enum BatchAdmission<'a> {
+    Direct,
+    Exclusive {
+        _turn: tokio::sync::MutexGuard<'a, ()>,
+    },
+    Busy,
+}
+
+impl BatchSteps<'_> {
+    pub(crate) fn next(&mut self, session: &Session) -> Option<(usize, Result<p::Stmt>)> {
         for (index, step) in &mut self.steps {
             if step
                 .condition
                 .as_ref()
                 .is_none_or(|c| condition(c, &self.outcomes, session.autocommit()))
             {
-                return Some((index, step.stmt));
+                let stmt = if index == 0 && matches!(self.admission, BatchAdmission::Busy) {
+                    Err(anyhow::anyhow!("database is busy"))
+                } else {
+                    Ok(step.stmt)
+                };
+                return Some((index, stmt));
             }
             self.outcomes.push(None);
         }
         None
     }
 
-    pub(crate) fn record(&mut self, success: bool) {
+    pub(crate) fn record(&mut self, success: bool, session: &Session) {
         self.outcomes.push(Some(success));
+        // A batch may run more SQL after COMMIT or a failed BEGIN. Only its
+        // first transaction owns the turn, including during durable publication.
+        if session.autocommit() {
+            self.admission = BatchAdmission::Direct;
+        }
     }
 }
 
@@ -150,10 +174,63 @@ fn condition(c: &p::BatchCond, outcomes: &[Option<bool>], autocommit: bool) -> b
 }
 
 impl Batch {
-    pub(crate) fn into_steps(self) -> BatchSteps {
+    fn is_exclusive_transaction(&self, session: &Session) -> bool {
+        let [first, .., last] = self.0.steps.as_slice() else {
+            return false;
+        };
+        let command = |step: &p::BatchStep| {
+            let sql = match (step.stmt.sql.as_deref(), step.stmt.sql_id) {
+                (Some(sql), None) => sql,
+                (None, Some(id)) => session.stored.get(&id)?,
+                _ => return None,
+            };
+            super::parse_one(sql).ok()
+        };
+        session.autocommit()
+            && first.condition.is_none()
+            && matches!(
+                command(first),
+                Some(Cmd::Stmt(Stmt::Begin {
+                    typ: Some(TransactionType::Immediate | TransactionType::Exclusive),
+                    ..
+                }))
+            )
+            && matches!(
+                command(last),
+                Some(Cmd::Stmt(
+                    Stmt::Commit { .. }
+                        | Stmt::Rollback {
+                            savepoint_name: None,
+                            ..
+                        }
+                ))
+            )
+    }
+
+    pub(crate) async fn into_steps<'a>(
+        self,
+        engine: &'a Engine,
+        session: &Session,
+    ) -> BatchSteps<'a> {
+        // A skipped conditional COMMIT can leave the baton open. Dropping
+        // BatchSteps releases the turn even then. Bound the number of waiting
+        // requests and their wait when storage is slow.
+        let admission = if !self.is_exclusive_transaction(session) {
+            BatchAdmission::Direct
+        } else if let Ok(turn) = engine.exclusive_batches.try_lock() {
+            BatchAdmission::Exclusive { _turn: turn }
+        } else if let Ok(_place) = engine.batch_waiters.try_acquire()
+            && let Ok(turn) =
+                tokio::time::timeout(MAX_BATCH_WAIT, engine.exclusive_batches.lock()).await
+        {
+            BatchAdmission::Exclusive { _turn: turn }
+        } else {
+            BatchAdmission::Busy
+        };
         BatchSteps {
             outcomes: Vec::with_capacity(self.0.steps.len()),
             steps: self.0.steps.into_iter().enumerate(),
+            admission,
         }
     }
 
@@ -190,10 +267,13 @@ impl Batch {
             step_errors: vec![None; self.0.steps.len()],
             ..Default::default()
         };
-        let mut steps = self.into_steps();
+        let mut steps = self.into_steps(engine, session).await;
         while let Some((index, stmt)) = steps.next(session) {
-            let value = session.execute(engine, stmt).await;
-            steps.record(value.is_ok());
+            let value = match stmt {
+                Ok(stmt) => session.execute(engine, stmt).await,
+                Err(error) => Err(error),
+            };
+            steps.record(value.is_ok(), session);
             match value {
                 Ok(value) => result.step_results[index] = Some(value),
                 Err(error) => result.step_errors[index] = Some(sql_error(error)),

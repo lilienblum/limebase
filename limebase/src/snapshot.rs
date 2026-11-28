@@ -12,6 +12,13 @@ use uuid::Uuid;
 pub(super) const SCAN_WINDOW: u64 = 64;
 
 #[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone)]
+pub(crate) struct RoutedHead {
+    receipt: Receipt,
+    source: std::sync::Weak<Mutex<History>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 use crate::paged;
 use crate::{
     Database, Error, Receipt, Result, Transaction,
@@ -116,6 +123,41 @@ impl Database {
     pub(crate) async fn begin_cached_read(&self, cache: &ReadCache) -> Result<Transaction> {
         let permit = self.admission.clone().read_owned().await;
         self.open_with_cache(Some(permit), Some(cache)).await
+    }
+
+    #[cfg(all(feature = "http", not(target_arch = "wasm32")))]
+    pub(crate) fn routed_head(&self, receipt: Receipt) -> RoutedHead {
+        RoutedHead {
+            receipt,
+            source: std::sync::Arc::downgrade(&self.read_cache),
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) async fn begin_routed_read(
+        &self,
+        cache: &ReadCache,
+        head: &RoutedHead,
+    ) -> Result<Transaction> {
+        let permit = self.admission.clone().read_owned().await;
+        let history = {
+            let cursor = self.read_cache.lock().unwrap();
+            (head
+                .source
+                .ptr_eq(&std::sync::Arc::downgrade(&self.read_cache))
+                && cursor
+                    .last()
+                    .is_some_and(|r| r.receipt == head.receipt && r.epoch == self.writer_epoch))
+            .then(|| cursor.clone())
+        };
+        // Routing already scanned the authority for this request. A lagging
+        // or newly advanced SQL cursor still takes its usual authoritative scan.
+        if let Some(mut history) = history {
+            self.transaction_for(&mut history, Some(permit), Some(cache))
+                .await
+        } else {
+            self.open_with_cache(Some(permit), Some(cache)).await
+        }
     }
 
     async fn open_with_cache(

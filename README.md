@@ -33,7 +33,24 @@ curl http://127.0.0.1:8080/v1/pipeline \
 
 ## Performance
 
-These are client-observed SQL operations per second, before and after group commit and verified read-snapshot reuse. Each write increments one row in its own durable transaction. Each read fetches one user by primary key through the default strongly consistent HTTP endpoint.
+### Shopping workload against Turso Cloud
+
+Eight clients browsed an indexed catalog, fetched a customer's four newest orders, or checked out two items in one durable transaction. Each cell shows **completed operations/s · client p95** over three short rounds. The mixed workload used 50% browse, 25% history and 25% checkout.
+
+| Workload       | Turso Free, Tokyo | Limebase, 32 ms client + 8 ms per bucket call | Limebase, 32 ms client only | Limebase, loopback |
+| -------------- | ----------------: | --------------------------------------------: | --------------------------: | -----------------: |
+| Browse catalog |       232 · 45 ms |                                   157 · 55 ms |                 215 · 41 ms |     5,185 · 1.7 ms |
+| Order history  |       202 · 64 ms |                                   159 · 55 ms |                 206 · 41 ms |     3,793 · 3.1 ms |
+| Checkout       |    8.3 · 1,166 ms |                                 17.9 · 446 ms |               74.8 · 134 ms |       89.9 · 98 ms |
+| Mixed          |     52.6 · 452 ms |                                 71.3 · 277 ms |                 185 · 59 ms |        366 · 78 ms |
+
+Turso was a live Tokyo database. Limebase used local RustFS on an Apple M1 Pro. The two delay models add 32 ms to each client response. One also adds 8 ms to every object-storage request, including lease checks and missing-object lookups. These are sensitivity tests. Regional Limebase and paid Turso plans remain unmeasured.
+
+Against `a3b3583`, the bucket leader improved from **21.2 to 89.9 checkouts/s** on loopback. A bounded writer queue eliminated 240 busy retries across the workload, and every traced checkout fit in one durable commit PUT. Checkout p95 fell from 608 to 98 ms. Queuing raised p50 from 26 to 85 ms. An empty-disk replacement recovered all 216 acknowledged checkouts and passed SQLite's integrity check. [Method, per-round data and local-disk results](docs/rustfs-testing.md#commerce-comparison-with-turso-cloud)
+
+### Point reads and single-row updates
+
+These client-observed rates compare `167e8f2` and `a3b3583`, which introduced group commit and verified read-snapshot reuse. Each write increments one row in its own durable transaction. Each read fetches one user by primary key through the default strongly consistent HTTP endpoint.
 
 | Storage              |  Cold reads/s | Cold writes/s |        Hot reads/s | Hot writes/s |
 | -------------------- | ------------: | ------------: | -----------------: | -----------: |
@@ -42,7 +59,7 @@ These are client-observed SQL operations per second, before and after group comm
 
 **Hot** used eight clients for three ten-second windows per operation. **Cold** used one first request per process after a forced restart with its drive retained, 20 samples per operation. Cold rates are the reciprocal of mean first-request latency after readiness. The release builds ran on an Apple M1 Pro with 16 GiB RAM, with loopback HTTP and a local RustFS 1.0.7 container. The baseline was `167e8f2`.
 
-Local first-request latency increased to **6.6 ms p95 for reads and 15.9 ms for writes**. Including process startup, those figures were **12.0 ms and 21.7 ms**. The bucket leader answered its first read and write in **6.9 ms and 17.3 ms p95** after readiness. Local timing starts at socket readiness. Bucket readiness includes election and database adoption. Restarting the sole voting member took about **6.3 s** from launch to response. Regional cloud latency remains unmeasured.
+Local first-request latency increased to **6.6 ms p95 for reads and 15.9 ms for writes**. Including process startup, those figures were **12.0 ms and 21.7 ms**. The bucket leader answered its first read and write in **6.9 ms and 17.3 ms p95** after readiness. Local timing starts at socket readiness. Bucket readiness includes election and database adoption. Restarting the sole voting member took about **6.3 s** from launch to response. These cold-start figures use loopback networking.
 
 Both backends recovered the expected counters for all **16,511 acknowledged updates** after a final forced restart and passed SQLite integrity checks. A separate one-minute, two-node run placed **185 individually committed orders/s** through a follower while two clients read that replica. Writes took **76 ms p95** and **102 ms p99**. After both nodes were killed, an empty-disk replacement recovered all **11,132 orders**. Reproduce these runs with Docker, `mise run bench rates` and `mise run bench sustained`. [Benchmark method and SQL](docs/rustfs-testing.md#retained-drive-throughput)
 
@@ -62,7 +79,7 @@ Start the server with `limebase --s3` to use Amazon S3, Cloudflare R2, or RustFS
 
 On AWS, omit explicit credentials to use an EC2 instance profile, ECS task role, or EKS workload identity. The credential provider uses the role settings supplied by the platform.
 
-Limebase stores encrypted patches of up to 16 KiB inside the commit object. Concurrent transactions can share one conditional bucket PUT, each with its own durable receipt. Larger changes upload a separate payload before publication. [Storage format](docs/storage-format.md#commit-records)
+Limebase stores encrypted patches of up to 64 KiB inside the commit object. Concurrent transactions can share one conditional bucket PUT, each with its own durable receipt. Larger changes upload a separate payload before publication. [Storage format](docs/storage-format.md#commit-records)
 
 ## Serve a cluster
 

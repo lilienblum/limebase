@@ -4,9 +4,11 @@ A database consists of a storage prefix, the immutable objects published under i
 
 ## Publication
 
-1. The writer assigns the transaction a UUID and prepares its encrypted payload. A patch of up to 16 KiB fits inside the numbered commit object. For a larger patch or a checkpoint, the service records an upload intent and writes the separate payload before publishing its slot.
+1. The writer assigns the transaction a UUID and prepares its encrypted payload. A patch of up to 64 KiB fits inside the numbered commit object. For a larger patch or a checkpoint, the service records an upload intent and writes the separate payload before publishing its slot.
 2. A single writer can publish several ready MVCC transactions in one conditional create. The object key names the first revision in the publication, using 20 decimal digits under `commits/`. A competing writer or ownership transfer from the same tip must win that same key.
 3. Every transaction receives its own consecutive revision and UUID after the complete publication becomes durable. Replicas apply the individual records in revision order.
+
+Readers built at `a3b3583` enforce the earlier 16 KiB inline limit. Run the same release across a cluster before publishing larger inline patches.
 
 If the store loses a payload PUT reply, the writer checks the uploaded object against its expected SHA-256 digest. If it loses the publication PUT reply, it reads back the exact bytes of the single record or entire group before acknowledging any member. A different receipt means another writer won. If the writer cannot establish which receipt occupies the slot, the Rust API returns `Error::OutcomeUnknown`. Use `Database::receipt_at(revision)` with the reported receipt before deciding whether to retry. An HTTP client that loses its response should check the application state before repeating a write. [Publication code](../limebase/src/publication.rs)
 

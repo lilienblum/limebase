@@ -20,10 +20,14 @@ impl Database {
     /// The election and routing loops share this cursor. SQL opens keep their
     /// own cache of verified payloads.
     pub async fn cluster_epoch(&self) -> Result<Option<Receipt>> {
+        Ok(self.ownership_head().await?.and_then(|(_, epoch)| epoch))
+    }
+
+    pub(crate) async fn ownership_head(&self) -> Result<Option<(Receipt, Option<Receipt>)>> {
         let (_, history) = self.scan_history(&self.epoch_cache).await?;
-        let epoch = history.last().and_then(|record| record.epoch);
+        let head = history.last().map(|record| (record.receipt, record.epoch));
         self.epoch_cache.lock().unwrap().remember(history);
-        Ok(epoch)
+        Ok(head)
     }
 
     /// Replace a crashed primary or activate fencing on a standalone database.

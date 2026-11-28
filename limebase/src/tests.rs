@@ -180,8 +180,11 @@ async fn different_payload_at_receipt_key_prevents_publication() -> Result<()> {
         tx.execute("UPDATE accounts SET balance = 42", ()).await?;
         if paged {
             // Exercise an external patch large enough to have its own bucket key.
-            tx.execute("INSERT INTO padding VALUES(randomblob(32768))", ())
-                .await?;
+            tx.execute(
+                "INSERT INTO padding VALUES(randomblob(?))",
+                [storage::Record::MAX_INLINE_BYTES as i64 + 4096],
+            )
+            .await?;
         }
         let receipt = tx.receipt();
         let dir = if paged { "patches" } else { "images" };

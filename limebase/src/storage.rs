@@ -33,9 +33,9 @@ pub(crate) enum Payload {
 }
 
 impl Record {
-    // A bounded slot keeps history scans and receipt lookups cheap, while
-    // covering several dirty database pages in the ordinary autocommit case.
-    pub(crate) const MAX_INLINE_BYTES: usize = 16 * 1024;
+    // Sixteen 4 KiB pages cover multi-table transactions in one durable create.
+    // Bound the bytes pulled by metadata scans and retained by history cursors.
+    pub(crate) const MAX_INLINE_BYTES: usize = 64 * 1024;
 
     pub(crate) fn inline_payload(&self) -> Option<&Bytes> {
         match &self.payload {

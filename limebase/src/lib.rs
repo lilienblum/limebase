@@ -267,7 +267,7 @@ impl Database {
     /// Set the cache budget for external checkpoint payloads (default 16 MiB).
     /// The SQL service uses the same budget for its reusable read image per source.
     /// Zero disables both caches. The history cursor also retains recent commit
-    /// records, including up to 16 KiB of inline data per small patch.
+    /// records, including up to 64 KiB of inline data per small patch.
     /// This handle starts with an empty cache and subsequent clones share it.
     pub fn with_read_cache_bytes(mut self, bytes: usize) -> Self {
         self.read_cache = Arc::default();

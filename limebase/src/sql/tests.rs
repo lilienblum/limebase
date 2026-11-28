@@ -15,6 +15,136 @@ fn engine() -> Engine {
     ))
 }
 
+fn batch<const N: usize>(sql: [&str; N]) -> super::hrana::Batch {
+    super::hrana::Batch::new(sql.map(|s| p::Stmt::new(s, false)).into_iter().collect()).unwrap()
+}
+
+#[tokio::test]
+async fn exclusive_batches_queue_only_for_the_duration_of_a_batch() -> Result<()> {
+    let engine = engine();
+    engine
+        .db
+        .execute("CREATE TABLE inventory(stock)", ())
+        .await?;
+    let checkout = || {
+        batch([
+            "BEGIN IMMEDIATE",
+            "INSERT INTO inventory VALUES(1)",
+            "COMMIT",
+        ])
+    };
+    let turn = engine.exclusive_batches.lock().await;
+    let mut next = Session::default();
+    let waiting = checkout().execute(&engine, &mut next);
+    tokio::pin!(waiting);
+    assert!(futures_util::poll!(&mut waiting).is_pending());
+
+    let places = engine
+        .batch_waiters
+        .try_acquire_many((super::MAX_WAITING_BATCHES - 1) as u32)?;
+    let mut excess = Session::default();
+    let overflow = checkout().execute(&engine, &mut excess);
+    tokio::pin!(overflow);
+    let Poll::Ready(busy) = futures_util::poll!(&mut overflow) else {
+        panic!("an overflowing queue retained the batch");
+    };
+    assert_eq!(busy.step_errors[0].as_ref().unwrap().code, "SQLITE_BUSY");
+    assert!(busy.step_results.iter().all(Option::is_none));
+    drop(places);
+
+    // Interactive opens remain independent of the batch queue. Holding their
+    // writer across requests must never make a complete batch wait for them.
+    let mut interactive = Session::default();
+    interactive
+        .execute(&engine, p::Stmt::new("BEGIN EXCLUSIVE", false))
+        .await?;
+    drop(turn);
+    let Poll::Ready(busy) = futures_util::poll!(&mut waiting) else {
+        panic!("batch waited for an interactive writer");
+    };
+    assert_eq!(busy.step_errors[0].as_ref().unwrap().code, "SQLITE_BUSY");
+    assert!(busy.step_results.iter().all(Option::is_none));
+    interactive
+        .execute(&engine, p::Stmt::new("ROLLBACK", false))
+        .await?;
+
+    let mut first = Session::default();
+    let mut second = Session::default();
+    let (a, b) = tokio::join!(
+        checkout().execute(&engine, &mut first),
+        checkout().execute(&engine, &mut second)
+    );
+    for batch in [a, b] {
+        assert!(batch.step_results.iter().all(Option::is_some));
+    }
+    assert_ne!(
+        first.committed_revision.unwrap(),
+        second.committed_revision.unwrap()
+    );
+    let fresh = engine.db.begin().await?;
+    assert_eq!(
+        fresh
+            .run("SELECT count(*) FROM inventory", ())
+            .await?
+            .rows()[0]
+            .get::<i64>(0)?,
+        2
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn exclusive_batch_releases_turn_before_following_statements() -> Result<()> {
+    let engine = engine();
+    for busy in [false, true] {
+        let mut interactive = Session::default();
+        if busy {
+            interactive
+                .execute(&engine, p::Stmt::new("BEGIN IMMEDIATE", false))
+                .await?;
+        }
+        let mut session = Session::default();
+        let mut steps = batch(["BEGIN IMMEDIATE", "COMMIT", "SELECT 1", "ROLLBACK"])
+            .into_steps(&engine, &session)
+            .await;
+        assert!(engine.exclusive_batches.try_lock().is_err());
+        let (_, begin) = steps.next(&session).unwrap();
+        let result = session.execute(&engine, begin?).await;
+        assert_eq!(result.is_err(), busy);
+        steps.record(result.is_ok(), &session);
+        if !busy {
+            assert!(engine.exclusive_batches.try_lock().is_err());
+            let (_, commit) = steps.next(&session).unwrap();
+            session.execute(&engine, commit?).await?;
+            steps.record(true, &session);
+        }
+        // The iterator still exists and the report hasn't run.
+        assert!(engine.exclusive_batches.try_lock().is_ok());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn exclusive_batch_times_out_before_running_any_transaction_steps() -> Result<()> {
+    let engine = engine();
+    let _slow_batch = engine.exclusive_batches.lock().await;
+    let mut session = Session::default();
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(7),
+        batch(["BEGIN IMMEDIATE", "CREATE TABLE abandoned(x)", "COMMIT"])
+            .execute(&engine, &mut session),
+    )
+    .await?;
+    assert_eq!(result.step_errors[0].as_ref().unwrap().code, "SQLITE_BUSY");
+    assert!(result.step_results.iter().all(Option::is_none));
+    assert!(session.autocommit());
+    assert_eq!(
+        engine.batch_waiters.available_permits(),
+        super::MAX_WAITING_BATCHES
+    );
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reads_share_only_the_verified_image_and_observe_independent_commits() -> Result<()> {
     let store = Arc::new(InMemory::new());

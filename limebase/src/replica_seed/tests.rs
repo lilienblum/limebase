@@ -196,7 +196,13 @@ async fn compacted_range_readiness_tracks_disk_repairs_and_replacements() -> Res
     let tx = writer.begin().await?;
     tx.execute("CREATE TABLE more_counts(n INTEGER, body BLOB)", ())
         .await?;
-    tx.execute("WITH RECURSIVE t(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM t WHERE n<8) INSERT INTO more_counts SELECT 10, zeroblob(3700) FROM t", ()).await?;
+    let pages = crate::storage::Record::MAX_INLINE_BYTES as u64 / crate::patch::RANGE + 2;
+    tx.execute(
+        "WITH RECURSIVE t(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM t WHERE n<?)
+         INSERT INTO more_counts SELECT 10, zeroblob(3700) FROM t",
+        [pages as i64],
+    )
+    .await?;
     tx.commit().await?;
     replica
         .apply_change(writer.change_after(replica.position()).await?.unwrap())
@@ -209,11 +215,9 @@ async fn compacted_range_readiness_tracks_disk_repairs_and_replacements() -> Res
     let first = update(&mut replica).await?;
     let current = update(&mut replica).await?;
     assert!(replica.history.records().any(|r| r.receipt == first));
-    let path = writer
-        .record(first.revision)
-        .await?
-        .unwrap()
-        .path(&writer.prefix);
+    let record = writer.record(first.revision).await?.unwrap();
+    assert!(record.is_patch() && record.inline_payload().is_none());
+    let path = record.path(&writer.prefix);
     assert!(disk.head(&path).await?.size > 0);
     disk.delete(&path).await?;
     local.check_replica_storage(current).await?;

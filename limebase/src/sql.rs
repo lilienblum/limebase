@@ -28,6 +28,7 @@ pub struct Session {
 
 // BEGIN IMMEDIATE/EXCLUSIVE and schema changes reserve all writer permits.
 const WRITE_PERMITS: u32 = 1024;
+const MAX_WAITING_BATCHES: usize = 32;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Access {
@@ -82,6 +83,8 @@ pub struct Engine {
     pub db: Database,
     readers: crate::snapshot::ReadCache,
     writers: Arc<Semaphore>,
+    exclusive_batches: tokio::sync::Mutex<()>,
+    batch_waiters: Semaphore,
     first_read: Option<Mutex<Option<Transaction>>>,
     #[cfg(feature = "http")]
     warm_writer: Option<Arc<Mutex<WarmWriterCache>>>,
@@ -110,6 +113,8 @@ impl Engine {
             db,
             readers: Default::default(),
             writers: Arc::new(Semaphore::new(WRITE_PERMITS as usize)),
+            exclusive_batches: Default::default(),
+            batch_waiters: Semaphore::new(MAX_WAITING_BATCHES),
             first_read: first.map(|tx| Mutex::new(Some(tx))),
             #[cfg(feature = "http")]
             warm_writer: None,
@@ -225,8 +230,17 @@ impl Session {
     }
 
     pub async fn execute(&mut self, engine: &Engine, stmt: p::Stmt) -> Result<p::StmtResult> {
+        self.execute_at(engine, stmt, None).await
+    }
+
+    pub(crate) async fn execute_at(
+        &mut self,
+        engine: &Engine,
+        stmt: p::Stmt,
+        head: Option<&crate::snapshot::RoutedHead>,
+    ) -> Result<p::StmtResult> {
         let mut rows = Vec::new();
-        let mut result = self.execute_to(engine, stmt, &mut rows).await?;
+        let mut result = self.execute_to(engine, stmt, &mut rows, head).await?;
         result.rows = rows;
         Ok(result)
     }
@@ -236,6 +250,7 @@ impl Session {
         engine: &Engine,
         stmt: p::Stmt,
         output: &mut impl ResultRows,
+        head: Option<&crate::snapshot::RoutedHead>,
     ) -> Result<p::StmtResult> {
         let sql = self.sql(stmt.sql, stmt.sql_id)?;
         let cmd = parse_one(&sql)?;
@@ -298,7 +313,16 @@ impl Session {
             return result;
         }
 
-        let (mut permit, mut tx) = engine.begin(access).await?;
+        let (mut permit, mut tx) = if let Some(head) = head
+            && matches!(cmd, Cmd::Stmt(Stmt::Select(_)))
+        {
+            (
+                None,
+                engine.db.begin_routed_read(&engine.readers, head).await?,
+            )
+        } else {
+            engine.begin(access).await?
+        };
         let mut result = run_statement(&tx, &sql, &cmd, params, want_rows, output).await;
         if access == Access::Concurrent && result.as_ref().is_err_and(missing_imported_sequence) {
             // A table imported from SQLite can have only sqlite_sequence. Turso

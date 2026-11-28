@@ -411,6 +411,10 @@ impl Cluster {
     /// Resolve a leader request. A local writer proves it still owns the bucket
     /// epoch. Callers forwarding to a peer must let that peer check ownership.
     pub async fn route(&self) -> Result<Route> {
+        self.route_with_head().await.map(|(route, _)| route)
+    }
+
+    pub(crate) async fn route_with_head(&self) -> Result<(Route, Option<Receipt>)> {
         let state = &self.0.state;
         let deadline = tokio::time::Instant::now() + FAILOVER;
         let mut terms = state.control().elected.subscribe();
@@ -434,16 +438,16 @@ impl Cluster {
                     _ = tokio::time::sleep_until(deadline) => anyhow::bail!("database adoption timed out"),
                 };
                 let (db, epoch) = writer.context("database writer unavailable")?;
-                state.verify_writer(term, &db, epoch, FAILOVER).await?;
-                return Ok(Route::Local { db, epoch });
+                let head = state.verify_writer(term, &db, epoch, FAILOVER).await?;
+                return Ok((Route::Local { db, epoch }, Some(head)));
             }
             if let Some(peer) = leader.filter(|url| url != &state.control().node) {
-                return Ok(Route::Remote(state.database_url(&peer)));
+                return Ok((Route::Remote(state.database_url(&peer)), None));
             }
             return state
                 .discover_writer()
                 .await
-                .map(Route::Remote)
+                .map(|peer| (Route::Remote(peer), None))
                 .context("leader election in progress");
         }
     }
@@ -504,7 +508,7 @@ impl Shared {
         db: &Database,
         epoch: Receipt,
         timeout: Duration,
-    ) -> Result<()> {
+    ) -> Result<Receipt> {
         let lease = self
             .control()
             .elected
@@ -513,13 +517,14 @@ impl Shared {
             .clone()
             .filter(|lease| lease.epoch() == term)
             .context("node no longer owns this generation")?;
-        let (_, current) = tokio::time::timeout(timeout, async {
-            tokio::try_join!(lease.verify(), db.cluster_epoch())
+        let (_, head) = tokio::time::timeout(timeout, async {
+            tokio::try_join!(lease.verify(), db.ownership_head())
         })
         .await
         .context("writer epoch check timed out")??;
+        let (tip, current) = head.context("database has no published writer")?;
         ensure!(current == Some(epoch), "database epoch changed");
-        Ok(())
+        Ok(tip)
     }
 
     fn database_url(&self, base: &Url) -> Url {

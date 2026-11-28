@@ -155,13 +155,22 @@ async fn s3_commit_faults() -> Result<()> {
         seed_accounts(&db, paged).await?;
         if paged {
             let tx = db.begin_concurrent().await?;
-            tx.execute("UPDATE accounts SET name = 'small change'", ())
+            tx.execute("INSERT INTO padding VALUES(randomblob(20480))", ())
                 .await?;
             let puts = faults.puts.load(Ordering::Relaxed);
             let receipt = tx.commit().await?;
             assert_eq!(faults.puts.load(Ordering::Relaxed) - puts, 1);
             let record = db.record(receipt.revision).await?.unwrap();
-            assert!(record.inline_payload().is_some());
+            let inline = record.inline_payload().expect("multi-page patch in slot");
+            assert!(inline.len() > 16 * 1024 && inline.len() <= storage::Record::MAX_INLINE_BYTES);
+            let recovered = open()?.begin().await?;
+            let mut rows = recovered
+                .query(
+                    "SELECT count(*) FROM padding WHERE length(body) = 20480",
+                    (),
+                )
+                .await?;
+            assert_eq!(rows.next().await?.unwrap().get::<i64>(0)?, 1);
         }
 
         // One provider throttle before upload, then both successful PUTs lose
@@ -170,8 +179,11 @@ async fn s3_commit_faults() -> Result<()> {
         tx.execute("UPDATE accounts SET balance = balance + 1", ())
             .await?;
         if paged {
-            tx.execute("INSERT INTO padding VALUES(randomblob(32768))", ())
-                .await?;
+            tx.execute(
+                "INSERT INTO padding VALUES(randomblob(?))",
+                [storage::Record::MAX_INLINE_BYTES as i64 + 4096],
+            )
+            .await?;
         }
         let receipt = tx.receipt();
         let payload = format!("/{payload_dir}/{}", receipt.id);
@@ -187,8 +199,11 @@ async fn s3_commit_faults() -> Result<()> {
         let tx = db.begin().await?;
         tx.execute("UPDATE accounts SET balance = 0", ()).await?;
         if paged {
-            tx.execute("INSERT INTO padding VALUES(randomblob(32768))", ())
-                .await?;
+            tx.execute(
+                "INSERT INTO padding VALUES(randomblob(?))",
+                [storage::Record::MAX_INLINE_BYTES as i64 + 4096],
+            )
+            .await?;
         }
         let receipt = tx.receipt();
         let payload = format!("/{payload_dir}/{}", receipt.id);

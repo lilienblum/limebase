@@ -169,18 +169,21 @@ impl CursorWriter {
     }
 
     async fn execute(&mut self, batch: Batch, app: &App, session: &mut Session) -> io::Result<()> {
-        let mut steps = batch.into_steps();
+        let mut steps = batch.into_steps(&app.engine, session).await;
         while let Some((index, stmt)) = steps.next(session) {
             self.step = index;
             self.began = false;
             self.first_row = true;
-            let result = session.execute_to(&app.engine, stmt, self).await;
+            let result = match stmt {
+                Ok(stmt) => session.execute_to(&app.engine, stmt, self, None).await,
+                Err(error) => Err(error),
+            };
             // A later SQL error can supersede the row callback error. Once
             // the spool failed, stop the batch before running another write.
             if let Some(error) = self.output_error.take() {
                 return Err(error);
             }
-            steps.record(result.is_ok());
+            steps.record(result.is_ok(), session);
             match result {
                 Ok(result) => {
                     if !self.began {

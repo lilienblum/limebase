@@ -79,22 +79,31 @@ async fn stalled_epoch_check_rejects_sql_before_dispatch() -> Result<()> {
     let server = member(listener, &cluster).await?;
     let client = Client::new();
     wait_ready(&client, &url, "ready/leader").await?;
+    let warm: Value = sql(&client, &url, "SELECT id FROM notes", "leader", None, None)
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(warm["results"][0]["type"], "ok");
 
     // The elected role is still cached when the bucket suddenly stops answering.
     store.config_mut(|cfg| cfg.wait_get_per_call = Duration::from_secs(60));
-    let rejected = timeout(
-        Duration::from_secs(9),
-        sql(
-            &client,
-            &url,
-            "INSERT INTO notes VALUES (1)",
-            "leader",
-            None,
-            None,
-        ),
-    )
+    let rejected = timeout(Duration::from_secs(9), async {
+        tokio::try_join!(
+            sql(
+                &client,
+                &url,
+                "INSERT INTO notes VALUES (1)",
+                "leader",
+                None,
+                None
+            ),
+            sql(&client, &url, "SELECT id FROM notes", "leader", None, None),
+        )
+    })
     .await??;
-    assert_eq!(rejected.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(rejected.0.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(rejected.1.status(), StatusCode::SERVICE_UNAVAILABLE);
 
     // Healthy metadata reads can exceed a health probe's one-second budget.
     // Slow payload and commit-slot uploads also get to finish after admission.

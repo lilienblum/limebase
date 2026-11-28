@@ -76,7 +76,7 @@ struct ClusterSql {
 }
 
 enum Destination {
-    Here(App, Option<Receipt>),
+    Here(App, Option<(Receipt, crate::snapshot::RoutedHead)>),
     Peer(Url),
 }
 
@@ -171,15 +171,21 @@ impl ClusterSql {
                 "minimum revision requires a replica read".into(),
             ));
         }
-        match self.cluster.route().await.map_err(|_| unavailable())? {
+        let (route, head) = self
+            .cluster
+            .route_with_head()
+            .await
+            .map_err(|_| unavailable())?;
+        match route {
             Route::Local { db, epoch } => {
                 if owner.is_some_and(|id| id != self.cluster.node_id()) {
                     return Err(invalid_baton());
                 }
+                let verified = head.map(|tip| (epoch, db.routed_head(tip)));
                 let mut leader = self.leader.lock().unwrap();
                 if let Some((current, app)) = &*leader {
                     if *current == epoch {
-                        return Ok(Destination::Here(app.clone(), Some(epoch)));
+                        return Ok(Destination::Here(app.clone(), verified));
                     }
                     // A concurrent route check may have already installed a newer epoch.
                     if current.revision >= epoch.revision {
@@ -188,7 +194,7 @@ impl ClusterSql {
                 }
                 let app = Server::new(db, format!("{}.leader.", self.cluster.node_id()));
                 *leader = Some((epoch, app.clone()));
-                Ok(Destination::Here(app, Some(epoch)))
+                Ok(Destination::Here(app, verified))
             }
             // The fenced leader validates its own UUID and session on receipt.
             // A replica can forward a new baton before its directory catches up.
@@ -320,8 +326,12 @@ async fn route_query(
             sql.forward(peer, mode, parts.uri.path(), &parts.headers, body)
                 .await
         }
-        Destination::Here(app, epoch) => {
+        Destination::Here(app, verified) => {
             let probe = parts.headers.contains_key(WRITER_PROBE);
+            let epoch = verified.map(|(epoch, head)| {
+                parts.extensions.insert(head);
+                epoch
+            });
             parts.extensions.insert(app);
             let mut response = next.run(Request::from_parts(parts, Body::from(body))).await;
             if probe && let Some(epoch) = epoch {

@@ -6,6 +6,8 @@ mod cursor;
 mod databases;
 mod peers;
 mod service;
+#[cfg(test)]
+mod tests;
 pub use service::{ClusterConfig, Limebase, LimebaseConfig};
 
 use std::{
@@ -165,6 +167,7 @@ impl Server {
 
 async fn pipeline(
     Extension(app): Extension<App>,
+    head: Option<Extension<crate::snapshot::RoutedHead>>,
     Json(body): Json<p::PipelineReqBody>,
 ) -> Result<Response, Failure> {
     let close = matches!(body.requests.last(), Some(p::StreamRequest::Close(_)));
@@ -180,10 +183,20 @@ async fn pipeline(
             "close must end the pipeline".into(),
         ));
     }
+    let mut head = head.filter(|_| body.baton.is_none());
     let mut session = app.take(body.baton)?;
     let mut results = Vec::new();
     for request in body.requests {
-        results.push(match dispatch(&app.engine, &mut session, request).await {
+        // The route's observation belongs only to this request's first
+        // operation. Even a failed or skipped write consumes it.
+        let response = match (head.take(), request) {
+            (Some(Extension(head)), p::StreamRequest::Execute(q)) => session
+                .execute_at(&app.engine, q.stmt, Some(&head))
+                .await
+                .map(|result| p::StreamResponse::Execute(p::ExecuteStreamResp { result })),
+            (_, request) => dispatch(&app.engine, &mut session, request).await,
+        };
+        results.push(match response {
             Ok(response) => p::StreamResult::Ok { response },
             Err(err) => p::StreamResult::Error {
                 error: sql_error(err),

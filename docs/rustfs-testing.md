@@ -22,14 +22,15 @@ Use a test bucket. The suites print a unique `limebase-e2e/<uuid>/` or `limebase
 
 ## Run a benchmark
 
-| Command                    | Measurement                                                                                                                                                                        |
-| -------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `mise run bench s3`        | Application requests, concurrent load, failover, and recovery on two local Limebase processes with a disposable RustFS bucket.                                                     |
-| `mise run bench aws`       | The same workload against the configured Amazon S3 test bucket. Run on a host in the bucket's region to measure regional latency.                                                  |
-| `mise run bench r2`        | The same workload against the configured Cloudflare R2 test bucket.                                                                                                                |
-| `mise run bench rates`     | Independent point reads and durable updates on local storage and a RustFS leader. Measures warm throughput, first SQL after a retained-drive restart, and launch-to-response time. |
-| `mise run bench cold`      | Process launch to the first verified indexed replica row, plus storage requests and transferred bytes across 30 empty-disk replacements on RustFS.                                 |
-| `mise run bench sustained` | Eight clients placing indexed orders through a follower while two clients read recent orders on that replica.                                                                      |
+| Command                         | Measurement                                                                                                                                                                        |
+| ------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `mise run bench s3`             | Application requests, concurrent load, failover, and recovery on two local Limebase processes with a disposable RustFS bucket.                                                     |
+| `mise run bench aws`            | The same workload against the configured Amazon S3 test bucket. Run on a host in the bucket's region to measure regional latency.                                                  |
+| `mise run bench r2`             | The same workload against the configured Cloudflare R2 test bucket.                                                                                                                |
+| `mise run bench rates`          | Independent point reads and durable updates on local storage and a RustFS leader. Measures warm throughput, first SQL after a retained-drive restart, and launch-to-response time. |
+| `mise run bench commerce-local` | Catalog browse, customer order history, two-item checkout, and a mixed workload on local disk and an elected RustFS leader.                                                        |
+| `mise run bench cold`           | Process launch to the first verified indexed replica row, plus storage requests and transferred bytes across 30 empty-disk replacements on RustFS.                                 |
+| `mise run bench sustained`      | Eight clients placing indexed orders through a follower while two clients read recent orders on that replica.                                                                      |
 
 Each of the three application rounds starts a fresh release cluster and seeds 2,048 users with eight paid orders each. One client sends four parameterized SQL requests to the leader for each selected user. The reads fetch the profile by primary key and join it to the five most recent orders using an index on `orders(user_id, id DESC)`. The writes update the display name and insert a pending order. Reads run before writes, and each operation runs first in its pair half the time. [SQL and fixture](../e2e/bench/scenario.ts)
 
@@ -51,6 +52,44 @@ LIMEBASE_BENCH_ORDERS_PER_TRANSACTION=8 mise run bench sustained
 Cold samples alternate reads and writes across fresh processes. For each operation, the harness kills the previous process, retains the drive and measures both launch-to-response time and first SQL time after the listener or bucket leader is ready. The cold rate is the number of first requests divided by their total SQL response time. The operating system and object store keep their caches.
 
 Hot rates divide completions by elapsed wall time across three ten-second windows per operation, including the drain of in-flight requests. Eight closed-loop clients each own one write key. After a final forced restart, the harness compares all eight persisted counters with the acknowledged updates and runs `PRAGMA integrity_check`. The Apple Silicon workspace build uses runtime ARM crypto detection. Applications embedding the Rust crate supply their own Cargo build flags. [Benchmark workload](../e2e/bench/rates.ts) · [Workspace build flags](../.cargo/config.toml)
+
+### Commerce comparison with Turso Cloud
+
+The results file includes sample counts, client p50 and p95, and throughput per round. The `a3b3583` rows use the baseline. The `checkout fixes` rows use bounded writer admission and 64 KiB inline patches. The `optimized` rows also reuse the log tip verified by strong-read routing. [Per-round results (CSV)](benchmarks/commerce-2026-11-28.csv)
+
+The November 28, 2026 run used the same Bun HTTP client, parameterized SQL, seed data and deterministic operation sequence for Turso Cloud Free in Tokyo and Limebase. Each database started with 128 customers, 96 products, 512 orders and 1,024 order lines. Browsing returns the first five qualifying products from an indexed price range. Order history returns a customer's four newest orders. Each checkout sends one conditional Hrana batch. It decrements two inventory records, credits the customer, inserts the order and inserts both line items, then waits for commit. The mixed workload is 50% browse, 25% history and 25% checkout. Concurrent shoppers have disjoint keys. [SQL, fixture and assertions](../e2e/bench/commerce.ts)
+
+Three rounds alternate one and eight closed-loop clients. Each client sends its next operation after receiving the previous response. Per concurrency level there are 72 samples per standalone business operation and 144 mixed requests. Throughput divides completed business operations by total elapsed time across rounds. Client p95 includes any retries and backoff. Timings exclude setup, verification and restart. The client checks index results as it runs, exercises a rejected checkout, verifies rollback, then reconciles stock, points, order totals and both line items for every measured checkout. The local harness repeats that reconciliation after a forced restart. [Local runner](../e2e/bench/commerce-local.ts)
+
+To reproduce hosted results, set `COMMERCE_URL` to the Turso database URL or the full HTTPS `/v1/pipeline` URL of a deployed Limebase database. Supply the token from a private file. Run `COMMERCE_TOKEN_FD=0 mise exec -- bun e2e/bench/commerce.ts < /path/to/token`. The runner creates uniquely named tables, removes them and verifies cleanup. The Tokyo run used 850 HTTP requests and transferred 1.36 MB of JSON across setup, measurement and cleanup. Turso reported 5,207 rows read and 6,004 written. Free includes 500 million rows read and 10 million written per month. [Turso pricing](https://turso.tech/pricing)
+
+Run `mise run bench commerce-local` for loopback timings. Set `LIMEBASE_BENCH_HTTP_DELAY_MS=32` to add a fixed 32 ms to each client response. Set `LIMEBASE_TEST_BUCKET_DELAY_MS=8` as well to add 8 ms to every request to RustFS, including background traffic. An independent Tokyo probe measured 31.7 ms median across 12 warm `SELECT 1` calls. Its first request took 680 ms including connection setup. The hosted database cache state was unknown. RustFS storage stays on the benchmark host in every local run. Actual regional latency requires a deployed Limebase measurement.
+
+With **one client**, results were as follows. Each cell gives operations/s and client p95.
+
+| Workload       | Turso Free, Tokyo | Limebase, 32 ms client + 8 ms per bucket call | Limebase, 32 ms client only | Limebase local disk, loopback |
+| -------------- | ----------------: | --------------------------------------------: | --------------------------: | ----------------------------: |
+| Browse catalog |      27.6 · 61 ms |                                  21.2 · 52 ms |                26.4 · 40 ms |                3,785 · 0.4 ms |
+| Order history  |      30.2 · 43 ms |                                  20.8 · 52 ms |                27.0 · 41 ms |                2,980 · 0.5 ms |
+| Checkout       |      6.0 · 193 ms |                                  9.6 · 114 ms |                20.0 · 55 ms |                  82.2 · 13 ms |
+| Mixed          |     14.5 · 183 ms |                                  15.3 · 97 ms |                24.3 · 52 ms |                   269 · 12 ms |
+
+The table compares `a3b3583` with this release at eight clients on loopback. Rates count completed requests per second. Each checkout is one independently acknowledged transaction.
+
+| Backend and workload | Before ops/s | After ops/s | Before p95 | After p95 |
+| -------------------- | -----------: | ----------: | ---------: | --------: |
+| Local disk checkout  |         10.4 |        83.8 | 2,157.3 ms |  105.0 ms |
+| Local disk mixed     |         41.3 |       328.7 |   553.2 ms |   91.5 ms |
+| RustFS checkout      |         21.2 |        89.9 |   608.0 ms |   98.3 ms |
+| RustFS mixed         |         89.8 |       365.6 |   305.2 ms |   77.7 ms |
+| RustFS browse        |      3,179.8 |     5,185.0 |     3.1 ms |    1.7 ms |
+| RustFS history       |      3,036.8 |     3,792.8 |     3.1 ms |    3.1 ms |
+
+At one client, RustFS checkout improved from 44.8 to 80.8/s and p95 fell from 26.2 to 13.7 ms. Eight clients previously raced to start `BEGIN IMMEDIATE`. The new queue raised checkout p50 from 25.7 to 84.8 ms as wait time was distributed across writers. Busy retries across the whole run fell from 240 to zero on RustFS and from 251 to zero on local disk. The fixtures recovered the exact stock, points, orders and lines for all 216 acknowledged checkouts and passed SQLite's integrity check. RustFS recovery used an empty local drive.
+
+The baseline storage trace saw each checkout publish three objects in sequence. The upload intent, external patch, and numbered commit slot each incurred a durable write. The 144 checkout-only transactions changed 24–52 KiB of database pages, above the previous 16 KiB inline limit. With a 64 KiB limit, all 144 issued exactly one durable database PUT in the final trace. This increases the maximum slot size read during history scans. [Publication format](storage-format.md#publication)
+
+Before the strong-read change, routing verified the lease and current database epoch, then SQL probed the same successor slot again. A fresh pipeline's first autocommit SELECT can now open the exact snapshot verified by routing. A different SQL cursor falls back to a fresh scan. With 32 ms client and 8 ms storage delays, eight-client browse went from 124.5 to 157.1/s and order history from 125.4 to 159.2/s. Across 288 browse and history requests, the trace still recorded 288 lease GETs and reduced successor GETs from 576 to 288. In the mixed phase the median fell from 68.5 to 45.6 ms, while p95 increased from 215 to 277 ms. Each run had 144 mixed samples at this concurrency. The client and storage delays are model inputs. [Snapshot verification](../limebase/src/snapshot.rs)
 
 ### Local results for small commits
 

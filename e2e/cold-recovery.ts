@@ -13,9 +13,9 @@ import { binary, encryptionKey, eventually } from "./fixtures";
 // Count request and response bodies, including errors, lease traffic and
 // background work. A HEAD response's Content-Length is the entire object size,
 // which is not transferred. Count actual bodies on this bounded fixture.
-function meteredBucket(
+export function meteredBucket(
   endpoint: string,
-  imageBytes: number,
+  imageBytes = Infinity,
   allowBulk?: (path: string) => Promise<boolean>,
 ) {
   const delayMs = Number(Bun.env.LIMEBASE_TEST_BUCKET_DELAY_MS ?? 0);
