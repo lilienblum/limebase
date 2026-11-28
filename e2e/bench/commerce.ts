@@ -233,6 +233,7 @@ function connection(
       new Unconfirmed(
         `No confirmed ${atomic ? "transaction" : "query"} response${detail}; request was not replayed`,
       );
+    const sent = performance.now();
     try {
       const response = await fetch(location, {
         method: "POST",
@@ -265,7 +266,11 @@ function connection(
           entries[1]?.response?.type === "close",
       );
     } catch (error) {
-      throw error instanceof Unconfirmed ? error : unconfirmed();
+      if (error instanceof Unconfirmed) throw error;
+      const reason = error instanceof Error ? error.name : "fetch failed";
+      throw unconfirmed(
+        ` (${reason} after ${Math.round(performance.now() - sent)} ms)`,
+      );
     }
     const first = entries[0];
     if (first.type === "error")

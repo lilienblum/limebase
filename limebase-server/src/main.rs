@@ -80,7 +80,8 @@ struct Serve {
     /// Prefer this member's advertised URL in elections. Repeat in priority order on every node.
     #[arg(long = "preferred-leader", value_name = "URL", requires = "node_url")]
     preferred_leaders: Vec<reqwest::Url>,
-    /// A data-bearing Raft voter URL. Repeat for all voters, including this server.
+    /// A data-bearing Raft voter URL. Repeat for each voter in a fixed odd group of three or more.
+    /// For one or two servers on S3, omit this flag to confirm each write in the bucket.
     #[arg(long = "voter", value_name = "URL", requires = "node_url")]
     voters: Vec<reqwest::Url>,
     /// Directory for this node's identity and local replica (default: ./replica).

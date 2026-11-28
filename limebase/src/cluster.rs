@@ -54,7 +54,8 @@ pub struct ClusterConfig {
     /// Advertised member URLs in election preference order, highest first.
     /// Use the same order on every member. A healthy leader keeps its lease.
     pub preferred_leaders: Vec<Url>,
-    /// Fixed data-bearing voters, including this member, when using replicated storage.
+    /// Fixed odd group of at least three data-bearing voters, including this member.
+    /// Leave empty to confirm writes in the shared store, including for a two-server deployment.
     pub voters: Vec<Url>,
     pub replica_directory: PathBuf,
     pub replication_token: String,

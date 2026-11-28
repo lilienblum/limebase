@@ -12,6 +12,7 @@ Run commands from the repository root. Mise supplies the pinned Rust, Bun, and S
 | `mise run e2e s3`        | Storage and cluster scenarios against an existing Amazon S3 bucket.                                                                                 |
 | `mise run e2e r2`        | The cloud storage scenarios against an existing Cloudflare R2 bucket.                                                                               |
 | `mise run e2e quorum-r2` | Consecutive payments acknowledged by different followers, leader loss with R2 blocked, and independent archive recovery after connectivity returns. |
+| `mise run e2e pair-r2`   | Two live, partitioned servers with R2 reachable, a crash during takeover, stale-writer fencing and recovery after deleting the new writer's disk.   |
 
 For a focused Rust check, run `cargo test --locked --workspace --test http_service` for the Axum and Hyper embedding paths or `bun test ./e2e/sqlite-file.test.ts` for checkpoint and patch export. [Embedding tests](../limebase/tests/http_service.rs) · [SQLite file tests](../e2e/sqlite-file.test.ts)
 
@@ -23,16 +24,17 @@ Use a test bucket. The suites print a unique `limebase-e2e/<uuid>/` or `limebase
 
 ## Run a benchmark
 
-| Command                          | Measurement                                                                                                                                                                        |
-| -------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `mise run bench s3`              | Application requests, concurrent load, failover, and recovery on two local Limebase processes with a disposable RustFS bucket.                                                     |
-| `mise run bench aws`             | The same workload against the configured Amazon S3 test bucket. Run on a host in the bucket's region to measure regional latency.                                                  |
-| `mise run bench r2`              | The same workload against the configured Cloudflare R2 test bucket.                                                                                                                |
-| `mise run bench rates`           | Independent point reads and durable updates on local storage and a RustFS leader. Measures warm throughput, first SQL after a retained-drive restart, and launch-to-response time. |
-| `mise run bench commerce-local`  | Catalog browse, customer order history, two-item checkout, and a mixed workload on local disk and an elected RustFS leader.                                                        |
-| `mise run bench commerce-quorum` | The shopping workload on three persistent voters and the two survivors after failover, with archive access blocked.                                                                |
-| `mise run bench cold`            | Process launch to the first verified indexed replica row, plus storage requests and transferred bytes across 30 empty-disk replacements on RustFS.                                 |
-| `mise run bench sustained`       | Eight clients placing indexed orders through a follower while two clients read recent orders on that replica.                                                                      |
+| Command                           | Measurement                                                                                                                                                                        |
+| --------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `mise run bench s3`               | Application requests, concurrent load, failover, and recovery on two local Limebase processes with a disposable RustFS bucket.                                                     |
+| `mise run bench aws`              | The same workload against the configured Amazon S3 test bucket. Run on a host in the bucket's region to measure regional latency.                                                  |
+| `mise run bench r2`               | The same workload against the configured Cloudflare R2 test bucket.                                                                                                                |
+| `mise run bench rates`            | Independent point reads and durable updates on local storage and a RustFS leader. Measures warm throughput, first SQL after a retained-drive restart, and launch-to-response time. |
+| `mise run bench commerce-local`   | Catalog browse, customer order history, two-item checkout, and a mixed workload on local disk and an elected RustFS leader.                                                        |
+| `mise run bench commerce-quorum`  | The shopping workload on three persistent voters and the two survivors after failover, with archive access blocked.                                                                |
+| `mise run bench commerce-pair-r2` | The same shopping workload on two bucket-backed servers and again on one survivor. Each write waits for the configured R2 bucket.                                                  |
+| `mise run bench cold`             | Process launch to the first verified indexed replica row, plus storage requests and transferred bytes across 30 empty-disk replacements on RustFS.                                 |
+| `mise run bench sustained`        | Eight clients placing indexed orders through a follower while two clients read recent orders on that replica.                                                                      |
 
 Each of the three application rounds starts a fresh release cluster and seeds 2,048 users with eight paid orders each. One client sends four parameterized SQL requests to the leader for each selected user. The reads fetch the profile by primary key and join it to the five most recent orders using an index on `orders(user_id, id DESC)`. The writes update the display name and insert a pending order. Reads run before writes, and each operation runs first in its pair half the time. [SQL and fixture](../e2e/bench/scenario.ts)
 
@@ -46,6 +48,16 @@ The sustained workload defaults to one minute and one order per transaction. It 
 LIMEBASE_BENCH_SECONDS=300 mise run bench sustained
 LIMEBASE_BENCH_ORDERS_PER_TRANSACTION=8 mise run bench sustained
 ```
+
+### Failure drills by deployment size
+
+| Deployment                                  | Fault injection and observed result                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| ------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| One server, synchronous bucket              | Held the commit PUT before it reached the bucket and observed the client still waiting. Killed the writer immediately after an acknowledged write, removed its volume, and recovered the exact four-entry ledger. With storage blocked, a running server served the warmed ledger on `/replica/`. A restarted server needed storage access to reverify it. A separate test added a second server to a populated deployment. [Commit gate](../e2e/rustfs.test.ts) · [Disk-loss drill](../e2e/single-durability.test.ts)                                                                                                                                                        |
+| Two servers, synchronous bucket             | Cut both peer links for longer than the election timeout while both processes received distinct client writes and retained bucket access. Only the lease owner acknowledged writes. Paused that owner, killed its successor after R2 accepted the lease change, then restarted the successor. The returning former writer could no longer commit its open transaction. Killed the successor immediately after its next acknowledged payment, erased its volume, stopped the peer and recovered all five payments on an empty replacement. With R2 blocked, writes paused and warmed replica reads remained available. [Partition and takeover drill](../e2e/pair-failover.ts) |
+| Three OpenRaft voters, asynchronous archive | Different followers persisted consecutive payments. After killing the writer with the archive blocked, the survivors recovered both payments and could still commit. A separate test let the archive fall one payment behind, then removed a second voter and restored bucket access. The remaining voter served both payments on `/replica/` and refused writes until a majority returned. [Alternating acknowledgments](../e2e/quorum-payments.ts) · [Lagging archive and stale voters](../e2e/quorum.test.ts)                                                                                                                                                              |
+
+Run `bun test ./e2e/single-durability.test.ts ./e2e/pair-bucket.test.ts ./e2e/quorum.test.ts` against local RustFS. The two- and three-server payment drills also passed against the APAC R2 test bucket. Each used an isolated prefix and verified that cleanup left it empty. [Two-server R2 test](../e2e/pair-r2.ts) · [Three-voter R2 test](../e2e/quorum-r2.ts)
 
 ### Three-voter shopping workload and failover
 

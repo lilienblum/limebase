@@ -2,7 +2,23 @@
 
 # Limebase
 
-Limebase is a self-hosted SQL database built on Turso. Run the `limebase` CLI or embed the `limebase` Rust crate in a Hyper or Axum application. In a three-voter cluster, a successful write survives the loss of any one voter. Limebase archives committed data to S3 in the background. A standalone server can store its database on disk or directly in an S3-compatible bucket. Applications use one cluster address. Any member can proxy reads and writes to the elected leader or serve a read-only snapshot through `/replica/`.
+Limebase is a self-hosted SQL database built on Turso. Run the `limebase` CLI or embed the Rust crate in a Hyper or Axum application. Applications use one cluster address. Any member can proxy reads and writes on `/` to the elected writer. `/replica/` serves read-only snapshots that can lag.
+
+## What happens when a server goes down?
+
+With one or two servers backed by R2, every acknowledged write is recoverable from the bucket. With three voters on independent disks, every acknowledged write survives permanent loss of one voter. R2 receives backups in the background in the three-voter deployment.
+
+| Scenario               | 1 server + R2                               | 2 servers + R2                                           | 3 voters + R2                                                    | What `/replica/` can read                               |
+| ---------------------- | ------------------------------------------- | -------------------------------------------------------- | ---------------------------------------------------------------- | ------------------------------------------------------- |
+| Healthy                | Each write waits for R2                     | Each write waits for R2                                  | Each write waits for two voter disks                             | A verified snapshot on any ready member                 |
+| Writer down            | Pauses until restart or replacement from R2 | Survivor takes the bucket lease, then writes wait for R2 | Two survivors elect a writer, then writes wait for both disks    | Available snapshots on surviving members                |
+| Follower down          | No follower                                 | Writer continues, waiting for R2                         | Writer continues, waiting for both live disks                    | Available snapshots on live members                     |
+| R2 down                | Writes pause                                | Writes pause                                             | Writes continue, waiting for two disks                           | A running member can serve verified data it already has |
+| One server and R2 down | Service pauses                              | Writes pause                                             | Two surviving voters can commit to both disks after any election | Verified data on a running survivor                     |
+
+A process restart can reuse its intact volume. A single bucket-backed server restarting during an R2 outage needs storage access to verify its cache. After permanent disk loss, an empty one- or two-server replacement recovers from R2. In a three-voter group the two survivors keep serving. Restoring the third vote after permanent disk loss currently requires rebuilding a group from a caught-up archive. [Member recovery](#recover-a-member)
+
+For hot reads on one or two servers, use `/replica/` when a verified local snapshot is sufficient. A new strong read on `/` reuses warm SQL pages and checks the writer lease and current history in R2. If the requested revision or pages are unavailable, the replica read can fail until it catches up. The disk-only development server below relies on its single volume.
 
 ## Start a local server
 
@@ -33,7 +49,7 @@ curl http://127.0.0.1:8080/v1/pipeline \
 
 ## Performance
 
-### Shopping workload against local libSQL
+### Shopping workload against local libSQL (build `005e3f0`)
 
 Eight concurrent shoppers sent the same SQL over HTTP through a loopback proxy on one Apple M1 Pro. For Limebase, the proxy distributed requests across all live members. For native libSQL, it forwarded requests to a single server with WAL and `synchronous=FULL`. A write is one committed two-item order. Each cell shows operations per second and client-observed p95 latency.
 
@@ -45,7 +61,7 @@ Eight concurrent shoppers sent the same SQL over HTTP through a loopback proxy o
 
 Each deployment verified all 840 orders. The proxy used the same application URL before and after the leader was killed with archive access blocked. The first confirmed insert took 2.03 seconds, excluding load-balancer health detection. All voters shared one host and physical disk. [Workload, per-round results and direct-to-leader comparison](docs/rustfs-testing.md#shopping-through-one-application-url)
 
-In the APAC R2 failure drill, different followers persisted two consecutive payments. With the bucket blocked, the leader was killed and the surviving voters recovered both. Once R2 caught up, an independent export with all voters stopped recovered the full five-payment ledger and passed SQLite integrity checking. [R2 failover test](e2e/quorum-r2.ts)
+In the APAC R2 failure drills, the bucket-backed pair fenced a stale writer and recovered its five-payment ledger on an empty disk. The three-voter group recovered consecutive payments acknowledged by different followers after the leader was killed with R2 blocked. Once the archive caught up, an independent export recovered its full ledger and passed SQLite integrity checking. [Failure drills by deployment size](docs/rustfs-testing.md#failure-drills-by-deployment-size)
 
 ## Object storage
 
@@ -68,6 +84,20 @@ A standalone S3 server confirms a transaction after publishing its commit record
 Limebase stores encrypted patches of up to 64 KiB inside the commit object. Concurrent transactions can share a publication and each receives its own receipt. Larger changes upload a separate payload before publication. [Storage format](docs/storage-format.md#commit-records)
 
 ## Serve a cluster
+
+### One or two servers using R2
+
+Start one server with `limebase --s3 --cluster-local-dir ./replica`. For two, set the same `LIMEBASE_REPLICATION_TOKEN` on both and give each server its own reachable `--node-url` and persistent directory. Leave the voter list empty on both. For example, run this on node A and substitute node B’s URL on the other server.
+
+```sh
+limebase --s3 --listen 0.0.0.0:8080 --node-url https://node-a.example.com --cluster-local-dir ./replica
+```
+
+To grow an existing single server, restart it with its advertised URL and replication token, keeping its storage configuration, key and replica directory. Start the second member on an empty volume and add it to the application load balancer when ready. Both servers use the same bucket history through the transition. [One-to-two recovery test](e2e/single-durability.test.ts)
+
+A populated bucket-backed database rejects switching its prefix to Raft by adding `--voter`. Moving it into a new voter group requires a separate migration. [Storage ownership](docs/storage-format.md#quorum-acknowledgments-and-the-s3-archive)
+
+### Three or more Raft voters
 
 Give every member the same bucket, prefix, encryption key, client token, and separate `LIMEBASE_REPLICATION_TOKEN` for peer traffic. Give each voter its own persistent directory on a separate machine and a URL that peers can reach directly. Run this command on the first member behind an HTTPS proxy. On the other two, change only `--node-url` and the path to their own volumes.
 

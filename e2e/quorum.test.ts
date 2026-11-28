@@ -87,6 +87,62 @@ test(
 );
 
 test(
+  "a reachable but lagging archive cannot give a lone voter write authority",
+  () =>
+    withQuorumArchive(async (env, archive) => {
+      const cluster = await quorumFixture(env);
+      const writer = await cluster.readyLeader();
+      const [survivor, offline] = cluster.voters.filter((v) => v !== writer);
+      await execute(writer, "CREATE TABLE payments(id INTEGER PRIMARY KEY)");
+      const seed = await execute(writer, "INSERT INTO payments VALUES (1)");
+      await waitForArchive(writer, Number(seed.revision));
+      archive.access.available = false;
+      await cluster.kill(offline);
+      const ack = await execute(writer, "INSERT INTO payments VALUES (2)");
+      expect(Number(ack.revision)).toBeGreaterThan(Number(seed.revision));
+      const ledger = "SELECT id FROM payments ORDER BY id";
+      const rows = (...ids: number[]) =>
+        ids.map((id) => [{ type: "integer", value: String(id) }]);
+      await eventually(async () => {
+        expect(
+          (
+            await execute(survivor, ledger, {
+              read: "replica",
+              minimum: ack.revision!,
+            })
+          ).result.rows,
+        ).toEqual(rows(1, 2));
+      });
+      await cluster.kill(writer);
+      archive.access.available = true;
+      // The live replica has row 2, and the independent archive export has only row 1.
+      const { root } = await workspace("behind-archive");
+      const file = join(root, "backup.sqlite");
+      await Bun.$`${binary} dump ${file} --s3 --prefix quorum`
+        .cwd(root)
+        .env({ ...env, LIMEBASE_ENCRYPTION_KEY: encryptionKey })
+        .quiet();
+      expect(
+        (await Bun.$`sqlite3 -readonly ${file} ${ledger}`.text()).trim(),
+      ).toBe("1");
+      // Let this survivor campaign well past its election timeout while R2 is reachable.
+      await Bun.sleep(6500);
+      await expect(
+        execute(survivor, "INSERT INTO payments VALUES (3)"),
+      ).rejects.toThrow();
+      expect(
+        (await execute(survivor, ledger, { read: "replica" })).result.rows,
+      ).toEqual(rows(1, 2));
+      await cluster.start(offline);
+      const elected = await cluster.readyLeader();
+      expect((await execute(elected, ledger)).result.rows).toEqual(rows(1, 2));
+      await waitForArchive(elected, Number(ack.revision));
+      await Promise.all([cluster.kill(offline), cluster.kill(survivor)]);
+    }),
+  180_000,
+);
+
+test(
   "a stale preferred voter elects the complete survivor and rejoins without preempting",
   () =>
     withQuorumArchive(async (env) => {

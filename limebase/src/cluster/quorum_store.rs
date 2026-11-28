@@ -53,7 +53,7 @@ impl QuorumStore {
         voters.sort();
         ensure!(
             voters.len() >= 3 && voters.len() % 2 == 1 && voters.windows(2).all(|p| p[0] != p[1]),
-            "configure an odd number of at least three distinct voter URLs"
+            "Limebase voter groups require an odd number of at least three distinct voter URLs. For one or two servers with shared bucket storage, omit all voter URLs to confirm writes in the bucket"
         );
         let mut local = config.node_url.clone();
         super::discovery::normalize(&mut local)?;

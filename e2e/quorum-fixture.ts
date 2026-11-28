@@ -18,6 +18,9 @@ export function balancedSqlUrl(live: ReadonlySet<string>): string {
   const proxy = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
+    // Bucket-confirmed commits can outlast Bun's idle window. Let the SQL
+    // client's 45-second deadline determine whether it received a reply.
+    idleTimeout: 60,
     async fetch(request) {
       const nodes = [...live];
       if (!nodes.length) return new Response(null, { status: 503 });
@@ -25,7 +28,13 @@ export function balancedSqlUrl(live: ReadonlySet<string>): string {
       const url = new URL(request.url);
       const upstream = new Request(node + url.pathname + url.search, request);
       upstream.headers.delete("host");
-      return fetch(upstream, { redirect: "manual", decompress: false });
+      try {
+        return await fetch(upstream, { redirect: "manual", decompress: false });
+      } catch {
+        // An upstream may die with a write in flight. Return the gateway error
+        // to the client and let it reconcile the outcome without replaying it.
+        return new Response(null, { status: 502 });
+      }
     },
   });
   onTestFinished(() => proxy.stop(true));

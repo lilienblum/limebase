@@ -202,18 +202,23 @@ describe.serial("RustFS", () => {
     };
   }
 
-  test("a single bucket-backed writer waits for the committed slot before acknowledging", async () => {
+  async function ackAfterPublication(mode: "standalone" | "cluster") {
     const gate = stallPublication();
     try {
-      const { startNode, prefix } = await clusterWorkspace(
+      const { start, startNode, prefix } = await clusterWorkspace(
         "publication",
         [],
         gate.env,
         scope.prefix,
       );
       const [url] = nodeAddresses(1);
-      await startNode(url);
-      await leaderOf([url]);
+      if (mode === "standalone") {
+        await start(["--s3"], { listen: new URL(url).host });
+        await eventually(() => execute(url, "SELECT 1"));
+      } else {
+        await startNode(url);
+        await leaderOf([url]);
+      }
       const created = await execute(url, "CREATE TABLE notes(body TEXT)");
       const revision = Number(created.revision!) + 1;
       const key = prefix + "/commits/" + String(revision).padStart(20, "0");
@@ -249,7 +254,18 @@ describe.serial("RustFS", () => {
     } finally {
       await gate.stop();
     }
-  }, 90_000);
+  }
+
+  test(
+    "a single bucket-backed writer waits for the committed slot before acknowledging",
+    () => ackAfterPublication("cluster"),
+    90_000,
+  );
+  test(
+    "a standalone S3 server waits for the committed slot before acknowledging",
+    () => ackAfterPublication("standalone"),
+    90_000,
+  );
 
   test("a failed storage run cleans its objects and preserves a neighboring prefix", async () => {
     const neighbor = "limebase-bench/" + crypto.randomUUID() + "/control";
