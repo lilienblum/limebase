@@ -7,7 +7,7 @@ use turso_parser::{
     parser::Parser,
 };
 
-const MAX_BATCH_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+pub(super) const MAX_BATCH_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 pub fn sql_error(err: anyhow::Error) -> p::Error {
     let code = match err.downcast_ref::<crate::Error>() {
@@ -79,7 +79,7 @@ pub async fn dispatch(
 }
 
 /// Batch conditions refer only to preceding steps. Validate before taking a session baton.
-pub struct Batch(p::Batch);
+pub struct Batch(pub(super) p::Batch);
 
 impl Batch {
     pub fn new(batch: p::Batch) -> Result<Self> {
@@ -156,7 +156,7 @@ impl BatchSteps<'_> {
     }
 }
 
-fn condition(c: &p::BatchCond, outcomes: &[Option<bool>], autocommit: bool) -> bool {
+pub(super) fn condition(c: &p::BatchCond, outcomes: &[Option<bool>], autocommit: bool) -> bool {
     use p::BatchCond as C;
     match c {
         C::Ok { step } => outcomes[*step as usize] == Some(true),
@@ -229,6 +229,10 @@ impl Batch {
         } else {
             BatchAdmission::Busy
         };
+        self.steps(admission)
+    }
+
+    fn steps(self, admission: BatchAdmission<'_>) -> BatchSteps<'_> {
         BatchSteps {
             outcomes: Vec::with_capacity(self.0.steps.len()),
             steps: self.0.steps.into_iter().enumerate(),
@@ -264,12 +268,29 @@ impl Batch {
     }
 
     pub async fn execute(self, engine: &Engine, session: &mut Session) -> p::BatchResult {
+        let steps = if let Some(queue) = &engine.ordered_batches
+            && session.autocommit()
+            && let Some(commit) = self.groupable_commit()
+        {
+            match queue.execute(engine, self, commit).await {
+                super::ordered::Outcome::Finished(result, receipt) => {
+                    if let Some(receipt) = receipt {
+                        session.record_commit(receipt);
+                    }
+                    return result;
+                }
+                super::ordered::Outcome::Direct(batch) => batch.into_steps(engine, session).await,
+                super::ordered::Outcome::Busy(batch) => batch.steps(BatchAdmission::Busy),
+            }
+        } else {
+            self.into_steps(engine, session).await
+        };
         let mut result = p::BatchResult {
-            step_results: vec![None; self.0.steps.len()],
-            step_errors: vec![None; self.0.steps.len()],
+            step_results: vec![None; steps.steps.len()],
+            step_errors: vec![None; steps.steps.len()],
             ..Default::default()
         };
-        let mut steps = self.into_steps(engine, session).await;
+        let mut steps = steps;
         while let Some((index, stmt)) = steps.next(session) {
             let value = match stmt {
                 Ok(stmt) => session.execute(engine, stmt).await,

@@ -24,6 +24,28 @@ const MAGIC: &[u8; 4] = b"LBJ1";
 const SECTOR: u64 = 4096;
 const DATA: u64 = 4 * SECTOR;
 
+// A surviving watermark must imply that its frame and file extent survived.
+// Apple's fcntl(2) orders those writes before the watermark. Segment::confirm
+// still performs a full device flush before any acknowledgment.
+fn sync_before_watermark(file: &File) -> io::Result<()> {
+    #[cfg(target_vendor = "apple")]
+    loop {
+        use std::os::fd::AsRawFd;
+        // SAFETY: file owns the descriptor throughout the call; this command
+        // takes no pointer argument.
+        if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_BARRIERFSYNC, 0) } != -1 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        match error.raw_os_error() {
+            Some(libc::EINTR) => continue,
+            Some(libc::ENOTTY | libc::ENOTSUP | libc::EINVAL) => break,
+            _ => return Err(error),
+        }
+    }
+    file.sync_all()
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Watermark {
     generation: u64,
@@ -352,7 +374,7 @@ impl LocalObject {
             if end != offset + len {
                 file.set_len(end)?;
             }
-            self.sync(&self.path, file)?;
+            self.sync_with(&self.path, file, sync_before_watermark)?;
             let mark = Watermark {
                 generation: segment.frames.len() as u64 + 1,
                 end,

@@ -1497,6 +1497,7 @@ dependencies = [
  "hmac",
  "hyper",
  "hyper-util",
+ "libc",
  "libsql-hrana",
  "object_store",
  "prost 0.14.6",

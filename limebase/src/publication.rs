@@ -330,3 +330,33 @@ impl PreparedCommit {
         Ok(())
     }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+mod exclusive;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use exclusive::ExclusiveGroup;
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn member_error(cause: std::sync::Arc<Error>, receipt: Receipt) -> Error {
+    match cause.as_ref() {
+        Error::Conflict(revision) => Error::Conflict(*revision),
+        #[cfg(feature = "cluster")]
+        Error::UploadBacklog => Error::UploadBacklog,
+        Error::Fenced { expected, current } => Error::Fenced {
+            expected: *expected,
+            current: *current,
+        },
+        Error::OutcomeUnknown { .. } => Error::OutcomeUnknown {
+            receipt,
+            source: object_store::Error::Generic {
+                store: "group publication",
+                source: Box::new(cause),
+            },
+        },
+        Error::Invalid(reason) => Error::Invalid(reason.clone()),
+        _ => Error::Storage(object_store::Error::Generic {
+            store: "group publication",
+            source: Box::new(cause),
+        }),
+    }
+}

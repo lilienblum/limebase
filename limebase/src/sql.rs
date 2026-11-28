@@ -10,6 +10,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use turso_parser::ast::{Cmd, Stmt, TransactionType};
 
 pub mod hrana;
+mod ordered;
 mod statement;
 pub(crate) use statement::ResultRows;
 use statement::{parameters, parse_one, run_statement, slots, statement_access};
@@ -84,8 +85,9 @@ pub struct Engine {
     pub db: Database,
     readers: crate::snapshot::ReadCache,
     writers: Arc<Semaphore>,
-    exclusive_batches: tokio::sync::Mutex<()>,
+    exclusive_batches: Arc<tokio::sync::Mutex<()>>,
     batch_waiters: Semaphore,
+    ordered_batches: Option<ordered::Queue>,
     first_read: Option<Mutex<Option<Transaction>>>,
     #[cfg(feature = "http")]
     warm_writer: Option<Arc<Mutex<WarmWriterCache>>>,
@@ -116,6 +118,7 @@ impl Engine {
             writers: Arc::new(Semaphore::new(WRITE_PERMITS as usize)),
             exclusive_batches: Default::default(),
             batch_waiters: Semaphore::new(MAX_WAITING_BATCHES),
+            ordered_batches: None,
             first_read: first.map(|tx| Mutex::new(Some(tx))),
             #[cfg(feature = "http")]
             warm_writer: None,
@@ -125,7 +128,11 @@ impl Engine {
     #[cfg(feature = "http")]
     pub(crate) fn for_server(db: Database) -> Self {
         let cache_writes = !db.is_read_only();
+        let ordered_writes = cache_writes && db.local_store.is_some() && db.paged;
         let mut engine = Self::new(db);
+        // A server engine is permanently bound to this writable database handle.
+        // Public Engine constructors allow its caller to replace the database.
+        engine.ordered_batches = ordered_writes.then(ordered::Queue::default);
         engine.warm_writer = cache_writes.then(|| {
             Arc::new(Mutex::new(WarmWriterCache {
                 writer: None,

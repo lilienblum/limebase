@@ -8,7 +8,9 @@ use std::sync::{
 use tokio::sync::{mpsc, oneshot};
 
 use super::{Published, WalCursor, Writer};
-use crate::{Database, Error, PreparedCommit, Receipt, Result, Transaction};
+use crate::{
+    Database, Error, PreparedCommit, Receipt, Result, Transaction, publication::member_error,
+};
 
 pub(super) struct Queue {
     runtime: tokio::runtime::Id,
@@ -231,29 +233,5 @@ impl Published {
         } else {
             self.history.compact(db)
         }
-    }
-}
-
-fn member_error(cause: Arc<Error>, receipt: Receipt) -> Error {
-    match cause.as_ref() {
-        Error::Conflict(revision) => Error::Conflict(*revision),
-        #[cfg(feature = "cluster")]
-        Error::UploadBacklog => Error::UploadBacklog,
-        Error::Fenced { expected, current } => Error::Fenced {
-            expected: *expected,
-            current: *current,
-        },
-        Error::OutcomeUnknown { .. } => Error::OutcomeUnknown {
-            receipt,
-            source: object_store::Error::Generic {
-                store: "group publication",
-                source: Box::new(cause),
-            },
-        },
-        Error::Invalid(reason) => Error::Invalid(reason.clone()),
-        _ => Error::Storage(object_store::Error::Generic {
-            store: "group publication",
-            source: Box::new(cause),
-        }),
     }
 }

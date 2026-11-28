@@ -4,7 +4,7 @@ use std::sync::Mutex;
 
 mod read_engine;
 pub(crate) use read_engine::ReadCache;
-use read_engine::SnapshotEngine;
+pub(super) use read_engine::SnapshotEngine;
 
 use object_store::path::Path;
 use uuid::Uuid;
@@ -191,6 +191,15 @@ impl Database {
             return Err(Error::ReplicaWarming);
         }
         let tx = self.transaction_for(&mut history, permit, cache).await?;
+        self.remember_snapshot(starting_checkpoint, history).await;
+        Ok(tx)
+    }
+
+    pub(super) async fn remember_snapshot(
+        &self,
+        starting_checkpoint: Option<Receipt>,
+        history: History,
+    ) {
         let checkpoint = history.checkpoint_receipt();
         self.read_cache.lock().unwrap().remember(history);
         if let Some(index) = &self.checkpoint_index
@@ -198,7 +207,6 @@ impl Database {
         {
             index.save(new).await;
         }
-        Ok(tx)
     }
 
     pub(super) async fn scan_history(
@@ -332,21 +340,7 @@ impl Database {
             } else {
                 SnapshotEngine::open(&db, history, receipt.id).await?
             };
-        let connection = snapshot.engine.connect()?;
-        // Private SQL scratch data belongs to this connection, including temporary tables.
-        connection.execute("PRAGMA temp_store = MEMORY", ()).await?;
-        connection.execute("BEGIN", ()).await?;
-        Ok(Transaction {
-            db,
-            permit,
-            observed_epoch: history.last().and_then(|r| r.epoch),
-            connection,
-            #[cfg(not(target_arch = "wasm32"))]
-            concurrent: None,
-            image: snapshot.image,
-            parent: history.last().map(|record| record.receipt),
-            receipt,
-        })
+        snapshot.transaction(db, history, receipt, permit).await
     }
 
     pub(super) fn working_image(
@@ -385,5 +379,51 @@ impl Database {
             .build()
             .await?;
         Ok(db)
+    }
+}
+
+impl SnapshotEngine {
+    // Budget the whole logical image, including sparse pages. An old range
+    // map can survive a shrink, so require its original checkpoint to fit too.
+    // The exclusive writer has truncated its WAL before it can retain the image.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn fits_writer_cache(&self, db: &Database, history: &History) -> bool {
+        let limit = db.read_cache_bytes.min(64 * 1024 * 1024) as u64;
+        if limit == 0 || !self.image.file.size().is_ok_and(|size| size <= limit) {
+            return false;
+        }
+        let ranges = history.checkpoint_record().and_then(|r| r.ranges.as_ref());
+        if db.paged
+            && paged::supported()
+            && let Some(map) = ranges
+        {
+            self.image.paged && map.len <= limit
+        } else {
+            !self.image.paged
+        }
+    }
+
+    pub(super) async fn transaction(
+        &self,
+        db: Database,
+        history: &History,
+        receipt: Receipt,
+        permit: Option<tokio::sync::OwnedRwLockReadGuard<()>>,
+    ) -> Result<Transaction> {
+        let connection = self.engine.connect()?;
+        // Private SQL scratch data belongs to this connection, including temporary tables.
+        connection.execute("PRAGMA temp_store = MEMORY", ()).await?;
+        connection.execute("BEGIN", ()).await?;
+        Ok(Transaction {
+            db,
+            permit,
+            observed_epoch: history.last().and_then(|r| r.epoch),
+            connection,
+            #[cfg(not(target_arch = "wasm32"))]
+            concurrent: None,
+            image: self.image.clone(),
+            parent: history.last().map(|record| record.receipt),
+            receipt,
+        })
     }
 }

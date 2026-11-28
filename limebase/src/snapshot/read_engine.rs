@@ -7,13 +7,13 @@ use uuid::Uuid;
 use crate::{Database, History, Receipt, Result, image::WorkingImage};
 
 #[derive(Clone)]
-pub(super) struct SnapshotEngine {
+pub(crate) struct SnapshotEngine {
     pub(super) engine: turso::Database,
     pub(super) image: WorkingImage,
 }
 
 impl SnapshotEngine {
-    pub(super) async fn open(db: &Database, history: &mut History, id: Uuid) -> Result<Self> {
+    pub(crate) async fn open(db: &Database, history: &mut History, id: Uuid) -> Result<Self> {
         let name = id.to_string();
         let image = db.working_image(&name, history)?;
         history.restore(db, &image).await?;

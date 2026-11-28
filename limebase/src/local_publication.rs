@@ -188,8 +188,17 @@ impl LocalObject {
         Ok(())
     }
 
-    fn sync(&self, _path: &Path, file: &File) -> io::Result<()> {
-        file.sync_all()?;
+    fn sync(&self, path: &Path, file: &File) -> io::Result<()> {
+        self.sync_with(path, file, File::sync_all)
+    }
+
+    fn sync_with(
+        &self,
+        _path: &Path,
+        file: &File,
+        sync: fn(&File) -> io::Result<()>,
+    ) -> io::Result<()> {
+        sync(file)?;
         #[cfg(test)]
         if let Some(probe) = &self.probe {
             probe(_path, file)?;

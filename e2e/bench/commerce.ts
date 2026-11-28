@@ -69,13 +69,6 @@ const customers = 128,
   products = 96,
   seedOrders = 512,
   openingStock = 1000;
-const counts: Record<Phase, number> = {
-  overhead: 16,
-  browse: 24,
-  history: 24,
-  checkout: 24,
-  mixed: 48,
-};
 const freshConnectionSamples = 20;
 const series = (n: number) => Array.from({ length: n }, (_, i) => i);
 const price = (id: number) => 1000 + ((id * 173) % 3000);
@@ -337,6 +330,21 @@ export async function runCommerce({
   restartBeforeRequest,
 }: Options) {
   assert([1, 2, 3].includes(rounds), "rounds must be 1, 2, or 3");
+  const checkoutSamples = Number(Bun.env.COMMERCE_CHECKOUT_SAMPLES ?? 24);
+  assert(
+    Number.isInteger(checkoutSamples) &&
+      checkoutSamples >= 1 &&
+      checkoutSamples <= 128,
+    "COMMERCE_CHECKOUT_SAMPLES must be between 1 and 128",
+  );
+  const counts: Record<Phase, number> = {
+    overhead: 16,
+    browse: 24,
+    history: 24,
+    checkout: checkoutSamples,
+    mixed: 48,
+  };
+  const orderIdStride = Math.max(64, checkoutSamples);
   const restartSamples = Number(Bun.env.COMMERCE_RESTART_SAMPLES ?? 20);
   assert(
     Number.isInteger(restartSamples) &&
@@ -660,7 +668,7 @@ export async function runCommerce({
                     1 +
                     ((round * 2 + Number(concurrency > 1)) * operations.length +
                       operations.indexOf(phase)) *
-                      64 +
+                      orderIdStride +
                     i;
                   const sale = order(id, customer, a, b, 1 + (salt % 3));
                   let readyMs = 0;
