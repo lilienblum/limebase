@@ -26,7 +26,7 @@ const MIN_REVISION: &str = "x-limebase-min-revision";
 /// A replica connection opens a read-only stream on a ready copy.
 /// Batons retain the stream's node and read mode.
 fn cluster_router(cluster: Cluster, token: String) -> Router {
-    let node = cluster.node_id();
+    let node = cluster.replica_session_owner();
     let sql = Arc::new(ClusterSql {
         local: Server::new(cluster.local_database(), format!("{node}.replica.")),
         leader: Mutex::new(None),
@@ -120,12 +120,7 @@ impl ClusterSql {
     ) -> Result<Destination, Failure> {
         let owner = if let Some(baton) = baton {
             let mut fields = baton.splitn(3, '.');
-            // Resolve the issuing node in today's directory. Membership changes
-            // leave the session with the node that issued it.
-            let node = fields
-                .next()
-                .and_then(|s| s.parse::<Uuid>().ok())
-                .ok_or_else(invalid_baton)?;
+            let node = fields.next().ok_or_else(invalid_baton)?;
             if fields.next() != Some(mode.baton_owner()) || fields.next().is_none() {
                 return Err(invalid_baton());
             }
@@ -135,13 +130,15 @@ impl ClusterSql {
         };
         if mode == SqlEndpoint::Replica {
             let minimum = minimum.unwrap_or(0);
-            if let Some(id) = owner.filter(|id| *id != self.cluster.node_id()) {
+            if let Some(owner) = owner {
                 let node = self
                     .cluster
-                    .resolve_member(id)
+                    .replica_session_url(owner)
                     .await
                     .ok_or_else(invalid_baton)?;
-                return Ok(Destination::Peer(node));
+                if &node != self.cluster.node_url() {
+                    return Ok(Destination::Peer(node));
+                }
             }
             if let Some(baton) = baton
                 && let Some(revision) = self.local.pinned_revision(baton)?
@@ -176,6 +173,10 @@ impl ClusterSql {
                 "minimum revision requires a replica read".into(),
             ));
         }
+        let owner = owner
+            .map(str::parse::<Uuid>)
+            .transpose()
+            .map_err(|_| invalid_baton())?;
         let (route, head) = self
             .cluster
             .route_with_head()

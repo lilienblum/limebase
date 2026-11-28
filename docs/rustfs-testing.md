@@ -58,10 +58,12 @@ LIMEBASE_TEST_RELEASE=1 bun test ./e2e/quorum.test.ts
 # With the R2 test credentials configured in .env
 LIMEBASE_TEST_RELEASE=1 bun test ./e2e/quorum-r2.ts
 # On the fresh, strong-mode libSQL server described below
-COMMERCE_READ_SAMPLES=4096 COMMERCE_CHECKOUT_SAMPLES=128 COMMERCE_URL=http://127.0.0.1:18080/v2/pipeline bun e2e/bench/commerce.ts
+COMMERCE_READ_SAMPLES=4096 COMMERCE_CHECKOUT_SAMPLES=128 COMMERCE_LIBSQL_URL=http://127.0.0.1:18080 bun test ./e2e/bench/commerce-quorum.ts -t "native libSQL"
 ```
 
-Each service commits 840 two-item orders per run. Each read phase uses 4,096 requests per round for each concurrency level. The published catalog results pool 12,288 reads across three rounds, and the checkout results pool 384 timed writes. The extended read option requires loopback endpoints. The standard hosted workload uses 24 catalog and 24 history requests per round. Setup, verification and failover are outside the steady-state windows. The Limebase runner verifies the live ledger, kills the writer, commits a probe on the elected survivor and reconciles that same ledger again. It then runs the entire shopping workload with two live voters. The interrupted interval runs from the kill through the probe acknowledgment. The replica browse phase uses the same indexed catalog query. For the OpenRaft comparison the harness waits for the follower's local snapshot to become ready and verifies that an indexed query returns the seeded rows before it starts timing.
+Each service commits 840 two-item orders per run. Each read phase uses 4,096 requests per round for each concurrency level. The published catalog results pool 12,288 reads across three rounds, and the checkout results pool 384 timed writes. The extended read option requires loopback endpoints. The standard hosted workload uses 24 catalog and 24 history requests per round.
+
+The Limebase runner sends every SQL request through one round-robin HTTP address, including transaction continuations. It checks that each live member returns the seeded catalog rows through `/replica/` before timing that path. After verifying the order ledger, it kills the writer and retries an idempotent insert at the same address. It measures the time from the kill to acknowledgment, verifies the ledger again, then repeats the shopping workload on the two survivors. Setup, verification and failover are outside the steady-state windows. The fault injector removes the dead member from the pool immediately, so the interruption excludes load-balancer health-check delay.
 
 Before the OpenRaft change, release `7112ab9` used raft-rs. Its three-voter leader handled **7,561 catalog reads/s at 1.45 ms p95** and **215 order writes/s at 60.2 ms p95** with eight shoppers. The two survivors handled 7,543 reads/s at 1.44 ms p95 and 268 writes/s at 46.1 ms p95. The first acknowledged write after killing the leader took 2.08 s, including election, routing and readiness polling. The fresh native libSQL control handled 3,896 reads/s at 2.73 ms p95 and 618 writes/s at 15.6 ms p95. With a single shopper the three-voter Limebase leader committed 39 writes/s at 42.9 ms p95 and libSQL committed 1,293/s at 1.16 ms p95.
 
@@ -75,11 +77,23 @@ The same five-payment interruption and clean export passed with the configured A
 
 The performance runs use RustFS. All voters share one Mac, one physical disk and one operating-system cache. These timings measure loopback peer latency. A deployment across independent hosts and disks still needs a separate performance and failure test. [Per-round measurements](benchmarks/commerce-quorum-2026-11-28.csv)
 
+#### Shopping through one application URL
+
+The proxy distributed each HTTP request round-robin across live voters and forwarded the native libSQL control to its single server. The runs used the same proxy code, shopping workload and host. Each eight-shopper result pools 12,288 indexed catalog reads or 384 timed order transactions. The cells report completed operations per second and client p95.
+
+| Deployment                           | Hot catalog reads on `/` | Hot reads on `/replica/` | Committed order writes |
+| ------------------------------------ | -----------------------: | -----------------------: | ---------------------: |
+| Limebase, three voters               |        7,883/s · 1.65 ms |       10,263/s · 1.52 ms |       233/s · 53.80 ms |
+| Limebase, two surviving voters       |        8,301/s · 1.44 ms |       13,640/s · 1.00 ms |       303/s · 37.95 ms |
+| Native libSQL 0.24.32, single server |        3,606/s · 3.04 ms |                        — |       614/s · 16.17 ms |
+
+With one shopper, the three-voter cluster committed orders at 40/s · 41.94 ms and libSQL at 1,084/s · 1.22 ms. All three cohorts verified 840 orders. With archive access blocked at the RustFS gateway, the first confirmed insert through the same address took 2.03 seconds after leader loss. The client then checked the complete ledger through the two survivors. [Per-round results](benchmarks/commerce-routed.csv) · [Proxy and workload](../e2e/bench/commerce-quorum.ts)
+
 #### OpenRaft comparison
 
 The same release-mode shopping harness ran against raft-rs (`7112ab9`), the OpenRaft candidate, and native libSQL 0.24.32 in strong mode. Each cluster used three local processes on one Apple M1 Pro. Every cohort verified 840 two-item orders. The archive returned HTTP 403 throughout the timed work. The per-round rates and pooled client p95s include both one and eight shoppers. [Per-round comparison](benchmarks/commerce-openraft.csv)
 
-After the initial correctness suite finished, OpenRaft, raft-rs and native libSQL ran sequentially. The final OpenRaft run used the same workload and host after the follower-read change. Eight-shopper results were as follows. Each cell gives completed operations per second and client p95.
+These earlier direct-path measurements connected straight to the elected leader or a selected read-only follower. After the initial correctness suite finished, OpenRaft, raft-rs and native libSQL ran sequentially. The final OpenRaft run used the same workload and host after the follower-read change. Eight-shopper results were as follows. Each cell gives completed operations per second and client p95.
 
 | Engine and live voters    |   Hot leader reads | Hot follower reads |     Order writes |
 | ------------------------- | -----------------: | -----------------: | ---------------: |

@@ -138,6 +138,7 @@ export async function execute(
   const database = options.read ? `${url}/${options.read}` : url;
   const response = await fetch(database + "/v1/pipeline", {
     method: "POST",
+    redirect: "error",
     headers: {
       authorization: "Bearer " + authToken,
       "content-type": "application/json",

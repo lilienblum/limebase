@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { onTestFinished } from "bun:test";
 import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { CreateBucketCommand } from "@aws-sdk/client-s3";
@@ -9,6 +10,27 @@ import { binary, eventually, workspace } from "./fixtures";
 import { storageConnection } from "./storage";
 
 const token = "cluster-integration-test";
+
+// Model a load balancer that knows which processes are up. It has no SQL
+// role information, session affinity, redirects, or request retries.
+export function balancedSqlUrl(live: ReadonlySet<string>): string {
+  let next = 0;
+  const proxy = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(request) {
+      const nodes = [...live];
+      if (!nodes.length) return new Response(null, { status: 503 });
+      const node = nodes[next++ % nodes.length];
+      const url = new URL(request.url);
+      const upstream = new Request(node + url.pathname + url.search, request);
+      upstream.headers.delete("host");
+      return fetch(upstream, { redirect: "manual", decompress: false });
+    },
+  });
+  onTestFinished(() => proxy.stop(true));
+  return proxy.url.origin;
+}
 
 type Node = Awaited<ReturnType<Awaited<ReturnType<typeof workspace>>["start"]>>;
 

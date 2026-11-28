@@ -449,6 +449,30 @@ impl Cluster {
         self.0.state.control().id
     }
 
+    #[cfg(feature = "http")]
+    pub(crate) fn replica_session_owner(&self) -> String {
+        let control = self.0.state.control();
+        match &control.quorum {
+            // Every member has the same sorted roster before the directory is populated.
+            Some(store) => store
+                .voters
+                .binary_search_by(|url| url.as_str().cmp(control.node.as_str()))
+                .expect("local node is a configured voter")
+                .to_string(),
+            None => control.id.to_string(),
+        }
+    }
+
+    #[cfg(feature = "http")]
+    pub(crate) async fn replica_session_url(&self, owner: &str) -> Option<Url> {
+        let state = &self.0.state;
+        if let Some(store) = &state.control().quorum {
+            let base = store.voters.get(owner.parse::<usize>().ok()?)?;
+            return Some(state.database_url(&Url::parse(base).ok()?));
+        }
+        self.resolve_member(owner.parse().ok()?).await
+    }
+
     /// Resolve a stable member identity at this database's mount.
     pub fn member_url(&self, id: Uuid) -> Option<Url> {
         let state = &self.0.state;
@@ -548,6 +572,22 @@ impl Cluster {
                     view.leader.clone(),
                 )
             };
+            if let Some(store) = &state.control().quorum {
+                // The SQL lease observer can be one tick behind a Raft election.
+                // Route from the current voter view, then fence SQL at the destination.
+                let raft = store.active().context("quorum is starting")?;
+                let (id, raft_term) = raft
+                    .observed_leader()
+                    .context("quorum election in progress")?;
+                if id != raft.node_id() {
+                    let peer = Url::parse(&format!("{}/", raft.voter_url(id)?))?;
+                    return Ok((Route::Remote(state.database_url(&peer)), None));
+                }
+                if term.is_none_or(|epoch| epoch.revision != raft_term) {
+                    tokio::time::timeout_at(deadline, terms.changed()).await??;
+                    continue;
+                }
+            }
             if let Some(term) = term {
                 // A follower may forward as soon as it sees the lease. Let the
                 // first SQL request wait for this database's fenced checkpoint.

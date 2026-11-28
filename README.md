@@ -2,7 +2,7 @@
 
 # Limebase
 
-Limebase is a self-hosted SQL database built on Turso. Run the `limebase` CLI or embed the `limebase` Rust crate in a Hyper or Axum application. In a three-voter cluster, a successful write survives the loss of any one voter. Limebase archives committed data to S3 in the background. A standalone server can store its database on disk or directly in an S3-compatible bucket. Applications connect to the writer for reads and writes, or to a read-only replica for a snapshot that can lag.
+Limebase is a self-hosted SQL database built on Turso. Run the `limebase` CLI or embed the `limebase` Rust crate in a Hyper or Axum application. In a three-voter cluster, a successful write survives the loss of any one voter. Limebase archives committed data to S3 in the background. A standalone server can store its database on disk or directly in an S3-compatible bucket. Applications use one cluster address. Any member can proxy reads and writes to the elected leader or serve a read-only snapshot through `/replica/`.
 
 ## Start a local server
 
@@ -35,17 +35,15 @@ curl http://127.0.0.1:8080/v1/pipeline \
 
 ### Shopping workload against local libSQL
 
-Eight concurrent shoppers sent the same SQL over HTTP on one Apple M1 Pro. A write is a two-item order committed in one transaction. Each Limebase voter was a separate process with its own storage directory. The backup endpoint rejected requests throughout each timed run. Each result below shows operations per second and client-observed p95 latency.
+Eight concurrent shoppers sent the same SQL over HTTP through a loopback proxy on one Apple M1 Pro. For Limebase, the proxy distributed requests across all live members. For native libSQL, it forwarded requests to a single server with WAL and `synchronous=FULL`. A write is one committed two-item order. Each cell shows operations per second and client-observed p95 latency.
 
-| Deployment                                             |  Hot catalog reads | Committed order writes |
-| ------------------------------------------------------ | -----------------: | ---------------------: |
-| Native libSQL 0.24.32, WAL with synchronous FULL       |  4,060/s · 2.60 ms |       635/s · 14.88 ms |
-| Limebase with raft-rs, three voters (previous release) |  6,338/s · 2.10 ms |       221/s · 62.14 ms |
-| Limebase with OpenRaft, three voters                   | 13,608/s · 0.75 ms |       232/s · 54.72 ms |
-| Limebase with OpenRaft, two surviving voters           | 13,016/s · 0.76 ms |       295/s · 36.07 ms |
-| Limebase with OpenRaft, read-only follower             | 23,456/s · 0.48 ms |              Read-only |
+| Deployment                           | Hot catalog reads on `/` | Hot reads on `/replica/` | Committed order writes |
+| ------------------------------------ | -----------------------: | -----------------------: | ---------------------: |
+| Limebase, three voters               |        7,883/s · 1.65 ms |       10,263/s · 1.52 ms |       233/s · 53.80 ms |
+| Limebase, two surviving voters       |        8,301/s · 1.44 ms |       13,640/s · 1.00 ms |       303/s · 37.95 ms |
+| Native libSQL 0.24.32, single server |        3,606/s · 3.04 ms |                        — |       614/s · 16.17 ms |
 
-Each row covers 12,288 catalog reads and each writer handled 384 timed orders. All cohorts verified all 840 orders from the full workload. With one shopper, OpenRaft committed 38 orders/s at 42.91 ms p95. Native libSQL committed 1,630 orders/s at 0.76 ms p95. After a leader kill, the first successful insert took a median of 1.98 s across seven OpenRaft elections. The voters shared one host and physical disk. Deployments across independent machines still need measurement. [Benchmark method and per-round results](docs/rustfs-testing.md#openraft-comparison)
+Each deployment verified all 840 orders. The proxy used the same application URL before and after the leader was killed with archive access blocked. The first confirmed insert took 2.03 seconds, excluding load-balancer health detection. All voters shared one host and physical disk. [Workload, per-round results and direct-to-leader comparison](docs/rustfs-testing.md#shopping-through-one-application-url)
 
 In the APAC R2 failure drill, different followers persisted two consecutive payments. With the bucket blocked, the leader was killed and the surviving voters recovered both. Once R2 caught up, an independent export with all voters stopped recovered the full five-payment ledger and passed SQLite integrity checking. [R2 failover test](e2e/quorum-r2.ts)
 
@@ -86,6 +84,8 @@ Set the same fixed, odd-sized voter list on every member. With three voters, a c
 
 Optionally repeat `--preferred-leader URL` in priority order on every node. In a voter cluster each URL must be a configured voter. Higher-ranked voters start campaigning sooner when the leader is absent. Any voter with an up-to-date log can win a majority, and a returning preferred voter follows a healthy incumbent. The voter list remains fixed when preferences change. Embedded services use `ClusterConfig::voters` and `ClusterConfig::preferred_leaders`. Clusters configured without voters confirm writes directly in the shared bucket.
 
+Point one application hostname at a load balancer that sends requests to healthy members. Use `/ready` to check the pool. Backends can use the same hostname across elections and transactions. Limebase uses the transaction baton to route each follow-up request, so the load balancer can distribute requests without session affinity.
+
 | Cluster URL on the load balancer                              | Behavior                                                                             |
 | ------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
 | `/databases/main/`                                            | Routes reads and writes to the elected leader.                                       |
@@ -101,7 +101,7 @@ Append `v1/pipeline` or `v1/cursor` to the database URL. For an unnamed database
 
 The SQL service uses row-level MVCC for autocommit `INSERT`, `UPDATE`, and `DELETE`. Use `BEGIN CONCURRENT` to let multi-statement transactions update independent rows at the same time. On `SQLITE_BUSY`, retry the whole transaction. Use `BEGIN IMMEDIATE` to reserve the writer for schema changes. For an imported SQLite table that has only SQLite’s AUTOINCREMENT sequence, standalone inserts use the exclusive writer automatically. Use `BEGIN IMMEDIATE` for explicit transactions that insert into that table.
 
-A successful HTTP commit returns `x-limebase-commit-revision`. Send it as `x-limebase-min-revision` on a replica read to request a snapshot at or beyond that position. Replicas stream committed changes while older checkpoint pages continue downloading. A member returns HTTP 503 if it cannot open a verified snapshot at the requested revision. An open transaction stays on its original node and snapshot. Send its baton through the same connection URL. Requesting a newer revision inside that transaction returns 409.
+A successful HTTP commit returns `x-limebase-commit-revision`. Send it as `x-limebase-min-revision` on a replica read to request a snapshot at or beyond that position. Replicas stream committed changes while older checkpoint pages continue downloading. A member returns HTTP 503 if it cannot open a verified snapshot at the requested revision. An open transaction stays on its original node and snapshot. Send its baton through the same connection URL. If the node holding an open transaction dies, start a new transaction after failover. If the commit response was lost, use the request ID to check the outcome first. Requesting a newer revision inside an open replica transaction returns 409.
 
 ### Retry an order after a lost response
 
@@ -115,7 +115,7 @@ CREATE TABLE orders (
 );
 ```
 
-Send these statements to the leader URL for each attempt, binding the same request ID and quantity both times.
+Send these statements to the application's default database URL for each attempt, binding the same request ID and quantity both times.
 
 ```sql
 INSERT INTO orders(request_id, quantity) VALUES (?1, ?2)
@@ -135,7 +135,7 @@ Replica reads can start as soon as a snapshot is verified while the rest downloa
 
 ## Query, dump, import, and clean up
 
-Use `query --url` for writes to a running cluster. Direct storage commands use the deployment’s encryption key and can run with all servers stopped. A bucket dump from a voter cluster contains only the history that has reached the archive. Send changes to a running voter cluster through its writer URL.
+Use `query --url` for writes to a running cluster. Direct storage commands use the deployment’s encryption key and can run with all servers stopped. A bucket dump from a voter cluster contains only the history that has reached the archive. Send changes to a running voter cluster through the application's default database URL.
 
 ```sh
 limebase query --url https://db.example.com/databases/main/ 'SELECT 1'

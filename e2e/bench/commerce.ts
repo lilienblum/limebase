@@ -105,7 +105,7 @@ function rows(result: Result): (string | number)[][] {
     }),
   );
 }
-function isLoopback(url: URL) {
+export function isLoopback(url: URL) {
   return ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
 }
 function endpoint(input: string) {

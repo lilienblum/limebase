@@ -29,7 +29,7 @@ pub(super) struct QuorumStore {
     raft: OnceCell<(Quorum, Uuid)>,
     root: std::path::PathBuf,
     local: String,
-    voters: Vec<String>,
+    pub(super) voters: Vec<String>,
     campaign_delay_ticks: usize,
     configuration: String,
     token: String,

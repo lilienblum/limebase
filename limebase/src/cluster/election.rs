@@ -374,6 +374,13 @@ impl Cluster {
 
     pub async fn leader_ready(&self) -> bool {
         let state = &self.0.state;
+        if state.control().quorum.is_some() {
+            return match tokio::time::timeout(TICK, self.route()).await {
+                Ok(Ok(Route::Local { .. })) => true,
+                Ok(Ok(Route::Remote(url))) => state.serving_writer(&url, None).await,
+                _ => false,
+            };
+        }
         if self.single_node() {
             return state.local_writer().await.is_some();
         }

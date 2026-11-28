@@ -9,6 +9,7 @@ import {
   workspace,
 } from "./fixtures";
 import {
+  balancedSqlUrl,
   leaderTerm,
   quorumFixture,
   waitForArchive,
@@ -17,6 +18,67 @@ import {
 import { verifyPaymentFailover } from "./quorum-payments";
 
 buildTestServer();
+
+test(
+  "one application URL routes transactions, replica reads and writes after leader loss",
+  () =>
+    withQuorumArchive(async (env, archive) => {
+      const cluster = await quorumFixture(env);
+      const leaderToKill = await cluster.readyLeader();
+      const live = new Set(cluster.voters);
+      const app = balancedSqlUrl(live);
+      await eventually(async () => {
+        for (let i = 0; i < live.size; i++) await execute(app, "SELECT 1");
+      });
+      archive.access.available = false;
+      await execute(app, "CREATE TABLE orders (id INTEGER PRIMARY KEY)");
+      // Round robin sends BEGIN, INSERT and COMMIT to different ingress nodes.
+      const write = await execute(app, "BEGIN IMMEDIATE");
+      const changed = await execute(app, "INSERT INTO orders VALUES (1)", {
+        baton: write.baton,
+      });
+      const { revision } = await execute(app, "COMMIT", {
+        baton: changed.baton,
+      });
+      if (!revision) throw new Error("missing forwarded commit revision");
+      const count = "SELECT count(*) FROM orders";
+      const read = await execute(app, "BEGIN", {
+        read: "replica",
+        minimum: revision,
+      });
+      const pinned = await execute(app, count, {
+        read: "replica",
+        baton: read.baton,
+      });
+      expect(pinned.result.rows).toEqual([[{ type: "integer", value: "1" }]]);
+      await execute(app, "INSERT INTO orders VALUES (2)");
+      const again = await execute(app, count, {
+        read: "replica",
+        baton: pinned.baton,
+      });
+      expect(again.result.rows).toEqual(pinned.result.rows);
+      await execute(app, "COMMIT", { read: "replica", baton: again.baton });
+      await expect(
+        execute(app, "DELETE FROM orders", { read: "replica" }),
+      ).rejects.toThrow(/read.only|readonly|replica/i);
+
+      await cluster.kill(leaderToKill);
+      live.delete(leaderToKill);
+      await eventually(
+        () => execute(app, "INSERT OR IGNORE INTO orders VALUES (3)"),
+        60_000,
+      );
+      for (let i = 0; i < live.size; i++) {
+        expect((await execute(app, count)).result.rows).toEqual([
+          [{ type: "integer", value: "3" }],
+        ]);
+      }
+      for (let i = 0; i < live.size; i++) {
+        expect((await fetch(app + "/ready/leader")).status).toBe(204);
+      }
+    }),
+  120_000,
+);
 
 test(
   "different followers persist consecutive commits and elect the complete history with the archive offline",

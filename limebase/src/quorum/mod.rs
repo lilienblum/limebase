@@ -324,7 +324,7 @@ impl Quorum {
             .map(|(_, term)| term)
     }
 
-    fn observed_leader(&self) -> Option<(u64, u64)> {
+    pub(crate) fn observed_leader(&self) -> Option<(u64, u64)> {
         let metrics = self.0.raft.metrics();
         let current = metrics.borrow_watched();
         current.running_state.as_ref().ok()?;
@@ -340,16 +340,20 @@ impl Quorum {
         Some((leader, current.current_term))
     }
 
+    pub(crate) fn voter_url(&self, id: u64) -> Result<&str> {
+        id.checked_sub(1)
+            .and_then(|i| self.0.network.urls.get(i as usize))
+            .map(String::as_str)
+            .context("unknown quorum voter")
+    }
+
     pub async fn execute(&self, command: Command) -> Result<Outcome> {
         let id = self.leader_id().context("quorum election in progress")?;
         if id == self.node_id() {
             return self.execute_local(command).await;
         }
         command.validate()?;
-        let url = id
-            .checked_sub(1)
-            .and_then(|i| self.0.network.urls.get(i as usize))
-            .context("unknown quorum leader")?;
+        let url = self.voter_url(id)?;
         let body = envelope(self.0.network.group, &command)?;
         let mut response = self
             .0
