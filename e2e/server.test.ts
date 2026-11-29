@@ -284,15 +284,17 @@ describe.serial("SQL over HTTP", () => {
     const dir = join(root, "limebase-data");
     const index = join(root, "limebase-checkpoint-index");
     const { url, stop } = await start([]);
-    for (const authorization of ["", "Bearer incorrect"]) {
-      const response = await fetch(url + "/v1/pipeline", {
-        method: "POST",
-        headers: { authorization },
-        body: "invalid",
-      });
-      expect(response.status).toBe(401);
+    for (const path of ["/v1/pipeline", "/v2/pipeline"]) {
+      for (const authorization of ["", "Bearer incorrect"]) {
+        const response = await fetch(url + path, {
+          method: "POST",
+          headers: { authorization },
+          body: "invalid",
+        });
+        expect(response.status).toBe(401);
+      }
     }
-    for (const path of ["/v2/pipeline", "/v3/pipeline", "/v3/cursor"]) {
+    for (const path of ["/v2/cursor", "/v3/pipeline", "/v3/cursor"]) {
       const response = await fetch(url + path, {
         method: "POST",
         headers: { authorization: `Bearer ${authToken}` },

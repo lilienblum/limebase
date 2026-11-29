@@ -23,10 +23,23 @@ pub struct Session {
     transaction: Option<Transaction>,
     writer: Option<WriterPermit>,
     dirty: bool,
+    rollback_policy: RollbackPolicy,
     pub committed_revision: Option<u64>,
     committed_id: Option<uuid::Uuid>,
     pub stored: HashMap<i32, String>,
 }
+
+#[derive(Default, PartialEq)]
+enum RollbackPolicy {
+    #[default]
+    ResumeAutocommit,
+    GuardTransaction,
+    TransactionAborted,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("the transaction was automatically rolled back")]
+struct TransactionAborted;
 
 // BEGIN IMMEDIATE/EXCLUSIVE and schema changes reserve all writer permits.
 const WRITE_PERMITS: u32 = 1024;
@@ -238,6 +251,18 @@ impl Session {
         self.transaction.is_none()
     }
 
+    // Hrana v2 clients cannot guard their next statement with is_autocommit.
+    #[cfg(feature = "http")]
+    pub(crate) fn guard_automatic_rollback(&mut self) {
+        if self.rollback_policy == RollbackPolicy::ResumeAutocommit {
+            self.rollback_policy = RollbackPolicy::GuardTransaction;
+        }
+    }
+
+    pub(crate) fn transaction_aborted(&self) -> bool {
+        self.rollback_policy == RollbackPolicy::TransactionAborted
+    }
+
     pub fn sql(&self, text: Option<String>, id: Option<i32>) -> Result<String> {
         match (text, id) {
             (Some(sql), None) => Ok(sql),
@@ -268,20 +293,40 @@ impl Session {
         let bind = || parameters(&sql, &stmt.args, &stmt.named_args);
         let params = bind()?;
         match &cmd {
-            Cmd::Stmt(Stmt::Begin { typ, .. }) => {
+            Cmd::Stmt(Stmt::Begin { typ, name }) => {
                 ensure!(self.autocommit(), "transaction already open");
                 let access = match typ {
+                    // libSQL sends BEGIN TRANSACTION READONLY for a read transaction.
+                    // Turso parses the unquoted READONLY token as a transaction name.
+                    None if name
+                        .as_ref()
+                        .is_some_and(|n| n.as_ident().eq_ignore_ascii_case("readonly")) =>
+                    {
+                        Access::Snapshot
+                    }
                     Some(TransactionType::Concurrent) => Access::Concurrent,
                     Some(TransactionType::Immediate | TransactionType::Exclusive) => {
                         Access::Exclusive
                     }
                     _ => Access::Deferred,
                 };
-                let (writer, tx) = engine.begin(access).await?;
+                let (writer, mut tx) = engine.begin(access).await?;
+                tx.db.read_only |= access == Access::Snapshot;
                 self.transaction = Some(tx);
                 self.writer = writer;
+                if self.transaction_aborted() {
+                    self.rollback_policy = RollbackPolicy::GuardTransaction;
+                }
                 return Ok(p::StmtResult::default());
             }
+            Cmd::Stmt(Stmt::Rollback {
+                savepoint_name: None,
+                ..
+            }) if self.transaction_aborted() => {
+                self.rollback_policy = RollbackPolicy::GuardTransaction;
+                return Ok(p::StmtResult::default());
+            }
+            _ if self.transaction_aborted() => return Err(TransactionAborted.into()),
             Cmd::Stmt(
                 Stmt::Commit { .. }
                 | Stmt::Rollback {
@@ -310,6 +355,9 @@ impl Session {
         let want_rows = stmt.want_rows.unwrap_or(true);
         if let Some(tx) = &self.transaction {
             if write && self.writer.is_none() {
+                if tx.db.is_read_only() {
+                    return Err(crate::Error::ReadOnly.into());
+                }
                 self.writer = Some(engine.reserve(Access::Exclusive)?);
             }
             let result = run_statement(tx, &sql, &cmd, params, want_rows, output).await;
@@ -318,6 +366,9 @@ impl Session {
                 self.transaction = None;
                 self.writer = None;
                 self.dirty = false;
+                if self.rollback_policy == RollbackPolicy::GuardTransaction {
+                    self.rollback_policy = RollbackPolicy::TransactionAborted;
+                }
             } else {
                 self.dirty |= write;
             }

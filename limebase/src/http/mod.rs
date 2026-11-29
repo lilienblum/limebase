@@ -122,7 +122,8 @@ impl MountedSql {
 
 pub(crate) fn sql_routes() -> Router {
     Router::new()
-        .route("/v1/pipeline", post(pipeline))
+        .route("/v1/pipeline", post(pipeline::<false>))
+        .route("/v2/pipeline", post(pipeline::<true>))
         .route("/v1/cursor", post(cursor::cursor))
 }
 
@@ -219,7 +220,7 @@ impl Server {
     }
 
     fn retain_until(&self, session: Session, expiry: Option<Instant>) -> Option<String> {
-        if session.autocommit() && session.stored.is_empty() {
+        if session.autocommit() && session.stored.is_empty() && !session.transaction_aborted() {
             return None;
         }
         let baton = format!("{}{}", self.baton_prefix, Uuid::new_v4());
@@ -235,7 +236,7 @@ impl Server {
     }
 }
 
-async fn pipeline(
+async fn pipeline<const V2: bool>(
     Extension(app): Extension<App>,
     Json(body): Json<p::PipelineReqBody>,
 ) -> Result<Response, Failure> {
@@ -253,6 +254,9 @@ async fn pipeline(
         ));
     }
     let mut session = app.take(body.baton)?;
+    if V2 {
+        session.guard_automatic_rollback();
+    }
     let mut results = Vec::new();
     for request in body.requests {
         let response = dispatch(&app.engine, &mut session, request).await;

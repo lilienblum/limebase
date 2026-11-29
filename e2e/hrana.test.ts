@@ -4,7 +4,7 @@ import { clusterWorkspace, leaderOf, nodeAddresses } from "./cluster-scenarios";
 
 buildTestServer();
 
-function hrana(url: string) {
+function hrana(url: string, pipelineVersion = 1) {
   function post(path: string, body: unknown) {
     return fetch(url + path, {
       method: "POST",
@@ -18,7 +18,7 @@ function hrana(url: string) {
 
   return {
     pipeline: (requests: unknown[], baton: string | null = null) =>
-      post("/v1/pipeline", { baton, requests }),
+      post(`/v${pipelineVersion}/pipeline`, { baton, requests }),
     cursor: (steps: unknown[], baton: string | null = null) =>
       post("/v1/cursor", { baton, batch: { steps } }),
   };
@@ -282,6 +282,51 @@ test("a rollback conflict releases the writer and discards the private transacti
   expect(written.results[1].response.result.rows).toEqual([
     [{ type: "integer", value: "2" }],
   ]);
+});
+
+test("an aborted SDK transaction stays closed when its baton changes endpoint", async () => {
+  const { start } = await workspace("aborted-sdk-baton");
+  const { url } = await start([]);
+  const sdk = hrana(url, 2);
+  const legacy = hrana(url);
+  const failed = await (
+    await sdk.pipeline([
+      execute("CREATE TABLE notes(id INTEGER PRIMARY KEY)"),
+      execute("BEGIN IMMEDIATE"),
+      execute("INSERT INTO notes VALUES (1)"),
+      execute("INSERT OR ROLLBACK INTO notes VALUES (1)"),
+    ])
+  ).json();
+  expect(failed.results[3].type).toBe("error");
+  expect(failed.baton).toBeTruthy();
+
+  const attempt = await (
+    await legacy.pipeline(
+      [execute("INSERT INTO notes VALUES (2)")],
+      failed.baton,
+    )
+  ).json();
+  expect(attempt.results[0].error.code).toBe("TRANSACTION_CLOSED");
+  const cursor = await legacy.cursor(
+    [{ stmt: statement("SELECT * FROM notes") }],
+    attempt.baton,
+  );
+  const entries = (await cursor.text())
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line));
+  expect(entries[1]).toMatchObject({
+    type: "step_error",
+    error: { code: "TRANSACTION_CLOSED" },
+  });
+  const clean = await (
+    await sdk.pipeline(
+      [execute("ROLLBACK"), execute("SELECT * FROM notes")],
+      entries[0].baton,
+    )
+  ).json();
+  expect(clean.results[0].type).toBe("ok");
+  expect(clean.results[1].response.result.rows).toEqual([]);
 });
 
 test("malformed Hrana requests preserve the active transaction", async () => {

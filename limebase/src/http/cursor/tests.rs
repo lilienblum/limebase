@@ -40,7 +40,7 @@ async fn dropping_partially_consumed_report_releases_the_snapshot() -> Result<()
 
 async fn pipeline_baton(app: &App, baton: Option<&str>, requests: Value) -> Result<String> {
     let request = serde_json::from_value(json!({"baton":baton,"requests":requests}))?;
-    let response = super::super::pipeline(Extension(app.clone()), Json(request))
+    let response = super::super::pipeline::<false>(Extension(app.clone()), Json(request))
         .await
         .unwrap();
     let json: Value =

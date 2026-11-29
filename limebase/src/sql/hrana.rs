@@ -15,6 +15,7 @@ pub fn sql_error(err: anyhow::Error) -> p::Error {
         Some(crate::Error::Conflict(_)) => "SQLITE_BUSY",
         Some(crate::Error::Sql(error)) if crate::sql::is_write_conflict(error) => "SQLITE_BUSY",
         Some(crate::Error::OutcomeUnknown { .. }) => "COMMIT_OUTCOME_UNKNOWN",
+        _ if err.is::<super::TransactionAborted>() => "TRANSACTION_CLOSED",
         _ if err.to_string() == "database is busy" => "SQLITE_BUSY",
         _ => "SQL_ERROR",
     };
@@ -242,7 +243,7 @@ impl Batch {
     /// as soon as it receives the rotated baton.
     #[cfg(feature = "http")]
     pub(crate) fn read_session(&self, session: &Session) -> Option<Session> {
-        if !session.autocommit() {
+        if !session.autocommit() || session.transaction_aborted() {
             return None;
         }
         let mut reader = Session::default();
@@ -267,6 +268,7 @@ impl Batch {
     pub async fn execute(self, engine: &Engine, session: &mut Session) -> p::BatchResult {
         let steps = if let Some(queue) = &engine.ordered_batches
             && session.autocommit()
+            && !session.transaction_aborted()
             && let Some(commit) = self.groupable_commit()
         {
             match queue.execute(engine, self, commit).await {

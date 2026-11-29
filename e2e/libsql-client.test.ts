@@ -1,0 +1,182 @@
+import { createClient, type Client, type Transaction } from "@libsql/client";
+import { expect, onTestFinished, test } from "bun:test";
+import { clusterWorkspace, leaderOf, nodeAddresses } from "./cluster-scenarios";
+import { authToken, buildTestServer, eventually, workspace } from "./fixtures";
+
+buildTestServer();
+
+function connect(url: string) {
+  const client = createClient({ url, authToken });
+  onTestFinished(() => client.close());
+  return client;
+}
+
+function insert(id: number, body: string) {
+  return {
+    sql: "INSERT INTO notes (id, body) VALUES (?, ?)",
+    args: [id, body],
+  };
+}
+
+async function bodies(connection: Client | Transaction) {
+  const result = await connection.execute("SELECT body FROM notes ORDER BY id");
+  return result.rows.map((row) => row.body);
+}
+
+const createNotes = "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)";
+
+test("libSQL client executes parameterized CRUD over HTTP", async () => {
+  const { start } = await workspace("libsql-crud");
+  const client = connect((await start([])).url);
+  await client.execute(createNotes);
+
+  const text = "What's in ?1 and :body";
+  const created = await client.execute(insert(7, text));
+  expect(created.rowsAffected).toBe(1);
+  expect(created.lastInsertRowid).toBe(7n);
+  const find = {
+    sql: "SELECT body FROM notes WHERE id = :id",
+    args: { id: 7 },
+  };
+  const found = await client.execute(find);
+  expect(found.columns).toEqual(["body"]);
+  expect(found.rows[0].body).toBe(text);
+
+  const updated = await client.execute({
+    sql: "UPDATE notes SET body = :body WHERE id = :id",
+    args: { id: 7, body: "revised" },
+  });
+  expect(updated.rowsAffected).toBe(1);
+  expect((await client.execute(find)).rows[0].body).toBe("revised");
+  const deleted = await client.execute("DELETE FROM notes WHERE id = ?", [7]);
+  expect(deleted.rowsAffected).toBe(1);
+  expect((await client.execute(find)).rows).toEqual([]);
+});
+
+test("libSQL client commits a batch and rolls back a failed batch", async () => {
+  const { start } = await workspace("libsql-batch");
+  const client = connect((await start([])).url);
+  await client.execute(createNotes);
+
+  const result = await client.batch([insert(1, "one"), insert(2, "two")]);
+  expect(result.map((entry) => entry.rowsAffected)).toEqual([1, 1]);
+  expect(await bodies(client)).toEqual(["one", "two"]);
+
+  await expect(
+    client.batch([
+      insert(3, "undo"),
+      insert(1, "duplicate"),
+      insert(4, "skip"),
+    ]),
+  ).rejects.toMatchObject({
+    statementIndex: 1,
+    message: expect.stringMatching(/UNIQUE constraint failed/i),
+  });
+  expect(await bodies(client)).toEqual(["one", "two"]);
+});
+
+test("libSQL client read transactions keep their snapshot and reject writes", async () => {
+  const { start } = await workspace("libsql-read");
+  const writer = connect((await start([])).url);
+  await writer.execute(createNotes);
+  await writer.execute(insert(1, "before"));
+
+  const reader = await writer.transaction("read");
+  expect(await bodies(reader)).toEqual(["before"]);
+  await expect(reader.execute(insert(2, "forbidden"))).rejects.toMatchObject({
+    code: "SQLITE_READONLY",
+  });
+  await writer.execute(insert(3, "after"));
+  expect(await bodies(reader)).toEqual(["before"]);
+  await reader.commit();
+
+  const deferred = await writer.transaction("deferred");
+  await deferred.execute(insert(4, "deferred"));
+  await deferred.commit();
+  const [count] = await writer.batch(
+    ["SELECT COUNT(*) AS n FROM notes"],
+    "read",
+  );
+  expect(count.rows[0].n).toBe(3);
+  await expect(
+    writer.batch([insert(5, "forbidden")], "read"),
+  ).rejects.toMatchObject({
+    code: "SQLITE_READONLY",
+    statementIndex: 0,
+  });
+  expect(await bodies(writer)).toEqual(["before", "after", "deferred"]);
+});
+
+test("libSQL client cannot write through an automatically rolled back transaction", async () => {
+  const { start } = await workspace("libsql-auto-rollback");
+  const writer = connect((await start([])).url);
+  await writer.execute(createNotes);
+  await writer.execute(insert(1, "original"));
+
+  const aborted = await writer.transaction("write");
+  await aborted.execute(insert(2, "rolled back"));
+  await expect(
+    aborted.execute({
+      sql: "INSERT OR ROLLBACK INTO notes (id, body) VALUES (?, ?)",
+      args: [1, "duplicate"],
+    }),
+  ).rejects.toThrow(/UNIQUE constraint failed/i);
+  await expect(aborted.execute(insert(3, "forbidden"))).rejects.toMatchObject({
+    code: "TRANSACTION_CLOSED",
+  });
+  expect(await bodies(writer)).toEqual(["original"]);
+  await aborted.rollback();
+
+  const active = await writer.transaction("write");
+  await active.execute(insert(4, "before conflict"));
+  await expect(active.execute(insert(1, "duplicate"))).rejects.toThrow(
+    /UNIQUE constraint failed/i,
+  );
+  await active.execute(insert(5, "after conflict"));
+  await active.commit();
+  expect(await bodies(writer)).toEqual([
+    "original",
+    "before conflict",
+    "after conflict",
+  ]);
+});
+
+test("libSQL client forwards transactions and reads committed data on the replica", async () => {
+  const { startNode } = await clusterWorkspace("libsql-replica");
+  const [writerUrl, followerUrl] = nodeAddresses(2);
+  const primary = await startNode(writerUrl);
+  await leaderOf([writerUrl]);
+  await startNode(followerUrl, { writerUrl });
+  expect(await leaderOf([writerUrl, followerUrl])).toBe(writerUrl);
+
+  const writer = connect(writerUrl);
+  const follower = connect(followerUrl);
+  const replica = connect(followerUrl + "/replica/");
+  await writer.execute(createNotes);
+  await eventually(async () => expect(await bodies(replica)).toEqual([]));
+
+  const tx = await follower.transaction("write");
+  await tx.execute(insert(1, "committed"));
+  expect(await bodies(tx)).toEqual(["committed"]);
+  expect(await bodies(writer)).toEqual([]);
+  expect(await bodies(replica)).toEqual([]);
+  await tx.commit();
+  expect(await bodies(writer)).toEqual(["committed"]);
+  await eventually(async () =>
+    expect(await bodies(replica)).toEqual(["committed"]),
+  );
+
+  const rolledBack = await follower.transaction("write");
+  await rolledBack.execute(insert(2, "discarded"));
+  expect(await bodies(rolledBack)).toEqual(["committed", "discarded"]);
+  expect(await bodies(writer)).toEqual(["committed"]);
+  await rolledBack.rollback();
+  expect(await bodies(writer)).toEqual(["committed"]);
+
+  await expect(replica.execute(insert(3, "forbidden"))).rejects.toMatchObject({
+    code: "SQLITE_READONLY",
+  });
+  expect(await bodies(writer)).toEqual(["committed"]);
+  await primary.stop();
+  expect(await bodies(replica)).toEqual(["committed"]);
+}, 60_000);

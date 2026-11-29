@@ -35,9 +35,39 @@ export LIMEBASE_AUTH_TOKEN=local-dev-token
 limebase query --url http://127.0.0.1:8080/ 'SELECT 1 AS ready'
 ```
 
-The SQL HTTP API exposes `POST /v1/pipeline` for requests and `POST /v1/cursor` for NDJSON batch results. Read-only autocommit cursors stream rows as the client consumes them. A batch that may write or continue an open transaction finishes before sending its baton and commit revision. Large results from those batches spill to an encrypted temporary file.
+### Connect from JavaScript or TypeScript
 
-Use the CLI or the HTTP API below to query a running server. In a client compatibility check, `@libsql/client@0.18.0` requested `/v2/pipeline` and `@tursodatabase/serverless@1.4.1` requested `/v3/` endpoints. Both received HTTP 404.
+Run `npm install @libsql/client@0.18.0`. With the local server running and `LIMEBASE_AUTH_TOKEN` set in your shell, save this as `notes.mjs` and run `node notes.mjs`.
+
+```js
+import { createClient } from "@libsql/client";
+
+const db = createClient({
+  url: process.env.LIMEBASE_URL ?? "http://127.0.0.1:8080/",
+  authToken: process.env.LIMEBASE_AUTH_TOKEN,
+});
+
+try {
+  await db.execute(
+    "CREATE TABLE IF NOT EXISTS notes (id INTEGER PRIMARY KEY, body TEXT)",
+  );
+  const saved = await db.execute("INSERT INTO notes (body) VALUES (?)", [
+    "hello",
+  ]);
+  const { rows } = await db.execute("SELECT body FROM notes WHERE id = ?", [
+    saved.lastInsertRowid,
+  ]);
+  console.log(rows[0].body); // hello
+} finally {
+  db.close();
+}
+```
+
+Use the database’s HTTP(S) base URL. The main URL supports reads, writes, atomic `batch()` calls and interactive `transaction()` calls. For read-only queries that can lag, create a second client with a URL such as `https://replica.example.com/replica/`. Keep the trailing slash on every path, including named databases such as `https://db.example.com/databases/orders/`. The SDK appends its protocol path to this URL.
+
+### Query over HTTP
+
+The SDK uses `POST /v2/pipeline` (Hrana JSON). Direct HTTP clients can also use `POST /v1/pipeline` for requests and `POST /v1/cursor` for NDJSON batch results. Read-only autocommit cursors stream rows as the client consumes them. A batch that may write or continue an open transaction finishes before sending its baton and commit revision. Large results from those batches spill to an encrypted temporary file.
 
 ```sh
 curl http://127.0.0.1:8080/v1/pipeline \
