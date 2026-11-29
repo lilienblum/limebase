@@ -4,7 +4,7 @@ use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
 use hmac::{Hmac, Mac};
-use object_store::{ObjectStore, PutMode, path::Path};
+use object_store::{ObjectStore, path::Path};
 use sha2::{Digest, Sha256};
 
 use crate::{Database, Error, History, Receipt, Record, Result};
@@ -394,15 +394,11 @@ impl ReadReplica {
     }
 
     pub(crate) async fn put_immutable(&self, path: &Path, bytes: Bytes) -> Result<()> {
-        if let Err(err) = self
-            .db
-            .store
-            .put_opts(path, bytes.clone().into(), PutMode::Create.into())
-            .await
-        {
+        if let Err(err) = self.db.create_immutable(path, bytes.clone()).await {
             let existing = self.db.store.get(path).await;
             if let Ok(object) = existing {
                 if object.bytes().await? == bytes {
+                    self.db.confirm_local_object(path).await?;
                     return Ok(());
                 }
                 return Err(Error::Invalid(format!("replica object differs at {path}")));

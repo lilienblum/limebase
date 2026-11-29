@@ -76,7 +76,7 @@ async fn embedded_configuration() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let mut members = Vec::new();
     for (listener, address) in [(first, &a), (second, &b)] {
-        let node = Cluster::open(
+        let node = Cluster::open_with_bucket_election(
             open(),
             dir.path().join(address.port().unwrap().to_string()),
             address.clone(),

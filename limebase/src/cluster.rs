@@ -1,5 +1,4 @@
-//! Elect a bucket-fenced writer, route SQL to it, and replicate its published
-//! history into each member's own read-only store.
+//! Route SQL to the writer and replicate its published history into read-only stores.
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
@@ -23,8 +22,10 @@ mod databases;
 mod discovery;
 mod election;
 mod feed_cache;
+mod fixed;
 mod maintenance;
 mod quorum_store;
+mod recover;
 pub(crate) use quorum_store::{LeaseChanged, QuorumStore};
 mod replication;
 mod stream;
@@ -33,6 +34,7 @@ pub use databases::DatabaseName;
 pub use discovery::{Arrival, Endorsement, PeerDirectory, Proposal};
 pub use election::{Vote, Writer};
 pub use maintenance::{Identity, Probe};
+pub use stream::ARCHIVE_PROOF;
 pub use transport::PeerTransport;
 
 pub const FORWARDED: &str = "x-limebase-forwarded";
@@ -41,22 +43,26 @@ pub const WRITER_PROBE: &str = "x-limebase-writer-probe";
 use election::{BallotBox, Campaign, elect, monitor_writer};
 use replication::{adopt, monitor_local_storage, replicate, warm_seed};
 
+const LOG_TARGET: &str = module_path!();
 const TICK: Duration = Duration::from_secs(1);
 const FAILOVER: Duration = Duration::from_secs(6);
 const IDLE_INTERVAL: Duration = Duration::from_secs(5);
 
-/// A database on a cluster member. Members discover one another through their shared lease.
+/// A database served by a writer or its read-only replica.
 #[derive(Clone)]
 pub struct Cluster(Arc<Runtime<Shared>>);
 
 /// Peer settings for a clustered service. The advertised URL includes the host application's mount.
 pub struct ClusterConfig {
     pub node_url: Url,
+    /// Read-only replicas forward main requests to this writer. Omit on the writer.
+    pub writer_url: Option<Url>,
+    bucket_election: bool,
     /// Advertised member URLs in election preference order, highest first.
     /// Use the same order on every member. A healthy leader keeps its lease.
     pub preferred_leaders: Vec<Url>,
     /// Stable addresses for an odd group of at least three data-bearing voters, including this member.
-    /// Leave empty to confirm writes in the shared store, including for a two-server deployment.
+    /// Configuring voters explicitly selects quorum durability and leader elections.
     pub voters: Vec<Url>,
     /// Permanently replace this Raft ID at its original advertised URL.
     pub replace_voter: Option<u64>,
@@ -75,6 +81,8 @@ impl ClusterConfig {
     ) -> Self {
         Self {
             node_url,
+            writer_url: None,
+            bucket_election: false,
             preferred_leaders: Vec::new(),
             voters: Vec::new(),
             replace_voter: None,
@@ -84,6 +92,24 @@ impl ClusterConfig {
             single_node: false,
         }
     }
+    /// Explicitly use the bucket-fenced election protocol.
+    pub fn bucket_election(
+        node_url: Url,
+        replica_directory: impl Into<PathBuf>,
+        replication_token: impl Into<String>,
+    ) -> Self {
+        let mut config = Self::new(node_url, replica_directory, replication_token);
+        config.bucket_election = true;
+        config
+    }
+
+    /// Run the explicitly bucket-fenced, single-server topology.
+    pub fn single_node_bucket_election(directory: PathBuf) -> Result<Self> {
+        let mut config = Self::single_node(directory)?;
+        config.bucket_election = true;
+        Ok(config)
+    }
+
     /// Run one bucket-backed server with a persistent writer directory and no peer connections.
     pub fn single_node(directory: PathBuf) -> Result<Self> {
         let id = discovery::node_id(&directory)?;
@@ -114,6 +140,7 @@ impl<S> Drop for Runtime<S> {
 pub struct Coordinator(Arc<Runtime<Control>>);
 
 struct Control {
+    fixed_writer: Option<Url>,
     authority_root: Database,
     quorum: Option<Arc<quorum_store::QuorumStore>>,
     preferred_leaders: std::collections::HashMap<Url, usize>,
@@ -206,7 +233,7 @@ pub enum Route {
 }
 
 impl Cluster {
-    /// Start election and replication. Supply a dedicated directory on this
+    /// Start a fixed writer. Supply a dedicated directory on this
     /// node for its replica and serve peer requests at the advertised base URL.
     /// Dropping the last cluster handle stops the background tasks.
     pub async fn open(
@@ -218,6 +245,19 @@ impl Cluster {
         Self::open_configured(
             authority,
             ClusterConfig::new(node_url, local_dir.as_ref(), replication_token),
+        )
+    }
+
+    /// Start a member of the explicitly elected, bucket-fenced topology.
+    pub async fn open_with_bucket_election(
+        authority: Database,
+        local_dir: impl AsRef<Path>,
+        node_url: Url,
+        replication_token: String,
+    ) -> Result<Self> {
+        Self::open_configured(
+            authority,
+            ClusterConfig::bucket_election(node_url, local_dir.as_ref(), replication_token),
         )
     }
 
@@ -234,7 +274,7 @@ impl Cluster {
         Self::open_configured(authority, config)
     }
 
-    /// Start a member with cluster-wide election preferences and host-supplied settings.
+    /// Start a member with the configured writer or explicit election settings.
     pub fn open_configured(authority: Database, config: ClusterConfig) -> Result<Self> {
         let local_dir = config.replica_directory.clone();
         let coordinator =
@@ -250,6 +290,9 @@ impl Cluster {
     ) -> Result<Self> {
         let control = &coordinator.0.state;
         let dir = local_dir.as_ref();
+        if let Some(writer) = &control.fixed_writer {
+            return fixed::attach(coordinator, authority, dir, name, writer);
+        }
         std::fs::create_dir_all(dir)?;
         let disk = LocalFileSystem::new_with_prefix(dir)?;
         let store: Arc<dyn ObjectStore> = match name {
@@ -409,6 +452,28 @@ impl Cluster {
             *state.prepared.borrow(),
             "database initialization in progress"
         );
+        if state.control().fixed_writer.is_some() {
+            let tx = if state.local.replica_ready.is_some() {
+                let position = state
+                    .local_position()
+                    .filter(|r| r.revision >= minimum)
+                    .context("requested revision is not available on this replica")?;
+                state
+                    .local_reader
+                    .begin_verified_replica_read(&state.local_reads, position)
+                    .await?
+            } else {
+                state
+                    .local_reader
+                    .begin_cached_read(&state.local_reads)
+                    .await?
+            };
+            ensure!(
+                tx.receipt().revision > minimum.max(1),
+                "requested revision is not present locally"
+            );
+            return Ok((state.local_reader.clone(), tx));
+        }
         if let Some(position) = self.local_position().filter(|p| p.revision >= minimum)
             && let Ok(tx) = state
                 .local_reader
@@ -458,6 +523,11 @@ impl Cluster {
         self.0.state.control().single_node
     }
 
+    #[cfg(feature = "http")]
+    pub(crate) fn fixed(&self) -> bool {
+        self.0.state.control().fixed_writer.is_some()
+    }
+
     pub fn node_id(&self) -> Uuid {
         self.0.state.control().id
     }
@@ -465,6 +535,9 @@ impl Cluster {
     #[cfg(feature = "http")]
     pub(crate) fn replica_session_owner(&self) -> String {
         let control = self.0.state.control();
+        if control.fixed_writer.is_some() {
+            return fixed::replica_owner(&self.0.state);
+        }
         match &control.quorum {
             // Every member has the same sorted roster before the directory is populated.
             Some(store) => store
@@ -479,6 +552,9 @@ impl Cluster {
     #[cfg(feature = "http")]
     pub(crate) async fn replica_session_url(&self, owner: &str) -> Option<Url> {
         let state = &self.0.state;
+        if state.control().fixed_writer.is_some() {
+            return fixed::replica_url(state, owner);
+        }
         if let Some(store) = &state.control().quorum {
             let base = store.voters.get(owner.parse::<usize>().ok()?)?;
             return Some(state.database_url(&Url::parse(base).ok()?));
@@ -503,6 +579,10 @@ impl Cluster {
         let control = state.control();
         if control.single_node {
             return None;
+        }
+        if let Some(writer) = &control.fixed_writer {
+            let peer = control.peer_status(writer).await?;
+            return (peer.id == id).then(|| state.database_url(writer));
         }
         let mut tried = 0;
         if let Some(directory) = control.directory() {
@@ -531,7 +611,7 @@ impl Cluster {
 
     /// Request departure from this deployment before closing its HTTP listener.
     pub async fn leave(&self) -> Result<()> {
-        if self.single_node() {
+        if self.single_node() || self.0.state.control().fixed_writer.is_some() {
             return Ok(());
         }
         self.0.state.control().leave().await
@@ -543,6 +623,9 @@ impl Cluster {
 
     /// True when this member can serve SQL locally or through a peer.
     pub async fn can_serve_sql(&self) -> bool {
+        if self.0.state.control().fixed_writer.is_some() {
+            return self.local_position().is_some() || self.leader_ready().await;
+        }
         if !*self.0.state.prepared.borrow() {
             return false;
         }
@@ -589,14 +672,20 @@ impl Cluster {
             .await;
     }
 
-    /// Resolve a leader request. A local writer proves it still owns the bucket
-    /// epoch. Callers forwarding to a peer must let that peer check ownership.
+    /// Resolve a main request to the configured writer or the elected owner.
     pub async fn route(&self) -> Result<Route> {
         self.route_with_head().await.map(|(route, _)| route)
     }
 
     pub(crate) async fn route_with_head(&self) -> Result<(Route, Option<Receipt>)> {
         let state = &self.0.state;
+        if state.control().fixed_writer.is_some() {
+            let role = state.elected.borrow();
+            let route = role
+                .route(&state.node)
+                .context("fixed writer is starting")?;
+            return Ok((route, None));
+        }
         let deadline = tokio::time::Instant::now() + FAILOVER;
         let mut terms = state.control().elected.subscribe();
         let mut roles = state.elected.subscribe();
@@ -689,6 +778,9 @@ impl Shared {
     }
 
     fn local_position(&self) -> Option<Receipt> {
+        if self.control().fixed_writer.as_ref() == Some(&self.control().node) {
+            return *self.position.borrow();
+        }
         self.position.borrow().filter(|_| {
             self.local.replica_available()
                 && self

@@ -42,6 +42,7 @@ export async function clusterWorkspace(
     const node = await start(
       [
         ...store,
+        "--bucket-election",
         ...databases.flatMap((name) => ["--database", name]),
         "--node-url",
         url,

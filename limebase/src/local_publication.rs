@@ -229,7 +229,7 @@ mod directory_cache;
 #[cfg(unix)]
 pub(crate) use directory_cache::SyncedDirectories;
 
-fn open_directory(path: &Path) -> io::Result<File> {
+pub(crate) fn open_directory(path: &Path) -> io::Result<File> {
     let mut options = File::options();
     options.read(true);
     #[cfg(windows)]

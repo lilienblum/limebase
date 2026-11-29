@@ -21,7 +21,11 @@ fn clustered_config(
     node_url: &Url,
 ) -> Result<LimebaseConfig> {
     let mut config = LimebaseConfig::new(coordination, "clients");
-    config.cluster = Some(ClusterConfig::new(node_url.clone(), local_dir, "peers"));
+    config.cluster = Some(ClusterConfig::bucket_election(
+        node_url.clone(),
+        local_dir,
+        "peers",
+    ));
     for (name, database) in databases {
         config.add_database(name, database)?;
     }
@@ -248,14 +252,14 @@ async fn embedded_peers_prefer_fast_storage_and_serve_reads_during_an_outage() -
     };
     let fast_store = throttled(1);
     let slow_store = throttled(40);
-    let fast = Cluster::open(
+    let fast = Cluster::open_with_bucket_election(
         Database::new(fast_store.clone(), Path::from("notes"), [42; 32]),
         dir.path().join("fast"),
         fast_url.clone(),
         "peers".into(),
     )
     .await?;
-    let slow = Cluster::open(
+    let slow = Cluster::open_with_bucket_election(
         Database::new(slow_store.clone(), Path::from("notes"), [42; 32]),
         dir.path().join("slow"),
         slow_url,

@@ -11,6 +11,7 @@ Run commands from the repository root. Mise supplies the pinned Rust, Bun, and S
 | `mise run e2e scale`     | A 100-process local cluster. Pauses and interrupts replica streams, kills the leader, and verifies data across all members after takeover.          |
 | `mise run e2e s3`        | Storage and cluster scenarios against an existing Amazon S3 bucket.                                                                                 |
 | `mise run e2e r2`        | The cloud storage scenarios against an existing Cloudflare R2 bucket.                                                                               |
+| `mise run e2e fixed-r2`  | Commits a named database transaction with R2 blocked, then verifies the ledger on a fresh writer disk after backup to real R2.                      |
 | `mise run e2e quorum-r2` | Consecutive payments acknowledged by different followers, leader loss with R2 blocked, and independent archive recovery after connectivity returns. |
 | `mise run e2e pair-r2`   | Two live, partitioned servers with R2 reachable, a crash during takeover, stale-writer fencing and recovery after deleting the new writer's disk.   |
 
@@ -31,6 +32,7 @@ Use a test bucket. The suites print a unique `limebase-e2e/<uuid>/` or `limebase
 | `mise run bench r2`               | The same workload against the configured Cloudflare R2 test bucket.                                                                                                                |
 | `mise run bench rates`            | Independent point reads and durable updates on local storage and a RustFS leader. Measures warm throughput, first SQL after a retained-drive restart, and launch-to-response time. |
 | `mise run bench commerce-local`   | Catalog browse, customer order history, two-item checkout, and a mixed workload on local disk and an elected RustFS leader.                                                        |
+| `mise run bench commerce-fixed`   | Compares standalone writes with the fixed writer while the replica and archive are connected or offline. Verifies the replica ledger after catch-up.                               |
 | `mise run bench commerce-quorum`  | The shopping workload on three persistent voters and the two survivors after failover, with archive access blocked.                                                                |
 | `mise run bench commerce-pair-r2` | The same shopping workload on two bucket-backed servers and again on one survivor. Each write waits for the configured R2 bucket.                                                  |
 | `mise run bench cold`             | Process launch to the first verified indexed replica row, plus storage requests and transferred bytes across 30 empty-disk replacements on RustFS.                                 |
@@ -48,6 +50,23 @@ The sustained workload defaults to one minute and one order per transaction. It 
 LIMEBASE_BENCH_SECONDS=300 mise run bench sustained
 LIMEBASE_BENCH_ORDERS_PER_TRANSACTION=8 mise run bench sustained
 ```
+
+### Fixed writer with asynchronous backup
+
+Sixteen concurrent shoppers on one Mac submitted 12,288 two-item orders per deployment in three rounds. The client entered at the writer with no injected latency. The writer, replica and Docker RustFS gateway shared one host and physical SSD. Some debug checks overlapped the run. Timing covers commits to the writer's local disk and excludes subsequent verification and backup catch-up.
+
+| Deployment                                   | Orders/s | Write p95 |
+| -------------------------------------------- | -------: | --------: |
+| Standalone local disk                        |    800.5 |  31.77 ms |
+| Fixed writer with a live archive and replica |    512.3 |  46.97 ms |
+| Fixed writer with both disconnected          |    877.8 |  27.08 ms |
+| PostgreSQL 18.7, local primary               |  1,920.3 |  11.85 ms |
+
+PostgreSQL ran the same 12,288 orders after the Limebase workloads through a loopback HTTP adapter with 16 pooled sessions. Each order used one SQL transaction and waited for the primary's local WAL flush. PostgreSQL used `fsync=on`, `full_page_writes=on`, `synchronous_commit=on` and `wal_sync_method=fsync_writethrough` with plaintext storage and no standby. Limebase encrypted its journal. Every workload verified the ledger and completed without busy retries.
+
+After the last timed commit (revision 12,310), the connected archive had reached 3,456 and the replica 1,951. After local ledger verification, the archive needed another 41.7 seconds and the replica 73.8 seconds. With both destinations disconnected, both stayed at revision 1. After reconnection the archive caught up in 72.7 seconds and the replica in 104.3 seconds. Each replica matched the writer across every row of customers, stock, orders and line items. The gaps reflect shared-disk contention and per-publication work in this test. A workload that continuously produces changes faster than these workers can copy them accumulates a growing recovery window. [Measurements by round](benchmarks/fixed-writer-2026-11-29.csv) · [Workload and ledger checks](../e2e/bench/commerce-fixed.ts)
+
+A separate named-database drill used the test Cloudflare R2 bucket. It blocked the bucket during a payment, restored connectivity, waited for the archived revision, killed the writer, and checked both ledger entries on an empty replacement disk. The gateway forwarded 51 requests during the run. The drill cleaned its unique test prefix. [Live R2 drill](../e2e/fixed-r2.ts)
 
 ### Failure drills by deployment size
 

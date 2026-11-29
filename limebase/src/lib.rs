@@ -161,6 +161,8 @@ pub struct Database {
     quorum_store: Option<(Arc<cluster::QuorumStore>, Path)>,
     #[cfg(not(target_arch = "wasm32"))]
     local_store: Option<Arc<object_store::local::LocalFileSystem>>,
+    #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
+    fixed_disk_lock: Option<Arc<std::fs::File>>,
     prefix: Path,
     key: [u8; 32],
     direct_storage: Arc<tokio::sync::OnceCell<()>>,
@@ -269,6 +271,8 @@ impl Database {
             quorum_store: None,
             #[cfg(not(target_arch = "wasm32"))]
             local_store: None,
+            #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
+            fixed_disk_lock: None,
             prefix,
             key,
             direct_storage: Default::default(),

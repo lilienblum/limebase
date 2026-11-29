@@ -18,6 +18,14 @@ impl Feed {
     async fn pending(&mut self) -> crate::Result<Option<PublishedChange>> {
         self.position.borrow_and_update();
         let state = self.state.upgrade().ok_or(Error::ReplicaWarming)?;
+        if state.control().fixed_writer.as_ref() == Some(&state.control().node) {
+            // The local DB is authoritative. A coalesced status notification may
+            // lag a returning replica; check its actual durable predecessor.
+            return state
+                .feed_cache
+                .change_after(&state.local, self.after)
+                .await;
+        }
         let tip = state.local_position().ok_or(Error::ReplicaWarming)?;
         if self.after == Some(tip) {
             return Ok(None);
@@ -57,7 +65,27 @@ impl Feed {
     }
 }
 
+/// Header that authenticates the archive identity of a fixed writer's stream.
+pub const ARCHIVE_PROOF: &str = "x-limebase-archive-proof";
+
 impl Cluster {
+    /// Fixed-writer transports include this proof with successful streams and
+    /// predecessor conflicts. Elected topologies use their existing wire protocol.
+    pub async fn stream_archive_proof(&self) -> Result<Option<String>> {
+        let state = &self.0.state;
+        if state.control().fixed_writer.is_none() {
+            return Ok(None);
+        }
+        ensure!(
+            state.elected.borrow().writer.is_some(),
+            "fixed writer unavailable"
+        );
+        Ok(Some(
+            archive::writer_proof(&state.local, state.name.as_ref().map(DatabaseName::as_str))
+                .await?,
+        ))
+    }
+
     pub async fn subscribe(
         &self,
         after: Option<Receipt>,
@@ -137,6 +165,24 @@ pub(super) async fn follow(state: &Shared, url: &Url, replica: &mut ReadReplica)
         .json(&replica.position())
         .send()
         .await?;
+    if state.control().fixed_writer.is_some()
+        && matches!(reply.status(), StatusCode::OK | StatusCode::CONFLICT)
+    {
+        let proof = reply
+            .headers()
+            .get(ARCHIVE_PROOF)
+            .context("fixed writer omitted archive identity")?
+            .to_str()?;
+        archive::bind_stream(
+            &state.local,
+            state.name.as_ref().map(DatabaseName::as_str),
+            proof,
+        )
+        .await?;
+    }
+    if reply.status() == StatusCode::CONFLICT {
+        return Err(Error::Conflict(replica.position().map_or(0, |r| r.revision)).into());
+    }
     ensure!(
         reply.status() == StatusCode::OK,
         "replication peer returned {}",

@@ -176,6 +176,7 @@ describe.serial("Filesystem cluster", () => {
           root,
           "--data-dir",
           join(root, "orders"),
+          "--bucket-election",
           "--node-url",
           "http://127.0.0.1:8080",
         ],

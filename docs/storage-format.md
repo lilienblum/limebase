@@ -1,6 +1,6 @@
 # Object storage and recovery
 
-A database consists of a storage prefix, the immutable objects published under it, and an externally held 32-byte encryption key. The archive bucket must support strongly consistent reads and atomic create-if-absent writes. A cluster that uses the bucket as its authoritative store also needs conditional replacement for its shared lease. Preserve the key separately from the bucket.
+A database consists of a storage prefix, the immutable objects published under it, and an externally held 32-byte encryption key. The archive bucket must support strongly consistent reads and atomic create-if-absent writes. In the default fixed-writer service the local journal is authoritative and the bucket receives a verified prefix asynchronously. Preserve the key separately from the bucket.
 
 ## Publication
 
@@ -45,7 +45,13 @@ An initial bulk load that grows a small database can publish a new ranged checkp
 
 The shared `checkpoint-hint-v1` locates a checkpoint. The signed `recovery-index-v1` describes which later objects supply changed ranges. On native servers, every 32nd patch revision schedules an index refresh after publication. A single background worker coalesces pending refreshes and reuses unchanged groups. A strong SQL read following local MVCC writes checks the latest slot and any external successors from its verified cursor. A reader checks the recorded receipts against the immutable slots and scans forward. Keep immutable recovery packs for the lifetime of the history. Open transactions and replica seeds can still reference packs from an older root. If a pack is lost, affected groups in one pinned root share a single verified replay. The local checkpoint index and replica range cache are disposable. [Recovery index schema](../limebase/proto/recovery.proto)
 
-## Quorum acknowledgments and the S3 archive
+## Fixed writer and asynchronous backup
+
+The fixed writer flushes its local journal before replying to SQL clients. Each read replica independently receives encrypted publications from revision one and verifies their predecessor before exposing the next local snapshot. The archive worker copies a complete group and its payloads, then publishes a signed confirmation under `archive/through/`. An established writer can keep committing while either destination is unavailable. Local disk space limits how long it can do so.
+
+With the original writer fenced, a replacement can reconstruct its journal from the archive. The offline `recover` command can also take a stopped replica as a source. It verifies overlapping revisions, checks the contiguous tail, and opens the SQL snapshot before installing the recovered directory. Its result can include acknowledged transactions that had reached the replica while R2 was unavailable. [Deployment and recovery](../README.md#recover-the-writer)
+
+## Experimental election deployments
 
 One or two servers can share the bucket as the write authority. Each acknowledgment covers a contiguous bucket history through that transaction, including the payloads needed to restore it. The lease update and each database’s writer epoch fence takeover. A cold replacement can recover every acknowledged transaction even if the previous writer’s volume is destroyed. A warmed `/replica/` can read during a bucket outage. A new strong read on `/` checks both the lease and the database head.
 
@@ -57,7 +63,7 @@ The service embeds OpenRaft 0.10.1. Each voter stores its log, term and vote in 
 
 A follower acknowledges an append after the log reaches stable storage. The leader can send that append while its local flush is in flight. The materialized state and applied cursor advance in one transaction. The durable commit cursor lets OpenRaft replay an interrupted application on restart. Large log bodies remain in redb during prefetch and are read as needed.
 
-The consensus log, snapshot encoding and voter registration identify the consensus engine. This WIP format requires fresh voter directories and enrollment when moving from raft-rs. The signed SQL archive keeps its existing publication and receipt format. [Cluster recovery](../README.md#serve-a-cluster)
+The consensus log, snapshot encoding and voter registration identify the consensus engine. This WIP format requires fresh voter directories and enrollment when moving from raft-rs. The signed SQL archive keeps its existing publication and receipt format. [Cluster recovery](../README.md#serve-a-writer-and-replicas)
 
 For objects larger than 4 MiB, the writer stages immutable chunks on the quorum. A single conditional log entry publishes the ordered chunk list. Readers see the complete object at its committed version. Abandoned uploads expire as the log advances. Each snapshot pins a redb read view. The first transfer materializes it into a temporary file shared by concurrent transfers. A lagging voter can install the checksummed snapshot in 256 KiB pieces while other voters continue exchanging heartbeats. The leader keeps the subsequent log entries during an active transfer and while the receiver makes progress replaying them. [Object publication](../limebase/src/quorum/blob.rs) · [Snapshot transfer](../limebase/src/quorum/snapshot.rs)
 
@@ -67,13 +73,13 @@ When voters are configured, the authoritative commit objects and the SQL writer 
 
 A new database records a signed initialization marker in the quorum after checking its archive. Registered voters can reopen an initialized database during a bucket outage. Disaster recovery into an empty quorum reconstructs the canonical groups, verifies their sequence, payloads and confirmed receipts, and opens the resulting SQL database before enabling the writer. A missing or conflicting group stops restoration. Loss of all voter disks limits recovery to the complete history available in S3. Keep the encryption key, database names and prefix with the backup. [Archive and recovery tests](../limebase/src/cluster/archive.rs)
 
-## Cluster ownership and replicas
+### Elected cluster ownership and replicas
 
 Application connection URLs and Rust type and file names have no version suffix. The SQL HTTP protocol retains its `/v1/pipeline` and `/v1/cursor` paths. Persisted formats and incompatible peer encodings have explicit identifiers so readers can detect a mismatch before applying state.
 
 In the shared-bucket configuration, one leader conditionally renews `cluster/v1/lease` for the deployment. The lease points to an immutable membership snapshot in `cluster/v1/directories/`. On takeover the successor publishes a writer epoch in each database’s own history. This fences the former writer and allows healthy databases to resume independently if another database is damaged. The cluster can replace a silent owner after observing six seconds without a renewed heartbeat. Replacing an owner that continues renewing during a network partition requires a majority of recorded voters. [Cluster state schema](../limebase/proto/cluster.proto) · [Election implementation](../limebase/src/cluster/election.rs)
 
-Replicas restore a verified snapshot, then stream published changes in order from the leader. A broken stream resumes from the last locally verified receipt after catching up from storage. During startup, a member can repair a damaged numbered slot on its own disk from the authority. Repair checks the signed seed and lineage before installing replacements and releasing local readers. A new member can serve an indexed replica read before its background download finishes. The database status route `GET /cluster/v1/status` reports `seed_download_complete`. Configure peer proxies to stream responses without buffering and allow idle intervals longer than the five-second heartbeat. [Deployment and client routing](../README.md#serve-a-cluster)
+Replicas restore a verified snapshot, then stream published changes in order from the leader. A broken stream resumes from the last locally verified receipt after catching up from storage. During startup, a member can repair a damaged numbered slot on its own disk from the authority. Repair checks the signed seed and lineage before installing replacements and releasing local readers. A new member can serve an indexed replica read before its background download finishes. The database status route `GET /cluster/v1/status` reports `seed_download_complete`. Configure peer proxies to stream responses without buffering and allow idle intervals longer than the five-second heartbeat. [Deployment and client routing](../README.md#serve-a-writer-and-replicas)
 
 ## Cleaning up unreachable uploads
 

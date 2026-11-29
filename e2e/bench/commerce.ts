@@ -19,6 +19,7 @@ type Options = {
   token?: string;
   rounds?: 1 | 2 | 3;
   checkoutWriters?: number[];
+  ordersPerWriterRound?: number;
   freshConnections?: boolean;
   readyReplica?: (catalogQuery: string) => Promise<string>;
   restartBeforeRequest?: (
@@ -403,6 +404,7 @@ export async function runCommerce({
   afterVerification,
   rounds = 3,
   checkoutWriters,
+  ordersPerWriterRound,
   freshConnections = false,
   readyReplica,
   restartBeforeRequest,
@@ -448,8 +450,16 @@ export async function runCommerce({
     };
   }
   const writers = checkoutWriters ?? [1, 8];
+  if (ordersPerWriterRound !== undefined) {
+    assert(checkoutWriters && isLoopback(endpoint(url)));
+    assert(
+      Number.isInteger(ordersPerWriterRound) &&
+        ordersPerWriterRound >= 1 &&
+        ordersPerWriterRound <= 4096,
+    );
+  }
   const sweepSamples = (writers: number) =>
-    Math.max(checkoutSamples, 8 * writers);
+    Math.max(ordersPerWriterRound ?? checkoutSamples, 8 * writers);
   if (checkoutWriters) {
     assert(isLoopback(endpoint(url)), "writer sweeps require a local fixture");
     assert(writers.length && new Set(writers).size === writers.length);
@@ -839,10 +849,7 @@ export async function runCommerce({
                           [2, 1, 1, 2],
                         );
                         if (checkoutWriters)
-                          assert(
-                            r.commitRevision,
-                            "missing quorum write receipt",
-                          );
+                          assert(r.commitRevision, "missing write receipt");
                         sqlMs = r.sqlMs;
                         break;
                       } catch (e) {

@@ -1,6 +1,5 @@
-//! The quorum is authoritative. R2 receives complete, immutable publication
-//! groups in order. A receipt is archived only after its payloads and group
-//! are durable. Restoring an empty quorum uses the same checks in reverse.
+//! R2 receives immutable publication groups in order from the authoritative
+//! disk or quorum. Restore verifies the same records and confirmed receipts.
 use std::{future::Future, sync::Arc, time::Instant};
 use uuid::Uuid;
 
@@ -13,6 +12,12 @@ use sha2::Sha256;
 
 use super::{IDLE_INTERVAL, Shared, TICK};
 use crate::{Database, History, Receipt, Record, commit_group, storage::Payload};
+
+mod fixed;
+pub(super) use fixed::{
+    WriterArchiveChanged, bind_backup, bind_stream, fixed_archive_id, prepare_fixed,
+    prepare_fixed_writer, writer_proof,
+};
 
 fn signature(db: &Database, purpose: &[u8], value: &[u8]) -> Bytes {
     let mut mac = Hmac::<Sha256>::new_from_slice(&db.key).expect("32-byte database key");
@@ -184,19 +189,51 @@ async fn archive_tip(db: &Database) -> Result<(Option<Record>, u64)> {
 
 // Keep the source's physical group boundary. Replaying the same group after a
 // lost PUT reply, failover, or interrupted restore produces identical bytes.
-async fn copy_next(
+pub(super) async fn copy_next(
     src: &Database,
     dst: &Database,
     previous: Option<&Record>,
     confirmed_through: u64,
 ) -> Result<Option<Record>> {
+    copy_group(src, dst, previous, confirmed_through, CopyMode::Exact).await
+}
+
+#[derive(PartialEq, Eq)]
+enum CopyMode {
+    Exact,
+    Reconcile,
+    PackBackup,
+}
+
+async fn copy_group(
+    src: &Database,
+    dst: &Database,
+    previous: Option<&Record>,
+    confirmed_through: u64,
+    mode: CopyMode,
+) -> Result<Option<Record>> {
     let start = previous
         .map_or(0, |r| r.receipt.revision)
         .checked_add(1)
         .context("archive revision overflow")?;
-    let Some(group) = src.physical_group(src.store.as_ref(), start).await? else {
+    let Some(mut group) = src.canonical_group(src.store.as_ref(), start).await? else {
         return Ok(None);
     };
+    if mode == CopyMode::PackBackup {
+        // The local journal can produce many small groups while a single bucket
+        // PUT is in flight. Pack already present slots up to the format boundary.
+        // A sparse workload publishes immediately, without a batching timer.
+        while group.slots.len() < commit_group::capacity(group.start) {
+            let next = group
+                .end()
+                .checked_add(1)
+                .context("archive revision overflow")?;
+            let Some(successor) = src.physical_group(src.store.as_ref(), next).await? else {
+                break;
+            };
+            group.slots.extend(successor.slots);
+        }
+    }
     let mut records = Vec::with_capacity(group.slots.len());
     for revision in start..=group.end() {
         let record = Record::decode(group.member(revision)?, revision)?;
@@ -229,12 +266,41 @@ async fn copy_next(
             immutable(dst, &record.path(&dst.prefix), bytes).await?;
         }
     }
-    let bytes = match group.slots.as_slice() {
-        [only] => only.clone(),
-        slots => commit_group::encode(dst, start, slots)?,
-    };
-    immutable(dst, &dst.canonical_record_path(start), bytes).await?;
-    dst.remember_publication(start, group.end());
+    let mut missing = start;
+    if mode == CopyMode::Reconcile {
+        // Replicas may have stored each revision separately even when the
+        // writer archived them in a single group. Compare logical records.
+        for record in &records {
+            let revision = record.receipt.revision;
+            match dst.record(revision).await? {
+                Some(existing) => {
+                    ensure!(
+                        existing == *record,
+                        "recovered writer differs from archive at revision {revision}"
+                    );
+                    missing = revision
+                        .checked_add(1)
+                        .context("archive revision overflow")?;
+                }
+                None => break,
+            }
+        }
+        for revision in missing.saturating_add(1)..=group.end() {
+            ensure!(
+                dst.record(revision).await?.is_none(),
+                "gap in recovered writer at {missing}"
+            );
+        }
+    }
+    if missing <= group.end() {
+        let slots = &group.slots[(missing - group.start) as usize..];
+        let bytes = match slots {
+            [only] => only.clone(),
+            slots => commit_group::encode(dst, missing, slots)?,
+        };
+        immutable(dst, &dst.canonical_record_path(missing), bytes).await?;
+        dst.remember_publication(missing, group.end());
+    }
     Ok(records.pop())
 }
 
@@ -291,36 +357,8 @@ pub(super) async fn prepare(
     }
     archive.claim_archive_storage(deployment.await?).await?;
     ensure_archive(archive, name, true).await?;
-    let (confirmed, _) = archive_tip(archive).await?;
-    let confirmed_through = confirmed.as_ref().map_or(0, |r| r.receipt.revision);
-    let last_group =
-        largest_after(archive, &archive.prefix.child("commits"), confirmed_through).await?;
-    let mut previous = None;
-    while let Some(next) =
-        copy_next(archive, authority, previous.as_ref(), confirmed_through).await?
-    {
-        previous = Some(next);
-    }
+    let previous = restore_archive(authority, archive, false).await?;
     let restored = previous.as_ref().map_or(0, |r| r.receipt.revision);
-    ensure!(
-        restored >= last_group && restored >= confirmed_through,
-        "gap in archived history after revision {restored}"
-    );
-    if let Some(known) = confirmed {
-        ensure!(
-            authority.receipt_at(known.receipt.revision).await? == Some(known.receipt),
-            "restore checkpoint differs"
-        );
-    }
-    if restored > 0 {
-        // Authenticate the reconstructed database before admitting SQL.
-        let tx = authority.begin().await?;
-        let mut rows = tx.query("SELECT count(*) FROM sqlite_schema", ()).await?;
-        ensure!(
-            rows.next().await?.is_some(),
-            "restored schema is unreadable"
-        );
-    }
     if authority
         .record(restored.checked_add(1).context("revision overflow")?)
         .await?
@@ -338,6 +376,76 @@ pub(super) async fn prepare(
     let bytes = Bytes::from(bytes);
     immutable(authority, &marker, bytes.clone()).await?;
     initialized(authority, &bytes)
+}
+
+async fn restore_archive(
+    authority: &Database,
+    archive: &Database,
+    reconcile_existing: bool,
+) -> Result<Option<Record>> {
+    let (confirmed, _) = archive_tip(archive).await?;
+    let confirmed_through = confirmed.as_ref().map_or(0, |r| r.receipt.revision);
+    let last_group =
+        largest_after(archive, &archive.prefix.child("commits"), confirmed_through).await?;
+    let mut previous = None;
+    while let Some(next) = copy_group(
+        archive,
+        authority,
+        previous.as_ref(),
+        confirmed_through,
+        if reconcile_existing {
+            CopyMode::Reconcile
+        } else {
+            CopyMode::Exact
+        },
+    )
+    .await?
+    {
+        previous = Some(next);
+    }
+    let restored = previous.as_ref().map_or(0, |r| r.receipt.revision);
+    ensure!(
+        restored >= last_group && restored >= confirmed_through,
+        "gap in archived history after revision {restored}"
+    );
+    if let Some(known) = confirmed {
+        ensure!(
+            authority.receipt_at(known.receipt.revision).await? == Some(known.receipt),
+            "restore checkpoint differs"
+        );
+    }
+    if reconcile_existing {
+        // A stopped replica can have a newer tail than R2. Verify it from
+        // the beginning of that suffix rather than trusting its tip or index.
+        let last_local = largest_after(authority, &authority.prefix.child("commits"), 0).await?;
+        let mut revision = restored;
+        while let Some(next) = authority
+            .record(revision.checked_add(1).context("revision overflow")?)
+            .await?
+        {
+            History::check_successor(previous.as_ref(), &next)?;
+            if let Payload::Patch(patch) = &next.payload {
+                patch.verify(authority, &next)?;
+            }
+            next.read_verified(authority).await?;
+            revision = next.receipt.revision;
+            previous = Some(next);
+        }
+        ensure!(
+            revision >= last_local,
+            "gap in recovered writer after revision {revision}"
+        );
+    }
+    if previous.is_some() {
+        // Authenticate the reconstructed database before admitting SQL.
+        let tx = authority.begin().await?;
+        let mut rows = tx.query("SELECT count(*) FROM sqlite_schema", ()).await?;
+        ensure!(
+            rows.next().await?.is_some(),
+            "restored schema is unreadable"
+        );
+    }
+    Ok(previous)
 }
 
 // Commit records have no wall-clock timestamp. A verified local position R
@@ -383,52 +491,72 @@ pub(super) async fn run(state: Arc<Shared>, authority: Database, archive: Databa
             Ok(role) => role.epoch,
             Err(_) => return,
         };
-        let backup = async {
-            let mut delay = TICK;
-            loop {
-                let result = publish(&state, &authority, &archive).await;
-                if let Err(err) = result {
-                    authority.warn(
-                        module_path!(),
-                        format_args!("Archive paused for {}: {err:#}", authority.prefix),
-                    );
-                }
-                tokio::time::sleep(delay).await;
-                delay = (delay * 2).min(IDLE_INTERVAL);
-            }
-        };
-        let observe = async {
-            let mut positions = state.position.subscribe();
-            loop {
-                if let Some(receipt) = *positions.borrow_and_update() {
-                    let mut progress = state.archive_progress.lock().unwrap();
-                    progress.applied = Some((receipt.revision, Instant::now()));
-                    progress.observe();
-                }
-                if positions.changed().await.is_err() {
-                    return;
-                }
-            }
-        };
         tokio::select! {
             biased;
             change = roles.wait_for(|r| r.epoch != epoch || r.writer.is_none()) => if change.is_err() { return },
-            () = backup => unreachable!(),
-            () = observe => return,
+            () = run_writer(&state, &authority, &archive, false) => return,
         }
         *state.archive_progress.lock().unwrap() = Progress::default();
     }
 }
 
-async fn publish(state: &Shared, authority: &Database, archive: &Database) -> Result<()> {
-    let quorum = state
-        .control()
-        .quorum
-        .as_ref()
-        .context("archive requires a quorum")?;
-    archive
-        .verify_archive_storage(quorum.archive_id().await?)
-        .await?;
+pub(super) async fn run_fixed(state: Arc<Shared>, authority: Database, archive: Database) {
+    run_writer(&state, &authority, &archive, true).await;
+}
+
+async fn run_writer(state: &Shared, authority: &Database, archive: &Database, fixed: bool) {
+    let backup = async {
+        let mut delay = TICK;
+        loop {
+            if let Err(err) = publish(state, authority, archive, fixed).await {
+                authority.warn(
+                    module_path!(),
+                    format_args!("Archive paused for {}: {err:#}", authority.prefix),
+                );
+            }
+            tokio::time::sleep(delay).await;
+            delay = (delay * 2).min(IDLE_INTERVAL);
+        }
+    };
+    let observe = async {
+        let mut positions = state.position.subscribe();
+        loop {
+            if let Some(receipt) = *positions.borrow_and_update() {
+                let mut progress = state.archive_progress.lock().unwrap();
+                progress.applied = Some((receipt.revision, Instant::now()));
+                progress.observe();
+            }
+            if positions.changed().await.is_err() {
+                return;
+            }
+        }
+    };
+    tokio::select! {
+        () = backup => unreachable!(),
+        () = observe => (),
+    }
+}
+
+async fn publish(
+    state: &Shared,
+    authority: &Database,
+    archive: &Database,
+    fixed: bool,
+) -> Result<()> {
+    let id = if fixed {
+        fixed_archive_id(authority, state.name.as_ref().map(|n| n.as_str()))
+            .await?
+            .context("fixed writer has no backup identity")?
+    } else {
+        state
+            .control()
+            .quorum
+            .as_ref()
+            .context("archive requires a quorum")?
+            .archive_id()
+            .await?
+    };
+    archive.verify_archive_storage(id).await?;
     ensure_archive(
         archive,
         state.name.as_ref().map(|name| name.as_str()),
@@ -439,7 +567,7 @@ async fn publish(state: &Shared, authority: &Database, archive: &Database) -> Re
     if let Some(ref record) = tip {
         ensure!(
             authority.record(record.receipt.revision).await?.as_ref() == Some(record),
-            "archive diverges from quorum history"
+            "archive diverges from writer history"
         );
         advance_hint(archive, hint, record.receipt.revision).await;
     }
@@ -448,10 +576,29 @@ async fn publish(state: &Shared, authority: &Database, archive: &Database) -> Re
         .lock()
         .unwrap()
         .confirm(tip.as_ref().map_or(0, |r| r.receipt.revision));
+    if fixed {
+        // A crash after writing a group can leave its confirmation missing.
+        // A manually recovered writer can group those same revisions differently.
+        // Keep the existing object and confirm its exact verified contents.
+        while let Some(next) = pending_archive_group(authority, archive, tip.as_ref()).await? {
+            confirm_receipt(archive, &next).await?;
+            state
+                .archive_progress
+                .lock()
+                .unwrap()
+                .confirm(next.receipt.revision);
+            tip = Some(next);
+        }
+    }
     let mut changes = authority.subscribe_publications();
     loop {
         changes.borrow_and_update();
-        let Some(next) = copy_next(authority, archive, tip.as_ref(), 0).await? else {
+        let mode = if fixed {
+            CopyMode::PackBackup
+        } else {
+            CopyMode::Exact
+        };
+        let Some(next) = copy_group(authority, archive, tip.as_ref(), 0, mode).await? else {
             // Writes through another handle or a cancelled notification can
             // still advance the authoritative store.
             let _ = tokio::time::timeout(IDLE_INTERVAL, changes.changed()).await;
@@ -468,6 +615,35 @@ async fn publish(state: &Shared, authority: &Database, archive: &Database) -> Re
         advance_hint(archive, previous, receipt.revision).await;
         tip = Some(next);
     }
+}
+
+async fn pending_archive_group(
+    authority: &Database,
+    archive: &Database,
+    tip: Option<&Record>,
+) -> Result<Option<Record>> {
+    let start = tip
+        .map_or(0, |r| r.receipt.revision)
+        .checked_add(1)
+        .context("archive revision overflow")?;
+    let Some(group) = archive
+        .physical_group(archive.store.as_ref(), start)
+        .await?
+    else {
+        return Ok(None);
+    };
+    let mut previous = tip.cloned();
+    for revision in start..=group.end() {
+        let record = Record::decode(group.member(revision)?, revision)?;
+        History::check_successor(previous.as_ref(), &record)?;
+        ensure!(
+            authority.record(revision).await?.as_ref() == Some(&record),
+            "unconfirmed archive group differs from writer at revision {revision}"
+        );
+        record.read_verified(archive).await?;
+        previous = Some(record);
+    }
+    Ok(previous)
 }
 
 #[cfg(test)]

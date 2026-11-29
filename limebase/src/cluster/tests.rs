@@ -89,7 +89,7 @@ fn preferred_leaders_validate_and_normalize_advertised_addresses() -> Result<()>
             "invalid preferred leader URL",
         ),
     ] {
-        let mut config = ClusterConfig::new(node.clone(), directory.path(), "peers");
+        let mut config = ClusterConfig::bucket_election(node.clone(), directory.path(), "peers");
         config.preferred_leaders = addresses
             .into_iter()
             .map(Url::parse)
@@ -139,7 +139,7 @@ async fn simultaneous_stream_failures_wake_the_shared_election_once() -> Result<
         "notes".into(),
         [7; 32],
     );
-    let cluster = Cluster::open(
+    let cluster = Cluster::open_with_bucket_election(
         authority,
         directory.path(),
         Url::parse("http://127.0.0.1:1/")?,
@@ -206,7 +206,7 @@ async fn same_term_readoption_replaces_the_hrana_writer_and_expires_its_sessions
     let authority = Database::new(store.clone(), "notes".into(), [17; 32]);
     let member = Cluster::open_configured(
         authority.clone(),
-        ClusterConfig::single_node(directory.path().to_owned())?,
+        ClusterConfig::single_node_bucket_election(directory.path().to_owned())?,
     )?;
     let mut roles = member.0.state.elected.subscribe();
     let app = TowerToHyperService::new(member.router("client".into())?);

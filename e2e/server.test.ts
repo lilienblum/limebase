@@ -49,6 +49,7 @@ test("the default command serves and exposes only deployment settings", async ()
     "--database",
     "--listen",
     "--node-url",
+    "--writer-url",
     "--storage-prefix",
     "--s3",
     "--data-dir",
@@ -76,6 +77,13 @@ test("the default command serves and exposes only deployment settings", async ()
     const result = await Bun.$`${binary} ${retired}`.quiet().nothrow();
     expect(result.exitCode).toBe(2);
   }
+});
+
+test("a standalone writer rejects a misplaced persistent directory flag", async () => {
+  const { root, start } = await workspace("standalone-disk");
+  await expect(
+    start(["--cluster-local-dir", join(root, "retained")]),
+  ).rejects.toThrow(/use --data-dir/);
 });
 
 test("CLI requires a 32-byte key in standard padded Base64", async () => {

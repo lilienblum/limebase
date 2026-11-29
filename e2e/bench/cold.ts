@@ -50,7 +50,7 @@ test(
       const [a, b, ...addresses] = nodeAddresses(runs + 2);
       const clusterToken = "cluster-integration-test";
       const createNode = (url: string, cwd: string, childEnv = env) =>
-        start(["--s3", "--node-url", url], {
+        start(["--s3", "--bucket-election", "--node-url", url], {
           listen: new URL(url).host,
           cwd,
           env: childEnv,

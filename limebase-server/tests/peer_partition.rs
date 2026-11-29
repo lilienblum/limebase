@@ -98,8 +98,11 @@ async fn one_way_majority_replaces_a_live_writer_but_a_single_voter_cannot() -> 
     let store = Arc::new(InMemory::new());
     let db = || Database::new(store.clone(), Path::from("partition"), [42; 32]);
     let open = |i: usize| {
-        let mut config =
-            ClusterConfig::new(urls[i].clone(), root.path().join(i.to_string()), "peers");
+        let mut config = ClusterConfig::bucket_election(
+            urls[i].clone(),
+            root.path().join(i.to_string()),
+            "peers",
+        );
         // B is first choice but cannot replace a live owner without a majority.
         config.preferred_leaders = vec![urls[1].clone(), urls[2].clone()];
         Cluster::open_configured(db(), config)
@@ -293,7 +296,7 @@ async fn a_fresh_node_waits_for_bucket_discovery_while_the_existing_member_serve
         store.clone(),
         ThrottleConfig::default(),
     ));
-    let primary = Cluster::open(
+    let primary = Cluster::open_with_bucket_election(
         Database::new(primary_store.clone(), prefix.clone(), [10; 32]),
         root.path().join("writer"),
         origin.join("apps/west/db")?,
@@ -308,7 +311,7 @@ async fn a_fresh_node_waits_for_bucket_discovery_while_the_existing_member_serve
             ..Default::default()
         },
     );
-    let cold = Cluster::open(
+    let cold = Cluster::open_with_bucket_election(
         Database::new(Arc::new(slow), prefix, [10; 32]),
         root.path().join("cold"),
         cold_url.clone(),

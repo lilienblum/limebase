@@ -135,7 +135,7 @@ describe.serial("RustFS", () => {
           LIMEBASE_STORAGE_ENDPOINT: gate.url.origin,
         },
       );
-      const { url } = await start(["--s3"]);
+      const { url } = await start(["--s3", "--bucket-election"]);
       const origin = await execute(
         url,
         "CREATE TABLE counter AS SELECT 0 AS n",
@@ -213,7 +213,9 @@ describe.serial("RustFS", () => {
       );
       const [url] = nodeAddresses(1);
       if (mode === "standalone") {
-        await start(["--s3"], { listen: new URL(url).host });
+        await start(["--s3", "--bucket-election"], {
+          listen: new URL(url).host,
+        });
         await eventually(() => execute(url, "SELECT 1"));
       } else {
         await startNode(url);

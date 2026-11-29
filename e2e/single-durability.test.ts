@@ -23,9 +23,12 @@ test(
       const directory = join(ws.root, "disk");
       const [url] = nodeAddresses(1);
       const start = () =>
-        ws.start(["--s3", "--cluster-local-dir", directory], {
-          listen: new URL(url).host,
-        });
+        ws.start(
+          ["--s3", "--bucket-election", "--cluster-local-dir", directory],
+          {
+            listen: new URL(url).host,
+          },
+        );
       const ordered = "SELECT id, cents FROM payments ORDER BY id";
       const ledger = async (replica = false, minimum?: string) =>
         (
@@ -107,9 +110,12 @@ test(
       const app = balancedSqlUrl(live);
       // startNode uses this same persistent directory when the original returns.
       const disk = join(ws.nodeDir(first), "replica");
-      const original = await ws.start(["--s3", "--cluster-local-dir", disk], {
-        listen: new URL(first).host,
-      });
+      const original = await ws.start(
+        ["--s3", "--bucket-election", "--cluster-local-dir", disk],
+        {
+          listen: new URL(first).host,
+        },
+      );
       await eventually(() => execute(app, "SELECT 1"));
       await execute(app, "CREATE TABLE notes(body TEXT)");
       await execute(app, "INSERT INTO notes VALUES ('before expansion')");

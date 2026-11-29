@@ -61,7 +61,7 @@ async fn a_cached_member_can_supply_a_newer_directory_for_routing() -> Result<()
         },
     ));
     let root = tempfile::tempdir()?;
-    let cold = Cluster::open(
+    let cold = Cluster::open_with_bucket_election(
         Database::new(blocked, object_store::path::Path::from("notes"), [8; 32]),
         root.path(),
         base.join("cold/")?,

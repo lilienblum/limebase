@@ -26,57 +26,59 @@ pub(crate) fn control_routes(
     token: Arc<String>,
     include_status: bool,
 ) -> Router {
-    let mut routes = Router::new()
-        .route(
-            "/cluster/v1/identity",
-            get(|State(node): State<Coordinator>| async move { Json(node.identity()) }),
-        )
-        .route(
-            "/cluster/v1/observe",
-            post(|State(node): State<Coordinator>, Json(probe)| async move {
-                node.observe(probe).await
-            }),
-        )
-        .route(
-            "/cluster/v1/coordinator",
-            get(|State(node): State<Coordinator>| async move {
-                node.writer()
-                    .map(Json)
-                    .ok_or(StatusCode::SERVICE_UNAVAILABLE)
-            }),
-        )
-        .route(
-            "/cluster/v1/vote",
-            post(|State(node): State<Coordinator>, Json(vote)| async move { node.vote(vote) }),
-        )
-        .route(
-            "/cluster/v1/directory",
-            get(|State(node): State<Coordinator>| async move { node.directory().map(Json) }),
-        )
-        .route(
-            "/cluster/v1/join",
-            post(
-                |State(node): State<Coordinator>, Json(arrival)| async move {
-                    node.join(arrival).await.map(Json)
-                },
-            ),
-        )
-        .route(
-            "/cluster/v1/leave",
-            post(
-                |State(node): State<Coordinator>, Json(arrival)| async move {
-                    node.depart(arrival).await
-                },
-            ),
-        )
-        .route(
-            "/cluster/v1/endorse",
-            post(
-                |State(node): State<Coordinator>, Json(proposal)| async move {
-                    node.endorse(proposal).await.map(Json)
-                },
-            ),
-        );
+    let mut routes = Router::new().route(
+        "/cluster/v1/identity",
+        get(|State(node): State<Coordinator>| async move { Json(node.identity()) }),
+    );
+    if !node.fixed() {
+        routes = routes
+            .route(
+                "/cluster/v1/observe",
+                post(|State(node): State<Coordinator>, Json(probe)| async move {
+                    node.observe(probe).await
+                }),
+            )
+            .route(
+                "/cluster/v1/coordinator",
+                get(|State(node): State<Coordinator>| async move {
+                    node.writer()
+                        .map(Json)
+                        .ok_or(StatusCode::SERVICE_UNAVAILABLE)
+                }),
+            )
+            .route(
+                "/cluster/v1/vote",
+                post(|State(node): State<Coordinator>, Json(vote)| async move { node.vote(vote) }),
+            )
+            .route(
+                "/cluster/v1/directory",
+                get(|State(node): State<Coordinator>| async move { node.directory().map(Json) }),
+            )
+            .route(
+                "/cluster/v1/join",
+                post(
+                    |State(node): State<Coordinator>, Json(arrival)| async move {
+                        node.join(arrival).await.map(Json)
+                    },
+                ),
+            )
+            .route(
+                "/cluster/v1/leave",
+                post(
+                    |State(node): State<Coordinator>, Json(arrival)| async move {
+                        node.depart(arrival).await
+                    },
+                ),
+            )
+            .route(
+                "/cluster/v1/endorse",
+                post(
+                    |State(node): State<Coordinator>, Json(proposal)| async move {
+                        node.endorse(proposal).await.map(Json)
+                    },
+                ),
+            );
+    }
     if node.has_quorum() {
         routes = routes
             .route(
@@ -217,14 +219,27 @@ async fn subscribe(
     State(db): State<Cluster>,
     Json(after): Json<Option<Receipt>>,
 ) -> Result<Response, (StatusCode, String)> {
-    let stream = db.subscribe(after).await?;
-    Ok((
-        [
-            (header::CONTENT_TYPE, "application/octet-stream"),
-            (header::CACHE_CONTROL, "no-store, no-transform"),
-            (header::HeaderName::from_static("x-accel-buffering"), "no"),
-        ],
-        Body::from_stream(stream),
-    )
-        .into_response())
+    let proof = db
+        .stream_archive_proof()
+        .await
+        .map_err(|err| (StatusCode::SERVICE_UNAVAILABLE, err.to_string()))?;
+    let mut response = match db.subscribe(after).await {
+        Ok(stream) => (
+            [
+                (header::CONTENT_TYPE, "application/octet-stream"),
+                (header::CACHE_CONTROL, "no-store, no-transform"),
+                (header::HeaderName::from_static("x-accel-buffering"), "no"),
+            ],
+            Body::from_stream(stream),
+        )
+            .into_response(),
+        Err(err) => err.into_response(),
+    };
+    if let Some(proof) = proof {
+        response.headers_mut().insert(
+            crate::cluster::ARCHIVE_PROOF,
+            proof.parse().expect("hex proof header"),
+        );
+    }
+    Ok(response)
 }

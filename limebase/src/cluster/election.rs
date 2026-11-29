@@ -84,7 +84,7 @@ pub struct Writer {
     pub(super) node: String,
     pub(super) id: Uuid,
     pub(super) deployment: String,
-    pub(super) epoch: Receipt,
+    pub(crate) epoch: Receipt,
 }
 
 impl Control {
@@ -134,9 +134,13 @@ impl Control {
                 .collect();
             member_names(node, &peers)
         };
-        let leader = view.leader.as_ref().filter(|_| fresh).map(|url| {
-            database.map_or_else(|| url.to_string(), |db| db.database_url(url).to_string())
-        });
+        let leader = self
+            .fixed_writer
+            .as_ref()
+            .or_else(|| view.leader.as_ref().filter(|_| fresh))
+            .map(|url| {
+                database.map_or_else(|| url.to_string(), |db| db.database_url(url).to_string())
+            });
         let position = database.and_then(Shared::local_position);
         let (archived_revision, oldest_unarchived_observed_ms) = database
             .filter(|db| db.elected.borrow().writer.is_some())
@@ -307,7 +311,9 @@ impl Shared {
             let role = self.elected.borrow();
             (role.epoch?, role.writer.clone()?)
         };
-        self.verify_writer(term, &db, epoch, TICK).await.ok()?;
+        if self.control().fixed_writer.is_none() {
+            self.verify_writer(term, &db, epoch, TICK).await.ok()?;
+        }
         Some(epoch)
     }
 
@@ -379,7 +385,7 @@ impl Cluster {
 
     pub async fn leader_ready(&self) -> bool {
         let state = &self.0.state;
-        if state.control().quorum.is_some() {
+        if state.control().quorum.is_some() || state.control().fixed_writer.is_some() {
             return match tokio::time::timeout(TICK, self.route()).await {
                 Ok(Ok(Route::Local { .. })) => true,
                 Ok(Ok(Route::Remote(url))) => state.serving_writer(&url, None).await,

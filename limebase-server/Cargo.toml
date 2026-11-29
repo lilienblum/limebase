@@ -20,6 +20,8 @@ replication-tls = [
 ]
 s3 = ["limebase/s3", "object_store/aws", "replication-tls"]
 bench-s3-trace = ["s3", "dep:async-trait"]
+# Builds the earlier election deployments for comparison and failover drills.
+elections = []
 
 [dependencies]
 anyhow = "1"

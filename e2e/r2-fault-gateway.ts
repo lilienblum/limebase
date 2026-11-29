@@ -4,7 +4,7 @@ import { cloudSettings, storageConnection, storageScope } from "./storage";
 // Re-sign the loopback storage request for R2 after validating the object scope.
 // Once blocked, this gateway returns locally before sending any request to R2.
 export async function withR2FaultGateway(
-  name: "pair" | "quorum",
+  name: "pair" | "quorum" | "fixed",
   requestLimit: number,
   run: (
     env: NodeJS.ProcessEnv,

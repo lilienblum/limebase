@@ -55,6 +55,17 @@ enum Command {
         #[command(flatten)]
         target: DatabaseTarget,
     },
+    /// Reconstruct a new writer directory from its archive and a stopped read replica.
+    Recover {
+        #[command(flatten)]
+        target: DatabaseTarget,
+        /// Local directory used by the stopped replica.
+        #[arg(long)]
+        from_replica_dir: PathBuf,
+        /// Destination for the recovered writer. Each database needs a fresh directory.
+        #[arg(long)]
+        cluster_local_dir: PathBuf,
+    },
     /// Inspect tracked uploads and optionally remove unreachable payloads.
     Cleanup {
         #[command(flatten)]
@@ -77,17 +88,36 @@ struct Serve {
     /// This node's directly reachable HTTP(S) base URL, including its mount path.
     #[arg(long)]
     node_url: Option<reqwest::Url>,
+    /// Follow this fixed writer. Omit on the writer itself.
+    #[arg(long, value_name = "URL", requires = "node_url")]
+    writer_url: Option<reqwest::Url>,
+    /// Run the shared-bucket election deployment.
+    #[cfg(feature = "elections")]
+    #[arg(long, conflicts_with_all = ["writer_url", "voters"])]
+    bucket_election: bool,
     /// Prefer this member's advertised URL in elections. Repeat in priority order on every node.
-    #[arg(long = "preferred-leader", value_name = "URL", requires = "node_url")]
+    #[cfg(feature = "elections")]
+    #[arg(
+        long = "preferred-leader",
+        value_name = "URL",
+        requires = "node_url",
+        conflicts_with = "writer_url"
+    )]
     preferred_leaders: Vec<reqwest::Url>,
     /// A data-bearing Raft voter URL. Repeat for each voter in a fixed odd group of three or more.
-    /// For one or two servers on S3, omit this flag to confirm each write in the bucket.
-    #[arg(long = "voter", value_name = "URL", requires = "node_url")]
+    #[cfg(feature = "elections")]
+    #[arg(
+        long = "voter",
+        value_name = "URL",
+        requires = "node_url",
+        conflicts_with = "writer_url"
+    )]
     voters: Vec<reqwest::Url>,
     /// Enroll this fresh disk at a lost voter's URL using a surviving majority.
+    #[cfg(feature = "elections")]
     #[arg(long, requires = "voters", value_name = "OLD_ID")]
     replace_voter: Option<u64>,
-    /// Directory for this node's identity and local replica (default: ./replica).
+    /// Persistent writer or replica directory (default: ./replica).
     #[arg(long)]
     cluster_local_dir: Option<PathBuf>,
 }
@@ -140,6 +170,23 @@ async fn main() -> Result<()> {
         Some(Command::Query { sql, target, url }) => tools::query(sql, target, url).await?,
         Some(Command::Dump { file, target }) => transfer::dump(&file, target).await?,
         Some(Command::Import { file, target }) => transfer::import(&file, target).await?,
+        Some(Command::Recover {
+            target,
+            from_replica_dir,
+            cluster_local_dir,
+        }) => {
+            let position = limebase::cluster::Cluster::recover_from_replica(
+                &target.open()?,
+                target.database.as_ref(),
+                &from_replica_dir,
+                &cluster_local_dir,
+            )
+            .await?;
+            println!(
+                "Recovered through revision {}",
+                position.map_or(0, |r| r.revision)
+            );
+        }
         Some(Command::Cleanup { target, apply }) => {
             let report = target.open()?.cleanup_uploads(apply).await?;
             println!(
@@ -154,6 +201,22 @@ async fn main() -> Result<()> {
 
 impl Serve {
     fn service_config(self) -> Result<LimebaseConfig> {
+        #[cfg(feature = "s3")]
+        let backed_up = self.storage.s3;
+        #[cfg(not(feature = "s3"))]
+        let backed_up = false;
+        ensure!(
+            self.cluster_local_dir.is_none() || backed_up || self.node_url.is_some(),
+            "use --data-dir to select the persistent disk for a standalone server; --cluster-local-dir requires --s3 or --node-url"
+        );
+        #[cfg(feature = "elections")]
+        let elect = self.bucket_election;
+        #[cfg(not(feature = "elections"))]
+        let elect = false;
+        ensure!(
+            !elect || backed_up || self.node_url.is_some(),
+            "bucket elections require --s3 or --node-url"
+        );
         let connection = self.storage.connect()?;
         let prefix = self.storage.prefix()?;
         let token = env_setting("LIMEBASE_AUTH_TOKEN")?;
@@ -163,22 +226,35 @@ impl Serve {
         let mut peer = if let Some(url) = self.node_url {
             let secret = env::var("LIMEBASE_REPLICATION_TOKEN")
                 .context("set LIMEBASE_REPLICATION_TOKEN for cluster traffic")?;
-            Some(ClusterConfig::new(url, directory, secret))
-        } else {
-            #[cfg(feature = "s3")]
-            if self.storage.s3 {
-                Some(ClusterConfig::single_node(directory)?)
+            Some(if elect {
+                ClusterConfig::bucket_election(url, directory, secret)
             } else {
-                None
-            }
-            #[cfg(not(feature = "s3"))]
+                ClusterConfig::new(url, directory, secret)
+            })
+        } else if backed_up {
+            Some(if elect {
+                ClusterConfig::single_node_bucket_election(directory)?
+            } else {
+                ClusterConfig::single_node(directory)?
+            })
+        } else {
             None
         };
         if let Some(peer) = &mut peer {
             peer.transport = Some(cli_peer_transport()?);
-            peer.preferred_leaders = self.preferred_leaders;
-            peer.voters = self.voters;
-            peer.replace_voter = self.replace_voter;
+            peer.writer_url = self.writer_url;
+            #[cfg(feature = "elections")]
+            {
+                ensure!(
+                    self.preferred_leaders.is_empty()
+                        || self.bucket_election
+                        || !self.voters.is_empty(),
+                    "preferred leaders require elections"
+                );
+                peer.preferred_leaders = self.preferred_leaders;
+                peer.voters = self.voters;
+                peer.replace_voter = self.replace_voter;
+            }
         } else {
             config.checkpoint_index = Some("limebase-checkpoint-index".into());
         }

@@ -2,6 +2,11 @@
 use super::*;
 
 impl Coordinator {
+    #[cfg(feature = "http")]
+    pub(crate) fn fixed(&self) -> bool {
+        self.0.state.fixed_writer.is_some()
+    }
+
     /// Whether this transport needs to register the two authenticated quorum peer routes.
     pub fn has_quorum(&self) -> bool {
         self.0.state.quorum.is_some()
@@ -87,6 +92,8 @@ impl Coordinator {
         };
         let ClusterConfig {
             mut node_url,
+            mut writer_url,
+            bucket_election,
             replica_directory,
             preferred_leaders,
             replication_token,
@@ -101,18 +108,40 @@ impl Coordinator {
             !single_node || preferred_leaders.is_empty(),
             "preferred leaders require a multi-node cluster"
         );
+        let fixed = quorum.is_none() && !bucket_election;
+        ensure!(
+            fixed || writer_url.is_none(),
+            "fixed writer URL conflicts with an elected topology"
+        );
+        ensure!(
+            !fixed || preferred_leaders.is_empty(),
+            "preferred leaders require an elected topology"
+        );
+        if let Some(url) = &mut writer_url {
+            discovery::normalize(url).context("invalid fixed writer URL")?;
+            ensure!(
+                url != &node_url,
+                "a replica must point to a different writer"
+            );
+            ensure!(!single_node, "standalone writer cannot specify an upstream");
+        }
         let deployment = deployment_prefix.to_string();
         let coordination = quorum.as_ref().map(|store| {
             authority.on_replicated_store(store, object_store::path::Path::from("coordination"))
         });
-        let election = ClusterElection::new(
-            coordination.as_ref().unwrap_or(authority),
-            deployment_prefix,
-            node_url.to_string(),
-            FAILOVER,
-        )?;
+        let election = (!fixed)
+            .then(|| {
+                ClusterElection::new(
+                    coordination.as_ref().unwrap_or(authority),
+                    deployment_prefix,
+                    node_url.to_string(),
+                    FAILOVER,
+                )
+            })
+            .transpose()?;
         let id = discovery::node_id(&replica_directory)?;
         let state = Arc::new(Control {
+            fixed_writer: fixed.then(|| writer_url.unwrap_or_else(|| node_url.clone())),
             authority_root: authority.clone(),
             quorum,
             preferred_leaders: leader_ranks,
@@ -135,8 +164,11 @@ impl Coordinator {
             sql_client: transport.sql,
             elected: watch::Sender::new(Elected::default()),
         });
-        let mut tasks = vec![tokio::spawn(elect(state.clone(), election))];
-        if !single_node {
+        let mut tasks = Vec::new();
+        if let Some(election) = election {
+            tasks.push(tokio::spawn(elect(state.clone(), election)));
+        }
+        if !fixed && !single_node {
             tasks.extend([
                 tokio::spawn(monitor_writer(state.clone())),
                 tokio::spawn(discovery::discover(state.clone())),

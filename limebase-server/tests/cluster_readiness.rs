@@ -75,14 +75,9 @@ async fn bucket_durability_rejects_sql_when_its_epoch_check_stalls() -> Result<(
     db.execute("CREATE TABLE notes (id INTEGER)", ()).await?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let url = Url::parse(&format!("http://{}", listener.local_addr()?))?;
-    let cluster = Cluster::open_with_transport(
-        db,
-        root.path(),
-        url.clone(),
-        "peers".into(),
-        PeerTransport::from_builder(PeerTransport::direct_builder)?,
-    )
-    .await?;
+    let mut config = limebase::ClusterConfig::bucket_election(url.clone(), root.path(), "peers");
+    config.transport = Some(PeerTransport::from_builder(PeerTransport::direct_builder)?);
+    let cluster = Cluster::open_configured(db, config)?;
     let server = member(listener, &cluster).await?;
     let client = Client::new();
     wait_ready(&client, &url, "ready/leader").await?;
@@ -159,7 +154,8 @@ async fn leader_sql_stops_when_lease_renewals_stall() -> Result<()> {
     let db = Database::new(store.clone(), Path::from("lease-expiry"), [42; 32]);
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let url = Url::parse(&format!("http://{}", listener.local_addr()?))?;
-    let cluster = Cluster::open(db, root.path(), url.clone(), "peers".into()).await?;
+    let cluster =
+        Cluster::open_with_bucket_election(db, root.path(), url.clone(), "peers".into()).await?;
     let server = member(listener, &cluster).await?;
     let client = Client::new();
     wait_ready(&client, &url, "ready/leader").await?;
@@ -205,7 +201,8 @@ async fn local_disk_loss_withdraws_readiness_until_the_snapshot_verifies_again()
         .await?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let url = Url::parse(&format!("http://{}", listener.local_addr()?))?;
-    let cluster = Cluster::open(db, root.path(), url.clone(), "peers".into()).await?;
+    let cluster =
+        Cluster::open_with_bucket_election(db, root.path(), url.clone(), "peers".into()).await?;
     let server = member(listener, &cluster).await?;
     let client = Client::new();
     wait_ready(&client, &url, "ready/leader").await?;
@@ -316,7 +313,9 @@ async fn restart_repairs_a_truncated_mirror_slot_after_authority_recovers() -> R
     store.put(&slot, original.slice(..2).into()).await?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let url = Url::parse(&format!("http://{}", listener.local_addr()?))?;
-    let node = Cluster::open(authority, root.path(), url.clone(), "peers".into()).await?;
+    let node =
+        Cluster::open_with_bucket_election(authority, root.path(), url.clone(), "peers".into())
+            .await?;
     let server = member(listener, &node).await?;
     let id = node.node_id();
     let client = Client::new();
@@ -384,7 +383,7 @@ async fn restarted_member_recovers_missed_epochs_without_sql_or_a_peer_stream() 
     store.put(&missing, valid.into()).await?;
 
     // Start only the background tasks: no HTTP listener, SQL requests or live peers.
-    let node = Cluster::open(
+    let node = Cluster::open_with_bucket_election(
         authority,
         root.path(),
         Url::parse("http://127.0.0.1:1")?,
@@ -435,7 +434,7 @@ async fn follower_recovers_a_missing_historical_replay_payload_from_the_bucket()
     let follower_listener = TcpListener::bind("127.0.0.1:0").await?;
     let writer_url = Url::parse(&format!("http://{}", writer_listener.local_addr()?))?;
     let follower_url = Url::parse(&format!("http://{}", follower_listener.local_addr()?))?;
-    let writer = Cluster::open(
+    let writer = Cluster::open_with_bucket_election(
         source,
         writer_dir.path(),
         writer_url.clone(),
@@ -469,7 +468,7 @@ async fn follower_recovers_a_missing_historical_replay_payload_from_the_bucket()
         .await?;
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
 
-    let follower = Cluster::open(
+    let follower = Cluster::open_with_bucket_election(
         database(),
         follower_dir.path(),
         follower_url.clone(),
@@ -522,7 +521,7 @@ async fn cold_node_reads_from_storage_and_keeps_batons_on_their_owner() -> Resul
         Ok(Url::parse(&format!("http://{}", listener.local_addr()?))?)
     };
     let (fast_url, slow_url) = (url(&fast_listener)?, url(&slow_listener)?);
-    let fast = Cluster::open(
+    let fast = Cluster::open_with_bucket_election(
         source,
         root.path().join("fast"),
         fast_url.clone(),
@@ -541,7 +540,7 @@ async fn cold_node_reads_from_storage_and_keeps_batons_on_their_owner() -> Resul
     std::fs::create_dir_all(&seed_dir)?;
     std::fs::write(seed_dir.join("base"), b"incomplete local state")?;
     let connection = Arc::new(ThrottledStore::new(store, ThrottleConfig::default()));
-    let slow = Cluster::open(
+    let slow = Cluster::open_with_bucket_election(
         db(connection.clone()),
         &slow_dir,
         slow_url.clone(),
@@ -697,7 +696,7 @@ async fn forwarded_sql_on_a_stalled_follower_reads_the_writer_and_confirms_its_c
     let database = || Database::new(store.clone(), Path::from("sync"), [42; 32]);
     let primary_listener = TcpListener::bind("127.0.0.1:0").await?;
     let primary_url = Url::parse(&format!("http://{}", primary_listener.local_addr()?))?;
-    let primary = Cluster::open(
+    let primary = Cluster::open_with_bucket_election(
         database(),
         root.path().join("a"),
         primary_url.clone(),
@@ -734,7 +733,7 @@ async fn forwarded_sql_on_a_stalled_follower_reads_the_writer_and_confirms_its_c
 
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let url = Url::parse(&format!("http://{}", listener.local_addr()?))?;
-    let follower = Cluster::open(
+    let follower = Cluster::open_with_bucket_election(
         database(),
         root.path().join("b"),
         url.clone(),

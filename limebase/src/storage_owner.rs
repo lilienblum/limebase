@@ -1,5 +1,6 @@
-//! A direct database and a Raft archive have incompatible writers. Both claim
-//! the same immutable object before their first mutation in a storage prefix.
+//! Direct databases and backup archives claim an immutable owner before their
+//! first mutation. A nil UUID identifies a direct database, a random v4 UUID
+//! a voter archive, and a custom v8 UUID a fixed-writer archive.
 use bytes::Bytes;
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
@@ -76,7 +77,7 @@ impl Database {
             .get_or_try_init(|| async {
                 if !self.claim_owner(Uuid::nil()).await?.is_nil() {
                     return Err(Error::Invalid(
-                        "this storage prefix is owned by a voter cluster".into(),
+                        "this storage prefix is owned by a backup archive".into(),
                     ));
                 }
                 Ok(())
@@ -87,16 +88,28 @@ impl Database {
 
     #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
     pub(crate) async fn claim_quorum_root(&self, proposed: Uuid) -> Result<Uuid> {
-        if proposed.is_nil() {
-            return Err(Error::Invalid("empty quorum incarnation".into()));
+        if proposed.is_nil() || proposed.get_version_num() == 8 {
+            return Err(Error::Invalid("invalid quorum incarnation".into()));
         }
         let actual = self.claim_owner(proposed).await?;
-        if actual.is_nil() {
+        if actual.is_nil() || actual.get_version_num() == 8 {
             return Err(Error::Invalid(
-                "this storage prefix is owned by a direct writer".into(),
+                "this storage prefix belongs to a different writer mode".into(),
             ));
         }
         Ok(actual)
+    }
+
+    #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
+    pub(crate) async fn claim_fixed_archive(&self) -> Result<Uuid> {
+        let proposed = uuid::Builder::from_custom_bytes(*Uuid::new_v4().as_bytes()).into_uuid();
+        let id = self.claim_owner(proposed).await?;
+        if id.get_version_num() != 8 {
+            return Err(Error::Invalid(
+                "this storage prefix belongs to a different writer mode".into(),
+            ));
+        }
+        Ok(id)
     }
 
     #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]

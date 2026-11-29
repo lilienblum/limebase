@@ -194,11 +194,12 @@ impl ClusterSql {
                 db.check_writer_incarnation().map_err(|_| unavailable())?;
                 if let Some((current, app)) = &*leader {
                     if *current == epoch
-                        && db
-                            .cluster_leadership
-                            .as_ref()
-                            .zip(app.engine.db.cluster_leadership.as_ref())
-                            .is_some_and(|(a, b)| Arc::ptr_eq(a, b))
+                        && (self.cluster.fixed()
+                            || db
+                                .cluster_leadership
+                                .as_ref()
+                                .zip(app.engine.db.cluster_leadership.as_ref())
+                                .is_some_and(|(a, b)| Arc::ptr_eq(a, b)))
                     {
                         return Ok(Destination::Here(app.clone(), verified));
                     }
@@ -363,6 +364,11 @@ async fn route_query(
             });
             parts.extensions.insert(app);
             let mut response = next.run(Request::from_parts(parts, Body::from(body))).await;
+            let epoch = if probe && sql.cluster.fixed() && mode == SqlEndpoint::Leader {
+                sql.cluster.writer().await.map(|writer| writer.epoch)
+            } else {
+                epoch
+            };
             if probe && let Some(epoch) = epoch {
                 response.headers_mut().insert(
                     WRITER_PROBE,

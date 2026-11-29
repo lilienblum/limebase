@@ -1,7 +1,7 @@
 import { Root } from "protobufjs";
 import { createHash } from "node:crypto";
 import { beforeAll, onTestFinished } from "bun:test";
-import { mkdtemp, readdir, rm } from "node:fs/promises";
+import { link, mkdtemp, readdir, rename, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -125,24 +125,30 @@ export function httpReceipt({ revision, id }: StoredReceipt) {
 
 export const repo = join(import.meta.dir, "..");
 const release = Bun.env.LIMEBASE_TEST_RELEASE === "1";
-export const binary = join(
+const cargoBinary = join(
   repo,
   "target",
   release ? "release" : "debug",
   "limebase",
 );
+export const binary = cargoBinary + "-e2e";
 let build: Promise<void> | undefined;
-
-// Register in each suite so a filtered test also builds the current checkout.
-export function buildTestServer() {
-  beforeAll(
-    () =>
-      (build ??=
-        Bun.$`cargo build --locked -p limebase-server --target-dir target ${release ? ["--release"] : []}`
-          .cwd(repo)
-          .then(() => {})),
-    1_200_000,
+async function buildFixture() {
+  await Bun.$`cargo build --locked -p limebase-server --features elections --target-dir target ${release ? ["--release"] : []}`.cwd(
+    repo,
   );
+  // Cargo can switch the top-level binary back to default features while
+  // building the embedded Rust tests. Keep the fixture executable for this suite.
+  const staged = binary + "-" + crypto.randomUUID();
+  await link(cargoBinary, staged);
+  try {
+    await rename(staged, binary);
+  } finally {
+    await rm(staged, { force: true });
+  }
+}
+export function buildTestServer() {
+  beforeAll(() => (build ??= buildFixture()), 1_200_000);
 }
 export const encryptionKey = new Uint8Array(32).fill(0x42).toBase64();
 export const authToken = "local-integration-test";

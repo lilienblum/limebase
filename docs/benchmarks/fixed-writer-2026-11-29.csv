@@ -1,0 +1,5 @@
+deployment,shoppers,orders,orders_per_second,p95_ms,busy_retries,write_elapsed_seconds,round1_per_sec,round2_per_sec,round3_per_sec,last_commit,archive_after_timing,replica_after_timing,archive_catchup_seconds,replica_catchup_seconds
+local-disk,16,12288,800.526,31.774,0,15.35,933.86,776.657,719.868,,,,,
+fixed-connected,16,12288,512.345,46.972,0,23.984,577.747,497.844,472.61,12310,3456,1951,41.664,73.849
+fixed-disconnected,16,12288,877.82,27.077,0,13.998,904.947,925.627,811.575,12310,1,1,72.718,104.26
+postgres-primary,16,12288,1920.259,11.851,0,6.399,1903.092,1881.492,1978.884,,,,,

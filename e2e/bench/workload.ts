@@ -217,6 +217,7 @@ async function runRound(
     const node = await start(
       [
         "--s3",
+        "--bucket-election",
         "--node-url",
         url,
         "--cluster-local-dir",
