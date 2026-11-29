@@ -1,0 +1,5 @@
+build,deployment,shoppers,orders,orders_per_second,p95_ms,busy_retries,write_elapsed_seconds,round1_per_sec,round2_per_sec,round3_per_sec,last_commit,archive_after_timing,replica_after_timing,archive_catchup_seconds,replica_catchup_seconds
+cbe3e57,local-disk,16,12288,814.419,37.886,0,15.088,709.725,974.086,801.276,,,,,
+cbe3e57,fixed-connected,16,12288,538.085,45.861,0,22.837,602.558,554.268,473.584,12310,3696,1922,35.219,69.299
+cbe3e57,fixed-disconnected,16,12288,939.624,25.079,0,13.078,998.312,989.639,847.022,12310,1,1,54.747,83.451
+PostgreSQL 18.7,postgres-primary,16,12288,1920.259,11.851,0,6.399,1903.092,1881.492,1978.884,,,,,

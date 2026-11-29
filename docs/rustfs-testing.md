@@ -49,18 +49,18 @@ LIMEBASE_BENCH_ORDERS_PER_TRANSACTION=8 mise run bench sustained
 
 ### Fixed writer with asynchronous backup
 
-Sixteen concurrent shoppers on one Mac submitted 12,288 two-item orders per deployment in three rounds. The client entered at the writer with no injected latency. The writer, replica and Docker RustFS gateway shared one host and physical SSD. Some debug checks overlapped the run. Timing covers commits to the writer's local disk and excludes subsequent verification and backup catch-up.
+On build `cbe3e57`, 16 shoppers submitted 12,288 two-item orders per deployment in three rounds. Clients connected directly to the writer over loopback. The database processes and Docker RustFS shared one arm64 Mac and SSD. Timings cover the transaction through local acknowledgment. All runs verified the ledger and recorded zero busy retries.
 
 | Deployment                                   | Orders/s | Write p95 |
 | -------------------------------------------- | -------: | --------: |
-| Standalone local disk                        |    800.5 |  31.77 ms |
-| Fixed writer with a live archive and replica |    512.3 |  46.97 ms |
-| Fixed writer with both disconnected          |    877.8 |  27.08 ms |
-| PostgreSQL 18.7, local primary               |  1,920.3 |  11.85 ms |
+| Standalone local disk                        |    814.4 |  37.89 ms |
+| Writer with a connected replica and archive  |    538.1 |  45.86 ms |
+| Writer with replica and archive disconnected |    939.6 |  25.08 ms |
+| PostgreSQL 18.7 local primary, earlier run   |  1,920.3 |  11.85 ms |
 
-PostgreSQL ran the same 12,288 orders after the Limebase workloads through a loopback HTTP adapter with 16 pooled sessions. Each order used one SQL transaction and waited for the primary's local WAL flush. PostgreSQL used `fsync=on`, `full_page_writes=on`, `synchronous_commit=on` and `wal_sync_method=fsync_writethrough` with plaintext storage and no standby. Limebase encrypted its journal. Every workload verified the ledger and completed without busy retries.
+The PostgreSQL comparison used the same host and workload with 16 pooled sessions, plaintext storage and no standby. Each acknowledgment waited for the local WAL flush with `fsync=on`, `full_page_writes=on`, `synchronous_commit=on`, and `wal_sync_method=fsync_writethrough`. Limebase encrypted its journal.
 
-After the last timed commit (revision 12,310), the connected archive had reached 3,456 and the replica 1,951. After local ledger verification, the archive needed another 41.7 seconds and the replica 73.8 seconds. With both destinations disconnected, both stayed at revision 1. After reconnection the archive caught up in 72.7 seconds and the replica in 104.3 seconds. Each replica matched the writer across every row of customers, stock, orders and line items. The gaps reflect shared-disk contention and per-publication work in this test. A workload that continuously produces changes faster than these workers can copy them accumulates a growing recovery window. [Measurements by round](benchmarks/fixed-writer-2026-11-29.csv) · [Workload and ledger checks](../e2e/bench/commerce-fixed.ts)
+At the last timed commit, revision 12,310, the connected archive was at 3,696 and the replica had applied 1,922. After verifying the local ledger, the archive took 35.2 seconds and the replica journal 69.3 seconds to catch up. Both stayed at revision 1 during the disconnected run. After reconnection the archive caught up in 54.7 seconds and the replica journal in 83.5 seconds. The test required the replica’s own applied revision before comparing every row in all four tables. Writes already acknowledged on a permanently lost writer disk can fall in this recovery window. [Measurements by round](benchmarks/fixed-roles-2026-11-29.csv) · [Shopping workload and verification](../e2e/bench/commerce-fixed.ts)
 
 A separate named-database drill used the test Cloudflare R2 bucket. It blocked the bucket during a payment, restored connectivity, waited for the archived revision, killed the writer, and checked both ledger entries on an empty replacement disk. The repeat drill after enabling per-database roles forwarded 76 requests and denied two during the simulated outage. The drill cleaned its unique test prefix. [Live R2 drill](../e2e/fixed-r2.ts)
 
@@ -69,6 +69,21 @@ A separate named-database drill used the test Cloudflare R2 bucket. It blocked t
 One server initialized 100 named writer databases against one local RustFS bucket. The gateway counted 1,200 startup requests, down from 1,900 before reusing the verified empty state. Both builds made zero bucket requests during the next 11 idle seconds. When the gateway blocked one database's prefix, a second database continued to archive writes. After reconnection, the first database archived 48 pending transactions in four commit PUTs and four signed confirmation PUTs. [100-database archive drill](../e2e/archive-scale.test.ts)
 
 Thirty release processes on an arm64 Mac each opened an empty replica disk with the writer stopped. Each requested one primary-key row at the archived revision of a 4,096-row catalog. RustFS 1.0.7 ran in local Docker over HTTP. Process launch to first row took **227 ms p50 and 375 ms p95**, including retries of startup HTTP 503 responses. The successful HTTP request took **53 ms p50 and 81 ms p95**. Each trial read 233,932 bytes across 30 bucket requests by the time the row arrived. SQL accounted for 16 serial requests, 223,846 bytes, two of the five checkpoint index blocks and four image ranges from the 35,672,064-byte checkpoint. Remote bucket latency adds to these sequential requests. [Cold indexed-read benchmark](../e2e/bench/cold.ts) · [Request attribution](../e2e/bench/cold-trace.ts)
+
+In a separate 100-process drill, the 99 replicas read their local rows and blob digests while the writer and backup were offline. After the writer restarted on its disk, all 99 resumed from the acknowledged receipt and all 100 nodes applied the next commit. Two instrumented runs passed. An earlier run saw unexpected reconnects under backpressure, and its logs did not establish the cause. [Stream and restart drill](../e2e/cluster-scale.ts)
+
+### Memory at 100 database subscriptions
+
+Two separate release processes on an arm64 Mac mounted and caught up the same 100 databases before the measurement. Activating all 100 idle replication subscriptions on one HTTP/2 connection increased live Rust allocations by **0.33 MiB on the writer** and **0.21 MiB on the replica**. Process RSS increased by 0.33 MiB and 0.30 MiB respectively.
+
+| State                               | Writer live Rust heap | Replica live Rust heap |
+| ----------------------------------- | --------------------: | ---------------------: |
+| 100 databases mounted, 0 streams    |              5.80 MiB |               7.07 MiB |
+| 1 stream                            |              5.81 MiB |               7.09 MiB |
+| 100 streams                         |              6.13 MiB |               7.28 MiB |
+| After one 4 KiB insert per database |             38.23 MiB |               9.46 MiB |
+
+After the inserts, process RSS was 71.42 MiB on the writer and 30.73 MiB on the replica. An additional 2 MiB insert in one database added 8.84 MiB of live writer allocations and 0.05 MiB on the replica. The test read the replicated row back. The write-phase figures include SQL execution, archive work, and replication buffers. The diagnostic allocator counts requested Rust allocations, while RSS includes native allocations and memory the allocator retains. Run `python3 e2e/bench/stream-memory.py` to reproduce on macOS or Linux. [Benchmark driver](../e2e/bench/stream-memory.py) · [Instrumented endpoints](../limebase-server/examples/stream_memory.rs)
 
 ## Earlier measurements
 

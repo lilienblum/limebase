@@ -46,9 +46,9 @@ curl http://127.0.0.1:8080/v1/pipeline \
 
 ## Performance
 
-With 16 concurrent shoppers, the fixed writer committed **512 two-item orders/s at 47 ms p95** with one read replica and an S3-compatible backup running. With both destinations disconnected it committed **878/s at 27 ms p95**. The standalone local-disk control reached **801/s at 32 ms p95**. Each run committed 12,288 orders on one Mac and SSD. RustFS supplied the bucket for timing. A standalone PostgreSQL 18.7 primary on the same host reached **1,920/s at 12 ms p95** with local WAL flushes, plaintext storage and no replica.
+With 16 concurrent shoppers, the writer committed **538 two-item orders/s at 46 ms p95** with one active replica and an S3-compatible backup. With both destinations disconnected it committed **940/s at 25 ms p95**. The standalone local-disk control reached **814/s at 38 ms p95**. Each run verified 12,288 orders on one Mac and SSD. The same workload previously reached **1,920/s at 12 ms p95** on a local plaintext PostgreSQL 18.7 primary.
 
-Background copies lagged the burst. After verifying the connected writer's ledger, the archive took another **42 seconds** to catch up and the replica **74 seconds**. A separate empty-disk recovery drill verified a backed-up payment against real Cloudflare R2. [Benchmark details and recovery results](docs/rustfs-testing.md#fixed-writer-with-asynchronous-backup)
+After checking the writer’s ledger, the connected archive took another **35 seconds** to catch up and the replica’s local journal took **69 seconds**. These timings use Docker RustFS. A separate recovery drill restored a payment from Cloudflare R2 on an empty writer disk. [Workload, cold reads, and recovery results](docs/rustfs-testing.md#fixed-writer-with-asynchronous-backup)
 
 ## Object storage
 
