@@ -51,7 +51,9 @@ curl http://127.0.0.1:8080/v1/pipeline \
 
 On one M1 Pro with eight concurrent shoppers, standalone Limebase committed **1,024 two-item orders/s**, with **11.05 ms write p95** and **15.55 ms p99**. Before background journal preparation, the same workload measured 995 orders/s, 12.82 ms p95 and 19.06 ms p99. These are medians across four interleaved release runs per build. Each run recovered all 840 acknowledged orders after a process kill. [Local engine comparison and individual trials](docs/benchmarks/local-engines-2026-11-29.md#journal-rollover-during-sustained-writes)
 
-In two Docker runs with three Linux voters and the archive offline, eight shoppers committed **357–359 orders/s at 26.7–32.7 ms write p95**. After killing the writer, the two surviving voters confirmed a new write within **1.95–2.43 seconds**. Starting an empty replacement at the original address restored the third vote in **0.96–1.00 seconds**. The replacement served the complete shopping ledger locally within **1.44–1.46 seconds** of launch. All three Docker volumes shared one physical SSD. [Docker failure drill, p99 and per-run results](docs/rustfs-testing.md#losing-a-voter-volume-in-docker)
+In two earlier same-host Docker runs with three Linux voters and the archive offline, eight shoppers committed **357–359 orders/s at 26.7–32.7 ms write p95**. After killing the writer, the two surviving voters confirmed a new write within **1.95–2.43 seconds**. Starting an empty replacement at the original address restored the third vote in **0.96–1.00 seconds**. The replacement served the complete shopping ledger locally within **1.44–1.46 seconds** of launch. All three Docker volumes shared one physical SSD. [Docker failure drill, p99 and per-run results](docs/rustfs-testing.md#losing-a-voter-volume-in-docker)
+
+With 16 shoppers writing directly to the leader, three Docker voters committed **493 orders/s at 51 ms p95** on the local network. With 120 ms added to each peer round trip, the same release committed **9.1 orders/s at 2.30 s p95**. Sending those writes through a follower yielded **8.7 orders/s at 2.53 s p95**. The client ran next to its entry node in all three cases. [Peer latency, concurrency and connection reuse](docs/rustfs-testing.md#writes-across-simulated-regions)
 
 ### Shopping workload against local libSQL (build `005e3f0`)
 
@@ -130,6 +132,8 @@ Point one application hostname at a load balancer that sends requests to healthy
 Append `v1/pipeline` or `v1/cursor` to the database URL. For an unnamed database, use `/` or `/replica/` as the base path. If the advertised URL includes a mount such as `/storage`, include it in the client and health-check paths and preserve it at the reverse proxy.
 
 ![How requests reach the leader, the local replica, or a snapshot in storage.](docs/cluster-routing.svg)
+
+Followers keep a publication stream open to the leader. Raft RPCs and forwarded SQL use separate HTTP connection pools. Each follower uses its SQL pool to probe the current leader, so a subsequent request can reuse a warm connection. A write sent through a follower still makes a round trip to the leader and waits for the configured durability acknowledgment. If a forwarded request is awaiting headers when its observed writer epoch is superseded, the proxy can return HTTP 502. The write may already have committed. Reconcile it using its request ID.
 
 ### Transactions and replica reads
 

@@ -13,6 +13,7 @@ type Node = {
   alias: string;
   name: string;
   peer: string;
+  relayUrl?: string;
   volume: string;
   url: string;
   live: boolean;
@@ -30,6 +31,7 @@ type Cluster = {
 export async function withDockerQuorum<T>(
   executable: string,
   run: (cluster: Cluster) => Promise<T>,
+  peerDelay?: { rttMs: number },
 ) {
   const binary = await realpath(executable);
   const id = "limebase-drill-" + randomUUID();
@@ -116,14 +118,35 @@ export async function withDockerQuorum<T>(
     } finally {
       client.destroy();
     }
-    const nodes = ["a", "b", "c"].map((alias) => ({
+    const nodes: Node[] = ["a", "b", "c"].map((alias) => ({
       alias,
       name: id + "-" + alias,
-      peer: `http://${alias}:8080`,
+      peer: peerDelay ? `http://peer-${alias}:9090` : `http://${alias}:8080`,
       volume: id + "-" + alias + "-disk",
       url: "",
       live: false,
     }));
+    if (peerDelay) {
+      assert(
+        Number.isInteger(peerDelay.rttMs) &&
+          peerDelay.rttMs >= 0 &&
+          peerDelay.rttMs <= 250,
+      );
+      const relay = await realpath(import.meta.dir + "/bench/peer-delay.ts");
+      for (const node of nodes) {
+        const alias = "peer-" + node.alias;
+        node.relayUrl = await startContainer(id + "-" + alias, alias, 9090, [
+          "--mount",
+          `type=bind,src=${relay},dst=/relay.ts,readonly`,
+          "--entrypoint",
+          "bun",
+          "mirror.gcr.io/oven/bun:1-alpine",
+          "/relay.ts",
+          `http://${node.alias}:8080`,
+          String(peerDelay.rttMs),
+        ]);
+      }
+    }
     async function start(node: Node, retired?: number) {
       await createVolume(node.volume);
       node.url = await startContainer(node.name, node.alias, 8080, [

@@ -12,11 +12,13 @@ type PhaseEvent = {
   phase: Phase;
   concurrency: number;
   round: number;
+  samples: number;
 };
 type Options = {
   url: string;
   token?: string;
   rounds?: 1 | 2 | 3;
+  checkoutWriters?: number[];
   freshConnections?: boolean;
   readyReplica?: (catalogQuery: string) => Promise<string>;
   restartBeforeRequest?: (
@@ -224,7 +226,7 @@ function connection(
     if (limits !== defaultLimits)
       assert(
         isLoopback(location),
-        "extended reads require a loopback endpoint",
+        "extended workload requires a loopback endpoint",
       );
     const op = atomic
       ? transaction(statements)
@@ -361,6 +363,7 @@ export async function runCommerce({
   onPhase,
   afterVerification,
   rounds = 3,
+  checkoutWriters,
   freshConnections = false,
   readyReplica,
   restartBeforeRequest,
@@ -389,7 +392,7 @@ export async function runCommerce({
     );
     assert(
       isLoopback(endpoint(url)),
-      "extended reads require a loopback endpoint",
+      "extended workload requires a loopback endpoint",
     );
     // Each round runs both concurrency settings. Only browse also runs on a replica.
     const extraReads =
@@ -405,7 +408,27 @@ export async function runCommerce({
       rowsRead: defaultLimits.rowsRead + extraReads * 64,
     };
   }
-  const orderIdStride = Math.max(64, checkoutSamples);
+  const writers = checkoutWriters ?? [1, 8];
+  const sweepSamples = (writers: number) =>
+    Math.max(checkoutSamples, 8 * writers);
+  if (checkoutWriters) {
+    assert(isLoopback(endpoint(url)), "writer sweeps require a local fixture");
+    assert(writers.length && new Set(writers).size === writers.length);
+    assert(writers.every((n) => [1, 8, 16, 32, 64].includes(n)));
+    // Run at least eight transactions per worker, even at peak concurrency.
+    const writes =
+      rounds * writers.reduce((total, n) => total + sweepSamples(n), 0);
+    limits = {
+      ...limits,
+      httpRequests: limits.httpRequests + writes * 2,
+      jsonBytes: limits.jsonBytes + writes * 8192,
+    };
+  }
+  const orderIdStride = Math.max(
+    64,
+    checkoutSamples,
+    ...(checkoutWriters ?? []).map(sweepSamples),
+  );
   const restartSamples = Number(Bun.env.COMMERCE_RESTART_SAMPLES ?? 20);
   assert(
     Number.isInteger(restartSamples) &&
@@ -542,6 +565,9 @@ export async function runCommerce({
       state: CacheState;
       concurrency: number;
       samples: Sample[];
+      busyRetries: number;
+      busyRejectionMs: number[];
+      roundSamples: number[];
       seconds: number[];
       launchToResponseMs: number[];
     }
@@ -651,8 +677,8 @@ export async function runCommerce({
     }[] = series(rounds).map((i) => ({
       round: i + 1,
       state: "hot",
-      clients: i % 2 ? [8, 1] : [1, 8],
-      phases: operations,
+      clients: i % 2 ? [...writers].reverse() : writers,
+      phases: checkoutWriters ? ["checkout"] : operations,
     }));
     if (readyReplica)
       schedule.push(
@@ -693,23 +719,33 @@ export async function runCommerce({
             concurrency,
             launchToResponseMs: [],
             samples: [],
+            busyRetries: 0,
+            busyRejectionMs: [],
+            roundSamples: [],
             seconds: [],
           };
           resultSet.set(key, result);
-          const context = { phase, concurrency, round };
-          await onPhase?.({ state: "start", ...context });
-          let stop = false;
-          const start = performance.now();
           const samplesInRound = {
-            hot: counts[phase],
+            hot: checkoutWriters ? sweepSamples(concurrency) : counts[phase],
             "hot-replica": counts[phase],
             "fresh-connection": freshConnectionSamples,
             "retained-restart": restartSamples,
           }[state];
+          const context = {
+            phase,
+            concurrency,
+            round,
+            samples: samplesInRound,
+          };
+          await onPhase?.({ state: "start", ...context });
+          const retriesBefore = db.usage.busyRetries;
+          const samplesBefore = result.samples.length;
+          let stop = false;
+          const start = performance.now();
           const workers = await Promise.allSettled(
             series(concurrency).map(async (worker) => {
               try {
-                for (
+                requests: for (
                   let i = worker;
                   i < samplesInRound && !stop;
                   i += concurrency
@@ -727,23 +763,17 @@ export async function runCommerce({
                   const salt =
                     sequence * 37 + round * 11 + operations.indexOf(phase) * 7;
                   const customer =
-                    1 +
-                    worker +
-                    concurrency * (salt % (customers / concurrency));
+                    1 + ((worker + concurrency * salt) % customers);
                   const cat = (worker + salt) % 8,
                     floor = 1000 + ((salt * 13) % 450);
-                  const a =
-                    1 +
-                    worker +
-                    concurrency * (salt % (products / concurrency));
+                  const a = 1 + ((worker + concurrency * salt) % products);
                   const b =
-                    1 +
-                    worker +
-                    concurrency * ((salt + 5) % (products / concurrency));
+                    1 + ((worker + concurrency * (salt + 5)) % products);
                   const id =
                     seedOrders +
                     1 +
-                    ((round * 2 + Number(concurrency > 1)) * operations.length +
+                    ((round * writers.length + writers.indexOf(concurrency)) *
+                      operations.length +
                       operations.indexOf(phase)) *
                       orderIdStride +
                     i;
@@ -775,10 +805,18 @@ export async function runCommerce({
                         if (
                           !(e instanceof SqlError) ||
                           !e.safeToRetry ||
-                          !/^SQLITE_BUSY(?:_.*)?$/.test(e.code) ||
-                          attempt >= 24
+                          !/^SQLITE_BUSY(?:_.*)?$/.test(e.code)
                         )
                           throw e;
+                        if (attempt >= 24) {
+                          if (!checkoutWriters) throw e;
+                          // The server has confirmed that the transaction never
+                          // committed. Account for the rejected order separately.
+                          result.busyRejectionMs.push(
+                            performance.now() - since,
+                          );
+                          continue requests;
+                        }
                         db.usage.busyRetries++;
                         await Bun.sleep(
                           Math.min(1500, 10 * 2 ** attempt) *
@@ -849,6 +887,8 @@ export async function runCommerce({
               }
             }),
           );
+          result.busyRetries += db.usage.busyRetries - retriesBefore;
+          result.roundSamples.push(result.samples.length - samplesBefore);
           result.seconds.push(
             hot
               ? (performance.now() - start) / 1000
@@ -946,12 +986,13 @@ export async function runCommerce({
         launchToResponse: latency(r.launchToResponseMs),
       }),
       concurrency: r.concurrency,
+      busyRetries: r.busyRetries,
+      rejectedBusy: r.busyRejectionMs.length,
+      rejectedBusyLatency: latency(r.busyRejectionMs),
       ...summarize(r.samples),
       elapsedSeconds: seconds,
       opsPerSecond: r.samples.length / seconds,
-      roundOpsPerSecond: r.seconds.map(
-        (s) => r.samples.length / r.seconds.length / s,
-      ),
+      roundOpsPerSecond: r.seconds.map((s, i) => r.roundSamples[i] / s),
       byOperation: Object.fromEntries(
         [...new Set(r.samples.map((v) => v.operation))].map((op) => {
           const samples = r.samples.filter((v) => v.operation === op);
@@ -974,7 +1015,7 @@ export async function runCommerce({
       counts,
       ...(freshConnections && { freshConnectionSamples }),
       ...(restartBeforeRequest && { restartSamples }),
-      concurrency: [1, 8],
+      concurrency: writers,
       queryPlans: { browse: browsePlan, history: historyPlan },
     },
     measurements,

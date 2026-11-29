@@ -59,6 +59,41 @@ LIMEBASE_BENCH_ORDERS_PER_TRANSACTION=8 mise run bench sustained
 
 Run `bun test ./e2e/single-durability.test.ts ./e2e/pair-bucket.test.ts ./e2e/quorum.test.ts` against local RustFS. The two- and three-server payment drills also passed against the APAC R2 test bucket. Each used an isolated prefix and verified that cleanup left it empty. [Two-server R2 test](../e2e/pair-r2.ts) · [Three-voter R2 test](../e2e/quorum-r2.ts)
 
+### Writes across simulated regions
+
+The shopping client runs on the Docker host. It sends a two-item order either to the elected writer or to the same follower throughout a run. Every advertised voter URL passes through an HTTP relay. A relay waits half the configured delay before forwarding a request and half before returning its response headers. Connections stay open across requests. This isolates the cost of sequential peer round trips. All voters share one physical SSD. TLS handshakes, WAN jitter, bandwidth limits and delays on individual streaming body chunks are outside this experiment.
+
+The measured server revision is `b04f157`. The client runs two rounds in opposite concurrency order with at least eight orders per shopper per round. Throughput counts confirmed transactions. Client p95 includes queueing and safe busy retries. The archive is offline from before seeding through recovery. The harness verifies stock, customer points, orders and both line items, then kills the writer after the forwarded workload and reconciles those orders again on a survivor.
+
+| Added peer RTT (measured overhead) |  Direct, 16 writers | Forwarded, 16 writers |  Direct, 64 writers |
+| ---------------------------------- | ------------------: | --------------------: | ------------------: |
+| 0 ms (0.1 ms)                      |   493/s · 51 ms p95 |     463/s · 51 ms p95 |  366/s · 214 ms p95 |
+| 40 ms (45.5 ms)                    | 28.9/s · 891 ms p95 |   24.3/s · 1.08 s p95 | 27.3/s · 5.41 s p95 |
+| 120 ms (129.4 ms)                  |  9.1/s · 2.30 s p95 |    8.7/s · 2.53 s p95 | 9.2/s · 14.11 s p95 |
+
+At 120 ms added delay, 16 direct writers confirmed all 256 orders. With 64 direct writers, 1,021 of 1,024 orders committed. Three exhausted the 24-retry budget and received a definitive busy rejection. The client made 3,647 safe busy retries in that cohort. Doubling the server's queue from 32 to 64 in a separate trial also exhausted the retry budget. Limebase retains its 32-waiter bound. Throughput includes time spent on rejected orders. Write p95 includes backoff for confirmed orders, and the CSV records rejected-order latency separately.
+
+Each topology offered 1,984 direct orders and 320 forwarded orders. The survivor verified all 320 forwarded orders after the writer was killed. At 120 ms, one sequential round sent all 32 forwarded transactions over one TCP connection. Socket counts cover incoming connections to the three relays per round and exclude health probes from forwarded SQL. [All concurrency levels, p99, retries and connection counts](benchmarks/peer-latency-2026-11-29.csv)
+
+After the shopping run, two clients retried independent idempotent inserts through the same survivor, starting immediately after the writer kill. Times include the Docker kill and run until client confirmation. The election column records when both remaining voters reported the same new leader.
+
+| Added peer RTT | Election observed | First confirmed write | Client with 2.5 s request timeout | Client with 30 s request timeout |
+| -------------- | ----------------: | --------------------: | --------------------------------: | -------------------------------: |
+| 0 ms           |            2.01 s |                5.37 s |                            5.37 s |                          30.33 s |
+| 40 ms          |            2.12 s |                8.43 s |                            8.43 s |                          30.89 s |
+| 120 ms         |            2.27 s |               11.59 s |                           11.98 s |                          11.59 s |
+
+In a separate 120 ms drill the relay withheld a successful update response for 30 seconds. The leader had applied the update before it was killed. The forwarding node reported HTTP 502 after 5.65 s and the successor contained exactly one increment. Election took 2.25 s. A request sent during recovery can still wait until its own deadline, as the loaded trials above show. [Delayed reply and failover tests](../e2e/bench/commerce-writers.ts)
+
+A previous build (`07fbb3d`) elected leaders repeatedly at 120 ms of added delay. All three SQL endpoints failed to become ready together within 60 seconds. Its 160 ms heartbeat interval gave the transport a 120 ms soft deadline. The revised interval gives heartbeat replies 180 ms, with an unranked election timeout of 600–1,000 ms. A socket-level test also confirms that both writer-health probes and a subsequent SQL request can share one peer connection. [Forwarding connection test](../limebase/src/cluster/tests.rs) · [Raft timing configuration](../limebase/src/quorum/driver.rs)
+
+Run this from the repository root with a Linux release executable that matches the Docker host architecture.
+
+```sh
+LIMEBASE_DOCKER_BINARY=/absolute/path/to/linux/limebase COMMERCE_CHECKOUT_SAMPLES=32 \
+  bun test ./e2e/bench/commerce-writers.ts
+```
+
 ### Losing a voter volume in Docker
 
 Three ARM64 Linux Limebase containers ran on one M1 Pro. Each voter had its own Docker volume. Both trials stopped the RustFS container before shopping and kept it offline until the drill finished. The load balancer sent SQL requests to the live nodes in rotation. Each write was a separately acknowledged two-item order. Each phase verified all 840 new orders and timed 384 at each concurrency.
