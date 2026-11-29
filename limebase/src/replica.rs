@@ -29,14 +29,68 @@ pub struct PublishedChange {
     payload: Bytes,
 }
 
-// A connected replica commonly follows the writer by one revision. A successful
-// inline slot PUT already supplied all of the bytes it needs.
 #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
 #[derive(Clone)]
-pub(super) struct InlinePublication {
-    pub parent: Receipt,
-    pub receipt: Receipt,
-    pub slot: Bytes,
+struct InlinePublication {
+    parent: Receipt,
+    receipt: Receipt,
+    slot: Bytes,
+}
+
+#[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
+#[derive(Default)]
+pub(super) struct RecentInline {
+    entries: std::collections::VecDeque<InlinePublication>,
+    bytes: usize,
+}
+
+#[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
+impl RecentInline {
+    const MAX_ENTRIES: usize = 2 * crate::commit_group::WINDOW as usize;
+    const MAX_BYTES: usize = 512 * 1024;
+
+    // Published groups already own separate encoded slots. Retain those buffers
+    // for connected followers without copying them or signing frames on the writer.
+    pub(super) fn remember(&mut self, parent: Receipt, receipt: Receipt, slot: &Bytes) {
+        if slot.len() > Self::MAX_BYTES {
+            return;
+        }
+        let index = match self
+            .entries
+            .binary_search_by_key(&parent.revision, |entry| entry.parent.revision)
+        {
+            Ok(_) => return, // An exact retry can confirm the same durable slot again.
+            Err(index) => index,
+        };
+        self.bytes += slot.len();
+        self.entries.insert(
+            index,
+            InlinePublication {
+                parent,
+                receipt,
+                slot: slot.clone(),
+            },
+        );
+        while self.entries.len() > Self::MAX_ENTRIES || self.bytes > Self::MAX_BYTES {
+            self.bytes -= self
+                .entries
+                .pop_front()
+                .expect("nonempty window")
+                .slot
+                .len();
+        }
+    }
+
+    fn successor(&self, parent: Receipt) -> Option<InlinePublication> {
+        let index = self
+            .entries
+            .binary_search_by_key(&parent.revision, |entry| entry.parent.revision)
+            .ok()?;
+        self.entries
+            .get(index)
+            .filter(|entry| entry.parent == parent)
+            .cloned()
+    }
 }
 
 impl PublishedChange {
@@ -61,6 +115,33 @@ fn next(after: Option<Receipt>) -> Result<u64> {
         .map_or(0, |r| r.revision)
         .checked_add(1)
         .ok_or_else(|| Error::Invalid("replication revision overflow".into()))
+}
+
+// A stream moving through a historical group otherwise reopens and hashes its
+// entire frame for both the predecessor and successor of every logical change.
+#[derive(Default)]
+pub(crate) struct ReplayGroup(Option<crate::commit_group::Group>);
+
+impl ReplayGroup {
+    const MAX_BYTES: usize = 2 * 1024 * 1024;
+
+    async fn slot(&mut self, db: &Database, revision: u64) -> Result<Option<Bytes>> {
+        if let Some(group) = &self.0
+            && (group.start..=group.end()).contains(&revision)
+        {
+            return Ok(Some(group.member(revision)?.clone()));
+        }
+        let Some(group) = db.record_group(revision).await? else {
+            // A caught-up stream can remain connected to an idle database.
+            self.0 = None;
+            return Ok(None);
+        };
+        let bytes = group.member(revision)?.clone();
+        db.confirm_local_object(&db.record_path(group.start))
+            .await?;
+        self.0 = (group.encoded_len() <= Self::MAX_BYTES).then_some(group);
+        Ok(Some(bytes))
+    }
 }
 
 fn authenticator(
@@ -93,7 +174,7 @@ impl Database {
     pub async fn change_after(&self, after: Option<Receipt>) -> Result<Option<PublishedChange>> {
         #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
         if self.fixed_disk_lock.is_some() {
-            return self.change_from_disk(after).await;
+            return self.change_from_disk(after, None).await;
         }
         if let Some(history) = self.offline_snapshot().await?.pinned_history.as_deref() {
             if after == history.last().map(|r| r.receipt) {
@@ -112,13 +193,14 @@ impl Database {
         &self,
         after: Option<Receipt>,
     ) -> Result<Option<PublishedChange>> {
-        self.change_from_store(after, None).await
+        self.change_from_store(after, None, None).await
     }
 
     async fn change_from_store(
         &self,
         after: Option<Receipt>,
         confirmed: Option<Receipt>,
+        mut replay: Option<&mut ReplayGroup>,
     ) -> Result<Option<PublishedChange>> {
         if self
             .replica_base
@@ -129,9 +211,19 @@ impl Database {
         }
         if let Some(previous) = after
             && Some(previous) != confirmed
-            && self.stored_receipt_at(previous.revision).await? != after
         {
-            return Err(Error::Conflict(previous.revision));
+            let stored = match replay.as_deref_mut() {
+                Some(replay) => replay
+                    .slot(self, previous.revision)
+                    .await?
+                    .map(|bytes| self.decode_record(&bytes, previous.revision))
+                    .transpose()?
+                    .map(|record| record.receipt),
+                None => self.stored_receipt_at(previous.revision).await?,
+            };
+            if stored != after {
+                return Err(Error::Conflict(previous.revision));
+            }
         }
         let revision = next(after)?;
         if self
@@ -141,13 +233,14 @@ impl Database {
         {
             return Err(Error::Conflict(after.map_or(0, |r| r.revision)));
         }
-        let Some(slot) = self.record_bytes(revision).await? else {
+        let slot = match replay {
+            Some(replay) => replay.slot(self, revision).await?,
+            None => self.record_bytes(revision).await?,
+        };
+        let Some(slot) = slot else {
             return Ok(None);
         };
-        let record = Record::decode(&slot, revision)?;
-        if let Some(base) = self.replica_base.get() {
-            base.check_record(&record)?;
-        }
+        let record = self.decode_record(&slot, revision)?;
         let payload = if record.inline_payload().is_some() {
             Bytes::new()
         } else {
@@ -162,11 +255,19 @@ impl Database {
     }
 
     #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
-    async fn change_from_disk(&self, after: Option<Receipt>) -> Result<Option<PublishedChange>> {
-        let latest = self.publications.last_inline.lock().unwrap().clone();
-        if let Some(entry) = &latest
-            && Some(entry.parent) == after
-        {
+    pub(crate) async fn change_from_disk(
+        &self,
+        after: Option<Receipt>,
+        replay: Option<&mut ReplayGroup>,
+    ) -> Result<Option<PublishedChange>> {
+        let (entry, last) = {
+            let recent = self.publications.recent_inline.lock().unwrap();
+            (
+                after.and_then(|parent| recent.successor(parent)),
+                recent.entries.back().map(|entry| entry.receipt),
+            )
+        };
+        if let Some(entry) = entry {
             return Ok(Some(self.replication_frame(
                 after,
                 entry.receipt,
@@ -175,8 +276,7 @@ impl Database {
             )));
         }
         // Still probe the next slot: an independent handle may have published it.
-        self.change_from_store(after, latest.map(|entry| entry.receipt))
-            .await
+        self.change_from_store(after, last, replay).await
     }
 
     fn replication_frame(
@@ -351,9 +451,28 @@ impl ReadReplica {
         }
     }
 
+    // One private SQL verifier per burst on this replica. An unchanged range
+    // can reuse its authenticated bytes. Each candidate still opens a new engine.
+    #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
+    pub(crate) fn replay_verifier(&self) -> Database {
+        let mut reader = self.db.clone();
+        if reader.paged && reader.read_cache_bytes > 0 {
+            reader.snapshot_ranges = Some(Default::default());
+        }
+        reader
+    }
+
     /// Apply one complete frame, authenticated against this exact predecessor.
     /// A cancelled or interrupted apply can be retried before advancing.
     pub async fn apply(&mut self, frame: Bytes) -> Result<Receipt> {
+        self.apply_frame(frame, None).await
+    }
+
+    pub(super) async fn apply_frame(
+        &mut self,
+        frame: Bytes,
+        verifier: Option<&Database>,
+    ) -> Result<Receipt> {
         let invalid = || Error::Invalid("invalid replication frame".into());
         let header = frame.get(..HEADER).ok_or_else(invalid)?;
         let len = usize::try_from(u64::from_be_bytes(header[..8].try_into().unwrap()))
@@ -362,17 +481,30 @@ impl ReadReplica {
             .checked_add(len)
             .filter(|end| *end <= frame.len())
             .ok_or_else(invalid)?;
-        self.apply_parts(frame.slice(..end), frame.slice(end..))
+        self.apply_parts(frame.slice(..end), frame.slice(end..), verifier)
             .await
     }
 
     /// Apply a complete local publication without copying its encrypted payload.
     pub async fn apply_change(&mut self, change: PublishedChange) -> Result<Receipt> {
-        self.apply_parts(change.header_and_record, change.payload)
+        self.apply_publication(change, None).await
+    }
+
+    pub(super) async fn apply_publication(
+        &mut self,
+        change: PublishedChange,
+        verifier: Option<&Database>,
+    ) -> Result<Receipt> {
+        self.apply_parts(change.header_and_record, change.payload, verifier)
             .await
     }
 
-    async fn apply_parts(&mut self, header_and_record: Bytes, payload: Bytes) -> Result<Receipt> {
+    async fn apply_parts(
+        &mut self,
+        header_and_record: Bytes,
+        payload: Bytes,
+        verifier: Option<&Database>,
+    ) -> Result<Receipt> {
         let slot = header_and_record.slice(HEADER..);
         authenticator(&self.db, self.position(), RECORD_DOMAIN, &slot)
             .verify_slice(&header_and_record[8..HEADER])
@@ -402,7 +534,10 @@ impl ReadReplica {
                 .await?;
         }
         // Verify that the publication restores a usable snapshot before exposing its slot.
-        self.db.verify_replica_snapshot(&mut candidate).await?;
+        verifier
+            .unwrap_or(&self.db)
+            .verify_replica_snapshot(&mut candidate)
+            .await?;
         candidate.compact(&self.db)?;
         self.put_immutable(&self.db.record_path(revision), slot)
             .await?;

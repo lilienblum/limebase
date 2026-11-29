@@ -214,16 +214,23 @@ impl PreparedCommit {
         let external = self.db.external_checkpoint(&self.record).await?;
         let record = external.as_ref().unwrap_or(&self.record);
         let slot = bytes::Bytes::from(record.encode()?);
-        self.publish_bytes(self, &slot).await?;
-        self.confirmed_record(record, &slot).await;
+        let attempt = self.publish_bytes(self, &slot).await?;
+        #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
+        self.confirmed_record(record, &slot);
         self.db
             .remember_publication(record.receipt.revision, record.receipt.revision);
+        drop(attempt);
+        self.save_checkpoint_hint(record).await;
         Ok(external)
     }
 
     // Only the create at the first revision can make any member visible. A
     // retry after an ambiguous failure confirms the exact complete publication.
-    async fn publish_bytes(&self, last: &PreparedCommit, bytes: &bytes::Bytes) -> Result<()> {
+    async fn publish_bytes<'a>(
+        &self,
+        last: &'a PreparedCommit,
+        bytes: &bytes::Bytes,
+    ) -> Result<PublicationAttempt<'a>> {
         let db = &self.db;
         let path = db.record_path(self.record.receipt.revision);
         #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
@@ -240,7 +247,7 @@ impl PreparedCommit {
         };
         #[cfg(not(all(feature = "cluster", not(target_arch = "wasm32"))))]
         let permit = ();
-        let _attempt = PublicationAttempt(last);
+        let attempt = PublicationAttempt(last);
         if let Err(source) = db
             .create_immutable_holding(&path, bytes.clone(), permit)
             .await
@@ -256,7 +263,7 @@ impl PreparedCommit {
                             source,
                         });
                     }
-                    return Ok(());
+                    return Ok(attempt);
                 }
                 if let Ok(Some(existing)) = db.stored_receipt_at(self.record.receipt.revision).await
                     && existing != self.record.receipt
@@ -269,27 +276,29 @@ impl PreparedCommit {
                 source,
             });
         }
-        Ok(())
+        Ok(attempt)
     }
 
-    async fn confirmed_record(&self, record: &Record, _slot: &bytes::Bytes) {
+    #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
+    fn confirmed_record(&self, record: &Record, slot: &bytes::Bytes) {
         let db = &self.db;
-        #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
         if db.fixed_disk_lock.is_some() {
             if let Payload::Patch(patch) = &record.payload
                 && patch.inline.is_some()
             {
-                *db.publications.last_inline.lock().unwrap() =
-                    Some(crate::replica::InlinePublication {
-                        parent: patch.parent,
-                        receipt: record.receipt,
-                        slot: _slot.clone(),
-                    });
+                db.publications.recent_inline.lock().unwrap().remember(
+                    patch.parent,
+                    record.receipt,
+                    slot,
+                );
             }
             db.head_cache.lock().unwrap().follow_publication(record);
         }
-        if db.paged && record.ranges.is_some() && record.is_checkpoint() {
-            CheckpointIndex::shared(db).save(record.receipt).await;
+    }
+
+    async fn save_checkpoint_hint(&self, record: &Record) {
+        if self.db.paged && record.ranges.is_some() && record.is_checkpoint() {
+            CheckpointIndex::shared(&self.db).save(record.receipt).await;
         }
     }
 
@@ -311,11 +320,12 @@ impl PreparedCommit {
         let first = &group[0];
         let start = first.record.receipt.revision;
         let bytes = crate::commit_group::encode(&first.db, start, &slots)?;
-        first
+        let attempt = first
             .publish_bytes(group.last().expect("nonempty group"), &bytes)
             .await?;
+        #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
         for (item, slot) in group.iter().zip(&slots) {
-            item.confirmed_record(&item.record, slot).await;
+            item.confirmed_record(&item.record, slot);
         }
         first.db.remember_publication(
             start,
@@ -326,6 +336,12 @@ impl PreparedCommit {
                 .receipt
                 .revision,
         );
+        // Wake followers once every confirmed inline member is available. A
+        // cancelled or failed publication still wakes them to check storage.
+        drop(attempt);
+        for item in group {
+            item.save_checkpoint_hint(&item.record).await;
+        }
         Ok(())
     }
 }

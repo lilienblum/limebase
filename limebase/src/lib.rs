@@ -140,7 +140,7 @@ struct PublicationProgress {
     changed: tokio::sync::watch::Sender<()>,
     attempted_revision: AtomicU64,
     #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
-    last_inline: Mutex<Option<replica::InlinePublication>>,
+    recent_inline: Mutex<replica::RecentInline>,
 }
 
 #[derive(Clone)]
@@ -172,6 +172,8 @@ pub struct Database {
     read_cache: Arc<Mutex<History>>,
     head_cache: Arc<Mutex<History>>,
     read_cache_bytes: usize,
+    // Set only on the immutable SQL engine's private database handle.
+    snapshot_ranges: Option<Arc<Mutex<checkpoint_blocks::BlockCache>>>,
     index_blocks: Arc<Mutex<checkpoint_blocks::BlockCache>>,
     checkpoint_index: Option<Arc<CheckpointIndex>>,
 }
@@ -261,7 +263,7 @@ impl Database {
                 changed: tokio::sync::watch::Sender::new(()),
                 attempted_revision: AtomicU64::new(0),
                 #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
-                last_inline: Mutex::default(),
+                recent_inline: Mutex::default(),
             }),
 
             read_only: false,
@@ -275,6 +277,7 @@ impl Database {
             read_cache: Arc::default(),
             head_cache: Arc::default(),
             read_cache_bytes: 16 * 1024 * 1024,
+            snapshot_ranges: None,
             index_blocks: Arc::default(),
             checkpoint_index: None,
         }
@@ -301,8 +304,9 @@ impl Database {
     }
 
     /// Set the cache budget for external checkpoint payloads (default 16 MiB).
-    /// The SQL service uses the same budget for its reusable read image per source.
-    /// Zero disables both caches. The history cursor also retains recent commit
+    /// The SQL service uses the same budget for its reusable read image and
+    /// for verified encrypted ranges shared by snapshots from this source.
+    /// Zero disables this reuse. The history cursor also retains recent commit
     /// records, including up to 64 KiB of inline data per small patch.
     /// This handle starts with an empty cache and subsequent clones share it.
     pub fn with_read_cache_bytes(mut self, bytes: usize) -> Self {

@@ -273,6 +273,7 @@ async fn rapid_handback_cannot_reuse_the_retired_writer_before_activation() -> R
     )
     .await??;
     let original = state.writer_db().context("expected original writer")?;
+    let original_feed = state.with_writer(|writer| writer.feed.clone()).unwrap();
     let outgoing = WriterGrant {
         source: source.clone(),
         source_id: state.authority.disk_id(),
@@ -305,6 +306,8 @@ async fn rapid_handback_cannot_reuse_the_retired_writer_before_activation() -> R
         }
     })
     .await?;
+    let replacement_feed = state.with_writer(|writer| writer.feed.clone()).unwrap();
+    assert!(!Arc::ptr_eq(&replacement_feed, &original_feed));
     state
         .writer_db()
         .unwrap()

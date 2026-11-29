@@ -17,6 +17,59 @@ async fn frame(source: &Database, after: Option<Receipt>) -> Result<Bytes> {
 
 #[cfg(feature = "cluster")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn follower_replay_caches_verified_pages_without_masking_disk_audits() -> Result<()> {
+    let source = db("replay", 4).with_paged_checkpoints();
+    let first = source
+        .execute("CREATE TABLE stock(qty INTEGER)", ())
+        .await?;
+    let latest = source.execute("INSERT INTO stock VALUES (7)", ()).await?;
+    let disk = db("replay", 4).with_paged_checkpoints();
+    let mut replica = ReadReplica::open(disk.clone()).await?;
+    let verifier = replica.replay_verifier();
+    let cache = verifier.snapshot_ranges.as_ref().unwrap();
+    assert_eq!(
+        replica
+            .apply_frame(frame(&source, None).await?, Some(&verifier))
+            .await?,
+        first
+    );
+    let mut checkpoint = replica.history.clone();
+    let base = checkpoint.checkpoint_record().unwrap();
+    let path = base.path(&disk.prefix);
+    let digest = base
+        .ranges
+        .as_ref()
+        .unwrap()
+        .range_hash(&disk, first, 0)
+        .await?;
+    assert!(cache.lock().unwrap().get(&digest).is_some());
+
+    let change = source.change_after(Some(first)).await?.unwrap();
+    assert_eq!(
+        replica.apply_publication(change, Some(&verifier)).await?,
+        latest
+    );
+    assert!(replica.database().snapshot_ranges.is_none());
+    disk.store.delete(&path).await?;
+    assert!(
+        replica
+            .database()
+            .verify_replica_snapshot(&mut checkpoint)
+            .await
+            .is_err()
+    );
+    let disabled = ReadReplica::open(
+        db("replay", 4)
+            .with_paged_checkpoints()
+            .with_read_cache_bytes(0),
+    )
+    .await?;
+    assert!(disabled.replay_verifier().snapshot_ranges.is_none());
+    Ok(())
+}
+
+#[cfg(feature = "cluster")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cold_repair_verifies_the_whole_lineage_before_replacing_a_slot() -> Result<()> {
     use object_store::throttle::{ThrottleConfig, ThrottledStore};
     use std::time::Duration;
@@ -199,6 +252,102 @@ async fn replication_stream_reuses_only_a_confirmed_inline_successor() -> Result
             .receipt(),
         later
     );
+    Ok(())
+}
+
+#[cfg(feature = "cluster")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replication_serves_each_confirmed_group_member_without_reading_storage() -> Result<()> {
+    use object_store::throttle::{ThrottleConfig, ThrottledStore};
+    use std::time::Duration;
+
+    let store = Arc::new(ThrottledStore::new(
+        InMemory::new(),
+        ThrottleConfig::default(),
+    ));
+    let mut writer = Database::new(store.clone(), "data".into(), [3; 32]).with_paged_checkpoints();
+    writer.fixed_disk_lock = Some(Arc::new(tempfile::tempfile()?));
+    let first = writer.execute("CREATE TABLE notes(n INTEGER)", ()).await?;
+    let mut receipts = vec![first];
+    let mut group = writer.publication_group(None).await?;
+    for n in 0..3 {
+        let tx = group.begin_next().await?;
+        tx.execute("INSERT INTO notes VALUES (?)", [n]).await?;
+        receipts.push(group.stage(tx).await?);
+    }
+    assert!(writer.change_after(Some(first)).await?.is_none());
+    group.publish().await?;
+
+    let mut expected = Vec::new();
+    for pair in receipts.windows(2) {
+        let frame = writer.stored_change_after(Some(pair[0])).await?.unwrap();
+        assert_eq!(frame.receipt(), pair[1]);
+        expected.push(frame.into_stream_chunks());
+    }
+    store.config_mut(|cfg| cfg.wait_get_per_call = Duration::from_secs(30));
+    for (pair, chunks) in receipts.windows(2).zip(expected) {
+        let frame =
+            tokio::time::timeout(Duration::from_secs(1), writer.change_after(Some(pair[0])))
+                .await
+                .expect("confirmed group member tried to reread storage")?
+                .unwrap();
+        assert_eq!(frame.receipt(), pair[1]);
+        assert_eq!(frame.into_stream_chunks(), chunks);
+    }
+    Ok(())
+}
+
+#[cfg(feature = "cluster")]
+#[test]
+fn inline_replication_window_bounds_bytes_and_entries() {
+    let mut recent = RecentInline::default();
+    let receipt = |revision| Receipt {
+        revision,
+        id: uuid::Uuid::from_u128(revision.into()),
+    };
+    let small = Bytes::from_static(b"slot");
+    let count = RecentInline::MAX_ENTRIES as u64 + 2;
+    for n in 1..=count {
+        recent.remember(receipt(n), receipt(n + 1), &small);
+    }
+    assert!(recent.successor(receipt(2)).is_none());
+    assert_eq!(recent.successor(receipt(3)).unwrap().receipt, receipt(4));
+    let wrong = Receipt {
+        id: uuid::Uuid::new_v4(),
+        ..receipt(3)
+    };
+    assert!(recent.successor(wrong).is_none());
+    recent.remember(receipt(3), receipt(4), &small);
+    assert_eq!(recent.entries.len(), RecentInline::MAX_ENTRIES);
+    assert_eq!(recent.bytes, RecentInline::MAX_ENTRIES * small.len());
+
+    let full = Bytes::from(vec![3; RecentInline::MAX_BYTES]);
+    recent.remember(receipt(count + 1), receipt(count + 2), &full);
+    assert_eq!(recent.bytes, full.len());
+    assert_eq!(recent.entries.len(), 1);
+    assert_eq!(
+        recent.successor(receipt(count + 1)).unwrap().slot.as_ptr(),
+        full.as_ptr()
+    );
+    let oversized = Bytes::from(vec![7; RecentInline::MAX_BYTES + 1]);
+    recent.remember(receipt(count + 2), receipt(count + 3), &oversized);
+    assert!(recent.successor(receipt(count + 2)).is_none());
+    assert_eq!(recent.bytes, full.len());
+}
+
+#[cfg(feature = "cluster")]
+#[tokio::test]
+async fn historical_replay_drops_groups_over_its_byte_limit() -> Result<()> {
+    let db = db("feed", 5);
+    let slots = [
+        Bytes::from(vec![1; ReplayGroup::MAX_BYTES]),
+        Bytes::from_static(b"tail"),
+    ];
+    let group = crate::commit_group::encode(&db, 1, &slots)?;
+    db.create_immutable(&db.record_path(1), group).await?;
+    let mut replay = ReplayGroup::default();
+    assert_eq!(replay.slot(&db, 1).await?.unwrap(), slots[0]);
+    assert!(replay.0.is_none());
     Ok(())
 }
 

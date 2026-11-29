@@ -32,8 +32,11 @@ Use a test bucket. The suites print a unique `limebase-e2e/<uuid>/` or `limebase
 | `mise run bench commerce-local` | Catalog browse, customer order history, two-item checkout, and a mixed workload on a standalone database and a fixed writer backed up to RustFS.                                                         |
 | `mise run bench commerce-r2`    | The same shopping workload on a fixed writer backed up to Cloudflare R2, including recovery from the archive.                                                                                            |
 | `mise run bench commerce-fixed` | Compares standalone writes with the fixed writer while the replica and archive are connected or offline. Verifies the replica ledger after catch-up.                                                     |
+| `mise run bench commerce-mixed` | Runs interleaved reads and orders on standalone Limebase, a writer with a replica and RustFS, and an optional local libSQL server.                                                                       |
 | `mise run bench cold`           | Process launch to the first verified indexed replica row, plus storage requests and transferred bytes across 30 empty-disk replacements on RustFS.                                                       |
 | `mise run bench sustained`      | Eight clients placing indexed orders through a follower while two clients read recent orders on that replica.                                                                                            |
+
+Set `LIBSQL_BENCH_BINARY=/path/to/sqld` to include local libSQL. The mixed comparison seeds 4,096 customers, 2,048 products and 16,384 orders. Each round runs 4,096 requests split equally among the four operations at 1, 16 and 64 clients. The JSON reports completed reads and checkout transactions per second of the same elapsed interval, p50/p95/p99 request latency, and replication and backup lag outside the timed interval. It checks returned reads and the final ledger, including the replica’s ledger in the connected case. [Mixed benchmark](../e2e/bench/commerce-mixed.ts)
 
 For a Turso Cloud or libSQL HTTP comparison, set `COMMERCE_URL` to the database URL and `COMMERCE_TOKEN` if it requires authentication, then run `bun e2e/bench/commerce.ts`. The driver creates uniquely named tables, verifies the ledger and drops the tables. The TurboLite and HaQLite adapters run the same shopping driver. [Shopping driver](../e2e/bench/commerce.ts) · [TurboLite setup](../e2e/bench/turbolite.md) · [HaQLite setup](../e2e/bench/haqlite.md)
 
@@ -49,6 +52,14 @@ The sustained workload defaults to one minute and one order per transaction. It 
 LIMEBASE_BENCH_SECONDS=300 mise run bench sustained
 LIMEBASE_BENCH_ORDERS_PER_TRANSACTION=8 mise run bench sustained
 ```
+
+### Mixed shopping performance
+
+On November 30, 2026, the same loopback HTTP client ran three rounds at each of 1, 16, and 64 shoppers on an arm64 Mac. Each deployment verified the ledger after 27,648 reads and 9,216 committed orders. The connected run also verified the ledger through the replica. At 64 clients, standalone Limebase went from 270 to 828 orders/s and read p95 went from 149 to 21 ms. With a replica and RustFS, throughput went from 106 to 429 orders/s and read p95 from 440 to 35 ms. Connected order p95 went from 128 to 176 ms as this closed-loop workload completed more transactions. No final run reported a busy retry or rejected order. The baseline used Limebase at `699eeac`. The comparison used the unencrypted libSQL server 0.24.32. [Latency and throughput at each concurrency](benchmarks/mixed-shopping-2026-11-30.csv)
+
+In a separate 64-client experiment, the same fixed writer committed 883 orders/s with both destinations paused, 810 with backup alone, 507 with the replica alone, and 399 with both active. A receiver that drained the real replication stream into memory delivered 646 orders/s on the writer with backup paused. This control includes the writer's journal reads, authentication and loopback streaming. The regular follower also verifies and flushes its own journal on the shared SSD. Across the three 64-client phases of the full sweep, backup took another 3.0–3.1 seconds after the last write and the replica took 5.9–6.1 seconds to catch up.
+
+The local Turso 0.8.4 engine control used AES-256-GCM, pooled readers and a queued writer behind a small HTTP adapter. At 64 clients it reached 1,392 orders/s in WAL and 1,788 in MVCC with FULL synchronous and macOS full-device flush off. In a separate 64-client WAL run with full-device flush on, it reached 135 orders/s at 583 ms order p95. The adapter flushed one transaction at a time. Limebase lets several transactions share a device flush. [Engine and fixed-writer controls](benchmarks/mixed-shopping-2026-11-30.csv)
 
 ### Fixed writer with asynchronous backup
 

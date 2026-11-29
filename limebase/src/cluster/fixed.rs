@@ -113,7 +113,6 @@ pub(super) fn attach(
         bucket_reads: Default::default(),
         position: watch::Sender::new(None),
         seed_download_complete: Default::default(),
-        feed_cache: Default::default(),
         local_probe_started: Default::default(),
     });
     let tasks = start_role(&state);
@@ -233,6 +232,7 @@ async fn serve_writer(
     *state.writer.write().unwrap() = Some(Writer {
         generation: role.generation,
         db: db.clone(),
+        feed: Arc::new(super::feed_cache::FeedCache::new(db.clone())),
         backup,
     });
     state.prepared.send_replace(true);
@@ -386,6 +386,7 @@ async fn replicate(
             let mut next = replica
                 .position()
                 .map_or(1, |r| r.revision.saturating_add(1));
+            let verifier = replica.replay_verifier();
             while next <= through.revision {
                 let end = archive::confirmed_group_end(archive, next, through.revision).await?;
                 for _ in next..=end {
@@ -393,7 +394,7 @@ async fn replicate(
                         .stored_change_after(replica.position())
                         .await?
                         .context("confirmed archive group is missing a revision")?;
-                    let position = replica.apply_change(change).await?;
+                    let position = replica.apply_publication(change, Some(&verifier)).await?;
                     state.position.send_replace(Some(position));
                 }
                 next = end.checked_add(1).context("archive revision overflow")?;

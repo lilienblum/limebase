@@ -359,6 +359,49 @@ async fn reads_share_only_the_verified_image_and_observe_independent_commits() -
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cached_reads_reuse_verified_ranges_after_an_unrelated_commit() -> Result<()> {
+    use object_store::ObjectStore;
+
+    let store = Arc::new(InMemory::new());
+    let open = || {
+        Database::new(store.clone(), "adjacent-snapshots".into(), [42; 32]).with_paged_checkpoints()
+    };
+    let writer = open();
+    let seed = writer.begin().await?;
+    seed.execute("CREATE TABLE catalog(body BLOB)", ()).await?;
+    seed.execute("INSERT INTO catalog VALUES (randomblob(262144))", ())
+        .await?;
+    seed.execute("CREATE TABLE stock AS SELECT 7 AS qty", ())
+        .await?;
+    let receipt = seed.commit().await?;
+    let checkpoint = writer.record(receipt.revision).await?.unwrap();
+    assert!(checkpoint.ranges.is_some());
+
+    let server = Engine::new(open());
+    let old = server.begin(super::Access::Snapshot, false).await?.1;
+    let catalog = "SELECT body FROM catalog";
+    let stock = "SELECT qty FROM stock";
+    let body = old.run(catalog, ()).await?.rows()[0].get::<Vec<u8>>(0)?;
+    assert_eq!(body.len(), 262144);
+    assert_eq!(old.run(stock, ()).await?.rows()[0].get::<i64>(0)?, 7);
+    let changed = writer.execute("UPDATE stock SET qty=8", ()).await?;
+    assert!(writer.record(changed.revision).await?.unwrap().is_patch());
+
+    // Only the previously read checkpoint payload goes offline. The new commit,
+    // its authenticated page map and the changed stock page remain available.
+    store.delete(&checkpoint.path(&writer.prefix)).await?;
+    let latest = server.begin(super::Access::Snapshot, false).await?.1;
+    for (snapshot, qty) in [(&latest, 8), (&old, 7)] {
+        assert_eq!(snapshot.run(stock, ()).await?.rows()[0].get::<i64>(0)?, qty);
+        assert_eq!(
+            snapshot.run(catalog, ()).await?.rows()[0].get::<Vec<u8>>(0)?,
+            body
+        );
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn replacing_an_engines_database_revalidates_the_same_receipt_with_its_new_key() -> Result<()>
 {

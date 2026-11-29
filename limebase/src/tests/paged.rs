@@ -189,6 +189,18 @@ async fn export_crosses_page_patches_inside_verified_checkpoint_blocks() -> Resu
     }
     // Hydrating a base block around a replaced page must preserve the replacement.
     assert_eq!(tx.image.bytes()?, expected);
+    let reader = writer.begin_cached_read(&Default::default()).await?;
+    let image = &reader.image;
+    let unaligned = image.read_range(&image.file, 317, (expected.len() - 418) as u64)?;
+    assert_eq!(unaligned, expected[317..expected.len() - 101]);
+    assert!(
+        image
+            .read_chunk(&image.file, expected.len() as u64 - 3, 4)
+            .is_err()
+    );
+    assert!(image.write_range(317, &[0; 8]).is_err());
+    assert!(image.resize(0).is_err());
+    assert_eq!(image.bytes()?, expected);
     Ok(())
 }
 

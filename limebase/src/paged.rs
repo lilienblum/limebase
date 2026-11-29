@@ -148,11 +148,27 @@ impl PagedFile {
     }
 
     async fn verified_bytes(&self, index: u64, source: &SourceRange) -> Result<bytes::Bytes> {
-        if source.inline
-            && let Some((receipt, bytes)) = &self.inline_tip
-            && *receipt == source.receipt
-        {
-            return source.inline_slice(bytes);
+        if let Some(cache) = &self.db.snapshot_ranges {
+            // Each snapshot authenticates its own range map first. Only identical
+            // encrypted bytes can be shared, even if a page changed location.
+            if let Some(bytes) = cache.lock().unwrap().get(&source.hash)
+                && source.end.checked_sub(source.offset) == Some(bytes.len() as u64)
+            {
+                return Ok(bytes);
+            }
+            let bytes = self.fetch_range(index, source).await?;
+            let budget = self.db.read_cache_bytes;
+            if bytes.len() <= budget {
+                // A slice of an inline patch can retain the whole journal group.
+                let owned = bytes::Bytes::copy_from_slice(&bytes);
+                cache.lock().unwrap().remember(
+                    source.hash,
+                    owned,
+                    budget,
+                    (budget / RANGE as usize).max(1),
+                );
+            }
+            return Ok(bytes);
         }
         if !source.patch
             && let Some((offset, bytes)) = &*self.checkpoint_block.lock().unwrap()
@@ -160,11 +176,37 @@ impl PagedFile {
         {
             return Ok(bytes.clone());
         }
-        let bytes = self.db.read_checkpoint_range(index, source).await?;
+        let bytes = self.fetch_range(index, source).await?;
         if !source.patch {
             *self.checkpoint_block.lock().unwrap() = Some((source.offset, bytes.clone()));
         }
         Ok(bytes)
+    }
+
+    async fn fetch_range(&self, index: u64, source: &SourceRange) -> Result<bytes::Bytes> {
+        if source.inline {
+            if let Some((receipt, bytes)) = &self.inline_tip
+                && *receipt == source.receipt
+            {
+                return source.inline_slice(bytes);
+            }
+            // A recent group can change several different pages. Its records
+            // may already be in the SQL cursor even after a newer tip arrives.
+            if self.db.snapshot_ranges.is_some() {
+                let payload = self
+                    .db
+                    .read_cache
+                    .lock()
+                    .unwrap()
+                    .records()
+                    .find(|record| record.receipt == source.receipt)
+                    .and_then(|record| record.inline_payload().cloned());
+                if let Some(bytes) = payload {
+                    return source.inline_slice(&bytes);
+                }
+            }
+        }
+        self.db.read_checkpoint_range(index, source).await
     }
 
     /// Assemble a bounded dump chunk, including SQLite pages larger than a patch page.
@@ -337,6 +379,32 @@ impl PagedFile {
         Ok(())
     }
 
+    // Cached read engines have no private writes. Read from their pinned range
+    // map directly, without holding a file mutex while another page is fetched.
+    async fn read_immutable(&self, pos: u64, dst: &mut [u8]) -> Result<usize> {
+        let len = self.sources.overlay.len;
+        let n = (dst.len() as u64).min(len.saturating_sub(pos)) as usize;
+        let mut copied = 0;
+        while copied < n {
+            let offset = pos + copied as u64;
+            let start = (offset % RANGE) as usize;
+            let count = (RANGE as usize - start).min(n - copied);
+            let target = &mut dst[copied..copied + count];
+            let source = self.source_bytes(offset / RANGE, len).await?;
+            let visible = source
+                .as_ref()
+                .map_or(0, |bytes| bytes.len().saturating_sub(start).min(count));
+            if let Some(bytes) = source
+                && visible != 0
+            {
+                target[..visible].copy_from_slice(&bytes[start..start + visible]);
+            }
+            target[visible..].fill(0);
+            copied += count;
+        }
+        Ok(n)
+    }
+
     // The file remains based on its original immutable image. Start a fresh
     // write set for the next patch. A publication failure discards this image.
     pub(crate) fn finish_patch(&self) -> Result<()> {
@@ -427,6 +495,27 @@ impl File for PagedFile {
         self.inner.sync(c, ty)
     }
     fn pread(&self, pos: u64, c: Completion) -> core::Result<Completion> {
+        if self.db.snapshot_ranges.is_some() {
+            use futures_util::FutureExt;
+            let result = {
+                let mut read =
+                    std::pin::pin!(self.read_immutable(pos, c.as_read().buf().as_mut_slice()));
+                match read.as_mut().now_or_never() {
+                    Some(result) => result,
+                    None if supported() => tokio::task::block_in_place(|| {
+                        tokio::runtime::Handle::current().block_on(read)
+                    }),
+                    None => {
+                        return Err(core::LimboError::InternalError(
+                            "paged reads require a multithreaded Tokio runtime".into(),
+                        ));
+                    }
+                }
+            };
+            let n = result.map_err(|e| core::LimboError::InternalError(e.to_string()))?;
+            c.complete(n as i32);
+            return Ok(c);
+        }
         let mut state = self.locked_state();
         self.hydrate(
             &mut state,
@@ -441,6 +530,9 @@ impl File for PagedFile {
         self.inner.pread(pos, c)
     }
     fn pwrite(&self, pos: u64, buf: Arc<Buffer>, c: Completion) -> core::Result<Completion> {
+        if self.db.snapshot_ranges.is_some() {
+            return Err(core::LimboError::ReadOnly);
+        }
         let mut state = self.locked_state();
         let end = pos.saturating_add(buf.len() as u64);
         self.hydrate(&mut state, pos, end)?;
@@ -448,6 +540,9 @@ impl File for PagedFile {
         self.inner.pwrite(pos, buf, c)
     }
     fn truncate(&self, len: u64, c: Completion) -> core::Result<Completion> {
+        if self.db.snapshot_ranges.is_some() {
+            return Err(core::LimboError::ReadOnly);
+        }
         let mut state = self.locked_state();
         if len < self.inner.size()? {
             // MemoryIO retains the tail of its last allocated page on truncate.

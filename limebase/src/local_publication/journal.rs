@@ -223,6 +223,7 @@ impl Default for Segment {
     }
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct Frame {
     pub(super) revision: u64,
     pub(super) len: u64,
@@ -352,7 +353,7 @@ impl LocalObject {
     pub(super) fn with_segment<T>(
         &self,
         append: bool,
-        action: impl FnOnce(&mut Segment, &mut File) -> io::Result<T>,
+        action: impl FnOnce(&mut Segment, File) -> io::Result<T>,
     ) -> io::Result<T> {
         let revision = self.revision.expect("journal slot");
         let open = || {
@@ -401,12 +402,12 @@ impl LocalObject {
                 segment.durable = None;
                 segment.confirm(self, &file)?;
             }
-            return action(&mut segment, &mut file);
+            return action(&mut segment, file);
         }
     }
 
     pub(super) fn append(&self, revision: u64, bytes: &[u8]) -> io::Result<()> {
-        self.with_segment(true, |segment, file| {
+        self.with_segment(true, |segment, mut file| {
             if segment
                 .frames
                 .last()
@@ -439,12 +440,12 @@ impl LocalObject {
             if end != offset + len {
                 file.set_len(end)?;
             }
-            self.sync_with(&self.path, file, sync_before_watermark)?;
+            self.sync_with(&self.path, &file, sync_before_watermark)?;
             let mark = Watermark {
                 generation: segment.frames.len() as u64 + 1,
                 end,
             };
-            mark.write(file, segment_start(revision))?;
+            mark.write(&mut file, segment_start(revision))?;
             segment.frames.push(Frame {
                 revision,
                 len,
@@ -452,23 +453,64 @@ impl LocalObject {
                 offset,
             });
             segment.end = end;
-            segment.confirm(self, file)
+            segment.confirm(self, &file)
         })?;
         self.prepare_next(revision);
         Ok(())
     }
 
+    fn confirmed_frame(&self) -> io::Result<(Frame, File)> {
+        let (frame, file) = self.with_segment(false, |segment, file| {
+            let frame = *segment.frame(self.revision.expect("journal slot"))?;
+            segment.confirm(self, &file)?;
+            Ok((frame, file))
+        })?;
+        // Appends can only change bytes beyond a confirmed frame. Keep the
+        // same open inode but release the advisory lock before reading its
+        // payload. On Windows an intervening exclusive lock can deny reads.
+        #[cfg(unix)]
+        file.unlock()?;
+        Ok((frame, file))
+    }
+
     pub(super) fn journal_read(&self, head: bool) -> io::Result<(u64, [u8; 32], Bytes)> {
-        self.with_segment(false, |segment, file| {
-            let frame = segment.frame(self.revision.expect("journal slot"))?;
-            let bytes = if head {
-                Bytes::new()
-            } else {
-                frame.read(file)?
-            };
-            let result = (frame.len, frame.digest, bytes);
-            segment.confirm(self, file)?;
-            Ok(result)
-        })
+        let (frame, mut file) = self.confirmed_frame()?;
+        let bytes = if head {
+            Bytes::new()
+        } else {
+            frame.read(&mut file)?
+        };
+        Ok((frame.len, frame.digest, bytes))
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::{Database, open_local_store};
+
+    #[test]
+    fn confirmed_payload_remains_readable_while_an_independent_writer_appends() -> crate::Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let disk = Arc::new(open_local_store(dir.path())?);
+        let open = || Database::new_local(disk.clone(), "notes".into(), [6; 32]);
+        let writer = open();
+        let reader = open();
+        let first = writer.local_object(&writer.record_path(1))?.unwrap();
+        first.append(1, b"first")?;
+
+        let first = reader.local_object(&reader.record_path(1))?.unwrap();
+        let (frame, mut file) = first.confirmed_frame()?;
+        let independent = File::options().read(true).write(true).open(&first.path)?;
+        independent
+            .try_lock()
+            .expect("confirmed reader held the segment lock");
+        drop(independent);
+
+        let second = writer.local_object(&writer.record_path(2))?.unwrap();
+        second.append(2, b"second")?;
+        assert_eq!(frame.read(&mut file)?.as_ref(), b"first");
+        Ok(())
     }
 }

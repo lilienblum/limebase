@@ -18,11 +18,10 @@ impl Feed {
     async fn pending(&mut self) -> crate::Result<Option<PublishedChange>> {
         self.position.borrow_and_update();
         let state = self.state.upgrade().ok_or(Error::ReplicaWarming)?;
-        let db = state
-            .writer_db()
-            .filter(|_| state.is_writer())
+        let feed = state
+            .with_writer(|writer| writer.feed.clone())
             .ok_or(Error::ReplicaWarming)?;
-        state.feed_cache.change_after(&db, self.after).await
+        feed.change_after(self.after).await
     }
 
     async fn next(&mut self) -> crate::Result<Option<PublishedChange>> {
@@ -238,11 +237,14 @@ async fn follow_authenticated(
         "replication peer returned {}",
         reply.status()
     );
+    let mut verifier = None;
     loop {
         if let Some(frame) = reader.next(replica).await? {
-            let position = replica.apply(frame).await?;
+            let verifier = verifier.get_or_insert_with(|| replica.replay_verifier());
+            let position = replica.apply_frame(frame, Some(verifier)).await?;
             state.position.send_replace(Some(position));
         } else {
+            verifier = None;
             state.cold_reads.caught_up();
         }
     }

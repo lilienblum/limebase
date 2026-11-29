@@ -38,7 +38,7 @@ impl Database {
             .child(format!("{revision:020}"))
     }
 
-    async fn record_group(&self, revision: u64) -> Result<Option<Group>> {
+    pub(super) async fn record_group(&self, revision: u64) -> Result<Option<Group>> {
         if self
             .replica_ready
             .as_ref()
@@ -71,7 +71,7 @@ impl Database {
         Ok(Some(self.decode_record(&bytes, revision)?))
     }
 
-    fn decode_record(&self, bytes: &[u8], revision: u64) -> Result<Record> {
+    pub(super) fn decode_record(&self, bytes: &[u8], revision: u64) -> Result<Record> {
         let record = Record::decode(bytes, revision)?;
         if let Some(base) = self.replica_base.get() {
             base.check_record(&record)?;

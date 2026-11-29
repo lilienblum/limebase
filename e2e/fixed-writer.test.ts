@@ -360,11 +360,11 @@ test(
         "CREATE TABLE payments(id INTEGER PRIMARY KEY, cents INTEGER)",
       );
       await waitForArchive(writer.url, Number(table.revision));
-      await eventually(() =>
-        execute(replica.url, "SELECT id FROM payments", {
-          read: "replica",
-          minimum: table.revision!,
-        }),
+      await eventually(async () =>
+        assert.equal(
+          await appliedRevision(replica.url),
+          Number(table.revision),
+        ),
       );
       archive.access.available = false;
       const receipt = await execute(
@@ -383,6 +383,15 @@ test(
         ],
       ];
       const rows = "SELECT id,cents FROM payments ORDER BY id";
+      // A minimum-revision read can be forwarded while this disk is catching up.
+      // Exercise recovery from a revision reported as applied by this replica.
+      await eventually(async () =>
+        assert.equal(
+          await appliedRevision(replica.url),
+          Number(receipt.revision),
+        ),
+      );
+      await writer.stop("SIGKILL");
       await eventually(async () =>
         assert.deepEqual(
           (
@@ -394,7 +403,6 @@ test(
           expected,
         ),
       );
-      await writer.stop("SIGKILL");
       await replica.stop("SIGKILL");
       await rm(pair.writerDisk, { recursive: true });
       archive.access.available = true;

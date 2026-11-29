@@ -46,7 +46,7 @@ struct TransactionAborted;
 
 // BEGIN IMMEDIATE/EXCLUSIVE and schema changes reserve all writer permits.
 const WRITE_PERMITS: u32 = 1024;
-const MAX_WAITING_BATCHES: usize = 32;
+const MAX_WAITING_BATCHES: usize = 64;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Access {

@@ -1,0 +1,32 @@
+concurrency_sweep,backend,run,clients,reads,committed_orders,reads_per_second,orders_per_second,read_p95_ms,order_p95_ms,busy_retries,busy_rejections
+1-16-64,Limebase local,before,1,9216,3072,300.76,100.25,2.681,7.406,0,0
+1-16-64,Limebase local,before,16,9216,3072,544.83,181.61,65.15,27.226,0,0
+1-16-64,Limebase local,before,64,9216,3072,809.64,269.88,149.363,60.593,0,0
+1-16-64,Limebase connected,before,1,9216,3072,135.43,45.14,19.956,14.807,0,0
+1-16-64,Limebase connected,before,16,9216,3072,240.54,80.18,155.425,52.237,0,0
+1-16-64,Limebase connected,before,64,9216,3072,318.3,106.1,439.497,127.732,0,0
+1-16-64,libSQL sqld,after,1,9216,3072,1478.12,492.71,0.485,1.191,0,0
+1-16-64,libSQL sqld,after,16,9216,3072,1445.33,481.78,4.406,48.284,0,0
+1-16-64,libSQL sqld,after,64,9216,3072,1273.21,424.4,21.522,240.577,0,0
+1-16-64,Limebase local,after,1,9216,3072,347.36,115.79,1.127,8.86,0,0
+1-16-64,Limebase local,after,16,9216,3072,2018.12,672.71,11.705,24.459,0,0
+1-16-64,Limebase local,after,64,9216,3072,2485.06,828.35,21.45,75.692,0,0
+1-16-64,Limebase connected,after,1,9216,3072,196.9,65.63,1.13,23.902,0,0
+1-16-64,Limebase connected,after,16,9216,3072,981.47,327.16,25.226,65.064,0,0
+1-16-64,Limebase connected,after,64,9216,3072,1286.16,428.72,35.275,175.772,0,0
+1-16-64,Turso wal,engine control,1,9216,3072,2018.06,672.69,0.283,1.258,0,0
+1-16-64,Turso wal,engine control,16,9216,3072,4197.8,1399.27,0.289,14.487,0,0
+1-16-64,Turso wal,engine control,64,9216,3072,4177.34,1392.45,0.361,59.349,0,0
+1-16-64,Turso mvcc,engine control,1,9216,3072,2510.5,836.83,0.212,0.942,0,0
+1-16-64,Turso mvcc,engine control,16,9216,3072,5268.37,1756.12,0.203,10.519,0,0
+1-16-64,Turso mvcc,engine control,64,9216,3072,5364.35,1788.12,0.215,40.134,0,0
+64 only,Turso wal-device,engine control,64,9216,3072,405.51,135.17,1.725,583.166,0,0
+64 only,fixed writer paused,before,64,9216,3072,1186.94,395.65,92.521,50.376,42,0
+64 only,fixed writer backup,before,64,9216,3072,923.03,307.68,129.651,65.156,30,0
+64 only,fixed writer replica,before,64,9216,3072,818.7,272.9,145.509,75.788,45,0
+64 only,fixed writer both,before,64,9216,3072,666.43,222.14,179.518,88.736,32,0
+64 only,fixed writer paused,after,64,9216,3072,2647.93,882.64,21.823,70.886,0,0
+64 only,fixed writer backup,after,64,9216,3072,2430.46,810.15,25.817,81.853,0,0
+64 only,fixed writer replica,after,64,9216,3072,1521.17,507.06,30.071,167.367,0,0
+64 only,fixed writer both,after,64,9216,3072,1197.7,399.23,36.445,219.304,0,0
+64 only,fixed writer sink,after,64,9216,3072,1939.21,646.4,32.151,157.802,0,0

@@ -31,6 +31,7 @@ struct Entry {
     receipt: Receipt,
     source: Weak<Mutex<History>>,
     snapshot: Arc<OnceCell<SnapshotEngine>>,
+    ranges: Arc<Mutex<crate::checkpoint_blocks::BlockCache>>,
     budget: u64,
     used_since_sweep: bool,
 }
@@ -60,12 +61,12 @@ impl ReadCache {
         // Engine::db may be replaced by its caller. Independently opened handles
         // can see the same published UUID while using different keys or stores.
         let source = Arc::downgrade(&db.read_cache);
-        let slot = {
+        let (slot, ranges) = {
             let mut current = self.current.lock().unwrap();
             match &mut *current {
                 Some(entry) if entry.source.ptr_eq(&source) && entry.receipt == parent => {
                     entry.used_since_sweep = true;
-                    let slot = entry.snapshot.clone();
+                    let slot = (entry.snapshot.clone(), entry.ranges.clone());
                     if !entry.fits() {
                         *current = None;
                     }
@@ -75,18 +76,24 @@ impl ReadCache {
                 Some(entry)
                     if entry.source.ptr_eq(&source) && entry.receipt.revision > parent.revision =>
                 {
-                    Arc::default()
+                    (Arc::default(), entry.ranges.clone())
                 }
                 _ => {
                     let snapshot = Arc::new(OnceCell::new());
+                    let ranges = current
+                        .as_ref()
+                        .filter(|entry| entry.source.ptr_eq(&source))
+                        .map(|entry| entry.ranges.clone())
+                        .unwrap_or_default();
                     *current = Some(Entry {
                         receipt: parent,
                         source,
+                        ranges: ranges.clone(),
                         snapshot: snapshot.clone(),
                         budget: db.read_cache_bytes as u64,
                         used_since_sweep: true,
                     });
-                    snapshot
+                    (snapshot, ranges)
                 }
             }
         };
@@ -96,7 +103,11 @@ impl ReadCache {
         // Only opens of this receipt wait on its storage I/O. Cancellation or
         // failure leaves the cell available for a fresh attempt.
         let engine = slot
-            .get_or_try_init(|| SnapshotEngine::open(db, history, id))
+            .get_or_try_init(|| async {
+                let mut reader = db.clone();
+                reader.snapshot_ranges = Some(ranges);
+                SnapshotEngine::open(&reader, history, id).await
+            })
             .await?;
         let mut current = self.current.lock().unwrap();
         if current

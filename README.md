@@ -80,9 +80,15 @@ curl http://127.0.0.1:8080/v1/pipeline \
 
 ## Performance
 
-On build `cbe3e57`, 16 concurrent shoppers placed **538 two-item orders/s at 46 ms p95** with one active replica and an S3-compatible backup. With both destinations disconnected the writer committed **940/s at 25 ms p95**. The standalone local-disk control reached **814/s at 38 ms p95**. Each run verified 12,288 orders on one Mac and SSD. The same workload previously reached **1,920/s at 12 ms p95** on a local plaintext PostgreSQL 18.7 primary.
+With 64 concurrent shoppers, three quarters of requests read products, browse the catalog, or retrieve a customer's order history. The rest place two-item orders. All clients used loopback HTTP. The writer, replica, and Docker RustFS shared one Mac and SSD.
 
-After checking the writer’s ledger, the connected archive took another **35 seconds** to catch up and the replica’s local journal took **69 seconds**. These timings use Docker RustFS. A separate recovery drill restored a payment from Cloudflare R2 on an empty writer disk. [Workload, cold reads, and recovery results](docs/rustfs-testing.md#fixed-writer-with-asynchronous-backup)
+| Server                                   | Reads/s | Committed orders/s | Read p95 | Order p95 |
+| ---------------------------------------- | ------: | -----------------: | -------: | --------: |
+| Limebase standalone                      |   2,485 |                828 |    21 ms |     76 ms |
+| Limebase with a replica and async backup |   1,286 |                429 |    35 ms |    176 ms |
+| Local libSQL server                      |   1,273 |                424 |    22 ms |    241 ms |
+
+Each deployment verified 9,216 orders across 1, 16, and 64 clients. With one client, order p95 was 8.9 ms on standalone Limebase, 24 ms with the replica and backup, and 1.2 ms on libSQL. Limebase flushes the local device before acknowledging a group. The libSQL server used WAL and FULL synchronous with macOS full-device flush disabled. [Workload and recovery measurements](docs/rustfs-testing.md#mixed-shopping-performance) · [All timings](docs/benchmarks/mixed-shopping-2026-11-30.csv)
 
 ## Object storage
 

@@ -198,6 +198,7 @@ fn check_writer_peer(node: &Url, writer: &Url, peers: &[Url]) -> Result<()> {
 struct Writer {
     generation: u64,
     db: Database,
+    feed: Arc<feed_cache::FeedCache>,
     backup: archive::BackupHandle,
 }
 
@@ -223,7 +224,6 @@ struct Shared {
     cold_reads: fixed::ColdReads,
     position: watch::Sender<Option<Receipt>>,
     seed_download_complete: std::sync::atomic::AtomicBool,
-    feed_cache: feed_cache::FeedCache,
     local_probe_started: std::sync::Mutex<Option<Instant>>,
 }
 

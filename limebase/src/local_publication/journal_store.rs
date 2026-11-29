@@ -64,7 +64,7 @@ impl JournalStore {
             .blocking(move |object| {
                 object.with_segment(false, |index, file| {
                     if !index.frames.is_empty() {
-                        index.confirm(object, file)?;
+                        index.confirm(object, &file)?;
                     }
                     Ok(index
                         .frames

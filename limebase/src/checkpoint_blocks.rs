@@ -28,11 +28,20 @@ pub(crate) struct BlockCache {
 }
 
 impl BlockCache {
-    fn remember(&mut self, digest: [u8; 32], block: Bytes) {
-        if block.len() > CACHE_BYTES || self.entries.contains_key(&digest) {
+    pub(super) fn get(&self, digest: &[u8; 32]) -> Option<Bytes> {
+        self.entries.get(digest).cloned()
+    }
+    pub(super) fn remember(
+        &mut self,
+        digest: [u8; 32],
+        block: Bytes,
+        max_bytes: usize,
+        max_entries: usize,
+    ) {
+        if block.len() > max_bytes || self.entries.contains_key(&digest) {
             return;
         }
-        while self.entries.len() >= 256 || self.bytes + block.len() > CACHE_BYTES {
+        while self.entries.len() >= max_entries || self.bytes > max_bytes - block.len() {
             let oldest = self
                 .insertion_order
                 .pop_front()
@@ -154,14 +163,7 @@ impl Database {
         size: usize,
         digest: [u8; 32],
     ) -> Result<Bytes> {
-        if let Some(bytes) = self
-            .index_blocks
-            .lock()
-            .unwrap()
-            .entries
-            .get(&digest)
-            .cloned()
-        {
+        if let Some(bytes) = self.index_blocks.lock().unwrap().get(&digest) {
             return if bytes.len() == size {
                 Ok(bytes)
             } else {
@@ -216,7 +218,7 @@ impl Database {
         self.index_blocks
             .lock()
             .unwrap()
-            .remember(digest, bytes.clone());
+            .remember(digest, bytes.clone(), CACHE_BYTES, 256);
         Ok(bytes)
     }
 

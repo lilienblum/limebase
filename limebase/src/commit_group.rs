@@ -25,6 +25,13 @@ pub(super) struct Group {
 }
 
 impl Group {
+    pub(super) fn encoded_len(&self) -> usize {
+        if self.slots.len() == 1 {
+            return self.slots[0].len();
+        }
+        MAGIC.len() + TAG + self.slots.iter().map(|slot| 4 + slot.len()).sum::<usize>()
+    }
+
     pub fn end(&self) -> u64 {
         self.start + (self.slots.len() - 1) as u64
     }

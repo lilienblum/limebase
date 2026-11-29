@@ -3,8 +3,8 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 
-type Operation = "overhead" | "browse" | "history" | "checkout";
-type Phase = Operation | "mixed";
+type Operation = "product" | "overhead" | "browse" | "history" | "checkout";
+type Phase = Exclude<Operation, "product"> | "mixed";
 type CacheState = "hot" | "fresh-connection" | "retained-restart";
 type PhaseEvent = {
   state: "start" | "end";
@@ -12,12 +12,14 @@ type PhaseEvent = {
   concurrency: number;
   round: number;
   samples: number;
+  lastCommit: number;
 };
 type Options = {
   url: string;
   token?: string;
   rounds?: 1 | 2 | 3;
   checkoutWriters?: number[];
+  mixedLocal?: { requireWriteReceipts: boolean; replicaUrl?: string };
   ordersPerWriterRound?: number;
   freshConnections?: boolean;
   restartBeforeRequest?: (
@@ -74,14 +76,53 @@ const defaultLimits = {
   rowsRead: 240000,
   rowsWritten: 24000,
 };
-const customers = 128,
-  products = 96,
-  seedOrders = 512,
-  openingStock = 1000;
+const mixedDataset = {
+  customers: 4096,
+  products: 2048,
+  seedOrders: 16384,
+  openingStock: 20000,
+  categories: 32,
+};
+const smallDataset = {
+  customers: 128,
+  products: 96,
+  seedOrders: 512,
+  openingStock: 1000,
+  categories: 8,
+};
 const freshConnectionSamples = 20;
 const series = (n: number) => Array.from({ length: n }, (_, i) => i);
 const price = (id: number) => 1000 + ((id * 173) % 3000);
-const category = (id: number) => (id - 1) % 8;
+// Deterministic 32-bit mixer used by all local backends.
+function mixBits(n: number) {
+  n = Math.imul(n ^ (n >>> 16), 0x45d9f3b);
+  n = Math.imul(n ^ (n >>> 16), 0x45d9f3b);
+  return (n ^ (n >>> 16)) >>> 0;
+}
+function mixedShopper(
+  round: number,
+  sequence: number,
+  worker: number,
+  concurrency: number,
+) {
+  const { customers, products, categories } = mixedDataset;
+  const seed = round * 73471 + sequence * 3571;
+  const pick = mixBits(seed + worker * 1741 + 13);
+  // Customer partitions give history reads an unambiguous expected result.
+  const customer =
+    1 + worker + concurrency * (mixBits(seed) % (customers / concurrency));
+  // A quarter of orders compete for 32 popular items. The other item spans the entire catalog.
+  const choices = mixBits(pick + 63) % 4 === 0 ? 32 : products;
+  const a = 1 + (mixBits(pick + 31) % choices);
+  return {
+    customer,
+    a,
+    b: 1 + ((a + (mixBits(pick + 19) % (products - 1))) % products),
+    cat: pick % categories,
+    floor: 1000 + (mixBits(pick + 54) % 2850),
+    productId: 1 + (mixBits(pick + 231) % products),
+  };
+}
 function order(
   id: number,
   customer: number,
@@ -369,6 +410,7 @@ export async function runCommerce({
   afterVerification,
   rounds = 3,
   checkoutWriters,
+  mixedLocal,
   ordersPerWriterRound,
   freshConnections = false,
   restartBeforeRequest,
@@ -388,8 +430,29 @@ export async function runCommerce({
     checkout: checkoutSamples,
     mixed: 48,
   };
+  const { customers, products, seedOrders, openingStock, categories } =
+    mixedLocal ? mixedDataset : smallDataset;
+  const category = (id: number) => (id - 1) % categories;
   let limits = defaultLimits;
-  if (Bun.env.COMMERCE_READ_SAMPLES !== undefined) {
+  if (mixedLocal) {
+    assert(
+      isLoopback(endpoint(url)),
+      "mixed benchmark requires a local fixture",
+    );
+    if (mixedLocal.replicaUrl) {
+      assert(
+        isLoopback(endpoint(mixedLocal.replicaUrl)),
+        "mixed replica must be local",
+      );
+    }
+    limits = {
+      httpRequests: 100000,
+      jsonBytes: 512 * 1024 * 1024,
+      rowsRead: 8000000,
+      rowsWritten: 500000,
+    };
+    counts.mixed = 4096;
+  } else if (Bun.env.COMMERCE_READ_SAMPLES !== undefined) {
     const readSamples = Number(Bun.env.COMMERCE_READ_SAMPLES);
     assert(
       Number.isInteger(readSamples) && readSamples >= 1 && readSamples <= 4096,
@@ -414,7 +477,7 @@ export async function runCommerce({
       rowsRead: defaultLimits.rowsRead + extraReads * 64,
     };
   }
-  const writers = checkoutWriters ?? [1, 8];
+  const writers = mixedLocal ? [1, 16, 64] : (checkoutWriters ?? [1, 8]);
   if (ordersPerWriterRound !== undefined) {
     assert(checkoutWriters && isLoopback(endpoint(url)));
     assert(
@@ -441,6 +504,7 @@ export async function runCommerce({
   const orderIdStride = Math.max(
     64,
     checkoutSamples,
+    counts.mixed,
     ...(checkoutWriters ?? []).map(sweepSamples),
   );
   const restartSamples = Number(Bun.env.COMMERCE_RESTART_SAMPLES ?? 20);
@@ -472,6 +536,7 @@ export async function runCommerce({
     `CREATE INDEX ${prefix}_browse ON ${p}(category,price,id)`,
     `CREATE INDEX ${prefix}_recent ON ${o}(customer_id,id DESC)`,
   ];
+  const productSql = `SELECT id,name,price FROM ${p} WHERE id=?`;
   const browseSql = `SELECT id,name,price FROM ${p} WHERE category=? AND price>=? ORDER BY price,id LIMIT 5`;
   const historySql = `SELECT o.id,c.name,o.total FROM ${c} c JOIN ${o} o ON o.customer_id=c.id WHERE c.id=? ORDER BY o.id DESC LIMIT 4`;
   const catalog = series(products).map((i) => i + 1);
@@ -488,6 +553,13 @@ export async function runCommerce({
   );
   for (const item of orders)
     points[item.customer - 1] += Math.floor(item.total / 100);
+  const categoryProducts = series(categories).map((cat) =>
+    catalog
+      .filter((id) => category(id) === cat)
+      .sort((x, y) => price(x) - price(y) || x - y),
+  );
+  const customerOrders = series(customers).map(() => [] as Order[]);
+  for (const sale of orders) customerOrders[sale.customer - 1].unshift(sale);
   const query = async (s: Statement) => (await db.request([s])).results[0];
   async function ownsSchema() {
     const entries = rows(
@@ -521,17 +593,21 @@ export async function runCommerce({
         [v.id, v.customer, v.total, v.b, 1, price(v.b)],
       ])
       .sort((a, b) => a[0] - b[0] || a[3] - b[3]);
-    assert.deepEqual(
-      rows(
-        await query(
-          stmt(
-            `SELECT o.id,o.customer_id,o.total,l.product_id,l.qty,l.unit_price FROM ${o} o JOIN ${l} l ON l.order_id=o.id WHERE o.id>? ORDER BY o.id,l.product_id`,
-            seedOrders,
-          ),
-        ),
-      ),
-      sales,
-    );
+    const sql = `SELECT o.id,o.customer_id,o.total,l.product_id,l.qty,l.unit_price FROM ${o} o JOIN ${l} l ON l.order_id=o.id WHERE o.id>? ORDER BY o.id,l.product_id`;
+    if (mixedLocal) {
+      for (let i = 0; i < sales.length; i += 512) {
+        const page = await query(
+          stmt(sql + " LIMIT 512 OFFSET ?", seedOrders, i),
+        );
+        assert.deepEqual(rows(page), sales.slice(i, i + 512));
+      }
+      const tail = await query(
+        stmt(sql + " LIMIT 1 OFFSET ?", seedOrders, sales.length),
+      );
+      assert.deepEqual(rows(tail), []);
+    } else {
+      assert.deepEqual(rows(await query(stmt(sql, seedOrders))), sales);
+    }
   }
   async function seed(table: string, columns: string, values: string[]) {
     for (let i = 0; i < values.length; i += 96) {
@@ -675,7 +751,23 @@ export async function runCommerce({
         if (!(e instanceof SqlError)) throw e;
       }
     }
-    await query(stmt("SELECT 1"));
+    if (mixedLocal) {
+      for (let i = 0; i < 96; i += 3) {
+        await query(stmt(productSql, 1 + (mixBits(i) % products)));
+        await query(
+          stmt(browseSql, (i + 1) % categories, 1000 + (mixBits(i + 1) % 2850)),
+        );
+        await query(stmt(historySql, 1 + (mixBits(i + 2) % customers)));
+      }
+    } else {
+      await query(stmt("SELECT 1"));
+    }
+    const mixedOperations: Operation[] = [
+      mixedLocal ? "product" : "browse",
+      "browse",
+      "history",
+      "checkout",
+    ];
     const operations: Phase[] = [
       "overhead",
       "browse",
@@ -692,7 +784,11 @@ export async function runCommerce({
       round: i + 1,
       state: "hot",
       clients: i % 2 ? [...writers].reverse() : writers,
-      phases: checkoutWriters ? ["checkout"] : operations,
+      phases: mixedLocal
+        ? ["mixed"]
+        : checkoutWriters
+          ? ["checkout"]
+          : operations,
     }));
     if (freshConnections)
       schedule.push({
@@ -737,7 +833,11 @@ export async function runCommerce({
             round,
             samples: samplesInRound,
           };
-          await onPhase?.({ state: "start", ...context });
+          await onPhase?.({
+            state: "start",
+            ...context,
+            lastCommit: db.lastCommit(),
+          });
           const retriesBefore = db.usage.busyRetries;
           const samplesBefore = result.samples.length;
           let stop = false;
@@ -753,22 +853,20 @@ export async function runCommerce({
                   const sequence = Math.floor(i / concurrency);
                   const mix = (sequence + worker) % 4;
                   const op: Operation =
-                    phase === "mixed"
-                      ? mix < 2
-                        ? "browse"
-                        : mix === 2
-                          ? "history"
-                          : "checkout"
-                      : phase;
+                    phase === "mixed" ? mixedOperations[mix] : phase;
                   const salt =
                     sequence * 37 + round * 11 + operations.indexOf(phase) * 7;
-                  const customer =
-                    1 + ((worker + concurrency * salt) % customers);
-                  const cat = (worker + salt) % 8,
-                    floor = 1000 + ((salt * 13) % 450);
-                  const a = 1 + ((worker + concurrency * salt) % products);
-                  const b =
-                    1 + ((worker + concurrency * (salt + 5)) % products);
+                  const { customer, cat, floor, a, b, productId } = mixedLocal
+                    ? mixedShopper(round, sequence, worker, concurrency)
+                    : {
+                        customer:
+                          1 + ((worker + concurrency * salt) % customers),
+                        cat: (worker + salt) % categories,
+                        floor: 1000 + ((salt * 13) % 450),
+                        a: 1 + ((worker + concurrency * salt) % products),
+                        b: 1 + ((worker + concurrency * (salt + 5)) % products),
+                        productId: 0,
+                      };
                   const id =
                     seedOrders +
                     1 +
@@ -799,7 +897,7 @@ export async function runCommerce({
                           r.results.map((x) => x.affected_row_count),
                           [2, 1, 1, 2],
                         );
-                        if (checkoutWriters)
+                        if (checkoutWriters || mixedLocal?.requireWriteReceipts)
                           assert(r.commitRevision, "missing write receipt");
                         sqlMs = r.sqlMs;
                         break;
@@ -811,7 +909,7 @@ export async function runCommerce({
                         )
                           throw e;
                         if (attempt >= 24) {
-                          if (!checkoutWriters) throw e;
+                          if (!checkoutWriters && !mixedLocal) throw e;
                           // The server has confirmed that the transaction never
                           // committed. Account for the rejected order separately.
                           result.busyRejectionMs.push(
@@ -837,40 +935,51 @@ export async function runCommerce({
                     stock[b - 1]--;
                     points[customer - 1] += Math.floor(sale.total / 100);
                     orders.push(sale);
+                    const recent = customerOrders[customer - 1];
+                    recent.push(sale);
+                    recent.sort((x, y) => y.id - x.id);
                   } else {
                     const s =
-                      op === "browse"
-                        ? stmt(browseSql, cat, floor)
-                        : op === "history"
-                          ? stmt(historySql, customer)
-                          : stmt("SELECT 1");
+                      op === "product"
+                        ? stmt(productSql, productId)
+                        : op === "browse"
+                          ? stmt(browseSql, cat, floor)
+                          : op === "history"
+                            ? stmt(historySql, customer)
+                            : stmt("SELECT 1");
                     const r = await db.request([s], false, !hot);
                     result.samples.push({
                       operation: op,
                       ms: performance.now() - since,
                       sqlMs: r.sqlMs,
                     });
-                    const expected =
-                      op === "browse"
-                        ? catalog
-                            .filter(
-                              (id) =>
-                                category(id) === cat && price(id) >= floor,
-                            )
-                            .sort((x, y) => price(x) - price(y) || x - y)
-                            .slice(0, 5)
-                            .map((id) => [id, `Product ${id}`, price(id)])
-                        : op === "history"
-                          ? orders
-                              .filter((v) => v.customer === customer)
-                              .sort((x, y) => y.id - x.id)
-                              .slice(0, 4)
-                              .map((v) => [
-                                v.id,
-                                `Customer ${customer}`,
-                                v.total,
-                              ])
-                          : [[1]];
+                    let expected;
+                    switch (op) {
+                      case "product":
+                        expected = [
+                          [productId, `Product ${productId}`, price(productId)],
+                        ];
+                        break;
+                      case "browse": {
+                        const available = categoryProducts[cat].filter(
+                          (id) => price(id) >= floor,
+                        );
+                        expected = available
+                          .slice(0, 5)
+                          .map((id) => [id, `Product ${id}`, price(id)]);
+                        break;
+                      }
+                      case "history": {
+                        const recent = customerOrders[customer - 1];
+                        expected = recent
+                          .slice(0, 4)
+                          .map((v) => [v.id, `Customer ${customer}`, v.total]);
+                        break;
+                      }
+                      case "overhead":
+                        expected = [[1]];
+                        break;
+                    }
                     assert.deepEqual(rows(r.results[0]), expected);
                   }
                   if (state === "retained-restart")
@@ -891,7 +1000,11 @@ export async function runCommerce({
               ? (performance.now() - start) / 1000
               : result.samples.reduce((s, sample) => s + sample.ms, 0) / 1000,
           );
-          await onPhase?.({ state: "end", ...context });
+          await onPhase?.({
+            state: "end",
+            ...context,
+            lastCommit: db.lastCommit(),
+          });
           for (const worker of workers)
             if (worker.status === "rejected") throw worker.reason;
         }
@@ -919,6 +1032,16 @@ export async function runCommerce({
         assert(owned, "the replacement is missing the benchmark schema");
       }
       await verifyState();
+    }
+    if (mixedLocal?.replicaUrl) {
+      phaseName = "verify replica ledger";
+      const writer = target;
+      target = endpoint(mixedLocal.replicaUrl);
+      try {
+        await verifyState();
+      } finally {
+        target = writer;
+      }
     }
     verified = true;
   } catch (e) {
@@ -971,6 +1094,7 @@ export async function runCommerce({
     const seconds = r.seconds.reduce((a, b) => a + b);
     const summarize = (samples: Sample[]) => ({
       samples: samples.length,
+      opsPerSecond: samples.length / seconds,
       ...latency(samples.map((v) => v.ms)),
       serverSql: latency(
         samples.flatMap((v) => (v.sqlMs === null ? [] : [v.sqlMs])),
@@ -988,15 +1112,14 @@ export async function runCommerce({
       rejectedBusyLatency: latency(r.busyRejectionMs),
       ...summarize(r.samples),
       elapsedSeconds: seconds,
-      opsPerSecond: r.samples.length / seconds,
       roundOpsPerSecond: r.seconds.map((s, i) => r.roundSamples[i] / s),
+      ...(mixedLocal && {
+        reads: summarize(r.samples.filter((v) => v.operation !== "checkout")),
+      }),
       byOperation: Object.fromEntries(
         [...new Set(r.samples.map((v) => v.operation))].map((op) => {
           const samples = r.samples.filter((v) => v.operation === op);
-          return [
-            op,
-            { ...summarize(samples), opsPerSecond: samples.length / seconds },
-          ];
+          return [op, summarize(samples)];
         }),
       ),
     };
@@ -1027,6 +1150,7 @@ export async function runCommerce({
     verification: {
       passed: verified,
       ...(afterVerification && { recoveredStateVerified: verified }),
+      ...(mixedLocal?.replicaUrl && { replicaStateVerified: verified }),
       committedCheckouts: orders.length - seedOrders,
     },
     cleanup: "verified",

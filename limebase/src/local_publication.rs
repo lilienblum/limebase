@@ -142,7 +142,7 @@ impl LocalObject {
             if let Some(revision) = object.revision {
                 return object.with_segment(false, |index, file| {
                     index.frame(revision)?;
-                    index.confirm(object, file)
+                    index.confirm(object, &file)
                 });
             }
             let file = File::options()
