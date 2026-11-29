@@ -63,7 +63,53 @@ Run `bun test ./e2e/single-durability.test.ts ./e2e/pair-bucket.test.ts ./e2e/qu
 
 The shopping client runs on the Docker host. It sends a two-item order either to the elected writer or to the same follower throughout a run. Every advertised voter URL passes through an HTTP relay. A relay waits half the configured delay before forwarding a request and half before returning its response headers. Connections stay open across requests. This isolates the cost of sequential peer round trips. All voters share one physical SSD. TLS handshakes, WAN jitter, bandwidth limits and delays on individual streaming body chunks are outside this experiment.
 
-The measured server revision is `b04f157`. The client runs two rounds in opposite concurrency order with at least eight orders per shopper per round. Throughput counts confirmed transactions. Client p95 includes queueing and safe busy retries. The archive is offline from before seeding through recovery. The harness verifies stock, customer points, orders and both line items, then kills the writer after the forwarded workload and reconciles those orders again on a survivor.
+#### Quorum write performance at `ec7d6ad`
+
+Each write is a two-item order that updates inventory and customer points and inserts the order and both lines. Six fresh three-voter clusters covered direct and forwarded writes at each delay. The client ran two rounds in opposite concurrency order and waited for the quorum receipt on every successful order. The p95 includes queueing and safe busy retries.
+
+| Added peer RTT | Direct, 16 shoppers, previous | Direct, 16 shoppers, revised | Forwarded, 16 shoppers, previous | Forwarded, 16 shoppers, revised |
+| -------------- | ----------------------------: | ---------------------------: | -------------------------------: | ------------------------------: |
+| 0 ms           |                 493/s · 51 ms |                373/s · 66 ms |                    463/s · 51 ms |                   474/s · 55 ms |
+| 40 ms          |               28.9/s · 891 ms |              66.0/s · 307 ms |                24.3/s · 1,076 ms |                 72.0/s · 280 ms |
+| 120 ms         |              9.1/s · 2,298 ms |              21.7/s · 828 ms |                 8.7/s · 2,529 ms |                 25.0/s · 801 ms |
+
+The zero-delay result varied between runs. In a back-to-back repeat of the full direct workload on the same host, 16 shoppers reached **391/s at 54.6 ms p95** on the previous server and **405/s at 48.3 ms p95** on the revised server. Both recovered all 1,984 acknowledged orders. These trials establish a gain on delayed links and leave same-host throughput inconclusive.
+
+The writer checks routing metadata in one applied Raft snapshot and can reuse the verified head for an eligible batched transaction. The Raft entry that publishes a batch also checks the writer's term and lease. While it waits for quorum, the writer can stage SQL for one successor batch. It publishes that successor only after its predecessor succeeds. At 120 ms and 64 direct shoppers, throughput reached 24.1/s with a 5.19 s p95 and 2,053 safe busy retries across 1,024 completed orders. All offered orders completed in this sweep. [Revised rates, tail latency and traffic at every concurrency](benchmarks/quorum-pipeline-2026-11-29.csv) · [Previous sweep](benchmarks/peer-latency-2026-11-29.csv)
+
+#### What the pipeline contributes
+
+Two builds of `ec7d6ad` ran the same workload with `COMMERCE_WRITER_COUNT=16`, directly against the leader. The control staged each new group after its predecessor's quorum acknowledgment. Both builds included the same routing, storage and lease optimizations. Each cell covers 256 acknowledged orders across two rounds on a fresh cluster.
+
+| Added peer RTT | Serial staging, writes/s | Pipelined staging, writes/s | Serial p95 | Pipelined p95 |
+| -------------- | -----------------------: | --------------------------: | ---------: | ------------: |
+| 0 ms           |                    432.8 |                       430.6 |      60 ms |         64 ms |
+| 40 ms          |                     54.1 |                        63.4 |     424 ms |        282 ms |
+| 120 ms         |                     18.3 |                        22.8 |   1,077 ms |        851 ms |
+
+Overlapping one group raised throughput by 17% at 40 ms and 25% at 120 ms. Throughput changed by less than 1% on the local network. All six control runs also reconciled their shopping ledgers after destroying the writer's disk.
+
+#### Turso group commit and local SQL costs
+
+With the exact Turso 0.8.4 crate linked by Limebase, a fresh database reported `wal`. After switching it to `mvcc`, `PRAGMA mvcc_group_commit` returned **1** without setting it. The versioned manual describes the default as off. The setting batches concurrent MVCC logical-log writes. The shopping endpoint stages eligible `BEGIN IMMEDIATE` transactions against a private WAL image, and the voter disks acknowledge through Raft. Enabling the pragma explicitly would leave both paths behaving as measured. [Turso's versioned pragma reference](https://github.com/tursodatabase/turso/blob/v0.8.4/docs/sql-reference/pragmas.mdx) · [Ordered checkout path](../limebase/src/sql/ordered.rs)
+
+The first engine-side optimization to benchmark is reusing the validated statement shape and parameter layout. Today Limebase parses the checkout DML to admit it, parses it again while staging, then Turso prepares it for execution. A historical three-voter profile measured **0.23 ms per order** for the four SQL statements. A separate local profile measured **0.047 ms per order** for the WAL checkpoint. Each checkout needs an exact recoverable revision. These profiles prioritize work on publication latency for regional deployments. [Stage timings and workload](benchmarks/local-engines-2026-11-29.md) · [Parameter binding](../limebase/src/sql/statement.rs)
+
+#### Losing the writer with concurrent writes
+
+The archive stayed offline from before seeding through recovery. After each timed workload the client submitted 24 additional two-row transactions. It issued a Docker SIGKILL on the first receipt, with 23 requests still outstanding, and removed the writer's volume. Across six recoveries the two surviving voters contained every one of the **6,912 acknowledged shopping orders**. The client reconciled every order and line, all customer points and inventory. It also found both rows of all 114 acknowledged burst transactions. Another 30 burst transactions lost their client response and all 30 had committed. The client checked those identifiers without replaying them. [Fault and receipt checks](../e2e/bench/commerce-writers.ts)
+
+| Added peer RTT | Election observed, direct / forwarded trial | First successful write, direct / forwarded trial |
+| -------------- | ------------------------------------------: | -----------------------------------------------: |
+| 0 ms           |                               2.41 / 2.13 s |                                    5.71 / 5.78 s |
+| 40 ms          |                               2.27 / 2.15 s |                                    5.98 / 9.06 s |
+| 120 ms         |                               3.54 / 2.48 s |                                  15.42 / 15.63 s |
+
+Each interruption starts when the harness requests the kill and ends at the first client-confirmed insert through a survivor. Each cell has one observation per route. Two clients retry separate idempotent inserts with 2.5 s and 30 s request timeouts. All six survivors confirmed new writes with the archive still offline.
+
+#### Earlier sweep at `b04f157`
+
+The client ran two rounds in opposite concurrency order with at least eight orders per shopper per round. Throughput counts confirmed transactions. Client p95 includes queueing and safe busy retries. The archive was offline from before seeding through recovery. The earlier harness verified stock, customer points, orders and both line items, then killed the writer after the forwarded workload and reconciled those orders again on a survivor.
 
 | Added peer RTT (measured overhead) |  Direct, 16 writers | Forwarded, 16 writers |  Direct, 64 writers |
 | ---------------------------------- | ------------------: | --------------------: | ------------------: |
