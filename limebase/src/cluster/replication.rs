@@ -58,9 +58,12 @@ pub(super) async fn adopt(state: Arc<Shared>, authority: Database) {
                             state.elected.send_if_modified(|view| {
                                 !std::mem::replace(&mut view.adoption_failed, true)
                             });
-                            eprintln!(
-                                "Could not acquire database {}: {err}",
-                                authority.storage_prefix()
+                            authority.warn(
+                                module_path!(),
+                                format_args!(
+                                    "Could not acquire database {}: {err}",
+                                    authority.storage_prefix()
+                                ),
                             );
                             retry_after(&mut delay).await;
                         }
@@ -119,7 +122,10 @@ pub(super) async fn warm_seed(state: Arc<Shared>) {
         match result {
             Ok(()) => break,
             Err(err) => {
-                eprintln!("Seed download paused for {}: {err}", state.node);
+                state.local.warn(
+                    module_path!(),
+                    format_args!("Seed download paused for {}: {err}", state.node),
+                );
                 tokio::time::sleep(delay).await;
                 delay = (delay * 2).min(Duration::from_secs(60));
             }
@@ -148,7 +154,10 @@ pub(super) async fn replicate(state: Arc<Shared>, authority: Database) {
         match open.await {
             Ok(replica) => break replica,
             Err(err) => {
-                eprintln!("Cannot verify local replica: {err}");
+                state.local.warn(
+                    module_path!(),
+                    format_args!("Cannot verify local replica: {err}"),
+                );
                 retry_after(&mut delay).await;
             }
         }
@@ -181,13 +190,19 @@ pub(super) async fn replicate(state: Arc<Shared>, authority: Database) {
                 // A disconnected or out-of-date peer cannot fill a gap. Use
                 // the durable log, then subscribe from our last verified slot.
                 if let Err(catchup) = replica.catch_up_from(&authority).await {
-                    eprintln!("Bucket catch-up paused for {}: {catchup}", state.node);
+                    authority.warn(
+                        module_path!(),
+                        format_args!("Bucket catch-up paused for {}: {catchup}", state.node),
+                    );
                 }
                 state.position.send_replace(replica.position());
             }
-            eprintln!(
-                "Cluster replication paused at {:?}: {err:#}",
-                replica.position()
+            authority.warn(
+                module_path!(),
+                format_args!(
+                    "Cluster replication paused at {:?}: {err:#}",
+                    replica.position()
+                ),
             );
             retry_after(&mut delay).await;
         }

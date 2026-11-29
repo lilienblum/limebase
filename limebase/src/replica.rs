@@ -209,6 +209,7 @@ impl ReadReplica {
     ) -> Database {
         let mut db = Database::new(local, authority.prefix.clone(), authority.key)
             .with_read_cache_bytes(authority.read_cache_bytes);
+        db.logger.clone_from(&authority.logger);
         db.read_only = true;
         db.replica_ready = Some(Default::default());
         db

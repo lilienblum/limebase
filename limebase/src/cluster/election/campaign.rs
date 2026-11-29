@@ -360,7 +360,9 @@ pub(in crate::cluster) async fn elect(state: Arc<Control>, mut election: Cluster
             }
             Err(err) => {
                 state.update_role(Elected::default());
-                eprintln!("Cluster election: {err}");
+                state
+                    .authority_root
+                    .warn(module_path!(), format_args!("Cluster election: {err}"));
             }
         }
     }

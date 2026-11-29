@@ -1,6 +1,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet, btree_map::Entry},
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 
@@ -19,6 +20,7 @@ use super::databases::{check_named_prefixes, local_directory, named_cluster_rout
 pub struct LimebaseConfig {
     database: Database,
     client_token: String,
+    logger: Option<Arc<dyn log::Log>>,
     named: BTreeMap<DatabaseName, Database>,
     pub cluster: Option<ClusterConfig>,
     /// Optional local index directory. Cluster members default to an index beside their replica.
@@ -30,10 +32,19 @@ impl LimebaseConfig {
         Self {
             database,
             client_token: client_token.into(),
+            logger: None,
             named: BTreeMap::new(),
             cluster: None,
             checkpoint_index: None,
         }
+    }
+
+    /// Route Limebase diagnostics for the entire service, including named
+    /// databases and background tasks, to this logger. Its level and target
+    /// filters apply independently of the process-global logger.
+    pub fn with_logger(mut self, logger: Arc<dyn log::Log>) -> Self {
+        self.logger = Some(logger);
+        self
     }
 
     /// Serve each name using a separate prefix below the root database, on its store
@@ -49,11 +60,12 @@ impl LimebaseConfig {
             );
             let root = &self.database;
             let prefix = name.storage_prefix(root.storage_prefix());
-            let db = match &root.local_store {
+            let mut db = match &root.local_store {
                 Some(store) => Database::new_local(store.clone(), prefix, root.key),
                 None => Database::new(root.store.clone(), prefix, root.key),
             }
             .with_read_cache_bytes(root.read_cache_bytes);
+            db.logger.clone_from(&root.logger);
             self.add_database(name, db)?;
         }
         Ok(self)
@@ -85,6 +97,7 @@ impl Limebase {
             database,
             client_token,
             named,
+            logger,
             cluster,
             checkpoint_index,
         } = config;
@@ -105,7 +118,10 @@ impl Limebase {
                 .as_ref()
                 .map(|c| c.replica_directory.join("checkpoint-index"))
         });
-        let prepare = |db: Database| {
+        let prepare = |mut db: Database| {
+            if let Some(logger) = &logger {
+                db.logger = Some(logger.clone());
+            }
             let db = db.with_paged_checkpoints().with_cleanup_tracking();
             match &index {
                 Some(dir) => db.with_checkpoint_index(dir),

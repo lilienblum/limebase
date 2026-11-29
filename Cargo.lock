@@ -1579,6 +1579,7 @@ dependencies = [
  "hyper-util",
  "libc",
  "libsql-hrana",
+ "log",
  "object_store",
  "openraft",
  "postcard",

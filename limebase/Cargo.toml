@@ -29,6 +29,7 @@ bytes = "1"
 futures-util = "0.3"
 hex.workspace = true
 hmac = "0.12"
+log = "0.4"
 object_store.workspace = true
 prost = "0.14"
 serde = { version = "1", features = ["derive"] }

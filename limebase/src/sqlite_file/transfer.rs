@@ -119,7 +119,7 @@ impl Workspace {
 
     // Atomically detach the directory so cleanup cannot remove a new
     // invocation's state. A cleanup error does not undo a completed transfer.
-    fn finish(self) {
+    fn finish(self, db: &Database) {
         let cleanup = || -> Result<()> {
             let parent = self
                 .path
@@ -133,7 +133,10 @@ impl Workspace {
             Ok(())
         };
         if let Err(err) = cleanup() {
-            eprintln!("Could not clean up transfer files: {err:#}");
+            db.warn(
+                module_path!(),
+                format_args!("Could not clean up transfer files: {err:#}"),
+            );
         }
     }
 }
@@ -187,7 +190,7 @@ impl Database {
                 path.display()
             );
             sync_directory(parent)?;
-            state.finish();
+            state.finish(self);
             return Ok(None);
         }
         // A crash between verification and publication leaves the completed file
@@ -202,7 +205,7 @@ impl Database {
         let receipt = match self.dump_sqlite_resumable(&state.path).await {
             Ok(receipt) => receipt,
             Err(err) if state.has_only_owner() => {
-                state.finish();
+                state.finish(self);
                 return Err(err.into());
             }
             Err(err) => {
@@ -220,7 +223,7 @@ impl Database {
         fs::hard_link(&completed, path)
             .with_context(|| format!("publishing {}", path.display()))?;
         sync_directory(parent)?;
-        state.finish();
+        state.finish(self);
         Ok(Some(receipt))
     }
 }
@@ -308,19 +311,19 @@ impl Database {
             None => {
                 if !source.is_file() {
                     if state.has_only_owner() {
-                        state.finish();
+                        state.finish(self);
                     }
                     bail!("expected a SQLite database file at {}", source.display());
                 }
                 if let Err(err) = self.check_import_destination().await {
                     if state.has_only_owner() {
-                        state.finish();
+                        state.finish(self);
                     }
                     return Err(err.into());
                 }
                 if let Err(err) = snapshot(source, &state, &pinned) {
                     if state.has_only_owner() {
-                        state.finish();
+                        state.finish(self);
                     }
                     return Err(err);
                 }
@@ -332,7 +335,7 @@ impl Database {
         {
             Ok(receipt) => receipt,
             Err(crate::Error::Conflict(1)) => {
-                state.finish();
+                state.finish(self);
                 bail!("import requires an empty destination database");
             }
             Err(err) => {
@@ -344,7 +347,7 @@ impl Database {
                 });
             }
         };
-        state.finish();
+        state.finish(self);
         Ok(receipt)
     }
 }

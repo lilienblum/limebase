@@ -516,7 +516,9 @@ pub(super) async fn discover(state: Arc<Control>) {
                     .is_some_and(|m| m.address.as_deref() == Some(state.node.as_str()))
             }) && let Err(err) = state.admit(&arrival).await
             {
-                eprintln!("Cluster admission: {err}");
+                state
+                    .authority_root
+                    .warn(module_path!(), format_args!("Cluster admission: {err}"));
             }
             if let Some(directory) = state.authoritative_directory() {
                 let learners: Vec<_> = directory

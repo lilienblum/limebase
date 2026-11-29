@@ -86,6 +86,9 @@ use storage::{History, Record};
 use replica_seed::ReplicaBase;
 use std::sync::{Arc, Mutex, OnceLock, atomic::AtomicU64};
 
+/// Logging interface accepted by [`Database::with_logger`].
+pub use log;
+
 /// Object store types accepted by [`Database::new`].
 pub use object_store;
 
@@ -152,6 +155,7 @@ struct PublicationProgress {
 
 #[derive(Clone)]
 pub struct Database {
+    logger: Option<Arc<dyn log::Log>>,
     store: Arc<dyn ObjectStore>,
     #[cfg(not(target_arch = "wasm32"))]
     local_store: Option<Arc<object_store::local::LocalFileSystem>>,
@@ -187,10 +191,40 @@ impl Database {
     fn on_replicated_store(&self, store: Arc<dyn ObjectStore>) -> Self {
         let mut db = Self::new(store, self.prefix.clone(), self.key)
             .with_read_cache_bytes(self.read_cache_bytes);
+        db.logger.clone_from(&self.logger);
         db.track_uploads = self.track_uploads;
         db.paged = self.paged;
         db.checkpoint_index = self.checkpoint_index.clone();
         db
+    }
+
+    /// Send Limebase diagnostics from this handle and its descendants to the
+    /// supplied logger. Clones made before this call retain their own configuration.
+    /// The logger can be called concurrently, including from background tasks.
+    pub fn with_logger(mut self, logger: Arc<dyn log::Log>) -> Self {
+        self.logger = Some(logger);
+        self
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[track_caller]
+    fn warn(&self, target: &'static str, message: std::fmt::Arguments<'_>) {
+        if let Some(logger) = &self.logger {
+            let source = std::panic::Location::caller();
+            let record = log::Record::builder()
+                .level(log::Level::Warn)
+                .target(target)
+                .module_path_static(Some(target))
+                .file(Some(source.file()))
+                .line(Some(source.line()))
+                .args(message)
+                .build();
+            if logger.enabled(record.metadata()) {
+                logger.log(&record);
+            }
+        } else {
+            eprintln!("{message}");
+        }
     }
 
     /// Object-store namespace containing this database's durable history.
@@ -220,6 +254,7 @@ impl Database {
     )]
     pub fn new(store: Arc<dyn ObjectStore>, prefix: Path, key: [u8; 32]) -> Self {
         Self {
+            logger: None,
             store,
             #[cfg(not(target_arch = "wasm32"))]
             local_store: None,

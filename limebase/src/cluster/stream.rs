@@ -109,7 +109,12 @@ impl Cluster {
         let first = feed.encode(first);
         let following = stream::try_unfold(feed, |mut feed| async move {
             let next = feed.next().await.inspect_err(|err| {
-                eprintln!("Could not stream publication after {:?}: {err}", feed.after);
+                if let Some(state) = feed.state.upgrade() {
+                    state.local.warn(
+                        module_path!(),
+                        format_args!("Could not stream publication after {:?}: {err}", feed.after),
+                    );
+                }
             })?;
             Ok::<_, Error>(Some((feed.encode(next), feed)))
         });

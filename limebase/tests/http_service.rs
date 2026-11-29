@@ -22,6 +22,61 @@ fn database(store: &Arc<InMemory>, prefix: &str) -> Database {
     Database::new(store.clone(), Path::from(prefix), [42; 32])
 }
 
+#[tokio::test]
+async fn embedded_services_send_background_warnings_to_their_own_loggers() -> anyhow::Result<()> {
+    use limebase::{ClusterConfig, log, object_store::ObjectStore};
+    use tokio::sync::mpsc;
+
+    struct Capture(mpsc::UnboundedSender<String>);
+    impl log::Log for Capture {
+        fn enabled(&self, meta: &log::Metadata<'_>) -> bool {
+            meta.level() == log::Level::Warn && meta.target() == "limebase::cluster"
+        }
+        fn log(&self, record: &log::Record<'_>) {
+            assert!(self.enabled(record.metadata()));
+            assert_eq!(record.module_path(), Some(record.target()));
+            assert!(record.file().is_some() && record.line().is_some());
+            let _ = self.0.send(record.args().to_string());
+        }
+        fn flush(&self) {}
+    }
+
+    let store = Arc::new(InMemory::new());
+    let dir = tempfile::tempdir()?;
+    let mut services = Vec::new();
+    for prefix in ["first", "second"] {
+        // Force a real warning in the named database's background preparation.
+        let marker = Path::from(format!("{prefix}/notes/storage-owner"));
+        store.put(&marker, "invalid".into()).await?;
+        let (tx, rx) = mpsc::unbounded_channel();
+        let db = database(&store, prefix);
+        let logger = Arc::new(Capture(tx));
+        let mut config = if prefix == "first" {
+            LimebaseConfig::new(db.with_logger(logger), "client")
+                .with_database_names(["notes".parse()?])?
+        } else {
+            LimebaseConfig::new(db, "client")
+                .with_logger(logger)
+                .with_database_names(["notes".parse()?])?
+        };
+        config.cluster = Some(ClusterConfig::single_node(dir.path().join(prefix))?);
+        services.push((prefix, Limebase::open(config).await?, rx));
+    }
+    for (prefix, _service, mut rx) in services {
+        let warning = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv()).await?;
+        let warning = warning.expect("service logger dropped");
+        assert!(
+            warning.contains(&format!("Preparing database {prefix}/notes:")),
+            "{warning}"
+        );
+        assert!(
+            warning.contains("invalid storage ownership marker"),
+            "{warning}"
+        );
+    }
+    Ok(())
+}
+
 async fn query(addr: SocketAddr, mount: &str) -> anyhow::Result<Value> {
     let reply = Client::new()
         .post(format!("http://{addr}{mount}/v1/pipeline"))

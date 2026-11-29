@@ -193,6 +193,13 @@ use limebase::{Limebase, LimebaseConfig};
 let service = Limebase::open(LimebaseConfig::new(database, client_token)).await?;
 ```
 
+To send Limebase warnings to the host application's logger, pass an `Arc<dyn limebase::log::Log>` when building the service. The logger receives records from every named database and background task in that service, and can filter by level or module target. Its callback runs on the task emitting the warning, so use a nonblocking sink. Without a supplied logger, Limebase writes its warnings to stderr. Direct Rust callers can also use `Database::with_logger`.
+
+```rust
+let config = LimebaseConfig::new(database, client_token).with_logger(app_logger.clone());
+let service = Limebase::open(config).await?;
+```
+
 A Hyper 1.x host can serve the whole connection or forward selected requests with `hyper::service::Service::call`. Pass request paths relative to the Limebase mount.
 
 ```rust

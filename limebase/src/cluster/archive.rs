@@ -92,7 +92,10 @@ async fn largest_after(db: &Database, prefix: &Path, after: u64) -> Result<u64> 
             Err(err) if offset.take().is_some() => {
                 // Some S3-compatible services reject StartAfter. The optional
                 // hint must still allow the ordinary full-list recovery path.
-                eprintln!("Cannot list archive suffix at {prefix}: {err}");
+                db.warn(
+                    module_path!(),
+                    format_args!("Cannot list archive suffix at {prefix}: {err}"),
+                );
                 objects = db.store.list(Some(prefix));
                 continue;
             }
@@ -135,7 +138,10 @@ async fn advance_hint(db: &Database, previous: u64, revision: u64) {
     if (previous == 0 || previous / HINT_INTERVAL != revision / HINT_INTERVAL)
         && let Err(err) = write_hint(db, revision).await
     {
-        eprintln!("Cannot update archive hint for {}: {err:#}", db.prefix);
+        db.warn(
+            module_path!(),
+            format_args!("Cannot update archive hint for {}: {err:#}", db.prefix),
+        );
     }
 }
 
@@ -160,7 +166,10 @@ async fn archive_tip(db: &Database) -> Result<(Option<Record>, u64)> {
     let hint = match read_hint(db).await {
         Ok(hint) => hint,
         Err(err) => {
-            eprintln!("Ignoring archive hint for {}: {err:#}", db.prefix);
+            db.warn(
+                module_path!(),
+                format_args!("Ignoring archive hint for {}: {err:#}", db.prefix),
+            );
             None
         }
     };
@@ -379,7 +388,10 @@ pub(super) async fn run(state: Arc<Shared>, authority: Database, archive: Databa
             loop {
                 let result = publish(&state, &authority, &archive).await;
                 if let Err(err) = result {
-                    eprintln!("Archive paused for {}: {err:#}", authority.prefix);
+                    authority.warn(
+                        module_path!(),
+                        format_args!("Archive paused for {}: {err:#}", authority.prefix),
+                    );
                 }
                 tokio::time::sleep(delay).await;
                 delay = (delay * 2).min(IDLE_INTERVAL);

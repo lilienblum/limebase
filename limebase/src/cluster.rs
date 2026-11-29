@@ -195,6 +195,10 @@ pub struct PeerStatus {
     seed_download_complete: Option<bool>,
 }
 
+#[allow(
+    clippy::large_enum_variant,
+    reason = "Keep local SQL routing allocation-free when returning the database handle"
+)]
 pub enum Route {
     Local { db: Database, epoch: Receipt },
     Remote(Url),
@@ -318,7 +322,10 @@ impl Cluster {
                 };
                 match initialized {
                     Ok(()) => break,
-                    Err(err) => eprintln!("Preparing database {}: {err:#}", primary.prefix),
+                    Err(err) => primary.warn(
+                        module_path!(),
+                        format_args!("Preparing database {}: {err:#}", primary.prefix),
+                    ),
                 }
                 tokio::time::sleep(interval).await;
                 interval = (interval * 2).min(IDLE_INTERVAL);
