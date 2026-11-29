@@ -59,6 +59,31 @@ LIMEBASE_BENCH_ORDERS_PER_TRANSACTION=8 mise run bench sustained
 
 Run `bun test ./e2e/single-durability.test.ts ./e2e/pair-bucket.test.ts ./e2e/quorum.test.ts` against local RustFS. The two- and three-server payment drills also passed against the APAC R2 test bucket. Each used an isolated prefix and verified that cleanup left it empty. [Two-server R2 test](../e2e/pair-r2.ts) · [Three-voter R2 test](../e2e/quorum-r2.ts)
 
+### Shopping writes with a direct peer network
+
+Three voters advertised their own container addresses on a Docker bridge. All ran on the same M1 Pro with a separate volume per voter on one physical SSD. The client sent ordinary `/` writes to the leader or to a follower that forwarded them to the leader. Every success waited for a quorum. Each write was one committed two-item order, including the inventory and customer updates.
+
+| Client entry | Shoppers | Previous writes/s | Current writes/s | Previous p95 | Current p95 |
+| ------------ | -------: | ----------------: | ---------------: | -----------: | ----------: |
+| Leader       |        1 |                68 |               72 |        22 ms |       23 ms |
+| Leader       |        8 |               334 |              273 |        38 ms |       42 ms |
+| Leader       |       16 |               485 |              423 |        47 ms |       46 ms |
+| Leader       |       32 |               480 |              490 |        84 ms |       91 ms |
+| Leader       |       64 |               369 |              370 |       240 ms |      231 ms |
+| Follower     |        1 |                72 |               74 |        24 ms |       20 ms |
+| Follower     |       16 |               524 |              437 |        46 ms |       46 ms |
+
+Each cell is the median of three full sweeps for that route and revision, comparing `0563d7a` with `ec7d6ad`. At 16 shoppers the revised build served 13% fewer direct writes/s and 16% fewer forwarded writes/s. Direct throughput on the revised build peaked at 32 shoppers in all three sweeps. A zero-delay relay control on that build reached 427 writes/s at 47 ms p95 through the leader and 404/s at 56 ms through a follower at 16 shoppers. The p95 includes safe busy retries. Every offered shopping write completed.
+
+Across six direct-network recovery checks on the revised build, the survivors recovered all 6,912 acknowledged orders, their line items, stock and customer points after the writer was killed and its volume removed. The archive was offline before seeding and throughout recovery. A survivor confirmed the first new write in 2.09–2.83 s from the kill request. [Per-run rates, p95, p99 and retries](benchmarks/direct-peer-writes-2026-11-29.csv)
+
+This command reruns both entry routes with the voters communicating directly.
+
+```sh
+LIMEBASE_DOCKER_BINARY=/absolute/path/to/linux/limebase COMMERCE_CHECKOUT_SAMPLES=32 \
+  bun test ./e2e/bench/commerce-writers.ts -t 'without a peer relay'
+```
+
 ### Writes across simulated regions
 
 The shopping client runs on the Docker host. It sends a two-item order either to the elected writer or to the same follower throughout a run. Every advertised voter URL passes through an HTTP relay. A relay waits half the configured delay before forwarding a request and half before returning its response headers. Connections stay open across requests. This isolates the cost of sequential peer round trips. All voters share one physical SSD. TLS handshakes, WAN jitter, bandwidth limits and delays on individual streaming body chunks are outside this experiment.

@@ -99,10 +99,27 @@ async function verifyInFlight(
   return counts;
 }
 
-for (const rttMs of [0, 40, 120]) {
+async function measureRelayDelay(directUrl: string, relayUrl: string) {
+  const delays = [];
+  for (let i = 0; i < 9; i++) {
+    const start = performance.now();
+    await quorumStatus(directUrl);
+    const direct = performance.now() - start;
+    const relayed = performance.now();
+    await quorumStatus(relayUrl);
+    delays.push(performance.now() - relayed - direct);
+  }
+  return +delays.sort((a, b) => a - b)[4].toFixed(1);
+}
+
+for (const rttMs of [undefined, 0, 40, 120]) {
+  const network =
+    rttMs === undefined
+      ? "without a peer relay"
+      : `with ${rttMs} ms added per peer round trip`;
   for (const route of ["direct", "forwarded"] as const) {
     test(
-      `concurrent shopping writes with ${rttMs} ms added per peer round trip (${route})`,
+      `concurrent shopping writes ${network} (${route})`,
       async () => {
         const binary = Bun.env.LIMEBASE_DOCKER_BINARY;
         assert(binary);
@@ -121,20 +138,23 @@ for (const rttMs of [0, 40, 120]) {
             await waitForArchive(writer.url, Number(initial.revision));
             await cluster.blockArchive();
             const term = await leaderTerm(writer.url);
-            const delays = [];
-            for (let i = 0; i < 9; i++) {
-              const start = performance.now();
-              await quorumStatus(writer.url);
-              const direct = performance.now() - start;
-              const relayed = performance.now();
-              await quorumStatus(writer.relayUrl!);
-              delays.push(performance.now() - relayed - direct);
+            let measuredRttMs: number | undefined;
+            if (rttMs === undefined) {
+              for (const node of cluster.nodes) {
+                assert.equal(node.relayUrl, undefined);
+                assert.equal(node.peer, `http://${node.alias}:8080`);
+              }
+            } else {
+              assert(writer.relayUrl);
+              measuredRttMs = await measureRelayDelay(
+                writer.url,
+                writer.relayUrl,
+              );
+              assert(
+                measuredRttMs >= rttMs - 5,
+                "expected delay on advertised peer address",
+              );
             }
-            const measuredRttMs = +delays.sort((a, b) => a - b)[4].toFixed(1);
-            assert(
-              measuredRttMs >= rttMs - 5,
-              "expected delay on advertised peer address",
-            );
             async function traffic(reset = false) {
               const total = {
                 raft: { requests: 0, sockets: 0 },
@@ -154,7 +174,7 @@ for (const rttMs of [0, 40, 120]) {
               return total;
             }
             const ingress = route === "direct" ? writer : follower;
-            const windows: (Awaited<ReturnType<typeof traffic>> & {
+            const windows: (Partial<Awaited<ReturnType<typeof traffic>>> & {
               concurrency: number;
               round: number;
               offered: number;
@@ -185,15 +205,18 @@ for (const rttMs of [0, 40, 120]) {
               checkoutWriters,
               async onPhase(event) {
                 if (event.state === "start") {
-                  await traffic(true);
-                } else {
-                  const counts = await traffic();
-                  windows.push({
-                    concurrency: event.concurrency,
-                    round: event.round,
-                    offered: event.samples,
-                    ...counts,
-                  });
+                  if (rttMs !== undefined) await traffic(true);
+                  return;
+                }
+                const counts =
+                  rttMs === undefined ? undefined : await traffic();
+                windows.push({
+                  concurrency: event.concurrency,
+                  round: event.round,
+                  offered: event.samples,
+                  ...counts,
+                });
+                if (counts) {
                   assert(counts.raft.requests > 0);
                   if (route === "forwarded")
                     assert(counts.sql.requests >= event.samples);
@@ -203,8 +226,8 @@ for (const rttMs of [0, 40, 120]) {
                     if (route === "forwarded")
                       assert(counts.sql.requests > counts.sql.sockets);
                   }
-                  assert.equal(await leaderTerm(writer.url), term);
                 }
+                assert.equal(await leaderTerm(writer.url), term);
               },
               async afterVerification() {
                 // An extra burst is outside every timed window. Kill on its first
@@ -281,7 +304,8 @@ for (const rttMs of [0, 40, 120]) {
 
             console.log(
               JSON.stringify({
-                rttMs,
+                peerRelay: rttMs !== undefined,
+                rttMs: rttMs ?? null,
                 measuredRttMs,
                 failover,
                 route,
@@ -312,7 +336,7 @@ for (const rttMs of [0, 40, 120]) {
               }),
             );
           },
-          { rttMs },
+          rttMs === undefined ? undefined : { rttMs },
         );
       },
       15 * 60_000,
