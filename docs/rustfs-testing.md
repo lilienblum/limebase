@@ -84,6 +84,24 @@ LIMEBASE_DOCKER_BINARY=/absolute/path/to/linux/limebase COMMERCE_CHECKOUT_SAMPLE
   bun test ./e2e/bench/commerce-writers.ts -t 'without a peer relay'
 ```
 
+### Quorum durability versus asynchronous acknowledgment
+
+The same experimental Linux binary ran both modes on three voters communicating directly over Docker's network. Each client submitted complete two-item orders. A durable response waited for the conditional publication to commit to quorum. An async response waited for the elected writer to flush the exact Raft log entry to its own disk, then returned a provisional ID. Replication continued in the background, and each dependent batch still waited for its predecessor to commit before it could publish. The async mode is available on the [benchmark branch](https://github.com/lilienblum/limebase/tree/0071cfd874d27df555fe10a5cd62508d2f90617f).
+
+| Client entry                  | Shoppers | Durable responses/s | Async responses/s | Durable p95 | Async p95 |
+| ----------------------------- | -------: | ------------------: | ----------------: | ----------: | --------: |
+| Leader                        |        1 |                  74 |                80 |     19.5 ms |   18.4 ms |
+| Leader                        |        8 |                 316 |               380 |     35.0 ms |   35.3 ms |
+| Leader                        |       16 |                 427 |               460 |     45.8 ms |   44.9 ms |
+| Leader                        |       32 |                 571 |               572 |     74.5 ms |   76.3 ms |
+| Leader                        |       64 |                 374 |               450 |    217.8 ms |  236.0 ms |
+| Follower forwarding to leader |        1 |                  72 |                90 |     22.1 ms |   18.5 ms |
+| Follower forwarding to leader |       16 |                 455 |               495 |     43.3 ms |   41.2 ms |
+
+Each cell is the median of three full sweeps per mode and route, with the client timing through receipt of the response. Across the healthy runs, all 6,912 durable requests returned quorum receipts and all 6,912 async requests returned provisional receipts. After each timed window the client waited for all accepted orders to become visible on a strong read. In 18 of 42 async windows at least one accepted order was still missing from the first read. Up to seven orders were pending. All eventually committed and the full ledger reconciled. [Per-run throughput, p95, p99, receipt counts and visibility checks](benchmarks/quorum-vs-leader-disk-2026-11-29.csv)
+
+A separate fault test blocked the next numbered entry before either follower could receive it, with the archive offline. The ordinary write waited until both paths were unblocked and subsequently survived the loss of the writer. The client then received an async acceptance for a new entry while replication was blocked again. Killing the writer and removing its disk erased that accepted order. A surviving leader recovered the exact earlier ledger and accepted a new write. A conditional operation can also fail at quorum apply after local acceptance. [Leader-loss test](https://github.com/lilienblum/limebase/blob/0071cfd874d27df555fe10a5cd62508d2f90617f/e2e/bench/leader-disk-proof.ts)
+
 ### Writes across simulated regions
 
 The shopping client runs on the Docker host. It sends a two-item order either to the elected writer or to the same follower throughout a run. Every advertised voter URL passes through an HTTP relay. A relay waits half the configured delay before forwarding a request and half before returning its response headers. Connections stay open across requests. This isolates the cost of sequential peer round trips. All voters share one physical SSD. TLS handshakes, WAN jitter, bandwidth limits and delays on individual streaming body chunks are outside this experiment.
