@@ -12,12 +12,95 @@ import {
   balancedSqlUrl,
   leaderTerm,
   quorumFixture,
+  quorumStatus,
   waitForArchive,
   withQuorumArchive,
 } from "./quorum-fixture";
 import { verifyPaymentFailover } from "./quorum-payments";
 
 buildTestServer();
+
+test(
+  "an empty voter restores redundancy with R2 offline and fences its old disk",
+  () =>
+    withQuorumArchive(async (env, archive) => {
+      const cluster = await quorumFixture(env);
+      const writer = await cluster.readyLeader();
+      const others = cluster.voters.filter((url) => url !== writer);
+      const retired = (await quorumStatus(writer)).node_id;
+      await execute(
+        writer,
+        "CREATE TABLE ledger(id INTEGER PRIMARY KEY, cents INTEGER NOT NULL)",
+      );
+      archive.access.available = false;
+      const pay = (url: string, id: number) =>
+        execute(
+          url,
+          `INSERT INTO ledger VALUES (${id}, ${id * 109}) ON CONFLICT(id) DO NOTHING`,
+          { timeoutMs: 2000 },
+        );
+      const verify = async (url: string, ids: number[], replica = false) => {
+        const { result } = await execute(
+          url,
+          "SELECT id, cents FROM ledger ORDER BY id",
+          {
+            read: replica ? "replica" : undefined,
+          },
+        );
+        expect(result.rows).toEqual(
+          ids.map((id) =>
+            [id, id * 109].map((n) => ({ type: "integer", value: String(n) })),
+          ),
+        );
+      };
+      await pay(writer, 1);
+      const lostAt = performance.now();
+      await cluster.kill(writer);
+      // The request can time out with an unknown outcome. Retry by payment ID.
+      await eventually(() => pay(others[0], 2), 60_000);
+      const interruptionMs = performance.now() - lostAt;
+      const replacementStarted = performance.now();
+      cluster.selectDisk(writer, "replacement");
+      await cluster.start(writer, retired);
+      await eventually(async () => {
+        const states = await Promise.all(cluster.voters.map(quorumStatus));
+        const ids = states.map((s) => s.node_id).sort((a, b) => a - b);
+        expect(new Set(ids).size).toBe(3);
+        expect(ids).not.toContain(retired);
+        for (const state of states) expect(state.voters).toEqual([ids]);
+        await verify(writer, [1, 2], true);
+      }, 90_000);
+      const redundancyMs = performance.now() - replacementStarted;
+      await pay(writer, 3);
+      const nextLoss = others[0];
+      const survivor = others[1];
+      await cluster.kill(nextLoss);
+      await eventually(() => pay(writer, 4), 60_000);
+      await verify(survivor, [1, 2, 3, 4]);
+
+      // Only the original disk and one current voter are online. Even with its
+      // old address and election state, the retired writer cannot supply a vote.
+      await cluster.kill(writer);
+      cluster.selectDisk(writer, new URL(writer).port);
+      await cluster.start(writer);
+      await Promise.all(
+        [writer, survivor].map((url) => expect(pay(url, 5)).rejects.toThrow()),
+      );
+      await cluster.kill(writer);
+      cluster.selectDisk(writer, "replacement");
+      await cluster.start(writer);
+      await eventually(() => pay(survivor, 5), 60_000);
+      await verify(writer, [1, 2, 3, 4, 5]);
+      console.log(
+        JSON.stringify({
+          scenario: "replace voter with archive blocked",
+          interruptionMs,
+          redundancyMs,
+        }),
+      );
+    }),
+  240_000,
+);
 
 test(
   "one application URL routes transactions, replica reads and writes after leader loss",

@@ -87,6 +87,27 @@ pub(crate) fn control_routes(
                 "/cluster/quorum/execute",
                 post(quorum_execute).layer(DefaultBodyLimit::max(crate::quorum::MAX_MESSAGE_BYTES)),
             )
+            .route(
+                "/cluster/quorum/deployment",
+                get(|State(node): State<Coordinator>| async move {
+                    node.quorum_deployment()
+                        .await
+                        .map(Json)
+                        .map_err(quorum_unavailable)
+                }),
+            )
+            .route(
+                "/cluster/quorum/replacement",
+                post(
+                    |State(node): State<Coordinator>, Json(request)| async move {
+                        node.replace_voter(&request)
+                            .await
+                            .map(Json)
+                            .map_err(quorum_unavailable)
+                    },
+                )
+                .layer(DefaultBodyLimit::max(2048)),
+            )
             .route("/cluster/quorum/status", get(quorum_status));
     }
     if include_status {
@@ -132,7 +153,7 @@ async fn quorum_status(
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     let raft = node.quorum().await.map_err(quorum_unavailable)?;
     Ok(Json(
-        serde_json::json!({ "node_id": raft.node_id(), "leader_id": raft.leader_id(), "local_leader_term": raft.leader_term() }),
+        serde_json::json!({ "node_id": raft.node_id(), "voters": raft.voters(), "leader_id": raft.leader_id(), "local_leader_term": raft.leader_term() }),
     ))
 }
 

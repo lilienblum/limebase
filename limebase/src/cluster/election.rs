@@ -138,6 +138,10 @@ impl Control {
             database.map_or_else(|| url.to_string(), |db| db.database_url(url).to_string())
         });
         let position = database.and_then(Shared::local_position);
+        let (archived_revision, oldest_unarchived_observed_ms) = database
+            .filter(|db| db.elected.borrow().writer.is_some())
+            .map(|db| db.archive_progress.lock().unwrap().status(Instant::now()))
+            .unwrap_or_default();
         PeerStatus {
             members,
             deployment: self.deployment.clone(),
@@ -150,7 +154,8 @@ impl Control {
             latency_us: view.latency_us.filter(|_| fresh),
             local_ready: position.is_some(),
             applied_revision: position.map(|receipt| receipt.revision),
-            archived_revision: database.and_then(|db| db.archived.borrow().map(|r| r.revision)),
+            archived_revision,
+            oldest_unarchived_observed_ms,
             seed_download_complete: database.map(|db| {
                 db.seed_download_complete
                     .load(std::sync::atomic::Ordering::Acquire)

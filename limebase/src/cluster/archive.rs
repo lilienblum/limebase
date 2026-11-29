@@ -1,7 +1,7 @@
 //! The quorum is authoritative. R2 receives complete, immutable publication
 //! groups in order. A receipt is archived only after its payloads and group
 //! are durable. Restoring an empty quorum uses the same checks in reverse.
-use std::{future::Future, sync::Arc};
+use std::{future::Future, sync::Arc, time::Instant};
 use uuid::Uuid;
 
 use anyhow::{Context, Result, ensure};
@@ -78,10 +78,26 @@ async fn verify_receipt(db: &Database, record: &Record) -> Result<()> {
     Ok(())
 }
 
-async fn largest_number(db: &Database, prefix: &Path) -> Result<u64> {
-    let mut objects = db.store.list(Some(prefix));
-    let mut max = 0;
-    while let Some(meta) = objects.try_next().await? {
+async fn largest_after(db: &Database, prefix: &Path, after: u64) -> Result<u64> {
+    let mut offset = (after > 0).then(|| prefix.child(format!("{after:020}")));
+    let mut objects = match &offset {
+        Some(key) => db.store.list_with_offset(Some(prefix), key),
+        None => db.store.list(Some(prefix)),
+    };
+    let mut max = after;
+    loop {
+        let meta = match objects.try_next().await {
+            Ok(Some(meta)) => meta,
+            Ok(None) => return Ok(max),
+            Err(err) if offset.take().is_some() => {
+                // Some S3-compatible services reject StartAfter. The optional
+                // hint must still allow the ordinary full-list recovery path.
+                eprintln!("Cannot list archive suffix at {prefix}: {err}");
+                objects = db.store.list(Some(prefix));
+                continue;
+            }
+            Err(err) => return Err(err.into()),
+        };
         let name = meta
             .location
             .filename()
@@ -93,21 +109,68 @@ async fn largest_number(db: &Database, prefix: &Path) -> Result<u64> {
         );
         max = max.max(revision);
     }
-    Ok(max)
 }
 
-async fn archive_tip(db: &Database) -> Result<Option<Record>> {
-    let through = archive_path(db).child("through");
-    let revision = largest_number(db, &through).await?;
-    if revision == 0 {
-        return Ok(None);
-    }
+async fn confirmed_record(db: &Database, revision: u64) -> Result<Record> {
     let record = db
         .record(revision)
         .await?
         .context("archive is missing its confirmed revision")?;
     verify_receipt(db, &record).await?;
-    Ok(Some(record))
+    Ok(record)
+}
+
+const HINT_INTERVAL: u64 = 256;
+
+async fn write_hint(db: &Database, revision: u64) -> Result<()> {
+    let mut bytes = revision.to_be_bytes().to_vec();
+    bytes.extend(signature(db, b"tip", &bytes));
+    db.store
+        .put(&archive_path(db).child("tip"), bytes.into())
+        .await?;
+    Ok(())
+}
+
+async fn advance_hint(db: &Database, previous: u64, revision: u64) {
+    if (previous == 0 || previous / HINT_INTERVAL != revision / HINT_INTERVAL)
+        && let Err(err) = write_hint(db, revision).await
+    {
+        eprintln!("Cannot update archive hint for {}: {err:#}", db.prefix);
+    }
+}
+
+async fn read_hint(db: &Database) -> Result<Option<Record>> {
+    let Some(bytes) = get_small(db, &archive_path(db).child("tip")).await? else {
+        return Ok(None);
+    };
+    ensure!(bytes.len() == 40, "invalid archive hint length");
+    let (revision, tag) = bytes.split_at(8);
+    ensure!(
+        signature(db, b"tip", revision).as_ref() == tag,
+        "invalid archive hint tag"
+    );
+    let revision = u64::from_be_bytes(revision.try_into()?);
+    ensure!(revision > 0, "invalid archive hint revision");
+    Ok(Some(confirmed_record(db, revision).await?))
+}
+
+// The mutable hint is only a verified lower bound. A delayed PUT from an old
+// writer or a crash between the marker and hint can always leave it behind.
+async fn archive_tip(db: &Database) -> Result<(Option<Record>, u64)> {
+    let hint = match read_hint(db).await {
+        Ok(hint) => hint,
+        Err(err) => {
+            eprintln!("Ignoring archive hint for {}: {err:#}", db.prefix);
+            None
+        }
+    };
+    let after = hint.as_ref().map_or(0, |r| r.receipt.revision);
+    let revision = largest_after(db, &archive_path(db).child("through"), after).await?;
+    if revision == after {
+        Ok((hint, after))
+    } else {
+        Ok((Some(confirmed_record(db, revision).await?), after))
+    }
 }
 
 // Keep the source's physical group boundary. Replaying the same group after a
@@ -174,8 +237,8 @@ async fn ensure_archive(db: &Database, name: Option<&str>, create: bool) -> Resu
     } else {
         ensure!(create, "missing archive identity");
         ensure!(
-            largest_number(db, &db.prefix.child("commits")).await? == 0
-                && largest_number(db, &archive_path(db).child("through")).await? == 0,
+            largest_after(db, &db.prefix.child("commits"), 0).await? == 0
+                && largest_after(db, &archive_path(db).child("through"), 0).await? == 0,
             "archive identity missing for a populated database"
         );
         immutable(db, &path, expected).await?;
@@ -219,9 +282,10 @@ pub(super) async fn prepare(
     }
     archive.claim_archive_storage(deployment.await?).await?;
     ensure_archive(archive, name, true).await?;
-    let confirmed = archive_tip(archive).await?;
-    let last_group = largest_number(archive, &archive.prefix.child("commits")).await?;
+    let (confirmed, _) = archive_tip(archive).await?;
     let confirmed_through = confirmed.as_ref().map_or(0, |r| r.receipt.revision);
+    let last_group =
+        largest_after(archive, &archive.prefix.child("commits"), confirmed_through).await?;
     let mut previous = None;
     while let Some(next) =
         copy_next(archive, authority, previous.as_ref(), confirmed_through).await?
@@ -267,6 +331,42 @@ pub(super) async fn prepare(
     initialized(authority, &bytes)
 }
 
+// Commit records have no wall-clock timestamp. A verified local position R
+// observed at t proves all revisions through R existed by t. Keep that bound
+// until the archive has covered R. Coalesced notifications and a restart can
+// underestimate age, but never count an attempted or unobserved write.
+#[derive(Default)]
+pub(super) struct Progress {
+    confirmed: Option<u64>,
+    applied: Option<(u64, Instant)>,
+    pending: Option<(u64, Instant)>,
+}
+
+impl Progress {
+    fn observe(&mut self) {
+        let (Some(confirmed), Some((applied, seen))) = (self.confirmed, self.applied) else {
+            return;
+        };
+        if self.pending.is_none_or(|(rev, _)| rev <= confirmed) {
+            self.pending = (applied > confirmed).then_some((applied, seen));
+        }
+    }
+
+    fn confirm(&mut self, revision: u64) {
+        self.confirmed = Some(revision);
+        self.observe();
+    }
+
+    pub(super) fn status(&self, now: Instant) -> (Option<u64>, Option<u64>) {
+        let age = self.confirmed.zip(self.applied).map(|_| {
+            self.pending.map_or(0, |(_, t)| {
+                u64::try_from(now.saturating_duration_since(t).as_millis()).unwrap_or(u64::MAX)
+            })
+        });
+        (self.confirmed, age)
+    }
+}
+
 pub(super) async fn run(state: Arc<Shared>, authority: Database, archive: Database) {
     let mut roles = state.elected.subscribe();
     loop {
@@ -285,11 +385,26 @@ pub(super) async fn run(state: Arc<Shared>, authority: Database, archive: Databa
                 delay = (delay * 2).min(IDLE_INTERVAL);
             }
         };
+        let observe = async {
+            let mut positions = state.position.subscribe();
+            loop {
+                if let Some(receipt) = *positions.borrow_and_update() {
+                    let mut progress = state.archive_progress.lock().unwrap();
+                    progress.applied = Some((receipt.revision, Instant::now()));
+                    progress.observe();
+                }
+                if positions.changed().await.is_err() {
+                    return;
+                }
+            }
+        };
         tokio::select! {
             biased;
             change = roles.wait_for(|r| r.epoch != epoch || r.writer.is_none()) => if change.is_err() { return },
             () = backup => unreachable!(),
+            () = observe => return,
         }
+        *state.archive_progress.lock().unwrap() = Progress::default();
     }
 }
 
@@ -308,14 +423,19 @@ async fn publish(state: &Shared, authority: &Database, archive: &Database) -> Re
         false,
     )
     .await?;
-    let mut tip = archive_tip(archive).await?;
+    let (mut tip, hint) = archive_tip(archive).await?;
     if let Some(ref record) = tip {
         ensure!(
             authority.record(record.receipt.revision).await?.as_ref() == Some(record),
             "archive diverges from quorum history"
         );
+        advance_hint(archive, hint, record.receipt.revision).await;
     }
-    state.archived.send_replace(tip.as_ref().map(|r| r.receipt));
+    state
+        .archive_progress
+        .lock()
+        .unwrap()
+        .confirm(tip.as_ref().map_or(0, |r| r.receipt.revision));
     let mut changes = authority.subscribe_publications();
     loop {
         changes.borrow_and_update();
@@ -327,7 +447,13 @@ async fn publish(state: &Shared, authority: &Database, archive: &Database) -> Re
         };
         let receipt = next.receipt;
         confirm_receipt(archive, &next).await?;
-        state.archived.send_replace(Some(receipt));
+        state
+            .archive_progress
+            .lock()
+            .unwrap()
+            .confirm(receipt.revision);
+        let previous = tip.as_ref().map_or(0, |r| r.receipt.revision);
+        advance_hint(archive, previous, receipt.revision).await;
         tip = Some(next);
     }
 }
@@ -353,6 +479,91 @@ mod tests {
 
     fn database(store: Arc<dyn ObjectStore>) -> Database {
         Database::new(store, "shop".into(), [19; 32]).with_paged_checkpoints()
+    }
+
+    #[test]
+    fn observed_age_follows_only_verified_unarchived_revisions() {
+        let now = Instant::now();
+        let later = now + std::time::Duration::from_secs(3);
+        let mut progress = Progress {
+            applied: Some((15, now)),
+            ..Default::default()
+        };
+        progress.observe();
+        assert_eq!(progress.status(now), (None, None));
+        progress.confirm(5);
+        progress.applied = Some((20, now + TICK));
+        progress.confirm(12);
+        assert_eq!(progress.status(later), (Some(12), Some(3000)));
+        // Revisions through 15 were observed by 'now'. The best remaining
+        // bound is the observation of the newer local position.
+        progress.confirm(15);
+        assert_eq!(progress.status(later), (Some(15), Some(2000)));
+        progress.confirm(21);
+        assert_eq!(progress.status(later + TICK), (Some(21), Some(0)));
+    }
+
+    #[tokio::test]
+    async fn restart_lists_only_the_suffix_after_a_verified_hint() -> Result<()> {
+        let store = Arc::new(ThrottledStore::new(
+            InMemory::new(),
+            ThrottleConfig::default(),
+        ));
+        let db = database(store.clone());
+        let source = database(Arc::new(InMemory::new()));
+        prepare(&source, &db).await?;
+        source
+            .execute("CREATE TABLE ledger(id INTEGER PRIMARY KEY)", ())
+            .await?;
+        let mut previous = None;
+        // Fill over one S3 listing page with individually confirmed SQL commits.
+        let checkpoint = 4 * HINT_INTERVAL;
+        for revision in 1..=checkpoint + 2 {
+            if revision > 1 {
+                let tx = source.begin_concurrent().await?;
+                tx.execute("INSERT INTO ledger VALUES (?1)", [revision as i64])
+                    .await?;
+                assert_eq!(tx.commit().await?.revision, revision);
+            }
+            let next = copy_next(&source, &db, previous.as_ref(), 0)
+                .await?
+                .unwrap();
+            confirm_receipt(&db, &next).await?;
+            let prior = previous.as_ref().map_or(0, |r| r.receipt.revision);
+            advance_hint(&db, prior, next.receipt.revision).await;
+            previous = Some(next);
+        }
+        let expected = previous.unwrap().receipt;
+        let reopened = database(store.clone());
+        store.config_mut(|cfg| cfg.wait_list_per_entry = std::time::Duration::from_millis(5));
+        let (tip, after) = tokio::time::timeout(TICK, archive_tip(&reopened)).await??;
+        assert_eq!(after, checkpoint);
+        assert_eq!(tip.unwrap().receipt, expected);
+        store.config_mut(|cfg| cfg.wait_list_per_entry = std::time::Duration::ZERO);
+        let path = archive_path(&db).child("tip");
+        store.delete(&path).await?;
+        assert_eq!(archive_tip(&reopened).await?.0.unwrap().receipt, expected);
+        // A torn, forged, or validly signed but unconfirmed hint cannot hide
+        // existing commits or invent a higher watermark.
+        for bad in [vec![1; 1024], vec![0; 40]] {
+            store.put(&path, bad.into()).await?;
+            assert_eq!(archive_tip(&reopened).await?.0.unwrap().receipt, expected);
+        }
+        write_hint(&db, expected.revision + 1).await?;
+        assert_eq!(archive_tip(&reopened).await?.0.unwrap().receipt, expected);
+        let restored = database(Arc::new(InMemory::new()));
+        prepare(&restored, &reopened).await?;
+        assert_eq!(
+            restored.receipt_at(expected.revision).await?,
+            Some(expected)
+        );
+        let tx = restored.begin().await?;
+        let mut rows = tx.query("SELECT id FROM ledger ORDER BY id", ()).await?;
+        for id in 2..=expected.revision {
+            assert_eq!(rows.next().await?.unwrap().get::<i64>(0)?, id as i64);
+        }
+        assert!(rows.next().await?.is_none());
+        Ok(())
     }
 
     #[tokio::test]
@@ -624,6 +835,7 @@ mod tests {
         copy_next(&source, &corrupt, None, 0).await?;
         copy_next(&source, &corrupt, Some(&first), 0).await?;
         confirm_receipt(&corrupt, &next).await?;
+        write_hint(&corrupt, next.receipt.revision).await?;
         // A later valid watermark cannot conceal a missing confirmation inside
         // the archived chain, even when all of the commit objects are present.
         let empty = database(Arc::new(InMemory::new()));

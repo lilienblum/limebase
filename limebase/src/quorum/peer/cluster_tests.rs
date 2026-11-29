@@ -43,6 +43,15 @@ async fn serve(
         generation,
         true,
     )?;
+    serve_disk(disk, listener, tasks, gate).await
+}
+
+async fn serve_disk(
+    disk: VoterDisk,
+    listener: TcpListener,
+    tasks: &mut JoinSet<std::io::Result<()>>,
+    gate: Option<Arc<SnapshotGate>>,
+) -> Result<Quorum> {
     let voter = disk
         .join(
             "cluster-token".into(),
@@ -88,6 +97,18 @@ async fn serve(
                     .await
                     .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
             }),
+        )
+        .route(
+            "/cluster/quorum/replacement",
+            post(
+                |State(q): State<Quorum>,
+                 axum::Json(request): axum::Json<crate::quorum::Replacement>| async move {
+                    q.replace(&request)
+                        .await
+                        .map(|state| axum::Json((request.generation, request.new, state)))
+                        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+                },
+            ),
         )
         .with_state(voter.clone());
     tasks.spawn(async move { axum::serve(listener, api).await });
@@ -272,5 +293,246 @@ async fn new_snapshot_preserves_suffix_while_an_older_transfer_is_in_flight() ->
             "replay pin released",
         )
         .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn lost_learner_can_be_replaced_without_reusing_its_disk_identity() -> Result<()> {
+    use crate::quorum::{Replacement, ReplacementStatus};
+    let Pair {
+        offline: (url, listener),
+        leader,
+        follower,
+        mut tasks,
+        dir,
+        generation,
+    } = pair().await?;
+    let abandoned = VoterDisk::open_with_id(
+        &dir.path().join("abandoned"),
+        &url,
+        leader.0.network.urls.clone(),
+        generation,
+        true,
+        Some(4),
+    )?;
+    let mut lost = Replacement {
+        old: 1,
+        new: 4,
+        generation,
+        incarnation: abandoned.incarnation(),
+        promote: false,
+    };
+    leader.replace(&lost).await?;
+    leader.replace(&lost).await?;
+    let other_disk = Replacement {
+        incarnation: Uuid::new_v4(),
+        ..lost.clone()
+    };
+    assert!(leader.replace(&other_disk).await.is_err());
+    lost.promote = true;
+    assert_eq!(leader.replace(&lost).await?, ReplacementStatus::CatchingUp);
+    assert!(
+        leader
+            .0
+            .disk
+            .applied_membership()
+            .get_node(&lost.new)
+            .is_some()
+    );
+
+    let disk = VoterDisk::open_with_id(
+        dir.path(),
+        &url,
+        leader.0.network.urls.clone(),
+        generation,
+        true,
+        Some(7),
+    )?;
+    let mut next = Replacement {
+        new: 7,
+        incarnation: disk.incarnation(),
+        promote: false,
+        ..lost.clone()
+    };
+    leader.replace(&next).await?;
+    let replacement = serve_disk(disk, listener, &mut tasks, None).await?;
+    next.promote = true;
+    timeout(WAIT, async {
+        while !matches!(leader.replace(&next).await, Ok(ReplacementStatus::Complete)) {
+            sleep(Duration::from_millis(40)).await;
+        }
+    })
+    .await?;
+    assert_eq!(leader.voters(), vec![[2, 3, 7].into()]);
+    assert_eq!(leader.replace(&lost).await?, ReplacementStatus::Superseded);
+    assert!(follower.replace(&lost).await.is_err());
+    // The old learner never received the winner's membership. Its worker can stop
+    // only on a correlated terminal reply from the serving majority.
+    let abandoned = abandoned
+        .join(
+            "cluster-token".into(),
+            reqwest::Client::builder().no_proxy().build()?,
+            0,
+        )
+        .await?;
+    assert!(abandoned.voters().is_empty());
+    timeout(WAIT, abandoned.finish_replacement(lost)).await??;
+    let old_vote = Rpc::Vote(VoteRequest::new(openraft::Vote::new(9999, 1), None));
+    let bytes = packet(leader.0.network.group, 1, leader.node_id(), &old_vote)?;
+    assert!(
+        leader
+            .receive(&bytes)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("retired")
+    );
+    assert!(leader.leader_term().is_some());
+
+    leader.0.raft.try_shutdown().await?;
+    let elected = timeout(WAIT, async {
+        loop {
+            if let Some(q) = [&replacement, &follower]
+                .into_iter()
+                .find(|q| q.leader_term().is_some())
+            {
+                break q;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await?;
+    let receipt = elected
+        .execute_local(Command::Put {
+            key: "new-majority".into(),
+            condition: Condition::Absent,
+            value: vec![1],
+        })
+        .await?;
+    assert!(matches!(receipt, Outcome::Stored(_)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn replacement_resumes_after_leadership_changes_in_joint_consensus() -> Result<()> {
+    use crate::quorum::{Replacement, ReplacementStatus};
+    use std::collections::BTreeMap;
+    let Pair {
+        offline: (url, listener),
+        leader,
+        follower,
+        mut tasks,
+        dir,
+        generation,
+    } = pair().await?;
+    let disk = VoterDisk::open_with_id(
+        &dir.path().join("lost-candidate"),
+        &url,
+        leader.0.network.urls.clone(),
+        generation,
+        true,
+        Some(4),
+    )?;
+    let mut change = Replacement {
+        old: 1,
+        new: 4,
+        generation,
+        incarnation: disk.incarnation(),
+        promote: false,
+    };
+    leader.replace(&change).await?;
+    let mut candidate_tasks = JoinSet::new();
+    let candidate = serve_disk(disk, listener, &mut candidate_tasks, None).await?;
+    change.promote = true;
+    assert_eq!(
+        leader.replace(&change).await?,
+        ReplacementStatus::CatchingUp
+    );
+    let raft = &leader.0.raft;
+    let prev = leader.0.disk.applied_membership();
+    raft.wait(Some(WAIT))
+        .replication(4, prev.log_id().map(|id| id.index), 0)
+        .await?;
+
+    // Commit just the first of the normal two membership records and interrupt
+    // the driving process here. The new leader has to recover the pending intent.
+    let target = [2, 3, 4].into();
+    let nodes = prev
+        .nodes()
+        .map(|(&id, n)| (id, n.clone()))
+        .collect::<BTreeMap<_, _>>();
+    let joint = openraft::Membership::new(vec![prev.get_joint_config()[0].clone(), target], nodes)?;
+    raft.append_membership(joint, openraft::EntryPayload::Blank, [])
+        .await?;
+    candidate.0.raft.try_shutdown().await?;
+    candidate_tasks.shutdown().await;
+    drop(candidate);
+    raft.trigger().transfer_leader(follower.node_id()).await?;
+    timeout(WAIT, async {
+        while follower.leader_term().is_none() {
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await?;
+    // No call to replace() and no candidate disk. Only the surviving voters drive recovery.
+    timeout(WAIT, async {
+        while follower.voters() != vec![[2, 3, 4].into()] {
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await?;
+    // The next empty disk must install a snapshot containing the changed voter
+    // roster and the permanent ID reservations before it can replay later commits.
+    write_and_snapshot(&follower.0.raft, 1200).await?;
+    follower
+        .0
+        .raft
+        .wait(Some(WAIT))
+        .metrics(
+            |m| m.purged.is_some_and(|id| id.index > 10),
+            "original membership history purged",
+        )
+        .await?;
+    let next = VoterDisk::open_with_id(
+        &dir.path().join("fresh-candidate"),
+        &url,
+        leader.0.network.urls.clone(),
+        generation,
+        true,
+        Some(7),
+    )?;
+    let mut retry = Replacement {
+        old: 4,
+        new: 7,
+        generation,
+        incarnation: next.incarnation(),
+        promote: false,
+    };
+    follower.replace(&retry).await?;
+    let socket = TcpListener::bind(url.trim_start_matches("http://")).await?;
+    let recovered = serve_disk(next, socket, &mut tasks, None).await?;
+    retry.promote = true;
+    timeout(WAIT, async {
+        while !matches!(
+            follower.replace(&retry).await,
+            Ok(ReplacementStatus::Complete)
+        ) {
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await?;
+    timeout(WAIT, async {
+        while recovered.voters() != vec![[2, 3, 7].into()] {
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await?;
+    let Outcome::Object(bound) = recovered.0.disk.query(&Command::Get {
+        key: "!voter/4".into(),
+    })?
+    else {
+        panic!("new voter lost the retired disk reservation during snapshot installation")
+    };
+    assert_eq!(bound.value, change.incarnation.as_bytes());
     Ok(())
 }

@@ -62,7 +62,7 @@ Across groups, the final device flush averaged **3.62 ms** and the preceding wri
 
 Each Limebase range spans three uninstrumented runs. We varied the run order. Every run verified all 840 acknowledged orders after killing the process and reopening the same disk. The SHA-only build enabled RustCrypto's `sha2/asm` feature on the M1 Pro. This accelerates the SHA-256 checksums and keyed hashes used in commit records, group verification and journal frames. Median throughput rose from **652 to 980 orders/s**, a **50% increase**. With one shopper the increase was smaller, from **157 to 170/s**, against PostgreSQL's earlier **200–203/s**. [Individual trials](local-write-profile-2026-11-29.csv)
 
-The segment fixture created and synced the next three empty files and their directory entries during untimed schema setup. Each timed publication still waited for its data barrier and final flush. Segment preparation remains an experiment. A production implementation would need to prepare the next segment during sustained traffic and test power cuts during creation, installation and first use.
+The segment fixture created and synced the next three empty files and their directory entries during untimed schema setup. Each timed publication still waited for its data barrier and final flush. That experiment measured the upper bound of preparing segments before the timed workload. The subsequent implementation starts preparing one segment halfway through the current segment during normal traffic.
 
 ### Default ARM64 build and alternative hashes
 
@@ -79,3 +79,20 @@ These are medians of four interleaved release runs per configuration on the same
 The BLAKE3 build used an unkeyed digest for journal frame payloads and a keyed BLAKE3 tag for commit groups. Other hashes, including the published record digests, still used hardware SHA-256. The two builds’ checkout throughput ranges overlapped. In a separate single-threaded test, hashing a 192 KiB buffer took **91 µs with hardware SHA-256** and **107 µs with BLAKE3**. Changing the stored digest and tag would require a format change without a measured checkout gain on this host. [BLAKE3 Rust implementation and keyed mode](https://github.com/BLAKE3-team/BLAKE3)
 
 With three live voters, eight shoppers and the local backup archive blocked, hardware SHA-256 achieved **246–249 orders/s at 51–54 ms p95**. The earlier build achieved **236–245/s at 52–53 ms** under the same conditions. Each build ran twice. After killing the leader and verifying all 840 acknowledged orders, the two survivors ran the workload again. They reached **313–320/s at 37–38 ms p95** with acceleration and **300/s at 35–36 ms** with the earlier build. Replicated writes saw a smaller throughput gain and no consistent latency improvement. All three processes shared the Mac and its SSD. [Quorum shopping and failover fixture](../../e2e/bench/commerce-quorum.ts)
+
+### Journal rollover during sustained writes
+
+The local journal now starts preparing its next 256-revision segment halfway through the current one. On a prepared segment, the first write still waits for the data barrier and the final watermark flush. Local fault tests covered four consecutive rollovers, disk-full retry, independent writers racing to create the segment, and power cuts during creation, installation and first use. [Rollover tests](../../limebase/src/local_publication/tests/rollover.rs) · [Power-cut tests](../../limebase/src/local_publication/tests/power_cut.rs)
+
+| M1 Pro local disk                   | Orders/s, 1 shopper | Orders/s, 8 shoppers | Write p95, 8 shoppers | Write p99, 8 shoppers |
+| ----------------------------------- | ------------------: | -------------------: | --------------------: | --------------------: |
+| Before (`73ca299`)                  |                 149 |                  995 |              12.82 ms |              19.06 ms |
+| With background segment preparation |                 155 |                1,024 |              11.05 ms |              15.55 ms |
+
+Each cell is the median of four release runs per build, interleaved on the same Mac. Each run timed 384 two-item orders at each concurrency and verified all 840 acknowledged orders after restarting the writer. Throughput ranges overlapped. The largest improvement was at the tail, with a median write p99 reduction of 3.51 ms. One new-build run had a higher p95 than every baseline run. The replicated write path uses a different journal in redb. [Individual trial results](journal-rollover-2026-11-29.csv)
+
+### Can consecutive Raft commit markers share a flush?
+
+An instrumented release build timed every call to persist the committed Raft index, from entry through the return of its durable redb commit. Three local voters ran the shopping workload with the archive blocked. The test killed the leader, verified 456 acknowledged orders and repeated the workload on the two survivors. The three processes recorded 336, 654 and 654 calls respectively. Every call finished before the next began on that voter, every successive cursor advanced by one Raft entry, and the median call times were 7.91, 7.66 and 9.44 ms. A single Raft entry can contain several SQL transactions.
+
+OpenRaft 0.10.1 awaits this call before submitting the range for state-machine apply. A batching timer here would hold up the next call. Returning early would also remove the durable replay boundary that lets a restarted voter restore its last applied view. Limebase keeps the flush. [Log persistence](../../limebase/src/quorum/disk/log.rs) · [State-machine replay contract](../../limebase/src/quorum/disk/state.rs) · [Shopping workload and leader-loss drill](../../e2e/bench/commerce-quorum.ts)

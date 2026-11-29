@@ -5,7 +5,16 @@ use std::{fs::File, io::Write};
 use serde::{Deserialize, Serialize};
 
 use super::*;
-use crate::quorum::VoterDisk;
+use crate::quorum::{
+    MAX_VOTER_ID, Replacement, ReplacementReply, ReplacementStatus, VoterDisk, voter_slot,
+};
+use std::time::Duration;
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Deployment {
+    pub configuration: String,
+    pub generation: Uuid,
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 struct Membership {
@@ -14,6 +23,8 @@ struct Membership {
     url: String,
     node: Uuid,
     incarnation: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    replacement: Option<(u64, u64)>,
 }
 
 impl QuorumStore {
@@ -28,6 +39,18 @@ impl QuorumStore {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(e.into()),
         };
+        let old = match &stored {
+            Some(marker) => {
+                let previous = marker.replacement.map(|(old, _)| old);
+                ensure!(
+                    self.replace_voter.is_none() || self.replace_voter == previous,
+                    "replacement flag conflicts with retained disk"
+                );
+                previous
+            }
+            None => self.replace_voter,
+        };
+        let exists = self.root.join(VoterDisk::FILENAME).try_exists()?;
         let generation = if let Some(stored) = &stored {
             ensure!(
                 stored.configuration == self.configuration
@@ -36,7 +59,9 @@ impl QuorumStore {
                 "voter disk belongs to a different deployment or URL"
             );
             stored.generation
-        } else if self.root.join(VoterDisk::FILENAME).try_exists()? {
+        } else if old.is_some() {
+            self.discover_replacement_generation().await?
+        } else if exists {
             // If the process died after initializing redb, its group already
             // exists. Never create even registry metadata in a different bucket
             // while trying to recover the original enrollment.
@@ -54,13 +79,63 @@ impl QuorumStore {
                 .await?;
             id
         };
-        let disk = VoterDisk::open(
-            &self.root,
-            &self.local,
-            self.voters.clone(),
+        let replacement = if let Some(old) = old {
+            // The Raft slots use canonical URLs without their trailing slash.
+            let local = self.local.trim_end_matches('/');
+            let slot = self
+                .voters
+                .iter()
+                .filter(|url| url.trim_end_matches('/') < local)
+                .count();
+            ensure!(
+                voter_slot(old, self.voters.len()) == Some(slot),
+                "replacement must use lost voter's URL"
+            );
+            let id = if let Some((_, id)) = stored.as_ref().and_then(|marker| marker.replacement) {
+                id
+            } else if exists {
+                VoterDisk::existing_id(&self.root)?
+            } else {
+                // A fresh disk proposes a new increasing ID. The leader must
+                // durably bind its incarnation before this process can serve Raft.
+                let step = (Uuid::new_v4().as_u128() as u64 & 0x7fff_ffff) + 1;
+                old.checked_add(
+                    step.checked_mul(self.voters.len() as u64)
+                        .context("voter id exhausted")?,
+                )
+                .filter(|&id| id <= MAX_VOTER_ID)
+                .context("voter id exhausted")?
+            };
+            ensure!(id > old, "replacement requires a fresh voter disk");
+            Some((old, id))
+        } else {
+            None
+        };
+        let disk = if let Some((_, id)) = replacement {
+            VoterDisk::open_with_id(
+                &self.root,
+                &self.local,
+                self.voters.clone(),
+                generation,
+                stored.is_none(),
+                Some(id),
+            )?
+        } else {
+            VoterDisk::open(
+                &self.root,
+                &self.local,
+                self.voters.clone(),
+                generation,
+                stored.is_none(),
+            )?
+        };
+        let request = replacement.map(|(old, new)| Replacement {
+            old,
+            new,
             generation,
-            stored.is_none(),
-        )?;
+            incarnation: disk.incarnation(),
+            promote: false,
+        });
         if let Some(stored) = &stored {
             ensure!(
                 disk.incarnation() == stored.incarnation,
@@ -76,25 +151,106 @@ impl QuorumStore {
                 url: self.local.clone(),
                 node: self.disk_id,
                 incarnation: disk.incarnation(),
+                replacement,
             };
             let bytes = serde_json::to_vec(&membership)?;
-            let address = hex::encode(Sha256::digest(self.local.as_bytes()));
-            self.register(&address, &bytes).await?;
+            if let Some(request) = &request {
+                self.reserve_replacement(request).await?;
+            } else {
+                let address = hex::encode(Sha256::digest(self.local.as_bytes()));
+                self.register(&address, &bytes).await?;
+            }
             let mut temp = tempfile::NamedTempFile::new_in(&self.root)?;
             temp.write_all(&bytes)?;
             temp.as_file().sync_all()?;
             temp.persist_noclobber(&marker)?;
             File::open(&self.root)?.sync_all()?;
         }
-        Ok((
-            disk.join(
+        let node = disk
+            .join(
                 self.token.clone(),
                 self.client.clone(),
                 self.campaign_delay_ticks,
             )
-            .await?,
-            generation,
-        ))
+            .await?;
+        if let Some(request) = request {
+            node.finish_replacement(request);
+        }
+        Ok((node, generation))
+    }
+
+    pub(crate) async fn deployment(&self) -> AnyResult<Deployment> {
+        let (node, generation) = self.raft.get_or_try_init(|| self.enroll()).await?;
+        ensure!(node.leader_term().is_some(), "contact current leader");
+        Ok(Deployment {
+            configuration: self.configuration.clone(),
+            generation: *generation,
+        })
+    }
+
+    pub(crate) async fn replace(&self, request: &Replacement) -> AnyResult<ReplacementReply> {
+        let (node, generation) = self.raft.get_or_try_init(|| self.enroll()).await?;
+        ensure!(
+            request.generation == *generation,
+            "wrong replacement deployment"
+        );
+        Ok((*generation, request.new, node.replace(request).await?))
+    }
+
+    async fn discover_replacement_generation(&self) -> AnyResult<Uuid> {
+        for url in self.voters.iter().filter(|&url| url != &self.local) {
+            let response = self
+                .client
+                .get(format!("{}cluster/quorum/deployment", url))
+                .bearer_auth(&self.token)
+                .timeout(Duration::from_secs(3))
+                .send()
+                .await;
+            if let Ok(response) = response
+                && response.status().is_success()
+            {
+                let deployment: Deployment = response.json().await?;
+                ensure!(
+                    deployment.configuration == self.configuration,
+                    "replacement configuration differs from leader"
+                );
+                return Ok(deployment.generation);
+            }
+        }
+        anyhow::bail!("replacement requires a surviving elected majority")
+    }
+
+    async fn reserve_replacement(&self, request: &Replacement) -> AnyResult<()> {
+        let mut detail = String::new();
+        for url in self.voters.iter().filter(|&url| url != &self.local) {
+            if let Ok(response) = self
+                .client
+                .post(format!("{}cluster/quorum/replacement", url))
+                .bearer_auth(&self.token)
+                .timeout(Duration::from_secs(5))
+                .json(request)
+                .send()
+                .await
+            {
+                if response.status().is_success() {
+                    let (generation, id, state): ReplacementReply = response.json().await?;
+                    ensure!(
+                        generation == request.generation && id == request.new,
+                        "wrong replacement reply"
+                    );
+                    ensure!(
+                        matches!(
+                            state,
+                            ReplacementStatus::Reserved | ReplacementStatus::Complete
+                        ),
+                        "replacement was superseded by another disk"
+                    );
+                    return Ok(());
+                }
+                detail = response.text().await.unwrap_or_default();
+            }
+        }
+        anyhow::bail!("unable to reserve replacement disk with majority: {detail}")
     }
 
     async fn register(&self, name: &str, contents: &[u8]) -> AnyResult<()> {

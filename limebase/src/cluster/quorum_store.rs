@@ -19,6 +19,7 @@ use tokio::sync::OnceCell;
 use uuid::Uuid;
 
 mod enrollment;
+pub(crate) use enrollment::Deployment;
 
 use crate::{
     Database,
@@ -30,6 +31,7 @@ pub(super) struct QuorumStore {
     root: std::path::PathBuf,
     local: String,
     pub(super) voters: Vec<String>,
+    replace_voter: Option<u64>,
     campaign_delay_ticks: usize,
     configuration: String,
     token: String,
@@ -91,6 +93,7 @@ impl QuorumStore {
             voters,
             campaign_delay_ticks,
             configuration,
+            replace_voter: config.replace_voter,
             token: config.replication_token.clone(),
             client,
         })

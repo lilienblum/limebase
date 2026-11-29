@@ -25,6 +25,12 @@ type Options = {
   afterVerification?: (
     lastCommit: number,
     browseSql: string,
+    tables: {
+      customers: string;
+      products: string;
+      orders: string;
+      lines: string;
+    },
   ) => Promise<string | void>;
   onPhase?: (event: PhaseEvent) => void | Promise<void>;
 };
@@ -342,7 +348,11 @@ function latency(samples: number[]) {
   const sorted = [...samples].sort((a, b) => a - b);
   const percentile = (p: number) =>
     +sorted[Math.ceil(sorted.length * p) - 1].toFixed(3);
-  return { p50Ms: percentile(0.5), p95Ms: percentile(0.95) };
+  return {
+    p50Ms: percentile(0.5),
+    p95Ms: percentile(0.95),
+    p99Ms: percentile(0.99),
+  };
 }
 
 export async function runCommerce({
@@ -854,7 +864,12 @@ export async function runCommerce({
     await verifyState();
     if (afterVerification) {
       phaseName = "verify recovered data";
-      const replacement = await afterVerification(db.lastCommit(), browseSql);
+      const replacement = await afterVerification(db.lastCommit(), browseSql, {
+        customers: c,
+        products: p,
+        orders: o,
+        lines: l,
+      });
       if (replacement) {
         const next = endpoint(replacement);
         assert(

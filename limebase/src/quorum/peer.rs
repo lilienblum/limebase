@@ -66,7 +66,9 @@ fn unpack(bytes: &[u8], group: [u8; 32], local: u64, voters: usize) -> Result<(u
         .context("missing recipient")?;
     let from = u64::from_le_bytes(*from);
     ensure!(
-        u64::from_le_bytes(*to) == local && from != local && (1..=voters as u64).contains(&from),
+        u64::from_le_bytes(*to) == local
+            && super::voter_slot(from, voters).is_some()
+            && super::voter_slot(from, voters) != super::voter_slot(local, voters),
         "quorum RPC addressed to different member"
     );
     Ok((from, body))
@@ -141,10 +143,8 @@ impl Peer {
         };
         let send = async {
             let _permit = lane.try_acquire().context("peer RPC capacity exhausted")?;
-            let url = self
-                .target
-                .checked_sub(1)
-                .and_then(|i| self.network.urls.get(i as usize))
+            let url = super::voter_slot(self.target, self.network.urls.len())
+                .and_then(|i| self.network.urls.get(i))
                 .context("target outside fixed quorum roster")?;
             let body = packet(self.network.group, self.local, self.target, &rpc)?;
             let mut response = self
@@ -251,6 +251,7 @@ impl Quorum {
         let service = &self.0;
         let group = service.network.group;
         let (from, body) = unpack(bytes, group, service.id, service.network.urls.len())?;
+        ensure!(!service.disk.retired(from), "retired voter incarnation");
         let rpc: Rpc = postcard::from_bytes(body)?;
         let raft = &service.raft;
         let check = |vote: &VoteOf<TypeConfig>| {

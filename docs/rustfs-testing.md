@@ -59,6 +59,35 @@ LIMEBASE_BENCH_ORDERS_PER_TRANSACTION=8 mise run bench sustained
 
 Run `bun test ./e2e/single-durability.test.ts ./e2e/pair-bucket.test.ts ./e2e/quorum.test.ts` against local RustFS. The two- and three-server payment drills also passed against the APAC R2 test bucket. Each used an isolated prefix and verified that cleanup left it empty. [Two-server R2 test](../e2e/pair-r2.ts) · [Three-voter R2 test](../e2e/quorum-r2.ts)
 
+### Losing a voter volume in Docker
+
+Three ARM64 Linux Limebase containers ran on one M1 Pro. Each voter had its own Docker volume. Both trials stopped the RustFS container before shopping and kept it offline until the drill finished. The load balancer sent SQL requests to the live nodes in rotation. Each write was a separately acknowledged two-item order. Each phase verified all 840 new orders and timed 384 at each concurrency.
+
+| Live voters in the configured group of three  | Orders/s, eight shoppers |    Write p95 |    Write p99 |
+| --------------------------------------------- | -----------------------: | -----------: | -----------: |
+| All three                                     |                  357–359 | 26.7–32.7 ms | 36.3–36.6 ms |
+| Two, after a second original voter was killed |                  443–445 | 22.1–26.4 ms | 30.1–31.7 ms |
+
+| Recovery interval                                                                 |  Two trials |
+| --------------------------------------------------------------------------------- | ----------: |
+| Writer kill to first confirmed write on the survivors                             | 1.95–2.43 s |
+| Starting the empty replacement to three committed voters                          | 0.96–1.00 s |
+| Starting the empty replacement to verifying every row through its own `/replica/` | 1.44–1.46 s |
+| Second voter kill to first confirmed write                                        | 1.93–1.94 s |
+
+The harness killed the elected writer, removed its Docker volume and launched the replacement at its original internal URL with a fresh volume. Across both failures it compared every row in the four shopping tables, including 1,352 orders and 2,704 line items. It also checked the four payments submitted around the failures. The interruption includes the Docker kill command and application retries. Discovery by an external load balancer would add its own delay. Docker ran all three volumes on one physical SSD. [Per-trial results, including a single shopper](benchmarks/docker-quorum-2026-11-29.csv) · [Failure and ledger checks](../e2e/bench/commerce-docker.ts)
+
+To repeat, point `LIMEBASE_DOCKER_BINARY` at a Linux release binary matching the Docker engine architecture. The recorded runs used an ARM64 binary built with Rust 1.100.0 for Debian Bookworm.
+
+```sh
+COMMERCE_CHECKOUT_SAMPLES=128 LIMEBASE_DOCKER_BINARY=/absolute/path/to/linux/limebase \
+  bun test ./e2e/bench/commerce-docker.ts
+```
+
+### Archive catch-up while writing
+
+Three local voters first archived the ledger schema. The test blocked the RustFS gateway, committed 64 individual payments, then reopened the gateway and kept submitting about eight new payments per second. Across three runs the archive caught up in **2.77–3.86 seconds** from reopening, including the archiver's retry delay. In the 2.77-second run the first observed progress came at 1.48 seconds. The archive confirmed 87 payments in total, including 23 accepted during catch-up. After all three voters stopped, an export from the bucket reproduced each payment and passed `PRAGMA integrity_check`. These measurements cover one offered load on a local S3-compatible service. [Archive drain test](../e2e/archive-lag.test.ts)
+
 ### Three-voter shopping workload and failover
 
 Run the same commerce workload against the release binary and a native libSQL server. Limebase runs on three loopback HTTP addresses with separate process working directories. A Docker RustFS instance supplies S3 storage during bootstrap. A proxy then rejects every archive request with HTTP 403 throughout the workload, failover and recovery. Native `sqld` 0.24.32 runs on the same Mac with WAL and `synchronous=FULL` and reports `fullfsync=0`.

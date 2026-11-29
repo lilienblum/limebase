@@ -185,6 +185,8 @@ impl RaftLogStorage<TypeConfig> for Disk {
         let Some(committed) = committed else {
             return Ok(());
         };
+        // OpenRaft awaits this call before submitting apply or the next commit
+        // cursor. This flush is the replay boundary for the unflushed applied view.
         let db = self.db.clone();
         blocking(move || {
             let tx = db.begin_write()?;

@@ -17,6 +17,29 @@ impl Coordinator {
             .await
     }
 
+    pub(crate) async fn quorum_deployment(&self) -> Result<quorum_store::Deployment> {
+        self.0
+            .state
+            .quorum
+            .as_ref()
+            .context("quorum is not configured")?
+            .deployment()
+            .await
+    }
+
+    pub(crate) async fn replace_voter(
+        &self,
+        request: &crate::quorum::Replacement,
+    ) -> Result<crate::quorum::ReplacementReply> {
+        self.0
+            .state
+            .quorum
+            .as_ref()
+            .context("quorum is not configured")?
+            .replace(request)
+            .await
+    }
+
     /// Handle a binary POST to `/cluster/quorum/message` and return its binary reply.
     /// Custom transports must verify the cluster replication bearer token before
     /// invoking this method. SQL client tokens do not authorize peer traffic.
@@ -48,6 +71,10 @@ impl Coordinator {
                 "duplicate preferred leader: {url}"
             );
         }
+        ensure!(
+            config.replace_voter.is_none() || !config.voters.is_empty(),
+            "replacement requires configured voters"
+        );
         let quorum = if config.voters.is_empty() {
             None
         } else {
@@ -65,6 +92,7 @@ impl Coordinator {
             replication_token,
             transport: _,
             voters: _,
+            replace_voter: _,
             single_node,
         } = config;
         validate_token(&replication_token)?;

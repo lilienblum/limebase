@@ -84,6 +84,9 @@ struct Serve {
     /// For one or two servers on S3, omit this flag to confirm each write in the bucket.
     #[arg(long = "voter", value_name = "URL", requires = "node_url")]
     voters: Vec<reqwest::Url>,
+    /// Enroll this fresh disk at a lost voter's URL using a surviving majority.
+    #[arg(long, requires = "voters", value_name = "OLD_ID")]
+    replace_voter: Option<u64>,
     /// Directory for this node's identity and local replica (default: ./replica).
     #[arg(long)]
     cluster_local_dir: Option<PathBuf>,
@@ -175,6 +178,7 @@ impl Serve {
             peer.transport = Some(cli_peer_transport()?);
             peer.preferred_leaders = self.preferred_leaders;
             peer.voters = self.voters;
+            peer.replace_voter = self.replace_voter;
         } else {
             config.checkpoint_index = Some("limebase-checkpoint-index".into());
         }

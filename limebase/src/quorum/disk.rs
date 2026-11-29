@@ -31,6 +31,8 @@ pub(super) struct Disk {
     pub(super) incarnation: Uuid,
     group: [u8; 32],
     voters: usize,
+    membership:
+        Arc<std::sync::RwLock<openraft::type_config::alias::StoredMembershipOf<TypeConfig>>>,
     current: Arc<Mutex<Option<Snapshot>>>,
 }
 
@@ -91,6 +93,12 @@ fn stage_voter(dir: &Path, id: u64, group: [u8; 32]) -> Result<tempfile::NamedTe
 }
 
 impl Disk {
+    pub(super) fn registered_id(dir: &Path) -> Result<u64> {
+        let db = Database::open(dir.join(super::VoterDisk::FILENAME))?;
+        let table = db.begin_read()?.open_table(META)?;
+        get(&table, "id")?.context("missing voter identity")
+    }
+
     pub(super) fn open(
         dir: &Path,
         id: u64,
@@ -138,6 +146,9 @@ impl Disk {
             incarnation,
             group,
             voters,
+            membership: Arc::new(std::sync::RwLock::new(
+                get(&meta, "membership")?.unwrap_or_default(),
+            )),
             current: Default::default(),
         })
     }

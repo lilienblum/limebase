@@ -19,6 +19,21 @@ fn snapshot_meta(read: &ReadTransaction) -> Result<Meta> {
 }
 
 impl Disk {
+    pub(in crate::quorum) fn applied_membership(&self) -> Membership {
+        self.membership.read().unwrap().clone()
+    }
+
+    pub(in crate::quorum) fn retired(&self, id: u64) -> bool {
+        let slot = super::super::voter_slot(id, self.voters);
+        let membership = self.membership.read().unwrap();
+        !membership.get_joint_config().is_empty()
+            && membership.get_joint_config().iter().all(|voters| {
+                voters.iter().any(|&voter| {
+                    super::super::voter_slot(voter, self.voters) == slot && voter > id
+                })
+            })
+    }
+
     fn snapshot_view(&self) -> Result<Snapshot> {
         let view = self.db.begin_read()?;
         let meta = snapshot_meta(&view)?;
@@ -48,6 +63,7 @@ impl Disk {
         // durable log purge also flushes the applied view in the same redb.
         tx.set_durability(redb::Durability::None)?;
         let mut responses = Vec::new();
+        let mut membership_update = None;
         {
             let mut meta = tx.open_table(META)?;
             let mut last = get::<LogId>(&meta, "applied")?;
@@ -65,6 +81,7 @@ impl Disk {
                         let membership = Membership::new(last, membership);
                         self.check_membership(&membership)?;
                         set(&mut meta, "membership", &membership)?;
+                        membership_update = Some(membership);
                         Outcome::Missing
                     }
                 };
@@ -75,6 +92,9 @@ impl Disk {
             set(&mut meta, "applied", &last.unwrap())?;
         }
         tx.commit()?;
+        if let Some(membership) = membership_update {
+            *self.membership.write().unwrap() = membership;
+        }
         for (responder, outcome) in responses {
             responder.send(outcome);
         }
@@ -83,10 +103,20 @@ impl Disk {
 
     fn check_membership(&self, membership: &Membership) -> Result<()> {
         ensure!(
-            membership.get_joint_config().len() == 1
-                && membership.voter_ids().eq(1..=self.voters as u64)
-                && membership.nodes().count() == self.voters,
-            "unexpected fixed quorum membership"
+            (1..=2).contains(&membership.get_joint_config().len())
+                && membership.get_joint_config().iter().all(|set| {
+                    let slots: std::collections::BTreeSet<_> = set
+                        .iter()
+                        .filter_map(|&id| super::super::voter_slot(id, self.voters))
+                        .collect();
+                    set.len() == self.voters
+                        && slots.len() == self.voters
+                        && set.iter().all(|id| membership.get_node(id).is_some())
+                })
+                && membership
+                    .nodes()
+                    .all(|(&id, _)| super::super::voter_slot(id, self.voters).is_some()),
+            "invalid quorum membership or voter slots"
         );
         Ok(())
     }
@@ -124,6 +154,7 @@ impl Disk {
             set(&mut state, "membership", &meta.last_membership)?;
         }
         tx.commit()?;
+        *self.membership.write().unwrap() = meta.last_membership.clone();
         self.publish(Snapshot { meta, snapshot });
         Ok(())
     }

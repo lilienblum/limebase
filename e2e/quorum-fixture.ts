@@ -53,9 +53,10 @@ export async function quorumFixture(
   const ws = await workspace("quorum", prefix, env, executable);
   // Each voter has its own directory on the test host's disk.
   const nodes = new Map<string, Node>();
-  async function start(url: string) {
+  const diskNames = new Map<string, string>();
+  async function start(url: string, replaceVoter?: number) {
     assert(voters.includes(url) && !nodes.has(url));
-    const cwd = join(ws.root, new URL(url).port);
+    const cwd = join(ws.root, diskNames.get(url) ?? new URL(url).port);
     await mkdir(cwd, { recursive: true });
     const node = await ws.start(
       [
@@ -65,11 +66,19 @@ export async function quorumFixture(
         "--cluster-local-dir",
         join(cwd, "replica"),
         ...voters.flatMap((voter) => ["--voter", voter]),
+        ...(replaceVoter === undefined
+          ? []
+          : ["--replace-voter", String(replaceVoter)]),
         ...preferred.flatMap((index) => ["--preferred-leader", voters[index]]),
       ],
       { cwd, listen: new URL(url).host, replicationToken: token },
     );
     nodes.set(url, node);
+  }
+
+  function selectDisk(url: string, name: string) {
+    assert(voters.includes(url) && !nodes.has(url));
+    diskNames.set(url, name);
   }
 
   async function kill(url: string) {
@@ -91,12 +100,7 @@ export async function quorumFixture(
     return eventually(async () => {
       const statuses = await Promise.all(
         live.map(async (url) => {
-          const response = await fetch(url + "/cluster/quorum/status", {
-            headers: { authorization: "Bearer " + token },
-            signal: AbortSignal.timeout(2000),
-          });
-          assert.equal(response.status, 200);
-          const status = await response.json();
+          const status = await quorumStatus(url);
           return { url, node: status.node_id, leader: status.leader_id };
         }),
       );
@@ -112,8 +116,21 @@ export async function quorumFixture(
     }, 60_000);
   }
 
-  await Promise.all(voters.map(start));
-  return { voters, start, kill, signal, readyLeader };
+  await Promise.all(voters.map((url) => start(url)));
+  return { voters, start, selectDisk, kill, signal, readyLeader };
+}
+
+export async function quorumStatus(url: string): Promise<{
+  node_id: number;
+  leader_id: number | null;
+  voters: number[][];
+}> {
+  const response = await fetch(url + "/cluster/quorum/status", {
+    headers: { authorization: "Bearer " + token },
+    signal: AbortSignal.timeout(2000),
+  });
+  assert.equal(response.status, 200);
+  return response.json();
 }
 
 export async function leaderTerm(url: string): Promise<number> {

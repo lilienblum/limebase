@@ -54,9 +54,11 @@ pub struct ClusterConfig {
     /// Advertised member URLs in election preference order, highest first.
     /// Use the same order on every member. A healthy leader keeps its lease.
     pub preferred_leaders: Vec<Url>,
-    /// Fixed odd group of at least three data-bearing voters, including this member.
+    /// Stable addresses for an odd group of at least three data-bearing voters, including this member.
     /// Leave empty to confirm writes in the shared store, including for a two-server deployment.
     pub voters: Vec<Url>,
+    /// Permanently replace this Raft ID at its original advertised URL.
+    pub replace_voter: Option<u64>,
     pub replica_directory: PathBuf,
     pub replication_token: String,
     /// Supply a client configured by the host to override the direct peer transport.
@@ -74,6 +76,7 @@ impl ClusterConfig {
             node_url,
             preferred_leaders: Vec::new(),
             voters: Vec::new(),
+            replace_voter: None,
             replica_directory: replica_directory.into(),
             replication_token: replication_token.into(),
             transport: None,
@@ -137,7 +140,7 @@ struct Control {
 
 struct Shared {
     prepared: watch::Sender<bool>,
-    archived: watch::Sender<Option<Receipt>>,
+    archive_progress: std::sync::Mutex<archive::Progress>,
     coordinator: Coordinator,
     name: Option<DatabaseName>,
     node: Url,
@@ -186,6 +189,8 @@ pub struct PeerStatus {
     applied_revision: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     archived_revision: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    oldest_unarchived_observed_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     seed_download_complete: Option<bool>,
 }
@@ -272,7 +277,7 @@ impl Cluster {
         let node = database_url(&control.node)?;
         let state = Arc::new(Shared {
             prepared: watch::Sender::new(false),
-            archived: watch::Sender::new(None),
+            archive_progress: Default::default(),
             coordinator: coordinator.clone(),
             name: name.cloned(),
             node,

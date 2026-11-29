@@ -1,4 +1,4 @@
-//! Fixed-membership Raft group for conditional object publication. A successful mutation
+//! Fixed-size Raft group for conditional object publication. A successful mutation
 //! is the result of applying a committed Raft entry. Peers acknowledge append only after
 //! their stable store has persisted both the entries and the current vote.
 mod blob;
@@ -6,6 +6,10 @@ pub(crate) use blob::{MAX_PARTS, PART_BYTES};
 mod disk;
 use disk::LogCommand;
 mod driver;
+mod membership;
+pub(crate) use membership::{
+    MAX_VOTER_ID, Replacement, ReplacementReply, ReplacementStatus, voter_slot,
+};
 mod peer;
 pub(crate) use driver::campaign_delay_ticks;
 #[cfg(feature = "http")]
@@ -220,6 +224,17 @@ impl VoterDisk {
         deployment: Uuid,
         bootstrap: bool,
     ) -> Result<Self> {
+        Self::open_with_id(dir, local, voters, deployment, bootstrap, None)
+    }
+
+    pub(crate) fn open_with_id(
+        dir: &Path,
+        local: &str,
+        voters: Vec<String>,
+        deployment: Uuid,
+        bootstrap: bool,
+        replacement_id: Option<u64>,
+    ) -> Result<Self> {
         fn canonical(url: &str) -> Result<String> {
             let uri = Url::parse(url)?;
             ensure!(
@@ -260,6 +275,16 @@ impl VoterDisk {
             &urls,
         ))?)
         .into();
+        let id = if let Some(candidate) = replacement_id {
+            ensure!(
+                candidate > urls.len() as u64
+                    && voter_slot(candidate, urls.len()) == Some(id as usize - 1),
+                "replacement ID belongs to a different voter slot"
+            );
+            candidate
+        } else {
+            id
+        };
         let disk = disk::Disk::open(dir, id, group, bootstrap, urls.len())?;
         Ok(Self {
             disk,
@@ -267,6 +292,10 @@ impl VoterDisk {
             urls,
             group,
         })
+    }
+
+    pub(crate) fn existing_id(dir: &Path) -> Result<u64> {
+        disk::Disk::registered_id(dir)
     }
 
     pub(crate) fn incarnation(&self) -> Uuid {
@@ -303,7 +332,9 @@ impl VoterDisk {
             requests: Semaphore::new(MAILBOX),
         });
         tokio::spawn(retention::purge(Arc::downgrade(&service)));
-        Ok(Quorum(service))
+        let node = Quorum(service);
+        node.recover_joint_membership();
+        Ok(node)
     }
 }
 
@@ -341,8 +372,8 @@ impl Quorum {
     }
 
     pub(crate) fn voter_url(&self, id: u64) -> Result<&str> {
-        id.checked_sub(1)
-            .and_then(|i| self.0.network.urls.get(i as usize))
+        voter_slot(id, self.0.network.urls.len())
+            .and_then(|i| self.0.network.urls.get(i))
             .map(String::as_str)
             .context("unknown quorum voter")
     }

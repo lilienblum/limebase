@@ -57,7 +57,7 @@ pub(super) async fn start(
         disk.clone(),
     )
     .await?;
-    if !raft.is_initialized().await? {
+    if id <= members.len() as u64 && !raft.is_initialized().await? {
         // Every enrolled voter gets the identical index-zero membership.
         // A majority can bootstrap with any voter offline. On restart the
         // saved vote, log and membership take precedence over initialization.
