@@ -86,9 +86,14 @@ impl Database {
             .copied()
     }
 
-    #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
+    #[cfg(all(test, feature = "cluster", not(target_arch = "wasm32")))]
     pub(crate) async fn claim_fixed_archive(&self) -> Result<Uuid> {
         let proposed = uuid::Builder::from_custom_bytes(*Uuid::new_v4().as_bytes()).into_uuid();
+        self.claim_fixed_owner(proposed).await
+    }
+
+    #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
+    pub(crate) async fn claim_fixed_owner(&self, proposed: Uuid) -> Result<Uuid> {
         let id = self.claim_owner(proposed).await?;
         if id.get_version_num() != 8 {
             return Err(Error::Invalid(

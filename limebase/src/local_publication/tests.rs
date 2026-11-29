@@ -2,6 +2,9 @@ use super::*;
 use crate::{Error, Result, checkpoint_blocks::pack_path};
 use std::sync::{Arc, Mutex};
 
+#[cfg(feature = "cluster")]
+mod handoff;
+
 #[cfg(unix)]
 mod power_cut;
 mod rollover;

@@ -6,6 +6,41 @@ use futures_util::TryStreamExt;
 use std::{fs, path::Path};
 
 impl Cluster {
+    /// Restore a fresh disk for an explicitly fenced replacement at a new address.
+    /// The operator must first ensure the original writer cannot run or back up.
+    pub async fn recover_from_archive(
+        archive: &Database,
+        name: Option<&DatabaseName>,
+        writer_root: &Path,
+        mut node_url: Option<reqwest::Url>,
+    ) -> Result<Option<Receipt>> {
+        if let Some(url) = node_url.as_mut() {
+            super::transport::normalize(url)?;
+        }
+        check_storage_paths(writer_root, [(name, archive)])?;
+        let target = name.map_or_else(
+            || writer_root.to_owned(),
+            |n| n.replica_directory(writer_root),
+        );
+        ensure!(
+            !target.try_exists()?,
+            "recovery requires a new writer directory"
+        );
+        let staging = stage(&target)?;
+        let (_lock, writer) = fixed::open_disk(staging.path(), archive, name, true)?;
+        archive::restore_fenced_writer(
+            &writer,
+            archive,
+            name.map(DatabaseName::as_str),
+            Some(node_url.as_ref().map_or("standalone", reqwest::Url::as_str)),
+            None,
+        )
+        .await?;
+        let tip = writer.committed_head().await?;
+        install(&staging, &target)?;
+        Ok(tip)
+    }
+
     /// Recover a fresh writer disk after the operator has fenced the previous writer.
     /// The source replica must be stopped. A complete reconstruction becomes visible
     /// in the destination only after both histories and the SQL snapshot verify.
@@ -15,6 +50,21 @@ impl Cluster {
         replica_root: &Path,
         writer_root: &Path,
     ) -> Result<Option<Receipt>> {
+        Self::recover_from_replica_at(archive, name, replica_root, writer_root, None).await
+    }
+
+    /// Recover a stopped replica and archive into a new writer disk. Supply the
+    /// new base URL when the replacement uses a different advertised address.
+    pub async fn recover_from_replica_at(
+        archive: &Database,
+        name: Option<&DatabaseName>,
+        replica_root: &Path,
+        writer_root: &Path,
+        mut node_url: Option<reqwest::Url>,
+    ) -> Result<Option<Receipt>> {
+        if let Some(url) = node_url.as_mut() {
+            super::transport::normalize(url)?;
+        }
         for root in [replica_root, writer_root] {
             check_storage_paths(root, [(name, archive)])?;
         }
@@ -53,14 +103,7 @@ impl Cluster {
             .verify_archive_storage(origin)
             .await
             .context("replica and recovery archive must belong to the same deployment")?;
-        let parent = target
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        crate::open_local_store(parent)?;
-        let staging = tempfile::Builder::new()
-            .prefix(".limebase-recover-")
-            .tempdir_in(parent)?;
+        let staging = stage(&target)?;
         let (_target_lock, writer) = fixed::open_disk(staging.path(), archive, name, true)?;
         let mut previous = None;
         while let Some(next) = archive::copy_next(&replica, &writer, previous.as_ref(), 0).await? {
@@ -81,15 +124,41 @@ impl Cluster {
                 "replica history has a gap after revision {revision}"
             );
         }
-        archive::prepare_fixed(&writer, archive, name.map(DatabaseName::as_str)).await?;
+        archive::restore_fenced_writer(
+            &writer,
+            archive,
+            name.map(DatabaseName::as_str),
+            node_url.as_ref().map(reqwest::Url::as_str),
+            Some(origin),
+        )
+        .await?;
         let (_, history) = writer.scan_history(&writer.read_cache).await?;
         let tip = history.last().map(|record| record.receipt);
         // Both paths reside on the same volume. Failed or interrupted verification
         // leaves the destination absent and the replica available for another run.
-        fs::rename(staging.path(), &target)?;
-        crate::local_publication::open_directory(parent)?.sync_all()?;
+        install(&staging, &target)?;
         Ok(tip)
     }
+}
+
+fn parent(target: &Path) -> &Path {
+    target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
+
+fn stage(target: &Path) -> Result<tempfile::TempDir> {
+    crate::open_local_store(parent(target))?;
+    Ok(tempfile::Builder::new()
+        .prefix(".limebase-recover-")
+        .tempdir_in(parent(target))?)
+}
+
+fn install(staging: &tempfile::TempDir, target: &Path) -> Result<()> {
+    fs::rename(staging.path(), target)?;
+    crate::local_publication::open_directory(parent(target))?.sync_all()?;
+    Ok(())
 }
 
 #[cfg(test)]

@@ -39,19 +39,52 @@ async fn only_authenticated_replica_sessions_resolve_to_peers() -> Result<()> {
         db.key = [key; 32];
         Cluster::open_configured(db, config)
     };
+    fn owner(cluster: &Cluster) -> &str {
+        cluster
+            .replica_baton_prefix()
+            .unwrap()
+            .strip_suffix(".replica.")
+            .unwrap()
+    }
+    let deployment = Uuid::new_v4();
     let replica = attach("http://replica.test/", "one", 21)?;
     let peer = attach("http://peer.test/", "two", 21)?;
     let other = attach("http://other.test/", "three", 22)?;
-    let owner = replica.replica_session_owner();
+    let independent = attach("http://independent.test/", "independent", 21)?;
+    assert!(replica.replica_baton_prefix().is_none());
+    for cluster in [&replica, &peer, &other] {
+        cluster.0.state.bind_session_domain(deployment)?;
+    }
+    independent.0.state.bind_session_domain(Uuid::new_v4())?;
+    let replica_owner = owner(&replica);
+    assert!(independent.replica_session_url(replica_owner).is_none());
     assert_eq!(
-        peer.replica_session_url(&owner),
+        peer.replica_session_url(replica_owner),
         Some(replica.node_url().clone())
     );
-    let (_, sig) = owner.split_once('-').unwrap();
+    let (_, sig) = replica_owner.split_once('-').unwrap();
     let tampered = format!("{}-{sig}", hex::encode("http://third.test/"));
     assert_eq!(peer.replica_session_url(&tampered), None);
-    assert_eq!(other.replica_session_url(&owner), None);
+    assert_eq!(other.replica_session_url(replica_owner), None);
     assert!(matches!(replica.route()?, Route::Remote(url) if url == writer));
+
+    // An existing session may be continued via a follower after its route
+    // moves to a new writer. Its signature still identifies the same archive.
+    let grant = WriterGrant {
+        archive_id: deployment,
+        generation: 1,
+        source: writer.clone(),
+        source_id: Uuid::new_v4(),
+        target: Url::parse("http://next-writer.test/")?,
+        target_id: Uuid::new_v4(),
+        receipt: None,
+    };
+    peer.0.state.authority.observe(&grant, &writer)?;
+    assert!(matches!(peer.route()?, Route::Remote(url) if url == grant.target));
+    assert_eq!(
+        peer.replica_session_url(replica_owner).as_ref(),
+        Some(replica.node_url())
+    );
     let named = Cluster::open_named(
         ["orders", "inventory"].into_iter().map(|name| {
             (
@@ -67,9 +100,12 @@ async fn only_authenticated_replica_sessions_resolve_to_peers() -> Result<()> {
             "peers",
         ),
     )?;
-    let owner = named[0].1.replica_session_owner();
-    assert!(replica_url(&named[0].1.0.state, &owner).is_some());
-    assert!(replica_url(&named[1].1.0.state, &owner).is_none());
+    for (_, cluster) in &named {
+        cluster.0.state.bind_session_domain(deployment)?;
+    }
+    let named_owner = owner(&named[0].1);
+    assert!(replica_url(&named[0].1.0.state, named_owner).is_some());
+    assert!(replica_url(&named[1].1.0.state, named_owner).is_none());
     let writers = Cluster::open_named(
         std::iter::once((
             "orders".parse()?,
@@ -80,13 +116,12 @@ async fn only_authenticated_replica_sessions_resolve_to_peers() -> Result<()> {
         ClusterConfig::new(writer, root.path().join("writer"), "peers"),
     )?;
     let writer = &writers[0].1;
-    assert!(writer.replica_session_url(&owner).is_some());
-    writer.set_database_peers(vec![])?;
-    assert!(writer.replica_session_url(&owner).is_none());
+    writer.0.state.bind_session_domain(deployment)?;
+    assert!(writer.replica_session_url(named_owner).is_some());
+    writer.set_database_peers(vec![]);
+    assert!(writer.replica_session_url(named_owner).is_none());
     assert_eq!(
-        named[0]
-            .1
-            .replica_session_url(&writer.replica_session_owner()),
+        named[0].1.replica_session_url(owner(writer)),
         Some(writer.node_url().clone()),
         "a named replica always trusts its configured writer"
     );
@@ -218,5 +253,67 @@ async fn check_quarantine(status_only: bool) -> Result<()> {
     assert!(restarted.local_position().is_none());
     assert!(restarted.begin_replica_read(0).await.is_err());
     server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn rapid_handback_cannot_reuse_the_retired_writer_before_activation() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let source = Url::parse("http://a/")?;
+    let destination = Url::parse("http://b/")?;
+    let cluster = Cluster::open_configured(
+        archive("orders"),
+        ClusterConfig::new(source.clone(), root.path(), "peers"),
+    )?;
+    let state = &cluster.0.state;
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        state.prepared.subscribe().wait_for(|p| *p),
+    )
+    .await??;
+    let original = state.writer_db().context("expected original writer")?;
+    let outgoing = WriterGrant {
+        source: source.clone(),
+        source_id: state.authority.disk_id(),
+        target: destination.clone(),
+        target_id: Uuid::new_v4(),
+        generation: 1,
+        archive_id: archive::fixed_archive_id(&original, None).await?.unwrap(),
+        receipt: None,
+    };
+    original.pause_publications().await?.retire();
+    state.authority.relinquish(&outgoing)?;
+    let incoming = WriterGrant {
+        source: destination,
+        source_id: outgoing.target_id,
+        target: source,
+        target_id: outgoing.source_id,
+        generation: 2,
+        ..outgoing
+    };
+    // Advance disk authority twice before letting the role supervisor run.
+    state.authority.acquire(&incoming)?;
+    assert!(state.is_writer());
+    assert!(!state.writer_ready());
+    assert!(cluster.route().is_err());
+    assert!(original.pause_publications().await.is_err());
+    state.role_changed.send_replace(());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !state.writer_ready() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    state
+        .writer_db()
+        .unwrap()
+        .execute("CREATE TABLE current_writer(id INTEGER)", ())
+        .await?;
+    assert!(
+        original
+            .execute("CREATE TABLE stale(id INTEGER)", ())
+            .await
+            .is_err()
+    );
     Ok(())
 }

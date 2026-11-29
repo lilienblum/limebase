@@ -18,10 +18,11 @@ impl Feed {
     async fn pending(&mut self) -> crate::Result<Option<PublishedChange>> {
         self.position.borrow_and_update();
         let state = self.state.upgrade().ok_or(Error::ReplicaWarming)?;
-        state
-            .feed_cache
-            .change_after(&state.local, self.after)
-            .await
+        let db = state
+            .writer_db()
+            .filter(|_| state.is_writer())
+            .ok_or(Error::ReplicaWarming)?;
+        state.feed_cache.change_after(&db, self.after).await
     }
 
     async fn next(&mut self) -> crate::Result<Option<PublishedChange>> {
@@ -53,7 +54,7 @@ impl Cluster {
     /// Authenticated deployment identity for this writer's status and replication stream.
     pub async fn stream_archive_proof(&self) -> Result<String> {
         let state = &self.0.state;
-        ensure!(state.writer.get().is_some(), "fixed writer unavailable");
+        ensure!(state.writer_ready(), "fixed writer unavailable");
         archive::writer_proof(&state.local, state.name.as_ref().map(DatabaseName::as_str)).await
     }
 
@@ -65,7 +66,7 @@ impl Cluster {
         (StatusCode, String),
     > {
         let state = &self.0.state;
-        if state.writer.get().is_none() {
+        if !state.writer_ready() {
             return Err((
                 StatusCode::SERVICE_UNAVAILABLE,
                 "member is not the writer".into(),
@@ -133,18 +134,19 @@ async fn follow_authenticated(
         .bearer_auth(token)
         .json(&replica.position());
     let reply = tokio::time::timeout(Duration::from_secs(60), request.send()).await??;
-    if matches!(reply.status(), StatusCode::OK | StatusCode::CONFLICT) {
+    if matches!(
+        reply.status(),
+        StatusCode::OK | StatusCode::CONFLICT | StatusCode::MISDIRECTED_REQUEST
+    ) {
         let proof = reply
             .headers()
             .get(ARCHIVE_PROOF)
             .context("fixed writer omitted archive identity")?
             .to_str()?;
-        archive::bind_stream(
-            &state.local,
-            state.name.as_ref().map(DatabaseName::as_str),
-            proof,
-        )
-        .await?;
+        state.bind_stream(proof).await?;
+    }
+    if reply.status() == StatusCode::MISDIRECTED_REQUEST {
+        return state.observe_grant(reply.json().await?, url).await;
     }
     if reply.status() == StatusCode::CONFLICT {
         return Err(Error::Conflict(replica.position().map_or(0, |r| r.revision)).into());

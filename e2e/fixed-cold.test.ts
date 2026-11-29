@@ -90,7 +90,7 @@ async function status(url: string): Promise<{
 }
 
 test(
-  "an empty writer and a cold replica serve verified pages while complete payload downloads are denied",
+  "cold replicas read verified pages while a fresh writer waits for explicit recovery",
   () =>
     withArchive(async (env) => {
       const gate = gatedPayloads(env);
@@ -113,18 +113,19 @@ test(
       assert(gate.counts.ranged > 0);
       assert.equal((await fetch(replica.url + "/ready")).status, 204);
       writer = await pair.startWriter();
-      await eventually(() => checkItem(writer.url, false));
+      await eventually(() => checkItem(writer.url, true));
+      await assert.rejects(checkItem(writer.url, false), /HTTP 503/);
       assert.equal((await status(writer.url)).write_ready, false);
       await assert.rejects(
         execute(writer.url, "INSERT INTO catalog VALUES(97,'too early',null)"),
         /HTTP 503/,
       );
-      await eventually(() => assert(gate.counts.blocked > 0));
+      await writer.stop("SIGKILL");
       gate.allow();
-      await eventually(
-        async () => assert.equal((await status(writer.url)).write_ready, true),
-        60_000,
-      );
+      const replacementDisk = pair.writerDisk + "-recovered";
+      await pair.recoverArchive(replacementDisk);
+      writer = await pair.startWriter(replacementDisk);
+      await eventually(() => checkItem(writer.url, false));
       const next = await execute(
         writer.url,
         "INSERT INTO catalog VALUES(97,'ready',null)",
@@ -308,8 +309,9 @@ test(
       );
       assert.equal(catalog.result.rows[0][0].value, "0");
       gate.block();
+      assert.notEqual((await pair.recoverArchive().nothrow()).exitCode, 0);
+      assert(gate.counts.blocked > 0);
       writer = await pair.startWriter();
-      await eventually(() => assert(gate.counts.blocked > 0));
       await assert.rejects(
         execute(writer.url, "SELECT n FROM anchor"),
         /HTTP 503/,

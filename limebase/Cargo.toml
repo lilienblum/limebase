@@ -38,7 +38,7 @@ sha2.workspace = true
 thiserror = "2"
 tokio = { workspace = true, features = ["sync"] }
 turso.workspace = true
-url = "2"
+url = { version = "2", features = ["serde"] }
 uuid = { workspace = true, features = ["serde", "v4"] }
 
 # sha2 0.10 gates ARMv8 SHA detection behind this feature. CPUs without SHA

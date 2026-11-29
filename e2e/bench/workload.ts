@@ -11,7 +11,13 @@ import {
   appliedRevision,
   nodeAddresses,
 } from "../cluster-scenarios";
-import { authToken, eventually, repo, workspace } from "../fixtures";
+import {
+  authToken,
+  eventually,
+  recoverWriter,
+  repo,
+  workspace,
+} from "../fixtures";
 import {
   addPoints,
   batchUpdate,
@@ -206,12 +212,9 @@ async function runRound(
   samples: Samples,
   round: number,
 ) {
-  const { start, root } = await workspace(
-    "perf",
-    prefix,
-    env,
-    Bun.env.LIMEBASE_BENCH_BINARY ?? join(repo, "target/release/limebase"),
-  );
+  const executable =
+    Bun.env.LIMEBASE_BENCH_BINARY ?? join(repo, "target/release/limebase");
+  const { start, root } = await workspace("perf", prefix, env, executable);
   const nodes: Awaited<ReturnType<typeof start>>[] = [];
   const [leader, replica] = nodeAddresses(2);
   async function member(
@@ -409,7 +412,15 @@ async function runRound(
     await waitForArchive(leader, Number(result.revision));
     await stop();
     const boot = performance.now();
-    await member(leader, join(root, "replacement"));
+    const replacement = join(root, "replacement");
+    await recoverWriter(
+      leader,
+      replacement,
+      ["--s3", "--storage-prefix", prefix],
+      env,
+      executable,
+    );
+    await member(leader, replacement);
     const recovered = await eventually(async () => {
       assert.equal(await advertisedLeader(leader), leader);
       return (await query(leader, checkTotals)).rows;

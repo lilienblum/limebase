@@ -113,10 +113,11 @@ export async function measureBucket(
   await measure(
     backend,
     async (emptyDisk = false) => {
-      const node = await cluster.startNode(
-        writer,
-        emptyDisk ? { cwd: cluster.nodeDir(writer) + "-replacement" } : {},
-      );
+      const cwd = emptyDisk
+        ? cluster.nodeDir(writer) + "-replacement"
+        : cluster.nodeDir(writer);
+      if (emptyDisk) await cluster.recover(writer, cwd);
+      const node = await cluster.startNode(writer, { cwd });
       await eventually(async () => {
         assert.equal((await fetch(node.url + "/ready/leader")).status, 204);
       }, 120_000);

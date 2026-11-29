@@ -2,18 +2,18 @@
 
 # Limebase
 
-Limebase is a self-hosted SQL database built on Turso. One fixed writer commits to a persistent volume. Read replicas follow the writer, and Limebase continuously backs up committed history to your S3-compatible bucket. Run the CLI or embed the Rust service. Use `/` for current reads and writes, and `/replica/` for reads that can lag.
+Limebase is a self-hosted SQL database built on Turso. Each database has one writer that commits to a persistent volume. Read replicas follow the writer, and Limebase continuously backs up committed history to your S3-compatible bucket. Run the CLI or embed the Rust service. Use `/` for current reads and writes, and `/replica/` for reads that can lag.
 
 ## What happens when a server goes down?
 
-| Scenario                                   | Writes on `/`                                                                                                     | Reads on a surviving `/replica/`                                                                              |
-| ------------------------------------------ | ----------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
-| Healthy                                    | Each transaction waits for the writer's local disk flush.                                                         | Latest locally applied snapshot.                                                                              |
-| Writer process or VM down, volume intact   | Pause. Restart the writer on its retained volume to recover local commits.                                        | Previously applied snapshot remains readable.                                                                 |
-| Replica down                               | Continue at the writer. The replica catches up after restart.                                                     | Other ready replicas keep serving.                                                                            |
-| R2 down, including while a replica is down | An initialized writer continues committing locally while disk space is available. Backup resumes when R2 returns. | Ready replicas serve their snapshots and can follow a reachable writer.                                       |
-| Writer and R2 down                         | Pause. A writer with an intact initialized volume can restart during the outage.                                  | A ready replica can serve its last applied snapshot.                                                          |
-| Writer disk permanently lost               | Fence the old writer and recover a replacement. Commits present only on the lost disk are lost.                   | Surviving replicas retain their applied history. A stopped replica can contribute a newer prefix to recovery. |
+| Scenario                                   | Writes on `/`                                                                                                           | Reads on a surviving `/replica/`                                                                              |
+| ------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
+| Healthy                                    | Each transaction waits for the writer's local disk flush.                                                               | Latest locally applied snapshot.                                                                              |
+| Writer process or VM down, volume intact   | Pause. Restart the writer on its retained volume to recover local commits.                                              | Previously applied snapshot remains readable.                                                                 |
+| Replica down                               | Continue at the writer. The replica catches up after restart.                                                           | Other ready replicas keep serving.                                                                            |
+| R2 down, including while a replica is down | An initialized writer continues committing locally while disk space is available. Backup resumes when R2 returns.       | Ready replicas serve their snapshots and can follow a reachable writer.                                       |
+| Writer and R2 down                         | Pause. A writer with an intact initialized volume can restart during the outage.                                        | A ready replica can serve its last applied snapshot.                                                          |
+| Writer disk permanently lost               | Fence the old writer and explicitly restore a replacement. R2 guarantees recovery through its last verified checkpoint. | Surviving replicas retain their applied history. A stopped replica can contribute a newer prefix to recovery. |
 
 Use a dedicated, persistent data volume and configure it to survive VM deletion. On AWS set EBS `DeleteOnTermination=false`. On Google Cloud set the data disk's `autoDelete=false`. A replacement VM can then reuse the disk after the previous writer is stopped. [AWS volume retention](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/preserving-volumes-on-termination.html) · [Google Cloud disk retention](https://docs.cloud.google.com/compute/docs/disks/modify-persistent-disk)
 
@@ -46,7 +46,7 @@ curl http://127.0.0.1:8080/v1/pipeline \
 
 ## Performance
 
-With 16 concurrent shoppers, the writer committed **538 two-item orders/s at 46 ms p95** with one active replica and an S3-compatible backup. With both destinations disconnected it committed **940/s at 25 ms p95**. The standalone local-disk control reached **814/s at 38 ms p95**. Each run verified 12,288 orders on one Mac and SSD. The same workload previously reached **1,920/s at 12 ms p95** on a local plaintext PostgreSQL 18.7 primary.
+In the pre-handoff benchmark at `d551936`, with 16 concurrent shoppers, the writer committed **538 two-item orders/s at 46 ms p95** with one active replica and an S3-compatible backup. With both destinations disconnected it committed **940/s at 25 ms p95**. The standalone local-disk control reached **814/s at 38 ms p95**. Each run verified 12,288 orders on one Mac and SSD. The same workload previously reached **1,920/s at 12 ms p95** on a local plaintext PostgreSQL 18.7 primary.
 
 After checking the writer’s ledger, the connected archive took another **35 seconds** to catch up and the replica’s local journal took **69 seconds**. These timings use Docker RustFS. A separate recovery drill restored a payment from Cloudflare R2 on an empty writer disk. [Workload, cold reads, and recovery results](docs/rustfs-testing.md#fixed-writer-with-asynchronous-backup)
 
@@ -70,7 +70,7 @@ Run the writer with `--s3 --cluster-local-dir /var/lib/limebase`. A fresh volume
 
 ## Serve a writer and replicas
 
-Set the same storage bucket, prefix, encryption key, client token and `LIMEBASE_REPLICATION_TOKEN` on the participating nodes. Give each its own persistent data directory. Run exactly one writer process for the deployment. Its stable advertised URL identifies where to connect. Before starting another machine on a new disk, disable the old instance and its automatic restart policy. Two processes can use the same URL on separate disks.
+Set the same storage bucket, prefix, encryption key, client token and `LIMEBASE_REPLICATION_TOKEN` on the participating nodes. Give each its own persistent data directory. Give each node a stable, unique advertised URL. Configure one initial writer per database. After a planned handoff, each retained disk remembers its role across restarts, including when the original command line stays the same.
 
 ```sh
 # Writer
@@ -100,7 +100,7 @@ The SQL service uses row-level MVCC for autocommit `INSERT`, `UPDATE`, and `DELE
 
 A successful HTTP commit returns `x-limebase-commit-revision`. Send it as `x-limebase-min-revision` on a replica read to request a snapshot at or beyond that position. A new replica streams the committed history in order. A member returns HTTP 503 if it cannot open a verified snapshot at the requested revision. An open transaction stays on its original node and snapshot. Send its baton through the same connection URL. If the node holding an open transaction dies, start a new transaction when the writer is available. If the commit response was lost, use the request ID to check the outcome first. Requesting a newer revision inside an open replica transaction returns 409.
 
-A newly started replica can serve a lookup by fetching the required encrypted pages from a confirmed archive snapshot while replication builds its local journal. A lagging replica can refresh that snapshot in the background. `archive_read_revision` in its authenticated status identifies the snapshot available for these reads. `applied_revision` identifies its independently applied history. A replacement writer with an empty disk can serve eligible reads during recovery. Writes resume once it has verified and restored its journal.
+A newly started replica can serve a lookup by fetching the required encrypted pages from a confirmed archive snapshot while replication builds its local journal. A lagging replica can refresh that snapshot in the background. `archive_read_revision` in its authenticated status identifies the snapshot available for these reads. `applied_revision` identifies its independently applied history. The main URL serves SQL once the local writer has been verified. Use `/replica/` for a read that may come from an older checkpoint.
 
 ### Retry an order after a lost response
 
@@ -124,18 +124,42 @@ SELECT id FROM orders WHERE request_id = ?1 AND quantity = ?2;
 
 If the response is lost, repeat the pair. The lookup returns the original order ID if the transaction is present in the recovered history. An empty result means the request ID was used with different inputs. Keep the request ID and its original inputs for the lifetime of the retry window. [Writer recovery tests](e2e/fixed-writer.test.ts)
 
+### Move a writer while both machines are reachable
+
+Send one authenticated request to the **destination replica**. For an unnamed database, use `/cluster/v1/handoff` at the node root. An embedded host can call `Cluster::handoff().await` on the destination.
+
+```sh
+curl --fail-with-body -X POST \
+  -H "Authorization: Bearer $LIMEBASE_REPLICATION_TOKEN" \
+  https://replica.example.com/databases/orders/cluster/v1/handoff
+```
+
+The replica first catches up over the peer connection. The writer then pauses publication while the replica verifies the final receipt on disk. The writer records that it has stepped down, and the replica records its grant before opening for writes. HTTP 200 means the destination is ready. Restart any write transaction that was still open on the former writer. R2 can be offline throughout. Both nodes continue to serve the same SQL URLs. Other replicas learn the new writer when they reconnect to a peer that has the handoff record. Keep that peer reachable until they have followed the move.
+
+If the request times out or its response is lost, repeat it on the same destination. Before the old writer grants ownership, an abandoned final pause expires after 15 seconds. After the grant, the old writer stays stepped down across restarts. If it crashed before delivering the grant, restart it on its original disk and retry. Each database moves independently.
+
 ### Recover the writer
+
+Development disks created before writer handoff use an older role file. To keep their data, let the previous build finish its backup before restoring into a fresh directory.
 
 **Retained disk.** Stop or fence the original instance, attach its volume to the replacement, and start Limebase with the same key, prefix, directory and writer URL. Replicas reconnect to that URL.
 
-**Lost disk.** Disable the original writer and prevent it from restarting. With R2 reachable, start a replacement on an empty volume to recover the verified archive. If a replica may be ahead, stop it and recover using both sources before starting the writer. Use a new destination directory, the original database key and the original prefix. For named databases, repeat with `--database NAME` for each name.
+**Lost disk.** Disable the original writer and prevent it from restarting. If a handoff was interrupted, also fence its intended recipient before a forced replacement. Disaster recovery requires R2 even when a replica survives, because R2 can contain a newer checkpoint than that replica. Explicitly restore the latest verified backup into a new directory, then start the writer with that directory and the same node URL. A normal startup on a blank disk cannot claim an existing archive. Keep the original database key and storage prefix. For named databases, repeat with `--database NAME` for each name.
 
 ```sh
 limebase recover --s3 --storage-prefix shop \
-  --from-replica-dir /mnt/surviving-replica --cluster-local-dir /mnt/new-writer
+  --node-url https://replacement.example.com --cluster-local-dir /mnt/new-writer
 ```
 
-The recovery command verifies both histories, rejects conflicting revisions, and installs the recovered directory after verification. Keep the source volume until you have checked the ledger. Acknowledgments sent after the newest surviving copy can be lost. A replica with a divergent suffix needs to be reseeded on a fresh volume after you have reconciled its records.
+For a standalone writer, omit `--node-url`. If a stopped replica may have more recent commits, the recovery command can verify both surviving histories. Start with a fresh destination.
+
+```sh
+limebase recover --s3 --storage-prefix shop \
+  --node-url https://replacement.example.com --from-replica-dir /mnt/surviving-replica \
+  --cluster-local-dir /mnt/new-writer
+```
+
+The recovery command verifies both histories, rejects conflicting revisions, and installs the recovered directory after verification. Keep the source volume until you have checked the ledger. Acknowledgments sent after the newest surviving copy can be lost. After forced replacement, reconfigure followers for the replacement and reseed replicas whose history or writer disk identity conflicts. If the former writer’s disk returns with additional commits, leave its directory offline and use a fresh replica directory. Keep any volume snapshot you want to inspect separately.
 
 ## Query, dump, import, and clean up
 
@@ -216,7 +240,7 @@ service.reconfigure(config.with_client_token(next_token)).await?;
 
 Each node serves `/databases/NAME/` and `/databases/NAME/replica/`. Peer URLs include the server mount path. A supplied list restricts where that database can forward a session and must include its remote writer. With an empty list, a named mount can route to itself and its configured writer. The replication token authenticates peer traffic. The CLI applies one role across its database names.
 
-`set_databases` replaces the list in a configuration value. Call `reconfigure` to apply the complete configuration to a running service. It preserves sessions for retained databases and withdraws removed mounts immediately. Already admitted requests may complete. Removed workers stop without waiting for R2. Their local journals remain available for remounting. To change a mounted database’s writer role, archive or encryption key, unmount it first. Changing the designated writer also requires fencing the old writer.
+`set_databases` replaces the list in a configuration value. Call `reconfigure` to apply the complete configuration to a running service. It preserves sessions for retained databases and withdraws removed mounts immediately. Already admitted requests may complete. Removed workers stop without waiting for R2. Their local journals remain available for remounting. Use a planned handoff to change the writer on live mounts. To change a mounted database’s archive or encryption key, unmount it first.
 
 Pass the same `Arc<dyn ObjectStore>` to database handles that share a bucket. Each handle uses its own prefix. A two-node HTTP/2 test carried 100 databases’ replication streams and 100 forwarded writes on one TCP connection. Each database tracked its own applied revision. Enable `replication-tls` for HTTPS. For direct plaintext HTTP/2 connections, set `cluster.transport = Some(limebase::cluster::PeerTransport::direct_http2()?);` and use an HTTP/2-capable listener. [Connection-count test](limebase/src/cluster/transport/tests.rs)
 

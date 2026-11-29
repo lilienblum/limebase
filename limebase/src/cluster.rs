@@ -1,7 +1,7 @@
 //! Route SQL to the configured writer of each database and serve replicated snapshots.
 use std::{
     path::{Path, PathBuf},
-    sync::{Arc, OnceLock},
+    sync::{Arc, RwLock},
     time::{Duration, Instant},
 };
 
@@ -14,10 +14,14 @@ use uuid::Uuid;
 use crate::{Database, ReadReplica, Receipt};
 
 mod archive;
+mod authority;
+pub use authority::WriterGrant;
 mod databases;
 pub(crate) use databases::check_storage_paths;
 mod feed_cache;
 mod fixed;
+mod handoff;
+pub use handoff::{GrantReply, GrantRequest, SignedGrant};
 mod recover;
 mod replication;
 mod stream;
@@ -145,7 +149,7 @@ impl Control {
                 url
             }
         };
-        let peers = validate_peers(&node, &writer, config.single_node, peers)?;
+        let peers = validate_peers(&node, config.single_node, peers)?;
         let clients = match &config.transport {
             Some(clients) => clients.clone(),
             None => PeerTransport::from_builder(PeerTransport::direct_builder)?,
@@ -162,12 +166,7 @@ impl Control {
     }
 }
 
-fn validate_peers(
-    node: &Url,
-    writer: &Url,
-    single_node: bool,
-    mut peers: Vec<Url>,
-) -> Result<Vec<Url>> {
+fn validate_peers(node: &Url, single_node: bool, mut peers: Vec<Url>) -> Result<Vec<Url>> {
     for peer in &mut peers {
         transport::normalize(peer).context("invalid peer URL")?;
         ensure!(peer != node, "peers must contain only other servers");
@@ -181,18 +180,29 @@ fn validate_peers(
         !single_node || peers.is_empty(),
         "standalone writer cannot configure peers"
     );
+    Ok(peers)
+}
+
+fn check_writer_peer(node: &Url, writer: &Url, peers: &[Url]) -> Result<()> {
     ensure!(
         writer == node || peers.is_empty() || peers.contains(writer),
         "the writer must be in the configured peer list"
     );
-    Ok(peers)
+    Ok(())
 }
 
 struct Shared {
+    #[cfg(feature = "http")]
+    replica_session: std::sync::OnceLock<fixed::SessionDomain>,
+    authority: authority::Authority,
+    primary: Database,
+    archive: Database,
     control: Control,
     name: Option<DatabaseName>,
     node: Url,
-    writer: OnceLock<Database>,
+    writer: RwLock<Option<(u64, Database)>>,
+    role_changed: watch::Sender<()>,
+    transfer: handoff::Transfer,
     prepared: watch::Sender<bool>,
     archive_progress: std::sync::Mutex<archive::Progress>,
     local: Database,
@@ -213,7 +223,31 @@ impl Shared {
     }
 
     fn is_writer(&self) -> bool {
-        self.control.writer == self.control.node
+        self.authority.is_writer()
+    }
+
+    fn writer_db(&self) -> Option<Database> {
+        self.writer
+            .read()
+            .unwrap()
+            .as_ref()
+            .and_then(|(generation, db)| {
+                (self.is_writer() && *generation == self.authority.generation()).then(|| db.clone())
+            })
+    }
+
+    fn writer_ready(&self) -> bool {
+        self.writer
+            .read()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|(generation, _)| {
+                self.is_writer() && *generation == self.authority.generation()
+            })
+    }
+
+    fn writer_url(&self) -> Url {
+        self.authority.current().writer
     }
 
     fn local_position(&self) -> Option<Receipt> {
@@ -249,7 +283,7 @@ impl Shared {
         let peers = self.control.peers.read().unwrap();
         self.name.is_none() && peers.is_empty()
             || url == &self.node
-            || url == &self.database_url(&self.control.writer)
+            || url == &self.database_url(&self.writer_url())
             || peers.iter().any(|peer| self.database_url(peer) == *url)
     }
 }
@@ -259,6 +293,10 @@ pub struct PeerStatus {
     node: String,
     id: Uuid,
     leader: String,
+    #[serde(default)]
+    disk_id: Option<Uuid>,
+    #[serde(default)]
+    writer_generation: u64,
     write_ready: bool,
     local_ready: bool,
     applied_revision: Option<u64>,
@@ -339,25 +377,27 @@ impl Cluster {
     }
     pub fn route(&self) -> Result<Route> {
         let state = &self.0.state;
+        state.authority.check_health()?;
         if state.is_writer() {
             Ok(Route::Local {
-                db: state.writer.get().context("writer is recovering")?.clone(),
+                db: state.writer_db().context("writer is recovering")?,
             })
         } else {
-            Ok(Route::Remote(state.database_url(&state.control.writer)))
+            Ok(Route::Remote(state.database_url(&state.writer_url())))
         }
     }
 
     #[cfg(feature = "http")]
     pub(crate) fn validated_database_peers(&self, peers: Vec<Url>) -> Result<Vec<Url>> {
         let c = &self.0.state.control;
-        validate_peers(&c.node, &c.writer, c.single_node, peers)
+        let peers = validate_peers(&c.node, c.single_node, peers)?;
+        check_writer_peer(&c.node, &self.0.state.writer_url(), &peers)?;
+        Ok(peers)
     }
 
     #[cfg(feature = "http")]
-    pub(crate) fn set_database_peers(&self, peers: Vec<Url>) -> Result<()> {
-        *self.0.state.control.peers.write().unwrap() = self.validated_database_peers(peers)?;
-        Ok(())
+    pub(crate) fn set_database_peers(&self, validated: Vec<Url>) {
+        *self.0.state.control.peers.write().unwrap() = validated;
     }
 
     pub fn peers(&self) -> Vec<Url> {
@@ -373,8 +413,12 @@ impl Cluster {
     }
 
     #[cfg(feature = "http")]
-    pub(crate) fn replica_session_owner(&self) -> String {
-        fixed::replica_owner(&self.0.state)
+    pub(crate) fn replica_baton_prefix(&self) -> Option<&str> {
+        self.0
+            .state
+            .replica_session
+            .get()
+            .map(|domain| domain.baton_prefix.as_str())
     }
     #[cfg(feature = "http")]
     pub(crate) fn replica_session_url(&self, owner: &str) -> Option<Url> {
@@ -414,12 +458,6 @@ impl Cluster {
     }
 
     #[cfg(feature = "http")]
-    pub(crate) async fn open_recovering_writer_read(
-        &self,
-    ) -> Result<(Database, crate::Transaction)> {
-        fixed::open_recovering_writer_read(&self.0.state).await
-    }
-    #[cfg(feature = "http")]
     pub(crate) fn replica_admitted(&self) -> bool {
         self.0.state.is_writer() || *self.0.state.prepared.borrow()
     }
@@ -448,9 +486,9 @@ impl Cluster {
     pub async fn leader_ready(&self) -> bool {
         let state = &self.0.state;
         if state.is_writer() {
-            return state.writer.get().is_some();
+            return state.writer_ready();
         }
-        let writer = state.database_url(&state.control.writer);
+        let writer = state.database_url(&state.writer_url());
         let probe = async {
             let status = state
                 .control
@@ -479,8 +517,10 @@ impl Cluster {
         PeerStatus {
             node: state.node.to_string(),
             id: self.node_id(),
-            leader: state.database_url(&state.control.writer).into(),
-            write_ready: state.writer.get().is_some(),
+            leader: state.database_url(&state.writer_url()).into(),
+            disk_id: Some(state.authority.disk_id()),
+            writer_generation: state.authority.current().generation,
+            write_ready: state.writer_ready(),
             local_ready: position.is_some(),
             applied_revision: position.map(|p| p.revision),
             archived_revision,

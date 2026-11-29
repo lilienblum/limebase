@@ -159,11 +159,12 @@ impl Server {
         &self,
         db: crate::Database,
         first: Option<crate::Transaction>,
+        baton_prefix: &str,
     ) -> App {
         Arc::new(Self {
             engine: Engine::with_snapshot(db, first),
             sessions: self.sessions.clone(),
-            baton_prefix: self.baton_prefix.clone(),
+            baton_prefix: baton_prefix.to_owned(),
         })
     }
 

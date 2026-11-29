@@ -126,14 +126,11 @@ test(
       const lost = await write(37);
       await writer.stop("SIGKILL");
       await rm(pair.writerDisk, { recursive: true });
-      writer = await pair.startWriter();
-      await assert.rejects(
-        execute(writerUrl, "INSERT INTO ledger VALUES (-3,0)", {
-          timeoutMs: 5000,
-        }),
-        /HTTP 50[234]/,
-      );
+      assert.notEqual((await pair.recoverArchive().nothrow()).exitCode, 0);
+      await assert.rejects(stat(pair.writerDisk), { code: "ENOENT" });
       archive.access.available = true;
+      await pair.recoverArchive();
+      writer = await pair.startWriter();
       await eventually(
         async () => assert.deepEqual(await ledger(writerUrl), writerRows(35)),
         60_000,

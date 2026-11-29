@@ -2,7 +2,12 @@ import assert from "node:assert/strict";
 import { join } from "node:path";
 import { test } from "bun:test";
 import { execute, nodeAddresses } from "./cluster-scenarios";
-import { buildTestServer, eventually, workspace } from "./fixtures";
+import {
+  buildTestServer,
+  eventually,
+  recoverWriter,
+  workspace,
+} from "./fixtures";
 import { waitForArchive } from "./archive-fixture";
 import { withR2FaultGateway } from "./r2-fault-gateway";
 
@@ -50,6 +55,12 @@ test(
       } finally {
         await writer.stop("SIGKILL");
       }
+      await recoverWriter(
+        url,
+        join(ws.root, "empty"),
+        ["--s3", "--database", "payments", "--storage-prefix", prefix],
+        env,
+      );
       const replacement = await start("empty");
       try {
         await eventually(async () => {

@@ -1,6 +1,6 @@
 import { join } from "node:path";
 import { nodeAddresses } from "./cluster-scenarios";
-import { binary, encryptionKey, workspace } from "./fixtures";
+import { binary, encryptionKey, recoverWriter, workspace } from "./fixtures";
 
 export async function fixedFixture(
   env: NodeJS.ProcessEnv,
@@ -27,7 +27,16 @@ export async function fixedFixture(
         .env({ ...backupEnv, LIMEBASE_ENCRYPTION_KEY: encryptionKey })
         .quiet(),
     startStandalone: () => start(["--s3", "--cluster-local-dir", writerDisk]),
-    startWriter: () => startNode(writerUrl, writerDisk, []),
+    startWriter: (directory = writerDisk) =>
+      startNode(writerUrl, directory, []),
+    recoverArchive: (destination = writerDisk) =>
+      recoverWriter(
+        writerUrl,
+        destination,
+        ["--s3", "--storage-prefix", "shop"],
+        env,
+        executable,
+      ),
     startReplica: () =>
       startNode(replicaUrl, replicaDisk, ["--writer-url", writerUrl]),
     async backupStatus() {

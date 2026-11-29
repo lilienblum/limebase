@@ -18,9 +18,18 @@ impl Database {
         path: &object_store::path::Path,
         bytes: bytes::Bytes,
     ) -> object_store::Result<()> {
+        self.create_immutable_holding(path, bytes, ()).await
+    }
+
+    async fn create_immutable_holding(
+        &self,
+        path: &object_store::path::Path,
+        bytes: bytes::Bytes,
+        _permit: impl Send + 'static,
+    ) -> object_store::Result<()> {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(object) = self.local_object(path)? {
-            return object.create(bytes).await;
+            return object.create_holding(bytes, _permit).await;
         }
         self.store
             .put_opts(path, bytes.into(), PutMode::Create.into())
@@ -51,6 +60,41 @@ impl Database {
     /// through this handle. A mirror caught up to this slot can sleep until notified.
     pub fn attempted_revision(&self) -> u64 {
         self.publications.attempted_revision.load(Ordering::Acquire)
+    }
+}
+
+#[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
+pub(crate) struct PublicationPause(tokio::sync::OwnedRwLockWriteGuard<bool>);
+
+#[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
+impl PublicationPause {
+    /// Permanently retire this writer incarnation, including outstanding SQL sessions.
+    pub(crate) fn retire(mut self) {
+        *self.0 = true;
+    }
+}
+
+#[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
+impl Database {
+    /// Install a new gate only when mounting the authorized writer incarnation.
+    pub(crate) fn with_publication_gate(mut self) -> Self {
+        assert!(
+            self.fixed_disk_lock.is_some(),
+            "writer requires a locked local disk"
+        );
+        self.publication_gate = Some(Default::default());
+        self.mvcc = Default::default();
+        self
+    }
+
+    /// A dropped pause resumes publication. Retire it before attempting to persist a grant.
+    pub(crate) async fn pause_publications(&self) -> Result<PublicationPause> {
+        let gate = self.publication_gate.as_ref().ok_or(Error::ReadOnly)?;
+        let pause = gate.clone().write_owned().await;
+        if *pause {
+            return Err(Error::ReadOnly);
+        }
+        Ok(PublicationPause(pause))
     }
 }
 
@@ -173,8 +217,25 @@ impl PreparedCommit {
     async fn publish_bytes(&self, last: &PreparedCommit, bytes: &bytes::Bytes) -> Result<()> {
         let db = &self.db;
         let path = db.record_path(self.record.receipt.revision);
+        #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
+        let permit = if let Some(gate) = &db.publication_gate {
+            let permit = gate.clone().read_owned().await;
+            if *permit {
+                return Err(Error::ReadOnly);
+            }
+            // A cancelled SQL request can leave its blocking disk append running.
+            // Keep both the handoff permit and the directory lock through that append.
+            Some((permit, db.fixed_disk_lock.clone()))
+        } else {
+            None
+        };
+        #[cfg(not(all(feature = "cluster", not(target_arch = "wasm32"))))]
+        let permit = ();
         let _attempt = PublicationAttempt(last);
-        if let Err(source) = db.create_immutable(&path, bytes.clone()).await {
+        if let Err(source) = db
+            .create_immutable_holding(&path, bytes.clone(), permit)
+            .await
+        {
             let observed = db.store.get(&path).await;
             if let Ok(object) = observed
                 && let Ok(observed) = object.bytes().await
@@ -268,6 +329,7 @@ pub(crate) use exclusive::ExclusiveGroup;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn member_error(cause: std::sync::Arc<Error>, receipt: Receipt) -> Error {
     match cause.as_ref() {
+        Error::ReadOnly => Error::ReadOnly,
         Error::Conflict(revision) => Error::Conflict(*revision),
         Error::OutcomeUnknown { .. } => Error::OutcomeUnknown {
             receipt,

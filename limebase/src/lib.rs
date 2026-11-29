@@ -149,6 +149,8 @@ pub struct Database {
     local_store: Option<Arc<object_store::local::LocalFileSystem>>,
     #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
     fixed_disk_lock: Option<Arc<std::fs::File>>,
+    #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
+    publication_gate: Option<Arc<tokio::sync::RwLock<bool>>>,
     prefix: Path,
     key: [u8; 32],
     direct_storage: Arc<tokio::sync::OnceCell<()>>,
@@ -235,6 +237,8 @@ impl Database {
             local_store: None,
             #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
             fixed_disk_lock: None,
+            #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
+            publication_gate: None,
             prefix,
             key,
             direct_storage: Default::default(),

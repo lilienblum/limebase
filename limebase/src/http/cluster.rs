@@ -1,5 +1,5 @@
 //! Resolve the Hrana execution node before dispatching any part of a request.
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex};
 
 use axum::{
     Router,
@@ -26,10 +26,10 @@ const MIN_REVISION: &str = "x-limebase-min-revision";
 /// A replica connection opens a read-only stream on a ready copy.
 /// Batons retain the stream's node and read mode.
 pub(super) fn cluster_router(cluster: Cluster) -> Router {
-    let node = cluster.replica_session_owner();
     let sql = Arc::new(ClusterSql {
-        local: Server::new(cluster.local_database(), format!("{node}.replica.")),
-        leader: OnceLock::new(),
+        local: Server::new(cluster.local_database(), String::new()),
+        bind_session: Default::default(),
+        leader: Mutex::new(None),
         cluster,
     });
     let routes = |mode: SqlEndpoint| {
@@ -56,7 +56,8 @@ impl Cluster {
 struct ClusterSql {
     cluster: Cluster,
     local: App,
-    leader: OnceLock<App>,
+    bind_session: tokio::sync::OnceCell<()>,
+    leader: Mutex<Option<App>>,
 }
 
 enum Destination {
@@ -99,8 +100,6 @@ impl ClusterSql {
         mode: SqlEndpoint,
         baton: Option<&str>,
         minimum: Option<u64>,
-        path: &str,
-        body: &[u8],
         forwarded: bool,
     ) -> Result<Destination, Failure> {
         let owner = if let Some(baton) = baton {
@@ -116,6 +115,18 @@ impl ClusterSql {
         if mode == SqlEndpoint::Replica {
             let minimum = minimum.unwrap_or(0);
             if let Some(owner) = owner {
+                if self.cluster.replica_baton_prefix().is_none() {
+                    // A load balancer may route an existing session to a newly
+                    // started replica before its first stream has connected.
+                    self.bind_session
+                        .get_or_init(|| async {
+                            self.cluster.verified_read_peer(0).await;
+                        })
+                        .await;
+                    self.cluster
+                        .replica_baton_prefix()
+                        .ok_or_else(unavailable)?;
+                }
                 let node = self
                     .cluster
                     .replica_session_url(owner)
@@ -143,8 +154,13 @@ impl ClusterSql {
                     ));
                 }
                 return Ok(Destination::Here(
-                    self.local
-                        .replica_request(self.cluster.local_database(), None),
+                    self.local.replica_request(
+                        self.cluster.local_database(),
+                        None,
+                        self.cluster
+                            .replica_baton_prefix()
+                            .ok_or_else(unavailable)?,
+                    ),
                 ));
             }
             return self
@@ -161,29 +177,31 @@ impl ClusterSql {
             .map(str::parse::<Uuid>)
             .transpose()
             .map_err(|_| invalid_baton())?;
+        // Resolve under the cache lock. A delayed request carrying an old route
+        // must never evict a newer incarnation and drop its live sessions.
+        let mut cached = self.leader.lock().unwrap();
         match self.cluster.route() {
             Ok(Route::Local { db }) => {
                 if owner.is_some_and(|id| id != self.cluster.node_id()) {
                     return Err(invalid_baton());
                 }
-                let server = self
-                    .leader
-                    .get_or_init(|| Server::new(db, format!("{}.leader.", self.cluster.node_id())));
-                Ok(Destination::Here(server.clone()))
+                if let Some(server) = cached.as_ref()
+                    && let (Some(active), Some(previous)) =
+                        (&db.publication_gate, &server.engine.db.publication_gate)
+                    && Arc::ptr_eq(active, previous)
+                {
+                    return Ok(Destination::Here(server.clone()));
+                }
+                let server = Server::new(db, format!("{}.leader.", self.cluster.node_id()));
+                *cached = Some(server.clone());
+                Ok(Destination::Here(server))
             }
-            Ok(Route::Remote(url)) => Ok(Destination::Peer {
-                url,
-                expected_archive: None,
-            }),
-            Err(_)
-                if owner.is_none() && crate::sql::hrana::is_single_snapshot_request(path, body) =>
-            {
-                let (db, tx) = self
-                    .cluster
-                    .open_recovering_writer_read()
-                    .await
-                    .map_err(|_| unavailable())?;
-                Ok(Destination::Here(self.local.replica_request(db, Some(tx))))
+            Ok(Route::Remote(url)) => {
+                cached.take();
+                Ok(Destination::Peer {
+                    url,
+                    expected_archive: None,
+                })
             }
             Err(_) => Err(unavailable()),
         }
@@ -196,7 +214,11 @@ impl ClusterSql {
     ) -> Result<Destination, Failure> {
         let local = async {
             let (db, tx) = self.cluster.open_replica_read(minimum).await.ok()?;
-            Some(Destination::Here(self.local.replica_request(db, Some(tx))))
+            Some(Destination::Here(self.local.replica_request(
+                db,
+                Some(tx),
+                self.cluster.replica_baton_prefix()?,
+            )))
         };
         let writer = async {
             let (url, proof) = self.cluster.verified_read_peer(minimum).await?;
@@ -347,8 +369,6 @@ async fn route_query(
             mode,
             envelope.baton.as_deref(),
             minimum,
-            parts.uri.path(),
-            &body,
             parts.headers.contains_key(FORWARDED),
         )
         .await?

@@ -55,13 +55,16 @@ enum Command {
         #[command(flatten)]
         target: DatabaseTarget,
     },
-    /// Reconstruct a new writer directory from its archive and a stopped read replica.
+    /// Restore a fresh writer disk after fencing the old writer.
     Recover {
         #[command(flatten)]
         target: DatabaseTarget,
         /// Local directory used by the stopped replica.
         #[arg(long)]
-        from_replica_dir: PathBuf,
+        from_replica_dir: Option<PathBuf>,
+        /// Restore an advertised writer at this base URL. Omit for standalone recovery.
+        #[arg(long)]
+        node_url: Option<reqwest::Url>,
         /// Destination for the recovered writer. Each database needs a fresh directory.
         #[arg(long)]
         cluster_local_dir: PathBuf,
@@ -147,15 +150,29 @@ async fn main() -> Result<()> {
         Some(Command::Recover {
             target,
             from_replica_dir,
+            node_url,
             cluster_local_dir,
         }) => {
-            let position = limebase::cluster::Cluster::recover_from_replica(
-                &target.open()?,
-                target.database.as_ref(),
-                &from_replica_dir,
-                &cluster_local_dir,
-            )
-            .await?;
+            use limebase::cluster::Cluster;
+            let archive = target.open()?;
+            let position = if let Some(source) = from_replica_dir {
+                Cluster::recover_from_replica_at(
+                    &archive,
+                    target.database.as_ref(),
+                    &source,
+                    &cluster_local_dir,
+                    node_url,
+                )
+                .await?
+            } else {
+                Cluster::recover_from_archive(
+                    &archive,
+                    target.database.as_ref(),
+                    &cluster_local_dir,
+                    node_url,
+                )
+                .await?
+            };
             println!(
                 "Recovered through revision {}",
                 position.map_or(0, |r| r.revision)
@@ -330,6 +347,36 @@ impl Connection {
             Backend::Local(_) => None,
             #[cfg(feature = "s3")]
             Backend::Bucket { store, .. } => Some(store.as_ref()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod recovery_cli_tests {
+    use super::*;
+
+    #[test]
+    fn recovery_allows_a_replica_with_or_without_a_new_writer_address() {
+        for source in [vec![], vec!["--from-replica-dir", "replica"]] {
+            for address in [vec![], vec!["--node-url", "http://replacement/"]] {
+                let args = ["limebase", "recover", "--cluster-local-dir", "new-disk"];
+                let parsed = Cli::try_parse_from(
+                    args.into_iter()
+                        .chain(source.iter().copied())
+                        .chain(address.iter().copied()),
+                )
+                .unwrap();
+                let Some(Command::Recover {
+                    from_replica_dir,
+                    node_url,
+                    ..
+                }) = parsed.command
+                else {
+                    panic!("expected recovery command")
+                };
+                assert_eq!(from_replica_dir.is_some(), !source.is_empty());
+                assert_eq!(node_url.is_some(), !address.is_empty());
+            }
         }
     }
 }

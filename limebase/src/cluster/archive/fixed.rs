@@ -49,7 +49,7 @@ pub(in crate::cluster) async fn bind_stream(
     db: &Database,
     name: Option<&str>,
     proof: &str,
-) -> Result<()> {
+) -> Result<Uuid> {
     ensure!(proof.len() == 96, "invalid archive proof length");
     let marker = Bytes::from(hex::decode(proof)?);
     let writer = verify_identity(db, &marker, name)?;
@@ -59,7 +59,7 @@ pub(in crate::cluster) async fn bind_stream(
         }
         db.confirm_local_object(&db.prefix.child("fixed-initialized"))
             .await?;
-        return Ok(());
+        return Ok(writer);
     }
     if let Err(error) = immutable(db, &db.prefix.child("fixed-initialized"), marker).await {
         // An archive read can bind this disk between the initial GET and the
@@ -71,7 +71,7 @@ pub(in crate::cluster) async fn bind_stream(
         }
         return Err(error.context("persisting the writer archive identity"));
     }
-    Ok(())
+    Ok(writer)
 }
 
 pub(in crate::cluster) async fn bind_backup(
@@ -79,10 +79,10 @@ pub(in crate::cluster) async fn bind_backup(
     archive: &Database,
     name: Option<&str>,
     writer: &str,
-) -> Result<Option<crate::Receipt>> {
-    Ok(verified_read_tip(db, archive, name, writer, false, true)
+) -> Result<Option<(Uuid, crate::Receipt)>> {
+    Ok(verified_read_tip(db, archive, name, writer, true)
         .await?
-        .map(|record| record.receipt))
+        .map(|(id, record)| (id, record.receipt)))
 }
 
 async fn local_identity(
@@ -98,8 +98,38 @@ async fn local_identity(
     fixed_archive_id(authority, name).await
 }
 
+#[cfg(test)]
 async fn claim_archive(archive: &Database, name: Option<&str>) -> Result<Uuid> {
     let id = archive.claim_fixed_archive().await?;
+    ensure_archive(archive, name, true).await?;
+    Ok(id)
+}
+
+// An empty writer disk may create a database. It can never resume an existing
+// writer merely by reusing its URL. Keep the proposed bootstrap UUID on disk
+// before the create-only R2 request so a lost response can be retried safely.
+async fn initialize_archive(
+    disk: &Database,
+    archive: &Database,
+    name: Option<&str>,
+) -> Result<Uuid> {
+    let intent = disk.prefix.child("fixed-bootstrap");
+    let id = match get_small(disk, &intent).await? {
+        Some(marker) => {
+            let id = verify_identity(disk, &marker, name)?;
+            disk.confirm_local_object(&intent).await?;
+            id
+        }
+        None => {
+            let id = uuid::Builder::from_custom_bytes(*Uuid::new_v4().as_bytes()).into_uuid();
+            immutable(disk, &intent, fixed_identity(disk, id, name)).await?;
+            id
+        }
+    };
+    ensure!(
+        archive.claim_fixed_owner(id).await? == id,
+        "existing backup requires explicit writer recovery after fencing the previous writer"
+    );
     ensure_archive(archive, name, true).await?;
     Ok(id)
 }
@@ -120,6 +150,7 @@ async fn reconcile(
     Ok(verified_empty)
 }
 
+#[cfg(test)]
 pub(in crate::cluster) async fn prepare_fixed(
     authority: &Database,
     archive: &Database,
@@ -146,7 +177,7 @@ pub(in crate::cluster) async fn prepare_fixed_writer(
     let local_id = local_identity(authority, archive, name).await?;
     let id = match local_id {
         Some(id) => id,
-        None => claim_archive(archive, name).await?,
+        None => initialize_archive(authority, archive, name).await?,
     };
     let expected = address_tag(authority, id, writer);
     let standalone = address_tag(authority, id, "standalone");
@@ -215,6 +246,77 @@ pub(in crate::cluster) async fn prepare_fixed_writer(
     Ok(empty)
 }
 
+/// The old writer's durable grant replaces the bootstrap address claim. Only
+/// local storage is touched, including when a promoted writer restarts offline.
+pub(in crate::cluster) async fn prepare_transferred_writer(
+    disk: &Database,
+    grant: &crate::cluster::WriterGrant,
+    name: Option<&str>,
+) -> Result<()> {
+    disk.claim_direct_storage().await?;
+    ensure!(
+        fixed_archive_id(disk, name).await? == Some(grant.archive_id),
+        "grant belongs to a different archive"
+    );
+    match disk
+        .store
+        .head(&disk.prefix.child("fixed-replica-conflict"))
+        .await
+    {
+        Ok(_) => anyhow::bail!("replica has a known conflicting history; reseed before promotion"),
+        Err(object_store::Error::NotFound { .. }) => (),
+        Err(error) => return Err(error.into()),
+    }
+    verify_local_journal(disk).await?;
+    if let Some(receipt) = grant.receipt {
+        ensure!(
+            disk.receipt_at(receipt.revision).await? == Some(receipt),
+            "local journal is missing the handoff receipt"
+        );
+    }
+    if disk.committed_head().await?.is_some() {
+        let tx = disk.begin().await?;
+        let mut rows = tx.query("SELECT count(*) FROM sqlite_schema", ()).await?;
+        ensure!(
+            rows.next().await?.is_some(),
+            "handoff snapshot is unreadable"
+        );
+    }
+    Ok(())
+}
+
+/// The caller has fenced every old writer and supplied a new, locked, empty
+/// destination. Validate the existing archive; this operation never claims one.
+pub(in crate::cluster) async fn restore_fenced_writer(
+    disk: &Database,
+    archive: &Database,
+    name: Option<&str>,
+    writer: Option<&str>,
+    source_id: Option<Uuid>,
+) -> Result<()> {
+    let id = archive
+        .read_owner()
+        .await?
+        .context("missing backup storage owner")?;
+    ensure!(id.get_version_num() == 8, "invalid backup storage owner");
+    ensure!(
+        source_id.is_none_or(|source| source == id),
+        "replica and archive have different identities"
+    );
+    ensure_archive(archive, name, false).await?;
+    disk.claim_direct_storage().await?;
+    reconcile(disk, archive, name, id).await?;
+    if let Some(writer) = writer {
+        immutable(
+            disk,
+            &disk.prefix.child("fixed-writer-address"),
+            address_tag(disk, id, writer),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 fn address_tag(db: &Database, id: Uuid, address: &str) -> Bytes {
     let mut identity = id.as_bytes().to_vec();
     identity.extend_from_slice(address.as_bytes());
@@ -248,16 +350,14 @@ async fn verify_bound_address(
 }
 
 /// Inspect an activated archive without claiming a destination or making a
-/// partially restored writer eligible for SQL. A primary may read only when
-/// no unconfirmed group follows the signed archival watermark.
+/// partially restored writer eligible for SQL.
 pub(in crate::cluster) async fn verified_read_tip(
     disk: &Database,
     archive: &Database,
     name: Option<&str>,
     writer: &str,
-    require_complete: bool,
     bind_replica: bool,
-) -> Result<Option<Record>> {
+) -> Result<Option<(Uuid, Record)>> {
     ensure!(
         disk.key == archive.key && disk.prefix == archive.prefix,
         "disk and archive must have the same key and storage prefix"
@@ -268,28 +368,21 @@ pub(in crate::cluster) async fn verified_read_tip(
         .context("missing backup storage owner")?;
     ensure!(id.get_version_num() == 8, "invalid backup storage owner");
     ensure_archive(archive, name, false).await?;
+    let local_id = fixed_archive_id(disk, name).await?;
     ensure!(
-        fixed_archive_id(disk, name)
-            .await?
-            .is_none_or(|local| local == id),
+        local_id.is_none_or(|local| local == id),
         "disk is bound to a different archive"
     );
-    let expected = address_tag(archive, id, writer);
-    let standalone = address_tag(archive, id, "standalone");
-    let bound = get_small(archive, &archive_path(archive).child("writer-address"))
-        .await?
-        .context("archive has no activated writer")?;
-    verify_bound_address(archive, &bound, &standalone, &expected).await?;
-    if let Some(pending) = get_small(disk, &disk.prefix.child("fixed-advertise-to")).await? {
-        ensure!(
-            pending == expected,
-            "disk is assigned to a different advertised writer"
-        );
-    } else if let Some(local) = get_small(disk, &disk.prefix.child("fixed-writer-address")).await? {
-        ensure!(
-            local == expected,
-            "configured writer address differs from this disk"
-        );
+    if local_id.is_none() {
+        // A first archive-only read still needs the bootstrap writer binding.
+        // A retained replica has already persisted its authenticated archive
+        // UUID and can follow the same history across a change in writer URL.
+        let expected = address_tag(archive, id, writer);
+        let standalone = address_tag(archive, id, "standalone");
+        let bound = get_small(archive, &archive_path(archive).child("writer-address"))
+            .await?
+            .context("archive has no activated writer")?;
+        verify_bound_address(archive, &bound, &standalone, &expected).await?;
     }
     let (tip, _) = archive_tip(archive).await?;
     let revision = tip.as_ref().map_or(0, |r| r.receipt.revision);
@@ -303,12 +396,6 @@ pub(in crate::cluster) async fn verified_read_tip(
             "archive confirmation falls inside a group"
         );
     }
-    if require_complete {
-        ensure!(
-            largest_after(archive, &archive.prefix.child("commits"), revision).await? == revision,
-            "unconfirmed archive tail"
-        );
-    }
     if bind_replica && tip.is_some() {
         // Serialize first use with bind_stream's create-only local marker. A
         // simultaneously reachable peer may carry a different archive UUID.
@@ -320,7 +407,7 @@ pub(in crate::cluster) async fn verified_read_tip(
         .await
         .context("replica archive identity differs from the backup")?;
     }
-    Ok(tip)
+    Ok(tip.map(|record| (id, record)))
 }
 
 #[cfg(test)]

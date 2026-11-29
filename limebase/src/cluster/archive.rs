@@ -14,9 +14,11 @@ use super::{IDLE_INTERVAL, Shared, TICK};
 use crate::{Database, History, Record, commit_group, storage::Payload};
 
 mod fixed;
+#[cfg(test)]
+pub(super) use fixed::prepare_fixed;
 pub(super) use fixed::{
-    WriterArchiveChanged, bind_backup, bind_stream, fixed_archive_id, prepare_fixed,
-    prepare_fixed_writer, verified_read_tip, writer_proof,
+    WriterArchiveChanged, bind_backup, bind_stream, fixed_archive_id, prepare_fixed_writer,
+    prepare_transferred_writer, restore_fenced_writer, verified_read_tip, writer_proof,
 };
 
 fn signature(db: &Database, purpose: &[u8], value: &[u8]) -> Bytes {

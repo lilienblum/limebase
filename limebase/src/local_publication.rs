@@ -120,8 +120,13 @@ impl LocalObject {
         self.sync_directories()
     }
 
-    pub(crate) async fn create(self, bytes: Bytes) -> object_store::Result<()> {
+    pub(super) async fn create_holding(
+        self,
+        bytes: Bytes,
+        permit: impl Send + 'static,
+    ) -> object_store::Result<()> {
         self.blocking(move |object| {
+            let _permit = permit;
             if let Some(revision) = object.revision {
                 return object.append(revision, &bytes);
             }

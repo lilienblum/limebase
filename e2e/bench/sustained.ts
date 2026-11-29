@@ -89,7 +89,7 @@ test(
       }
       const binary =
         Bun.env.LIMEBASE_BENCH_BINARY ?? join(repo, "target/release/limebase");
-      const { startNode, nodeDir } = await clusterWorkspace(
+      const { startNode, recover, nodeDir } = await clusterWorkspace(
         "sustained",
         [],
         env,
@@ -217,9 +217,9 @@ test(
       await waitForArchive(leader, Number(tip));
       await Promise.all(nodes.map((node) => node.stop("SIGKILL")));
       const boot = performance.now();
-      const replacement = await startNode(leader, {
-        cwd: nodeDir(leader) + "-replacement",
-      });
+      const cwd = nodeDir(leader) + "-replacement";
+      await recover(leader, cwd);
+      const replacement = await startNode(leader, { cwd });
       try {
         await leaderOf([leader]);
         const recoveredOrders = await verifyOrders(leader, acknowledgedOrders);

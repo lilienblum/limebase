@@ -167,19 +167,22 @@ async fn only_the_retained_standalone_writer_registers_its_first_advertised_url(
     );
     prepare_fixed_writer(&retained, &archive, None, url).await?;
     prepare_fixed_writer(&retained, &archive, None, url).await?;
-    for candidate in [retained, disk()] {
-        assert!(
-            prepare_fixed_writer(&candidate, &archive, None, "standalone")
-                .await
-                .is_err()
-        );
-        assert!(
-            prepare_fixed_writer(&candidate, &archive, None, "https://other/")
-                .await
-                .is_err()
-        );
-        prepare_fixed_writer(&candidate, &archive, None, url).await?;
-    }
+    assert!(
+        prepare_fixed_writer(&disk(), &archive, None, url)
+            .await
+            .is_err()
+    );
+    assert!(
+        prepare_fixed_writer(&retained, &archive, None, "standalone")
+            .await
+            .is_err()
+    );
+    assert!(
+        prepare_fixed_writer(&retained, &archive, None, "https://other/")
+            .await
+            .is_err()
+    );
+    prepare_fixed_writer(&retained, &archive, None, url).await?;
     Ok(())
 }
 
@@ -398,7 +401,7 @@ async fn a_replica_only_accepts_its_original_archive_even_with_identical_keys_an
     assert_eq!(fixed_archive_id(&seeded_by_backup, name).await?, None);
     assert_eq!(
         bind_backup(&seeded_by_backup, &b, name, address).await?,
-        Some(result)
+        Some((b_id, result))
     );
     assert!(
         bind_stream(&seeded_by_backup, name, &proof_a)
@@ -406,5 +409,129 @@ async fn a_replica_only_accepts_its_original_archive_even_with_identical_keys_an
             .is_err()
     );
     bind_stream(&seeded_by_backup, name, &proof_b).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn explicit_restore_verifies_an_existing_archive_and_binds_only_the_destination() -> Result<()>
+{
+    let make = || database(Arc::new(InMemory::new()));
+    let (archive, source, restored) = (make(), make(), make());
+    let a = "http://a/";
+    let b = "http://b/";
+    assert!(
+        restore_fenced_writer(&restored, &archive, Some("shop"), Some(b), None)
+            .await
+            .is_err()
+    );
+    assert!(archive.read_owner().await?.is_none());
+    prepare_fixed_writer(&source, &archive, Some("shop"), a).await?;
+    let end = source
+        .execute("CREATE TABLE ledger AS SELECT 17 AS balance", ())
+        .await?;
+    let item = copy_next(&source, &archive, None, 0).await?.unwrap();
+    confirm_receipt(&archive, &item).await?;
+    assert!(
+        restore_fenced_writer(&restored, &archive, Some("other"), Some(b), None)
+            .await
+            .is_err()
+    );
+    restore_fenced_writer(&restored, &archive, Some("shop"), Some(b), None).await?;
+    // A fenced restore never writes an alternate ownership record to the archive.
+    assert!(
+        prepare_fixed_writer(&make(), &archive, Some("shop"), b)
+            .await
+            .is_err()
+    );
+    assert!(
+        prepare_fixed_writer(&restored, &archive, Some("shop"), a)
+            .await
+            .is_err()
+    );
+    prepare_fixed_writer(&restored, &archive, Some("shop"), b).await?;
+    assert_eq!(restored.committed_head().await?, Some(end));
+    let tx = restored.begin().await?;
+    let mut rows = tx.query("SELECT balance FROM ledger", ()).await?;
+    assert_eq!(rows.next().await?.unwrap().get::<i64>(0)?, 17);
+    Ok(())
+}
+
+#[tokio::test]
+async fn bootstrap_is_exclusive_to_the_original_disk_even_with_an_identical_url() -> Result<()> {
+    let make = || database(Arc::new(InMemory::new()));
+    for address in ["standalone", "http://writer/"] {
+        let (archive, retained, other) = (make(), make(), make());
+        // Crash after R2 has accepted the proposed owner but before the writer
+        // has installed its local activation. Its bootstrap intent survives.
+        let id = initialize_archive(&retained, &archive, None).await?;
+        assert!(fixed_archive_id(&retained, None).await?.is_none());
+        assert!(
+            prepare_fixed_writer(&other, &archive, None, address)
+                .await
+                .is_err()
+        );
+        prepare_fixed_writer(&retained, &archive, None, address).await?;
+        assert_eq!(fixed_archive_id(&retained, None).await?, Some(id));
+        assert!(
+            prepare_fixed_writer(&make(), &archive, None, address)
+                .await
+                .is_err()
+        );
+        restore_fenced_writer(&other, &archive, None, Some(address), None).await?;
+        prepare_fixed_writer(&other, &archive, None, address).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn fenced_replacement_at_a_new_address_keeps_the_verified_replica_suffix() -> Result<()> {
+    use crate::cluster::{Cluster, fixed};
+    let root = tempfile::tempdir()?;
+    let source = root.path().join("replica");
+    let target = root.path().join("writer");
+    let make = || database(Arc::new(InMemory::new()));
+    let (archive, writer) = (make(), make());
+    let a = "http://a/";
+    let b = "http://b/";
+    prepare_fixed_writer(&writer, &archive, None, a).await?;
+    writer
+        .execute("CREATE TABLE orders (amount INTEGER)", ())
+        .await?;
+    let base = copy_next(&writer, &archive, None, 0).await?.unwrap();
+    confirm_receipt(&archive, &base).await?;
+    let receipt = writer.execute("INSERT INTO orders VALUES (72)", ()).await?;
+    {
+        let (_lock, replica) = fixed::open_disk(&source, &archive, None, false)?;
+        bind_stream(&replica, None, &writer_proof(&writer, None).await?).await?;
+        let first = copy_next(&writer, &replica, None, 0).await?.unwrap();
+        copy_next(&writer, &replica, Some(&first), 0)
+            .await?
+            .unwrap();
+    }
+    assert_eq!(
+        Cluster::recover_from_replica_at(
+            &archive,
+            None,
+            &source,
+            &target,
+            Some(reqwest::Url::parse(b)?)
+        )
+        .await?,
+        Some(receipt)
+    );
+    let (_lock, restored) = fixed::open_disk(&target, &archive, None, true)?;
+    prepare_fixed_writer(&restored, &archive, None, b).await?;
+    assert!(
+        prepare_fixed_writer(&restored, &archive, None, a)
+            .await
+            .is_err()
+    );
+    let tx = restored.begin().await?;
+    let mut rows = tx.query("SELECT amount FROM orders", ()).await?;
+    assert_eq!(rows.next().await?.unwrap().get::<i64>(0)?, 72);
+    assert_eq!(
+        archive_tip(&archive).await?.0.unwrap().receipt,
+        base.receipt
+    );
     Ok(())
 }

@@ -9,45 +9,6 @@ use turso_parser::{
 
 pub(super) const MAX_BATCH_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// While restoring a writer only a single autocommit snapshot statement may
-/// run on an independently verified snapshot. Classify the full Hrana request
-/// before running any SQL, including every step in a batch.
-#[cfg(feature = "http")]
-pub(crate) fn is_single_snapshot_request(path: &str, body: &[u8]) -> bool {
-    fn snapshot(stmt: &p::Stmt) -> bool {
-        stmt.sql_id.is_none()
-            && stmt
-                .sql
-                .as_deref()
-                .and_then(|sql| super::parse_one(sql).ok())
-                .is_some_and(|cmd| {
-                    matches!(super::statement_access(&cmd), Ok(super::Access::Snapshot))
-                })
-    }
-    fn batch(batch: &p::Batch) -> bool {
-        matches!(batch.steps.as_slice(), [step] if step.condition.is_none() && snapshot(&step.stmt))
-    }
-    if path.ends_with("/cursor") {
-        return serde_json::from_slice::<p::CursorReqBody>(body)
-            .is_ok_and(|r| r.baton.is_none() && batch(&r.batch));
-    }
-    let Ok(req) = serde_json::from_slice::<p::PipelineReqBody>(body) else {
-        return false;
-    };
-    if req.baton.is_some() {
-        return false;
-    }
-    let first = match req.requests.as_slice() {
-        [first] | [first, p::StreamRequest::Close(_)] => first,
-        _ => return false,
-    };
-    match first {
-        p::StreamRequest::Execute(req) => snapshot(&req.stmt),
-        p::StreamRequest::Batch(req) => batch(&req.batch),
-        _ => false,
-    }
-}
-
 pub fn sql_error(err: anyhow::Error) -> p::Error {
     let code = match err.downcast_ref::<crate::Error>() {
         Some(crate::Error::ReadOnly) => "SQLITE_READONLY",

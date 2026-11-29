@@ -1,7 +1,7 @@
 //! Database status and the authenticated replication stream.
 use crate::{
     Receipt,
-    cluster::{ARCHIVE_PROOF, Cluster},
+    cluster::{ARCHIVE_PROOF, Cluster, GrantReply, GrantRequest},
 };
 use axum::{
     Extension, Json, Router,
@@ -30,7 +30,30 @@ pub(crate) fn database_routes(db: Cluster, standalone_token: Option<Arc<String>>
         }),
     );
     if !db.single_node() {
-        routes = routes.route("/cluster/v1/stream", post(subscribe));
+        routes = routes
+            .route("/cluster/v1/stream", post(subscribe))
+            .route(
+                "/cluster/v1/handoff",
+                post(|State(db): State<Cluster>| async move {
+                    db.handoff()
+                        .await
+                        .map(|()| StatusCode::OK)
+                        .map_err(handoff_error)
+                }),
+            )
+            .route(
+                "/cluster/v1/handoff/grant",
+                post(
+                    |State(db): State<Cluster>, Json(request): Json<GrantRequest>| async move {
+                        let reply = db.grant_writer(request).await.map_err(handoff_error)?;
+                        let status = match reply {
+                            GrantReply::Prepare { .. } => StatusCode::ACCEPTED,
+                            GrantReply::Granted(_) => StatusCode::OK,
+                        };
+                        Ok::<_, (StatusCode, String)>((status, Json(reply)))
+                    },
+                ),
+            );
     }
     let routes = if let Some(token) = standalone_token {
         routes.route_layer(middleware::from_fn_with_state(
@@ -71,6 +94,18 @@ async fn authorize_peer(
     next.run(req).await
 }
 
+fn handoff_error(err: anyhow::Error) -> (StatusCode, String) {
+    let status = if err.is::<tokio::time::error::Elapsed>()
+        || err.is::<reqwest::Error>()
+        || err.is::<std::io::Error>()
+    {
+        StatusCode::SERVICE_UNAVAILABLE
+    } else {
+        StatusCode::CONFLICT
+    };
+    (status, format!("{err:#}"))
+}
+
 fn readiness(ready: bool) -> StatusCode {
     if ready {
         StatusCode::NO_CONTENT
@@ -84,6 +119,14 @@ async fn subscribe(
     Extension(mut generation): Extension<watch::Receiver<Arc<str>>>,
     Json(after): Json<Option<Receipt>>,
 ) -> Result<Response, (StatusCode, String)> {
+    if let Some((grant, proof)) = db.stream_redirect().await.map_err(handoff_error)? {
+        return Ok((
+            StatusCode::MISDIRECTED_REQUEST,
+            [(ARCHIVE_PROOF, proof)],
+            Json(grant),
+        )
+            .into_response());
+    }
     let proof = db
         .stream_archive_proof()
         .await

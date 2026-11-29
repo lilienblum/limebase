@@ -115,7 +115,9 @@ impl ObjectStore for JournalStore {
         {
             return Err(immutable());
         }
-        self.object(location)?.create(Bytes::from(payload)).await?;
+        self.object(location)?
+            .create_holding(Bytes::from(payload), ())
+            .await?;
         Ok(PutResult {
             e_tag: None,
             version: None,

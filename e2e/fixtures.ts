@@ -116,6 +116,19 @@ export function buildTestServer() {
 export const encryptionKey = new Uint8Array(32).fill(0x42).toBase64();
 export const authToken = "local-integration-test";
 
+// The previous writer must be fenced before the caller restores a new disk.
+export function recoverWriter(
+  url: string,
+  directory: string,
+  storage: string[],
+  env: NodeJS.ProcessEnv,
+  executable = binary,
+) {
+  return Bun.$`${executable} recover ${storage} --node-url ${url} --cluster-local-dir ${directory}`
+    .env({ ...env, LIMEBASE_ENCRYPTION_KEY: encryptionKey })
+    .quiet();
+}
+
 export async function workspace(
   name: string,
   prefix: string | null = "notes",

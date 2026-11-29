@@ -310,9 +310,7 @@ impl Limebase {
         let previous = {
             let mut active = self.routes.write().unwrap();
             for (cluster, peers) in updated_peers {
-                cluster
-                    .set_database_peers(peers)
-                    .expect("prevalidated peer set");
+                cluster.set_database_peers(peers);
                 cluster
                     .rotate_replication_token(
                         &config

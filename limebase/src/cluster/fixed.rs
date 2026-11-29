@@ -1,13 +1,15 @@
 //! A configured writer commits to its own journal. Replicas never campaign.
 use super::*;
+#[cfg(feature = "http")]
 use hmac::{Hmac, Mac};
+#[cfg(feature = "http")]
 use sha2::Sha256;
-use std::{fs::File, io::Write};
+use std::fs::File;
 
 mod cold;
-pub(super) use cold::{ColdReads, open_read};
 #[cfg(feature = "http")]
-pub(super) use cold::{open_recovering_writer_read, verified_read_peer};
+pub(super) use cold::verified_read_peer;
+pub(super) use cold::{ColdReads, open_read};
 
 pub(super) const ROLE_FILE: &str = ".limebase-fixed-role";
 
@@ -19,16 +21,28 @@ pub(super) fn open_disk(
     name: Option<&DatabaseName>,
     writer: bool,
 ) -> Result<(File, Database)> {
-    let (lock, db, _) = open_disk_with_freshness(directory, archive, name, writer)?;
+    let (lock, db, _, _) = open_disk_with_control(directory, archive, name, writer, None)?;
     Ok((lock, db))
 }
 
+#[cfg(test)]
 fn open_disk_with_freshness(
     directory: &Path,
     archive: &Database,
     name: Option<&DatabaseName>,
     writer: bool,
 ) -> Result<(File, Database, bool)> {
+    let (lock, db, fresh, _) = open_disk_with_control(directory, archive, name, writer, None)?;
+    Ok((lock, db, fresh))
+}
+
+fn open_disk_with_control(
+    directory: &Path,
+    archive: &Database,
+    name: Option<&DatabaseName>,
+    writer: bool,
+    control: Option<&Control>,
+) -> Result<(File, Database, bool, Option<authority::Authority>)> {
     crate::open_local_store(directory)?;
     let lock = File::options()
         .read(true)
@@ -38,38 +52,8 @@ fn open_disk_with_freshness(
         .open(directory.join(".limebase-fixed-lock"))?;
     lock.try_lock()
         .context("fixed database directory is already in use")?;
-    let mut mac = Hmac::<Sha256>::new_from_slice(&archive.key)?;
-    mac.update(b"limebase/fixed-disk\0");
-    mac.update(&[u8::from(writer)]);
-    mac.update(archive.prefix.as_ref().as_bytes());
-    mac.update(&[0]);
-    mac.update(name.map_or("", DatabaseName::as_str).as_bytes());
-    let expected = mac.finalize().into_bytes();
-    let marker = directory.join(ROLE_FILE);
+    let (fresh, authority) = authority::open(directory, archive, name, writer, control)?;
     let data = directory.join("data");
-    let fresh = match std::fs::read(&marker) {
-        Ok(actual) => {
-            ensure!(
-                actual[..] == expected[..],
-                "database directory role, name, key or storage prefix differs"
-            );
-            false
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            ensure!(
-                !data.try_exists()? || data.read_dir()?.next().is_none(),
-                "unmarked database directory contains data"
-            );
-            let mut tmp = tempfile::NamedTempFile::new_in(directory)?;
-            tmp.write_all(&expected)?;
-            tmp.as_file().sync_all()?;
-            tmp.persist_noclobber(marker)?;
-            true
-        }
-        Err(e) => return Err(e.into()),
-    };
-    #[cfg(unix)]
-    File::open(directory)?.sync_all()?;
     let mut db = Database::new_local(
         Arc::new(crate::open_local_store(data)?),
         archive.prefix.clone(),
@@ -81,7 +65,7 @@ fn open_disk_with_freshness(
     db.checkpoint_index.clone_from(&archive.checkpoint_index);
     db.logger.clone_from(&archive.logger);
     db.track_uploads = archive.track_uploads;
-    Ok((lock, db, fresh))
+    Ok((lock, db, fresh, authority))
 }
 
 pub(super) fn attach(
@@ -92,11 +76,10 @@ pub(super) fn attach(
 ) -> Result<Cluster> {
     let is_writer = control.writer == control.node;
     let directory = name.map_or_else(|| root.to_owned(), |n| n.replica_directory(root));
-    let (_lock, primary, fresh_disk) =
-        open_disk_with_freshness(&directory, &archive, name, is_writer)?;
-    let url = |base: &Url| name.map_or_else(|| Ok(base.clone()), |n| n.member_url(base));
-    let node = url(&control.node)?;
-    let leader = url(&control.writer)?;
+    let (_lock, primary, fresh_disk, authority) =
+        open_disk_with_control(&directory, &archive, name, is_writer, Some(&control))?;
+    let authority = authority.expect("cluster disk has an authority record");
+    let node = name.map_or_else(|| Ok(control.node.clone()), |n| n.member_url(&control.node))?;
     let archive = archive.with_paged_checkpoints();
     // Keep the page cache separate from the writer/replica journal. Reading
     // an archived payload can never install an authoritative commit slot.
@@ -107,10 +90,15 @@ pub(super) fn attach(
     let (_, bucket_reader) = archive.replica_readers(&pages)?;
     let mut local = primary.clone();
     local.read_only = true;
-    if !is_writer {
-        local.replica_ready = Some(Default::default());
-    }
+    local.replica_ready = Some(Default::default());
     let state = Arc::new(Shared {
+        #[cfg(feature = "http")]
+        replica_session: Default::default(),
+        authority,
+        role_changed: watch::Sender::new(()),
+        transfer: Default::default(),
+        primary,
+        archive,
         prepared: watch::Sender::new(false),
         archive_progress: Default::default(),
         control,
@@ -128,26 +116,76 @@ pub(super) fn attach(
         feed_cache: Default::default(),
         local_probe_started: Default::default(),
     });
-    let mut tasks = Vec::new();
-    if is_writer {
-        tasks.push(tokio::spawn(serve_writer(state.clone(), primary, archive)));
-    } else {
-        tasks.push(tokio::spawn(follow_writer(
-            state.clone(),
-            primary,
-            archive,
-            leader,
-        )));
-        tasks.push(tokio::spawn(monitor_local_storage(state.clone())));
-    }
-    tasks.push(tokio::spawn(cold::refresh_on_demand(state.clone())));
+    let tasks = start_role(&state);
     Ok(Cluster(Arc::new(Runtime {
         state,
         tasks: std::sync::Mutex::new(tasks),
     })))
 }
 
-async fn serve_writer(state: Arc<Shared>, db: Database, archive: Database) {
+// Every activation gets a new journal index, SQL writer, caches and publication
+// gate. Handles retained by an old service stay bound to their own incarnation.
+pub(super) fn fresh_primary(state: &Shared) -> Database {
+    let disk = &state.primary;
+    let mut db = Database::new_local(
+        disk.local_store.clone().expect("fixed disk is local"),
+        disk.prefix.clone(),
+        disk.key,
+    )
+    .with_read_cache_bytes(disk.read_cache_bytes)
+    .with_paged_checkpoints();
+    db.fixed_disk_lock.clone_from(&disk.fixed_disk_lock);
+    db.checkpoint_index.clone_from(&disk.checkpoint_index);
+    db.logger.clone_from(&disk.logger);
+    db.track_uploads = disk.track_uploads;
+    db
+}
+
+// A single supervisor drops the old role's futures before starting the new ones.
+fn start_role(state: &Arc<Shared>) -> Vec<JoinHandle<()>> {
+    let mut changed = state.role_changed.subscribe();
+    let shared = state.clone();
+    let roles = tokio::spawn(async move {
+        loop {
+            changed.borrow_and_update();
+            *shared.writer.write().unwrap() = None;
+            shared.prepared.send_replace(false);
+            shared.position.send_replace(None);
+            *shared.archive_progress.lock().unwrap() = Default::default();
+            let role = async {
+                let role = shared.authority.current();
+                if role.writer == shared.control.node && shared.is_writer() {
+                    let primary = if role.generation == 0 {
+                        shared.primary.clone()
+                    } else {
+                        fresh_primary(&shared)
+                    };
+                    let db = primary.with_publication_gate();
+                    serve_writer(shared.clone(), db, shared.archive.clone(), role).await;
+                } else {
+                    let url = shared.database_url(&shared.writer_url());
+                    tokio::select! {
+                        () = follow_writer(shared.clone(), shared.primary.clone(), shared.archive.clone(), url) => (),
+                        () = monitor_local_storage(shared.clone()) => (),
+                    }
+                }
+            };
+            tokio::select! {
+                biased;
+                _ = changed.changed() => (),
+                () = role => break,
+            }
+        }
+    });
+    vec![roles, tokio::spawn(cold::refresh_on_demand(state.clone()))]
+}
+
+async fn serve_writer(
+    state: Arc<Shared>,
+    db: Database,
+    archive: Database,
+    role: authority::AuthorityState,
+) {
     let mut delay = TICK;
     let mut changes = db.subscribe_publications();
     let verified_empty = loop {
@@ -157,13 +195,19 @@ async fn serve_writer(state: Arc<Shared>, db: Database, archive: Database) {
             } else {
                 state.control().node.as_str()
             };
-            let empty = archive::prepare_fixed_writer(
-                &db,
-                &archive,
-                state.name.as_ref().map(DatabaseName::as_str),
-                identity,
-            )
-            .await?;
+            let name = state.name.as_ref().map(DatabaseName::as_str);
+            let empty = if let Some(grant) = role.grant.as_ref() {
+                archive::prepare_transferred_writer(&db, grant, name).await?;
+                false
+            } else {
+                archive::prepare_fixed_writer(&db, &archive, name, identity).await?
+            };
+            #[cfg(feature = "http")]
+            state.bind_session_domain(
+                archive::fixed_archive_id(&db, name)
+                    .await?
+                    .context("prepared writer has no verified archive identity")?,
+            )?;
             let head = db.committed_head().await?;
             state.position.send_replace(head);
             anyhow::Ok(empty)
@@ -179,10 +223,13 @@ async fn serve_writer(state: Arc<Shared>, db: Database, archive: Database) {
         delay = (delay * 2).min(IDLE_INTERVAL);
     };
     state
-        .writer
-        .set(db.clone())
-        .ok()
-        .expect("writer initialized once");
+        .local
+        .replica_ready
+        .as_ref()
+        .expect("local reader")
+        .installed
+        .store(true, std::sync::atomic::Ordering::Release);
+    *state.writer.write().unwrap() = Some((role.generation, db.clone()));
     state.prepared.send_replace(true);
     let track = async {
         loop {
@@ -257,6 +304,10 @@ async fn follow_writer(state: Arc<Shared>, disk: Database, archive: Database, le
                 identity.is_some() || disk.record(1).await?.is_none(),
                 "stored replica history has no archive identity"
             );
+            #[cfg(feature = "http")]
+            if let Some(id) = identity {
+                state.bind_session_domain(id)?;
+            }
             archive::verify_local_journal(&disk).await?;
             anyhow::Ok(ReadReplica::resume_cluster(&disk, state.local.clone()).await?)
         };
@@ -305,16 +356,17 @@ async fn replicate(
         // A backup may lag this replica. Apply only complete authenticated
         // successors and retain every slot for offline recovery.
         let catch_up = async {
-            let Some(through) = archive::bind_backup(
+            let Some((archive_id, through)) = archive::bind_backup(
                 disk,
                 archive,
                 state.name.as_ref().map(DatabaseName::as_str),
-                state.control().writer.as_str(),
+                state.writer_url().as_str(),
             )
             .await?
             else {
                 return Ok(());
             };
+            state.bind_session_domain(archive_id)?;
             if let Some(local) = replica.position() {
                 verify_overlap(disk, archive, local, through).await?;
             }
@@ -416,13 +468,52 @@ async fn verify_overlap(
 // database URL so a load balancer can send the next request on an open session
 // to another replica without letting client-supplied batons choose a proxy target.
 #[cfg(feature = "http")]
-fn session_mac(state: &Shared, node: &[u8]) -> Hmac<Sha256> {
+pub(super) struct SessionDomain {
+    archive: Uuid,
+    pub(super) baton_prefix: String,
+}
+
+impl Shared {
+    // Peers learn this immutable UUID while verifying a local journal, an
+    // authenticated writer stream, or a confirmed archive snapshot. Routing
+    // stays in memory and existing batons remain valid after a writer move.
+    fn bind_session_domain(&self, _id: Uuid) -> Result<()> {
+        #[cfg(feature = "http")]
+        {
+            let domain = self.replica_session.get_or_init(|| {
+                let node = self.node.as_str().as_bytes();
+                let sig = session_mac(self, _id, node).finalize().into_bytes();
+                SessionDomain {
+                    archive: _id,
+                    baton_prefix: format!("{}-{}.replica.", hex::encode(node), hex::encode(sig)),
+                }
+            });
+            ensure!(domain.archive == _id, "replica session archive changed");
+        }
+        Ok(())
+    }
+
+    pub(super) async fn bind_stream(&self, proof: &str) -> Result<()> {
+        let id = archive::bind_stream(
+            &self.local,
+            self.name.as_ref().map(DatabaseName::as_str),
+            proof,
+        )
+        .await?;
+        self.bind_session_domain(id)
+    }
+}
+
+#[cfg(feature = "http")]
+fn session_mac(state: &Shared, archive: Uuid, node: &[u8]) -> Hmac<Sha256> {
     let mut mac = Hmac::<Sha256>::new_from_slice(&state.local.key).expect("valid HMAC key");
     mac.update(b"limebase/fixed-replica-session\0");
+    mac.update(archive.as_bytes());
     mac.update(
         state
-            .database_url(&state.control().writer)
-            .as_str()
+            .name
+            .as_ref()
+            .map_or("", DatabaseName::as_str)
             .as_bytes(),
     );
     mac.update(&[0]);
@@ -433,23 +524,13 @@ fn session_mac(state: &Shared, node: &[u8]) -> Hmac<Sha256> {
 }
 
 #[cfg(feature = "http")]
-pub(super) fn replica_owner(state: &Shared) -> String {
-    let node = state.node.as_str().as_bytes();
-    format!(
-        "{}-{}",
-        hex::encode(node),
-        hex::encode(session_mac(state, node).finalize().into_bytes())
-    )
-}
-
-#[cfg(feature = "http")]
 pub(super) fn replica_url(state: &Shared, owner: &str) -> Option<Url> {
     let (node, signature) = owner.split_once('-')?;
     if node.len() > (2048 + 280) * 2 || signature.len() != 64 {
         return None;
     }
     let node = hex::decode(node).ok()?;
-    session_mac(state, &node)
+    session_mac(state, state.replica_session.get()?.archive, &node)
         .verify_slice(&hex::decode(signature).ok()?)
         .ok()?;
     Url::parse(std::str::from_utf8(&node).ok()?).ok()

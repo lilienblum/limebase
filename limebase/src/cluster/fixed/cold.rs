@@ -63,32 +63,33 @@ impl ColdReads {
     }
 }
 
-async fn refresh(state: &Shared, complete: bool) -> Result<()> {
+async fn refresh(state: &Shared) -> Result<()> {
     let reads = &state.cold_reads;
     let _single = reads.refresh.lock().await;
     {
         let mut checked = reads.checked.lock().unwrap();
-        if !complete && checked.last_attempt.is_some_and(|t| t.elapsed() < RECHECK) {
+        if checked.last_attempt.is_some_and(|t| t.elapsed() < RECHECK) {
             return Ok(());
         }
         checked.last_attempt = Some(Instant::now());
     }
     let db = &state.bucket_reader;
+    let writer = state.writer_url();
     let identity = if state.control().single_node {
         "standalone"
     } else {
-        state.control().writer.as_str()
+        writer.as_str()
     };
-    let tip = archive::verified_read_tip(
+    let (archive_id, tip) = archive::verified_read_tip(
         &state.local,
         db,
         state.name.as_ref().map(DatabaseName::as_str),
         identity,
-        complete,
         !state.is_writer(),
     )
     .await?
     .context("archive has no confirmed read snapshot")?;
+    state.bind_session_domain(archive_id)?;
     if !state.is_writer()
         && let Some(local) = state.local_position()
     {
@@ -150,22 +151,18 @@ pub(super) async fn refresh_on_demand(state: Arc<Shared>) {
             tokio::time::sleep(remaining).await;
         }
         let can_read = if state.is_writer() {
-            state.cold_reads.fresh_disk && state.writer.get().is_none()
+            state.cold_reads.fresh_disk && !state.writer_ready()
         } else {
             *state.prepared.borrow()
         };
         if can_read {
-            let _ = refresh(&state, false).await;
+            let _ = refresh(&state).await;
         }
     }
 }
 
-async fn archive_read(
-    state: &Shared,
-    minimum: u64,
-    complete: bool,
-) -> Result<(Database, crate::Transaction)> {
-    match tokio::time::timeout(READ_TIMEOUT, refresh(state, complete)).await {
+async fn archive_read(state: &Shared, minimum: u64) -> Result<(Database, crate::Transaction)> {
+    match tokio::time::timeout(READ_TIMEOUT, refresh(state)).await {
         Ok(result) => result?,
         Err(timeout) => {
             state.cold_reads.requested.notify_one();
@@ -185,22 +182,20 @@ pub(in crate::cluster) async fn open_read(
     minimum: u64,
 ) -> Result<(Database, crate::Transaction)> {
     if state.is_writer() {
-        if state.writer.get().is_none() {
+        let Some(mut db) = state.writer_db() else {
             ensure!(
                 state.cold_reads.fresh_disk,
                 "writer disk is under verification"
             );
-            return archive_read(state, minimum, false).await;
-        }
-        let tx = state
-            .local_reader
-            .begin_cached_read(&state.local_reads)
-            .await?;
+            return archive_read(state, minimum).await;
+        };
+        db.read_only = true;
+        let tx = db.begin_cached_read(&state.local_reads).await?;
         ensure!(
             tx.receipt().revision > minimum,
             "requested revision is not locally available"
         );
-        return Ok((state.local_reader.clone(), tx));
+        return Ok((db, tx));
     }
     ensure!(
         *state.prepared.borrow(),
@@ -231,26 +226,11 @@ pub(in crate::cluster) async fn open_read(
         );
         return Ok((db.clone(), tx));
     }
-    let result = archive_read(state, minimum, false).await?;
+    let result = archive_read(state, minimum).await?;
     ensure!(
         *state.prepared.borrow(),
         "replica has a conflicting history"
     );
-    Ok(result)
-}
-
-#[cfg(feature = "http")]
-pub(in crate::cluster) async fn open_recovering_writer_read(
-    state: &Shared,
-) -> Result<(Database, crate::Transaction)> {
-    ensure!(
-        state.is_writer() && state.cold_reads.fresh_disk && state.writer.get().is_none(),
-        "writer unavailable"
-    );
-    let result = archive_read(state, 0, true).await?;
-    // Once the local writer can admit commits, the caller must route through
-    // it; an archive snapshot might predate one of its new receipts.
-    ensure!(state.writer.get().is_none(), "local writer became ready");
     Ok(result)
 }
 
@@ -262,7 +242,7 @@ pub(in crate::cluster) async fn verified_read_peer(
     if state.is_writer() || !*state.prepared.borrow() {
         return None;
     }
-    let url = state.database_url(&state.control().writer);
+    let url = state.database_url(&state.writer_url());
     let response = state
         .control()
         .client
@@ -284,13 +264,7 @@ pub(in crate::cluster) async fn verified_read_peer(
     if !status.write_ready || status.node != url.as_str() {
         return None;
     }
-    if let Err(err) = archive::bind_stream(
-        &state.local,
-        state.name.as_ref().map(DatabaseName::as_str),
-        &proof,
-    )
-    .await
-    {
+    if let Err(err) = state.bind_stream(&proof).await {
         if err.is::<archive::WriterArchiveChanged>() {
             quarantine_replica(state, err.to_string()).await;
         }

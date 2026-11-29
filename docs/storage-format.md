@@ -55,6 +55,8 @@ The archive worker packs available local revisions within the same 16-revision w
 
 A replica pins the archive identity before consuming its writer's stream or a confirmed archive snapshot. A replica with an empty disk can answer a read from verified checkpoint ranges while it reconstructs its journal in the background. Streamed records extend that journal in order. When the writer is unavailable, the replica checks its last common revision with the archive and applies complete confirmed groups up to the signed archival watermark.
 
+Each database disk keeps its node identity and latest ownership grant in a signed role file. A planned handoff pins the final receipt and recipient disk. Both participants persist their role changes using an atomic rename and directory sync. Reopening the same directory restores that decision. A cloned or rolled-back volume can also contain an older writer assignment, so keep such copies offline until the owner fences the live writer.
+
 With the original writer fenced, a replacement can reconstruct its journal from the archive. The offline `recover` command can also take a stopped replica as a source. It verifies overlapping revisions, checks the contiguous tail, and opens the SQL snapshot before installing the recovered directory. Its result can include acknowledged transactions that had reached the replica while R2 was unavailable. [Deployment and recovery](../README.md#recover-the-writer)
 
 ## Cleaning up unreachable uploads

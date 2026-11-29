@@ -11,11 +11,24 @@ export type Receipt = { revision: number; id: string };
 
 // Only the configured writer is behind this relay. Its advertised mount,
 // credentials, SQL and stream framing all use the production routes.
-export async function streamRelay(origin: string, port: number) {
+export async function streamRelay(
+  origin: string,
+  port: number,
+  hooks: {
+    beforeForward?: (path: string) => Promise<void>;
+    dropResponse?: (path: string, status: number) => boolean;
+  } = {},
+) {
   const agent = new Agent({ keepAlive: true, maxSockets: 512 });
   const streams = new Map<IncomingMessage, ServerResponse>();
   const cursors: (Receipt | null)[] = [];
   const proxy = createServer(async (incoming, outgoing) => {
+    try {
+      await hooks.beforeForward?.(incoming.url!);
+    } catch (err) {
+      outgoing.writeHead(502).end(String(err));
+      return;
+    }
     let cursor: Receipt | null = null;
     const upstream = request(new URL(incoming.url!, origin), {
       method: incoming.method,
@@ -28,6 +41,11 @@ export async function streamRelay(origin: string, port: number) {
       else outgoing.writeHead(502).end();
     });
     upstream.on("response", (body) => {
+      if (hooks.dropResponse?.(incoming.url!, body.statusCode!)) {
+        body.resume();
+        outgoing.writeHead(502).end();
+        return;
+      }
       outgoing.writeHead(body.statusCode!, body.headers);
       outgoing.flushHeaders();
       const stream =

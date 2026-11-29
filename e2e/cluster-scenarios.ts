@@ -1,7 +1,13 @@
 import { expect } from "bun:test";
 import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
-import { authToken, binary, eventually, workspace } from "./fixtures";
+import {
+  authToken,
+  binary,
+  eventually,
+  recoverWriter,
+  workspace,
+} from "./fixtures";
 
 const replicationToken = "cluster-integration-test";
 export const selectNotes = "SELECT body FROM notes ORDER BY rowid";
@@ -56,7 +62,18 @@ export async function clusterWorkspace(
     );
     return { ...node, url };
   };
-  return { start, startNode, store, prefix, nodeDir, env };
+  const recover = async (url: string, cwd: string) => {
+    for (const db of databases.length ? databases : [null]) {
+      const flags = [
+        ...store,
+        "--storage-prefix",
+        prefix,
+        ...(db ? ["--database", db] : []),
+      ];
+      await recoverWriter(url, join(cwd, "replica"), flags, env, executable);
+    }
+  };
+  return { start, startNode, recover, store, prefix, nodeDir, env };
 }
 
 async function peerGet(url: string, route: string) {
