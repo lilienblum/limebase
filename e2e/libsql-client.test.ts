@@ -75,6 +75,98 @@ test("libSQL client commits a batch and rolls back a failed batch", async () => 
   expect(await bodies(client)).toEqual(["one", "two"]);
 });
 
+async function migrationDatabase() {
+  const { start } = await workspace("libsql-migrate");
+  const { url } = await start([]);
+  await connect(url).batch([
+    "CREATE TABLE authors (id INTEGER PRIMARY KEY, name TEXT NOT NULL)",
+    "CREATE INDEX by_name ON authors(name)",
+    "CREATE TABLE books (id INTEGER PRIMARY KEY, author_id INTEGER REFERENCES authors(id))",
+    "INSERT INTO authors VALUES (1, 'Ada'), (2, 'Grace')",
+    "INSERT INTO books VALUES (10, 1), (20, 2)",
+  ]);
+  return url;
+}
+
+const rebuildAuthors = [
+  "CREATE TABLE new_authors (id INTEGER PRIMARY KEY, name TEXT NOT NULL, active INTEGER NOT NULL)",
+  "INSERT INTO new_authors SELECT id, upper(name), 1 FROM authors",
+  // Dropping the referenced table would violate books.author_id with FKs enabled.
+  "DROP TABLE authors",
+  "ALTER TABLE new_authors RENAME TO authors",
+  "CREATE INDEX by_name ON authors(name)",
+];
+
+async function checkFreshWriterDefaults(url: string) {
+  const tx = await connect(url).transaction("write");
+  try {
+    expect(
+      (await tx.execute("INSERT INTO books VALUES (30, 999)")).rowsAffected,
+    ).toBe(1);
+  } finally {
+    await tx.rollback();
+  }
+}
+
+test("libSQL client migrates a referenced table and Node exits cleanly", async () => {
+  const url = await migrationDatabase();
+  await checkFreshWriterDefaults(url);
+  // The published client leaves the two PRAGMA promises outside the migrate() promise.
+  await Bun.$`node --unhandled-rejections=strict ./libsql-migrate.mjs ${url} ${authToken} ${rebuildAuthors}`
+    .cwd(import.meta.dir)
+    .quiet();
+
+  const reader = connect(url);
+  const [authors, books] = await reader.batch(
+    [
+      "SELECT id, name, active FROM authors ORDER BY id",
+      "SELECT id, author_id FROM books ORDER BY id",
+    ],
+    "read",
+  );
+  expect(authors.rows.map((row) => Array.from(row))).toEqual([
+    [1, "ADA", 1],
+    [2, "GRACE", 1],
+  ]);
+  expect(books.rows.map((row) => Array.from(row))).toEqual([
+    [10, 1],
+    [20, 2],
+  ]);
+  await checkFreshWriterDefaults(url);
+});
+
+async function migrationState(url: string) {
+  const results = await connect(url).batch(
+    [
+      "SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY type, name",
+      "SELECT * FROM authors ORDER BY id",
+      "SELECT * FROM books ORDER BY id",
+      "PRAGMA user_version",
+    ],
+    "read",
+  );
+  return results.map(({ rows }) => rows.map((row) => Array.from(row)));
+}
+
+test("libSQL client rolls back a failed DDL and DML migration", async () => {
+  const url = await migrationDatabase();
+  const before = await migrationState(url);
+  await checkFreshWriterDefaults(url);
+  await expect(
+    connect(url).migrate([
+      ...rebuildAuthors,
+      "PRAGMA user_version = 9",
+      "INSERT INTO authors VALUES (1, 'duplicate', 0)",
+      "DELETE FROM books",
+    ]),
+  ).rejects.toMatchObject({
+    statementIndex: rebuildAuthors.length + 1,
+    message: expect.stringMatching(/UNIQUE constraint failed/i),
+  });
+  expect(await migrationState(url)).toEqual(before);
+  await checkFreshWriterDefaults(url);
+});
+
 test("libSQL client read transactions keep their snapshot and reject writes", async () => {
   const { start } = await workspace("libsql-read");
   const writer = connect((await start([])).url);

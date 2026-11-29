@@ -246,7 +246,10 @@ impl Batch {
         if !session.autocommit() || session.transaction_aborted() {
             return None;
         }
-        let mut reader = Session::default();
+        let mut reader = Session {
+            foreign_keys: session.foreign_keys,
+            ..Session::default()
+        };
         for step in &self.0.steps {
             let sql = match (step.stmt.sql.as_deref(), step.stmt.sql_id) {
                 (Some(text), None) => text,
@@ -268,6 +271,7 @@ impl Batch {
     pub async fn execute(self, engine: &Engine, session: &mut Session) -> p::BatchResult {
         let steps = if let Some(queue) = &engine.ordered_batches
             && session.autocommit()
+            && !session.foreign_keys
             && !session.transaction_aborted()
             && let Some(commit) = self.groupable_commit()
         {

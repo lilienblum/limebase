@@ -20,6 +20,61 @@ fn batch<const N: usize>(sql: [&str; N]) -> super::hrana::Batch {
 }
 
 #[tokio::test]
+async fn foreign_key_checks_serialize_parent_deletes_with_child_inserts() -> Result<()> {
+    let engine = engine();
+    let mut child = Session::default();
+    let mut parent = Session::default();
+    let sql = |text: &str| p::Stmt::new(text, false);
+    for statement in [
+        "CREATE TABLE parents(id INTEGER PRIMARY KEY)",
+        "CREATE TABLE children(parent INTEGER REFERENCES parents(id))",
+        "INSERT INTO parents VALUES (1)",
+        "PRAGMA foreign_keys = ON",
+        "BEGIN CONCURRENT",
+        "INSERT INTO children VALUES (1)",
+    ] {
+        child.execute(&engine, sql(statement)).await?;
+    }
+    parent
+        .execute(&engine, sql("PRAGMA foreign_keys(1)"))
+        .await?;
+    let delete = || sql("DELETE FROM parents WHERE id = 1");
+    let busy = parent.execute(&engine, delete()).await.unwrap_err();
+    assert_eq!(super::hrana::sql_error(busy).code, "SQLITE_BUSY");
+
+    // Neither metadata inspection nor an assignment inside a transaction changes its checks.
+    child
+        .describe(&engine, "PRAGMA foreign_keys=OFF".into())
+        .await?;
+    child
+        .execute(&engine, sql("EXPLAIN PRAGMA foreign_keys=OFF"))
+        .await?;
+    child
+        .execute(&engine, sql("PRAGMA foreign_keys=OFF"))
+        .await?;
+    let orphan = child
+        .execute(&engine, sql("INSERT INTO children VALUES (9)"))
+        .await
+        .unwrap_err();
+    assert!(
+        orphan
+            .to_string()
+            .to_lowercase()
+            .contains("foreign key constraint failed")
+    );
+    child.execute(&engine, sql("COMMIT")).await?;
+
+    let referenced = parent.execute(&engine, delete()).await.unwrap_err();
+    assert!(
+        referenced
+            .to_string()
+            .to_lowercase()
+            .contains("foreign key constraint failed")
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn exclusive_batches_queue_only_for_the_duration_of_a_batch() -> Result<()> {
     let engine = engine();
     engine
@@ -155,12 +210,12 @@ async fn reads_share_only_the_verified_image_and_observe_independent_commits() -
     peer.execute("CREATE TABLE counter AS SELECT 1 AS value", ())
         .await?;
     let ((_, old), (_, other)) = tokio::try_join!(
-        server.begin(super::Access::Snapshot),
-        server.begin(super::Access::Snapshot)
+        server.begin(super::Access::Snapshot, false),
+        server.begin(super::Access::Snapshot, false)
     )?;
     assert!(Arc::ptr_eq(&old.image.file, &other.image.file));
     assert_ne!(old.receipt().id, other.receipt().id);
-    let third = server.begin(super::Access::Snapshot).await?.1;
+    let third = server.begin(super::Access::Snapshot, false).await?.1;
     assert!(
         third
             .execute("UPDATE counter SET value=7", ())
@@ -172,7 +227,7 @@ async fn reads_share_only_the_verified_image_and_observe_independent_commits() -
     assert!(other.is_active()?);
 
     peer.execute("UPDATE counter SET value=2", ()).await?;
-    let latest = server.begin(super::Access::Snapshot).await?.1;
+    let latest = server.begin(super::Access::Snapshot, false).await?.1;
     assert!(!Arc::ptr_eq(&old.image.file, &latest.image.file));
     for (tx, expected) in [(&old, 1), (&other, 1), (&latest, 2)] {
         assert_eq!(
@@ -203,7 +258,7 @@ async fn replacing_an_engines_database_revalidates_the_same_receipt_with_its_new
 async fn a_cached_read_still_rejects_an_invalid_successor() -> Result<()> {
     let server = engine();
     server.db.execute("CREATE TABLE t (x)", ()).await?;
-    let first = server.begin(super::Access::Snapshot).await?.1;
+    let first = server.begin(super::Access::Snapshot, false).await?.1;
     server
         .db
         .store
@@ -212,7 +267,7 @@ async fn a_cached_read_still_rejects_an_invalid_successor() -> Result<()> {
             b"damaged".as_slice().into(),
         )
         .await?;
-    assert!(server.begin(super::Access::Snapshot).await.is_err());
+    assert!(server.begin(super::Access::Snapshot, false).await.is_err());
     assert!(first.run("SELECT * FROM t", ()).await?.rows().is_empty());
     Ok(())
 }
@@ -227,12 +282,12 @@ async fn a_large_paged_read_keeps_its_hot_pages_and_releases_them_when_idle() ->
     db.execute("CREATE TABLE t AS SELECT zeroblob(1048576) AS value", ())
         .await?;
     let server = Engine::for_server(db);
-    let first = server.begin(super::Access::Snapshot).await?.1;
-    let second = server.begin(super::Access::Snapshot).await?.1;
+    let first = server.begin(super::Access::Snapshot, false).await?.1;
+    let second = server.begin(super::Access::Snapshot, false).await?.1;
     assert!(Arc::ptr_eq(&first.image.file, &second.image.file));
     server.sweep_engines();
     server.sweep_engines();
-    let after_idle = server.begin(super::Access::Snapshot).await?.1;
+    let after_idle = server.begin(super::Access::Snapshot, false).await?.1;
     assert!(!Arc::ptr_eq(&first.image.file, &after_idle.image.file));
     assert_eq!(
         second.run("SELECT length(value) FROM t", ()).await?.rows()[0].get::<i64>(0)?,
@@ -245,8 +300,8 @@ async fn a_large_paged_read_keeps_its_hot_pages_and_releases_them_when_idle() ->
 async fn a_disabled_read_cache_retains_no_engine_between_requests() -> Result<()> {
     let server = Engine::new(engine().db.with_read_cache_bytes(0));
     server.db.execute("CREATE TABLE t (x)", ()).await?;
-    let first = server.begin(super::Access::Snapshot).await?.1;
-    let second = server.begin(super::Access::Snapshot).await?.1;
+    let first = server.begin(super::Access::Snapshot, false).await?.1;
+    let second = server.begin(super::Access::Snapshot, false).await?.1;
     assert!(!Arc::ptr_eq(&first.image.file, &second.image.file));
     Ok(())
 }
@@ -313,7 +368,7 @@ async fn warm_cache_budgets_materialized_pages_and_skips_large_full_images() -> 
             .lock()
             .unwrap()
             .file_budget = file_budget;
-        let (permit, tx) = server.begin(super::Access::Concurrent).await?;
+        let (permit, tx) = server.begin(super::Access::Concurrent, false).await?;
         let files = tx.concurrent.as_ref().unwrap().private_file_bytes()?;
         if sparse {
             assert!(files < file_budget, "resident file bytes: {files}");

@@ -296,7 +296,9 @@ impl Transaction {
             Stmt::Pragma { name, body } => match name.name.as_str().to_ascii_lowercase().as_str() {
                 "table_info" | "table_xinfo" | "index_info" | "index_list" | "foreign_key_list"
                 | "integrity_check" => !matches!(body, Some(PragmaBody::Equals(_))),
-                "schema_version" | "user_version" | "journal_mode" => body.is_none(),
+                "schema_version" | "user_version" | "journal_mode" | "foreign_keys" => {
+                    body.is_none()
+                }
                 _ => false,
             },
             _ => false,

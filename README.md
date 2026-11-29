@@ -65,6 +65,8 @@ try {
 
 Use the database’s HTTP(S) base URL. The main URL supports reads, writes, atomic `batch()` calls and interactive `transaction()` calls. For read-only queries that can lag, create a second client with a URL such as `https://replica.example.com/replica/`. Keep the trailing slash on every path, including named databases such as `https://db.example.com/databases/orders/`. The SDK appends its protocol path to this URL.
 
+Use `await db.migrate(statements)` on the main URL for schema changes. Pass schema and data statements and let the SDK manage `BEGIN`, `COMMIT` and `ROLLBACK`. A failed statement rolls back the migration’s schema and data changes. The SDK disables foreign-key checks for the migration session. Each new session starts with checks off.
+
 ### Query over HTTP
 
 The SDK uses `POST /v2/pipeline` (Hrana JSON). Direct HTTP clients can also use `POST /v1/pipeline` for requests and `POST /v1/cursor` for NDJSON batch results. Read-only autocommit cursors stream rows as the client consumes them. A batch that may write or continue an open transaction finishes before sending its baton and commit revision. Large results from those batches spill to an encrypted temporary file.

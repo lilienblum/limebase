@@ -127,6 +127,60 @@ test("stored SQL belongs to its baton and closes independently of the stream", a
   });
 });
 
+test("foreign key enforcement belongs to the Hrana session", async () => {
+  const { start } = await workspace("session-foreign-keys");
+  const { url } = await start([]);
+  const { pipeline } = hrana(url);
+  const configured = await (
+    await pipeline([
+      execute("CREATE TABLE parent (id INTEGER PRIMARY KEY)"),
+      execute("CREATE TABLE child (parent_id INTEGER REFERENCES parent(id))"),
+      execute("PRAGMA foreign_keys=on"),
+    ])
+  ).json();
+  expect(configured.results.map((r: { type: string }) => r.type)).toEqual([
+    "ok",
+    "ok",
+    "ok",
+  ]);
+  expect(configured.baton).toBeTruthy();
+
+  const orphan = execute("INSERT INTO child VALUES (999)");
+  const other = await (await pipeline([orphan])).json();
+  expect(other.results[0]).toMatchObject({ type: "ok" });
+
+  const enabled = await (
+    await pipeline(
+      [
+        execute("PRAGMA foreign_keys"),
+        execute("BEGIN IMMEDIATE"),
+        orphan,
+        execute("ROLLBACK"),
+      ],
+      configured.baton,
+    )
+  ).json();
+  expect(enabled.results[0].response.result.rows).toEqual([
+    [{ type: "integer", value: "1" }],
+  ]);
+  expect(enabled.results[1].type).toBe("ok");
+  expect(enabled.results[2]).toMatchObject({
+    type: "error",
+    error: { message: expect.stringMatching(/foreign key constraint failed/i) },
+  });
+  expect(enabled.results[3].type).toBe("ok");
+  expect(enabled.baton).toBeTruthy();
+
+  const disabled = await (
+    await pipeline([execute("PRAGMA foreign_keys=off"), orphan], enabled.baton)
+  ).json();
+  expect(disabled.results.map((r: { type: string }) => r.type)).toEqual([
+    "ok",
+    "ok",
+  ]);
+  expect(disabled.baton).toBeNull();
+});
+
 test("RETURNING reports affected rows and rolls back an unencodable result", async () => {
   const { start } = await workspace("returning");
   const { url } = await start([]);

@@ -220,7 +220,7 @@ impl Server {
     }
 
     fn retain_until(&self, session: Session, expiry: Option<Instant>) -> Option<String> {
-        if session.autocommit() && session.stored.is_empty() && !session.transaction_aborted() {
+        if !session.needs_baton() {
             return None;
         }
         let baton = format!("{}{}", self.baton_prefix, Uuid::new_v4());

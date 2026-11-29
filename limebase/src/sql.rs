@@ -13,7 +13,9 @@ pub mod hrana;
 mod ordered;
 mod statement;
 pub(crate) use statement::ResultRows;
-use statement::{parameters, parse_one, run_statement, slots, statement_access};
+use statement::{
+    foreign_keys_assignment, parameters, parse_one, run_statement, slots, statement_access,
+};
 
 #[cfg(test)]
 mod tests;
@@ -23,6 +25,7 @@ pub struct Session {
     transaction: Option<Transaction>,
     writer: Option<WriterPermit>,
     dirty: bool,
+    foreign_keys: bool,
     rollback_policy: RollbackPolicy,
     pub committed_revision: Option<u64>,
     committed_id: Option<uuid::Uuid>,
@@ -194,27 +197,38 @@ impl Engine {
         })
     }
 
-    async fn begin(&self, access: Access) -> Result<(Option<WriterPermit>, Transaction)> {
+    async fn begin(
+        &self,
+        access: Access,
+        foreign_keys: bool,
+    ) -> Result<(Option<WriterPermit>, Transaction)> {
+        // MVCC detects writes to the same row, but an FK check reads a different table.
+        let access = if foreign_keys && access == Access::Concurrent {
+            Access::Exclusive
+        } else {
+            access
+        };
         if matches!(access, Access::Snapshot | Access::Deferred) {
             if let Some(tx) = self
                 .first_read
                 .as_ref()
                 .and_then(|slot| slot.lock().unwrap().take())
             {
+                if foreign_keys {
+                    tx.enable_foreign_keys().await?;
+                }
                 return Ok((None, tx));
             }
-            let tx = if access == Access::Snapshot || self.db.is_read_only() {
-                self.db.begin_cached_read(&self.readers).await?
-            } else {
-                self.db.begin().await?
-            };
+            let cache =
+                (access == Access::Snapshot || self.db.is_read_only()).then_some(&self.readers);
+            let tx = self.db.open_with_cache(cache, foreign_keys).await?;
             return Ok((None, tx));
         }
         let writer = self.reserve(access)?;
         let tx = if access == Access::Concurrent {
             self.db.begin_concurrent().await?
         } else {
-            self.db.begin().await?
+            self.db.open_with_cache(None, foreign_keys).await?
         };
         #[cfg(feature = "http")]
         if let (Some(cache), Some(generation)) = (&self.warm_writer, &tx.concurrent) {
@@ -249,6 +263,14 @@ impl Session {
 
     pub fn autocommit(&self) -> bool {
         self.transaction.is_none()
+    }
+
+    #[cfg(feature = "http")]
+    pub(crate) fn needs_baton(&self) -> bool {
+        !self.autocommit()
+            || !self.stored.is_empty()
+            || self.foreign_keys
+            || self.transaction_aborted()
     }
 
     // Hrana v2 clients cannot guard their next statement with is_autocommit.
@@ -310,7 +332,7 @@ impl Session {
                     }
                     _ => Access::Deferred,
                 };
-                let (writer, mut tx) = engine.begin(access).await?;
+                let (writer, mut tx) = engine.begin(access, self.foreign_keys).await?;
                 tx.db.read_only |= access == Access::Snapshot;
                 self.transaction = Some(tx);
                 self.writer = writer;
@@ -350,9 +372,21 @@ impl Session {
             _ => {}
         }
 
+        let want_rows = stmt.want_rows.unwrap_or(true);
+        if let Some(enabled) = foreign_keys_assignment(&cmd)? {
+            if cmd.is_explain() {
+                // Turso processes this pragma during preparation, even under EXPLAIN.
+                let (_, tx) = engine.begin(Access::Snapshot, self.foreign_keys).await?;
+                return run_statement(&tx, &sql, &cmd, params, want_rows, output).await;
+            }
+            // SQLite only changes enforcement between transactions.
+            if self.autocommit() {
+                self.foreign_keys = enabled;
+            }
+            return Ok(p::StmtResult::default());
+        }
         let access = statement_access(&cmd)?;
         let write = access != Access::Snapshot;
-        let want_rows = stmt.want_rows.unwrap_or(true);
         if let Some(tx) = &self.transaction {
             if write && self.writer.is_none() {
                 if tx.db.is_read_only() {
@@ -375,7 +409,7 @@ impl Session {
             return result;
         }
 
-        let (mut permit, mut tx) = engine.begin(access).await?;
+        let (mut permit, mut tx) = engine.begin(access, self.foreign_keys).await?;
         let mut result = run_statement(&tx, &sql, &cmd, params, want_rows, output).await;
         if access == Access::Concurrent && result.as_ref().is_err_and(missing_imported_sequence) {
             // A table imported from SQLite can have only sqlite_sequence. Turso
@@ -385,7 +419,7 @@ impl Session {
                 tx.rollback().await?;
             }
             drop(permit);
-            (permit, tx) = engine.begin(Access::Exclusive).await?;
+            (permit, tx) = engine.begin(Access::Exclusive, self.foreign_keys).await?;
             result = run_statement(&tx, &sql, &cmd, bind()?, want_rows, output).await;
         }
         let result = result?;
@@ -399,10 +433,11 @@ impl Session {
     pub async fn describe(&self, engine: &Engine, sql: String) -> Result<p::DescribeResult> {
         let cmd = parse_one(&sql)?;
         let owned;
-        let tx = match &self.transaction {
-            Some(tx) => tx,
-            None => {
-                owned = engine.begin(Access::Snapshot).await?.1;
+        // Preparing a foreign_keys assignment can mutate a Turso connection.
+        let tx = match (&self.transaction, foreign_keys_assignment(&cmd)?) {
+            (Some(tx), None) => tx,
+            _ => {
+                owned = engine.begin(Access::Snapshot, self.foreign_keys).await?.1;
                 &owned
             }
         };

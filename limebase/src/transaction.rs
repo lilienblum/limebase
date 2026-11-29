@@ -5,6 +5,13 @@ use turso::{IntoParams, Row};
 use crate::{Error, Receipt, Result, Transaction};
 
 impl Transaction {
+    pub(crate) async fn enable_foreign_keys(&self) -> Result<()> {
+        self.connection
+            .execute("PRAGMA foreign_keys = ON", ())
+            .await?;
+        Ok(())
+    }
+
     fn note_sql_error(&self, error: &turso::Error) {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(writer) = &self.concurrent {

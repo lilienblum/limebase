@@ -89,7 +89,7 @@ impl<'db> ExclusiveGroup<'db> {
         self.pending = Some(receipt);
         let tx = self
             .snapshot
-            .transaction(self.db.clone(), &self.history, receipt)
+            .transaction(self.db.clone(), &self.history, receipt, false)
             .await?;
         if let Some(starting_checkpoint) = self.canonical_parent.take() {
             // Never install a pipelined, unpublished parent into the shared cursor.

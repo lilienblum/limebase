@@ -4,7 +4,7 @@ use anyhow::{Result, anyhow, bail, ensure};
 use libsql_hrana::proto as p;
 use turso::{Value, params::Params};
 use turso_parser::{
-    ast::{Cmd, PragmaBody, Stmt},
+    ast::{Cmd, Expr, Literal, PragmaBody, Stmt},
     lexer::Lexer,
     parser::Parser,
     token::TokenType,
@@ -53,7 +53,8 @@ pub(super) fn statement_access(cmd: &Cmd) -> Result<Access> {
             })
         }
         Stmt::Pragma { name, body: None }
-            if name.name.as_str().eq_ignore_ascii_case("schema_version") =>
+            if name.name.as_str().eq_ignore_ascii_case("schema_version")
+                || name.name.as_str().eq_ignore_ascii_case("foreign_keys") =>
         {
             Ok(Access::Snapshot)
         }
@@ -74,6 +75,38 @@ pub(super) fn statement_access(cmd: &Cmd) -> Result<Access> {
         | Stmt::DropIndex { .. }
         | Stmt::DropTrigger { .. } => Ok(Access::Exclusive),
         _ => bail!("this statement is unsupported by the Limebase SQL service"),
+    }
+}
+
+pub(super) fn foreign_keys_assignment(cmd: &Cmd) -> Result<Option<bool>> {
+    let Stmt::Pragma {
+        name,
+        body: Some(PragmaBody::Equals(expr) | PragmaBody::Call(expr)),
+    } = cmd.stmt()
+    else {
+        return Ok(None);
+    };
+    if !name.name.as_str().eq_ignore_ascii_case("foreign_keys") {
+        return Ok(None);
+    }
+    ensure!(
+        name.db_name
+            .as_ref()
+            .is_none_or(|db| db.as_str().eq_ignore_ascii_case("main")),
+        "unknown database for PRAGMA foreign_keys"
+    );
+    let value = match expr.as_ref() {
+        Expr::Name(name) | Expr::Id(name) => name.as_str(),
+        Expr::Literal(Literal::Keyword(s) | Literal::Numeric(s)) => s,
+        Expr::Literal(Literal::String(s)) => s.trim_matches('\''),
+        Expr::Literal(Literal::True) => return Ok(Some(true)),
+        Expr::Literal(Literal::False) => return Ok(Some(false)),
+        _ => bail!("expected a boolean for PRAGMA foreign_keys"),
+    };
+    match value.to_ascii_lowercase().as_str() {
+        "on" | "true" | "yes" | "1" => Ok(Some(true)),
+        "off" | "false" | "no" | "0" => Ok(Some(false)),
+        _ => bail!("expected a boolean for PRAGMA foreign_keys"),
     }
 }
 

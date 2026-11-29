@@ -92,7 +92,7 @@ impl Database {
 
     /// Rebuild the latest published state into a new private Turso I/O backend.
     pub async fn begin(&self) -> Result<Transaction> {
-        self.open_with_cache(None).await
+        self.open_with_cache(None, false).await
     }
 
     #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
@@ -103,9 +103,9 @@ impl Database {
         Ok(head)
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(any(feature = "cluster", test), not(target_arch = "wasm32")))]
     pub(crate) async fn begin_cached_read(&self, cache: &ReadCache) -> Result<Transaction> {
-        self.open_with_cache(Some(cache)).await
+        self.open_with_cache(Some(cache), false).await
     }
 
     #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
@@ -129,8 +129,12 @@ impl Database {
         reader.begin_cached_read(cache).await
     }
 
-    async fn open_with_cache(&self, cache: Option<&ReadCache>) -> Result<Transaction> {
-        let result = self.load_snapshot(cache).await;
+    pub(crate) async fn open_with_cache(
+        &self,
+        cache: Option<&ReadCache>,
+        foreign_keys: bool,
+    ) -> Result<Transaction> {
+        let result = self.load_snapshot(cache, foreign_keys).await;
         if let Some(ready) = &self.replica_ready
             && result
                 .as_ref()
@@ -141,15 +145,23 @@ impl Database {
         result
     }
 
-    async fn load_snapshot(&self, cache: Option<&ReadCache>) -> Result<Transaction> {
+    async fn load_snapshot(
+        &self,
+        cache: Option<&ReadCache>,
+        foreign_keys: bool,
+    ) -> Result<Transaction> {
         if let Some(pinned) = &self.pinned_history {
-            return self.transaction_for(&mut (**pinned).clone(), cache).await;
+            return self
+                .transaction_for(&mut (**pinned).clone(), cache, foreign_keys)
+                .await;
         }
         let (starting_checkpoint, mut history) = self.scan_history(&self.read_cache).await?;
         if self.replica_ready.is_some() && history.last().is_none() {
             return Err(Error::ReplicaWarming);
         }
-        let tx = self.transaction_for(&mut history, cache).await?;
+        let tx = self
+            .transaction_for(&mut history, cache, foreign_keys)
+            .await?;
         self.remember_snapshot(starting_checkpoint, history).await;
         Ok(tx)
     }
@@ -268,13 +280,14 @@ impl Database {
     }
 
     pub(super) async fn restore_transaction(&self, history: &mut History) -> Result<Transaction> {
-        self.transaction_for(history, None).await
+        self.transaction_for(history, None, false).await
     }
 
     async fn transaction_for(
         &self,
         history: &mut History,
         cache: Option<&ReadCache>,
+        foreign_keys: bool,
     ) -> Result<Transaction> {
         let receipt = Receipt {
             revision: history
@@ -292,7 +305,9 @@ impl Database {
             } else {
                 SnapshotEngine::open(&db, history, receipt.id).await?
             };
-        snapshot.transaction(db, history, receipt).await
+        snapshot
+            .transaction(db, history, receipt, foreign_keys)
+            .await
     }
 
     pub(super) fn working_image(
@@ -360,6 +375,7 @@ impl SnapshotEngine {
         db: Database,
         history: &History,
         receipt: Receipt,
+        foreign_keys: bool,
     ) -> Result<Transaction> {
         // Turso serializes connect() and can fault an encrypted page while
         // opening the connection. Do not pin a runtime worker behind its lock.
@@ -371,10 +387,7 @@ impl SnapshotEngine {
         };
         #[cfg(target_arch = "wasm32")]
         let connection = self.engine.connect()?;
-        // Private SQL scratch data belongs to this connection, including temporary tables.
-        connection.execute("PRAGMA temp_store = MEMORY", ()).await?;
-        connection.execute("BEGIN", ()).await?;
-        Ok(Transaction {
+        let tx = Transaction {
             db,
             connection,
             #[cfg(not(target_arch = "wasm32"))]
@@ -382,6 +395,15 @@ impl SnapshotEngine {
             image: self.image.clone(),
             parent: history.last().map(|record| record.receipt),
             receipt,
-        })
+        };
+        // Each snapshot gets a fresh connection, even when its engine is cached.
+        tx.connection
+            .execute("PRAGMA temp_store = MEMORY", ())
+            .await?;
+        if foreign_keys {
+            tx.enable_foreign_keys().await?;
+        }
+        tx.connection.execute("BEGIN", ()).await?;
+        Ok(tx)
     }
 }
