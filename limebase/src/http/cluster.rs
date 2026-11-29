@@ -221,7 +221,7 @@ impl ClusterSql {
 
     async fn forward(
         &self,
-        mut peer: Url,
+        peer: Url,
         mode: SqlEndpoint,
         path: &str,
         headers: &HeaderMap,
@@ -231,8 +231,9 @@ impl ClusterSql {
             return Err(unavailable());
         }
         // Axum strips nested mounts. Forward the same connection profile beneath the peer URL.
+        let mut endpoint = peer.clone();
         {
-            let mut segments = peer.path_segments_mut().expect("HTTP base URL");
+            let mut segments = endpoint.path_segments_mut().expect("HTTP base URL");
             segments.pop_if_empty();
             if mode == SqlEndpoint::Replica {
                 segments.push("replica");
@@ -242,7 +243,7 @@ impl ClusterSql {
         let mut request = self
             .cluster
             .sql_client()
-            .post(peer)
+            .post(endpoint)
             .header(FORWARDED, "1")
             .body(body);
         for name in [
@@ -254,12 +255,19 @@ impl ClusterSql {
                 request = request.header(name, value);
             }
         }
-        let upstream = request.send().await.map_err(|_| {
+        let unconfirmed = || {
             (
                 StatusCode::BAD_GATEWAY,
                 "peer request failed; write outcome may be unknown".into(),
             )
-        })?;
+        };
+        let upstream = tokio::select! {
+            biased;
+            reply = request.send() => reply.map_err(|_| unconfirmed())?,
+            _ = self.cluster.wait_for_writer_handoff(&peer), if mode == SqlEndpoint::Leader => {
+                return Err(unconfirmed());
+            }
+        };
         let status = upstream.status();
         let content_type = upstream.headers().get(header::CONTENT_TYPE).cloned();
         let revision = upstream.headers().get(COMMIT_REVISION).cloned();

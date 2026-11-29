@@ -566,6 +566,29 @@ impl Cluster {
         &self.0.state.control().sql_client
     }
 
+    /// A forwarded request can outlive the leader that received it. Wait for a
+    /// newer epoch only after observing the target as owner. A cold proxy can
+    /// legitimately discover the new route before its own lease view catches up.
+    #[cfg(feature = "http")]
+    pub(crate) async fn wait_for_writer_handoff(&self, target: &Url) {
+        let mut roles = self.0.state.elected.subscribe();
+        let epoch = match roles
+            .wait_for(|role| role.leader.as_ref() == Some(target) && role.epoch.is_some())
+            .await
+        {
+            Ok(role) => role.epoch.expect("observed a writer epoch"),
+            Err(_) => return,
+        };
+        // A failed probe can temporarily clear the view. Only a confirmed
+        // successor retires an otherwise healthy in-flight SQL request.
+        let _ = roles
+            .wait_for(|role| {
+                role.epoch
+                    .is_some_and(|next| next.revision > epoch.revision)
+            })
+            .await;
+    }
+
     /// Resolve a leader request. A local writer proves it still owns the bucket
     /// epoch. Callers forwarding to a peer must let that peer check ownership.
     pub async fn route(&self) -> Result<Route> {
