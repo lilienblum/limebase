@@ -145,6 +145,12 @@ PostgreSQL used `fsync=on`, `full_page_writes=on` and `synchronous_standby_names
 
 Each PostgreSQL run timed 64 orders with one shopper and 256 with 16. The driver checked rollback, individual orders and line items, stock and points. Both standbys replayed and matched all four primary tables after each run. The fast primary-local trials were short bursts. This experiment measured healthy writes and excluded failover. [PostgreSQL trials](benchmarks/postgres-peer-80ms-2026-11-29.csv) · [Limebase durable trials](benchmarks/quorum-vs-leader-disk-80ms-2026-11-29.csv) · [Limebase async admission trials](benchmarks/async-admission-80ms-2026-11-29.csv)
 
+#### Where a quorum write spends its time
+
+With SQL bypassed, 16 clients sent independent 16 KiB values directly to the writer's Raft log. Three fresh Docker clusters committed a median of **79.3 records/s at 223 ms p95** with 80 ms of added peer RTT. Packing 16 records into one proposal, with the same 16 records outstanding, reached **82.8 records/s at 215 ms p95**. The batches were ready before timing began. These rates exclude SQL execution, transaction conflicts and the time to form a batch. After each run the test destroyed the writer's volume with the archive offline and read back all 1,337 acknowledged keys, values and revisions from the surviving cluster. [Per-trial data](benchmarks/quorum-proposals-80ms-2026-11-29.csv)
+
+A separate relay trace followed 24 serial 16 KiB proposals. The median client observed 183 ms end to end. Across those proposals, the median time from client submission to the data reaching the first responding peer's relay was 83 ms. The relay then took 93 ms to receive and return the follower's reply, including the injected delay. The remaining time from relay completion to client completion had a median of 6 ms. This locates a wait before sending the data. The trace does not identify which operation held up that send.
+
 ### Writes across simulated regions
 
 The shopping client runs on the Docker host. It sends a two-item order either to the elected writer or to the same follower throughout a run. Every advertised voter URL passes through an HTTP relay. A relay waits half the configured delay before forwarding a request and half before returning its response headers. Connections stay open across requests. This isolates the cost of sequential peer round trips. All voters share one physical SSD. TLS handshakes, WAN jitter, bandwidth limits and delays on individual streaming body chunks are outside this experiment.
