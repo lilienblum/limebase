@@ -145,7 +145,7 @@ impl ClusterSql {
                 ));
             }
             if let Some(baton) = baton
-                && let Some(revision) = self.local.pinned_revision(baton)?
+                && let Some((revision, db)) = self.local.pinned_snapshot(baton)?
             {
                 if revision < minimum {
                     return Err((
@@ -153,9 +153,20 @@ impl ClusterSql {
                         "open transaction predates the requested revision".into(),
                     ));
                 }
+                // A pipeline can end this transaction and read again. Use the live
+                // journal for those reads once it has caught up to the pinned source.
+                let db = if self
+                    .cluster
+                    .local_position()
+                    .is_some_and(|p| p.revision >= revision)
+                {
+                    self.cluster.local_database()
+                } else {
+                    db
+                };
                 return Ok(Destination::Here(
                     self.local.replica_request(
-                        self.cluster.local_database(),
+                        db,
                         None,
                         self.cluster
                             .replica_baton_prefix()

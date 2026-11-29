@@ -75,6 +75,83 @@ async fn foreign_key_checks_serialize_parent_deletes_with_child_inserts() -> Res
 }
 
 #[tokio::test]
+async fn deferred_foreign_key_commit_can_be_repaired_or_rolled_back() -> Result<()> {
+    let engine = engine();
+    let mut writer = Session::default();
+    let mut observer = Session::default();
+    let sql = |text: &str| p::Stmt::new(text, true);
+    for statement in [
+        "CREATE TABLE parents(id INTEGER PRIMARY KEY)",
+        "CREATE TABLE children(pid REFERENCES parents(id) DEFERRABLE INITIALLY DEFERRED)",
+        "PRAGMA foreign_keys=ON",
+    ] {
+        writer.execute(&engine, sql(statement)).await?;
+    }
+    writer.take_committed_receipt();
+    for finish in ["ROLLBACK", "COMMIT"] {
+        writer.execute(&engine, sql("BEGIN")).await?;
+        writer
+            .execute(&engine, sql("INSERT INTO children VALUES (17)"))
+            .await?;
+        let error = writer.execute(&engine, sql("COMMIT")).await.unwrap_err();
+        assert!(error.to_string().contains("FOREIGN KEY constraint failed"));
+        assert!(!writer.autocommit());
+        assert!(writer.take_committed_receipt().is_none());
+        let children = || sql("SELECT pid FROM children");
+        assert_eq!(writer.execute(&engine, children()).await?.rows.len(), 1);
+        assert!(observer.execute(&engine, children()).await?.rows.is_empty());
+        let insert_parent = || sql("INSERT INTO parents VALUES (17)");
+        let busy = observer
+            .execute(&engine, insert_parent())
+            .await
+            .unwrap_err();
+        assert_eq!(super::hrana::sql_error(busy).code, "SQLITE_BUSY");
+        if finish == "COMMIT" {
+            writer.execute(&engine, insert_parent()).await?;
+        }
+        writer.execute(&engine, sql(finish)).await?;
+        assert!(writer.autocommit());
+        assert_eq!(
+            writer.take_committed_receipt().is_some(),
+            finish == "COMMIT"
+        );
+        let rows = observer.execute(&engine, children()).await?.rows;
+        assert_eq!(rows.len(), usize::from(finish == "COMMIT"));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn private_commit_with_a_publication_conflict_releases_the_session() -> Result<()> {
+    let engine = engine();
+    let mut stale = Session::default();
+    let mut winner = Session::default();
+    let sql = |text: &str| p::Stmt::new(text, true);
+    winner
+        .execute(&engine, sql("CREATE TABLE ledger(id)"))
+        .await?;
+    stale.execute(&engine, sql("BEGIN DEFERRED")).await?;
+    winner
+        .execute(&engine, sql("INSERT INTO ledger VALUES (1)"))
+        .await?;
+    stale
+        .execute(&engine, sql("INSERT INTO ledger VALUES (2)"))
+        .await?;
+    let error = stale.execute(&engine, sql("COMMIT")).await.unwrap_err();
+    assert_eq!(super::hrana::sql_error(error).code, "SQLITE_BUSY");
+    assert!(stale.autocommit());
+    assert!(stale.take_committed_receipt().is_none());
+    let rows = stale
+        .execute(&engine, sql("SELECT id FROM ledger"))
+        .await?
+        .rows;
+    assert!(
+        matches!(rows.as_slice(), [row] if matches!(row.values[0], p::Value::Integer { value: 1 }))
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn exclusive_batches_queue_only_for_the_duration_of_a_batch() -> Result<()> {
     let engine = engine();
     engine

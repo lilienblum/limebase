@@ -195,13 +195,17 @@ impl Server {
         })
     }
 
-    pub(crate) fn pinned_revision(&self, baton: &str) -> Result<Option<u64>, Failure> {
+    fn pinned_snapshot(&self, baton: &str) -> Result<Option<(u64, crate::Database)>, Failure> {
         self.sessions
             .lock()
             .unwrap()
             .get(baton)
             .filter(|(expiry, _)| live(*expiry))
-            .map(|(_, session)| session.snapshot_revision())
+            .map(|(_, session)| {
+                session
+                    .snapshot()
+                    .map(|(revision, db)| (revision, db.clone()))
+            })
             .ok_or((StatusCode::BAD_REQUEST, "invalid or expired baton".into()))
     }
 

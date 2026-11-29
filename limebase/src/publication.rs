@@ -99,12 +99,21 @@ impl Database {
 }
 
 impl Transaction {
-    pub(super) async fn prepare(self) -> Result<PreparedCommit> {
+    pub(super) async fn commit_private_sql(&self) -> Result<()> {
         if self.db.is_read_only() {
             return Err(Error::ReadOnly);
         }
         // Turso's COMMIT is private. The public commit point is the slot PUT below.
         self.connection.execute("COMMIT", ()).await?;
+        Ok(())
+    }
+
+    pub(super) async fn prepare(self) -> Result<PreparedCommit> {
+        self.commit_private_sql().await?;
+        self.prepare_committed().await
+    }
+
+    pub(super) async fn prepare_committed(self) -> Result<PreparedCommit> {
         self.checkpoint_wal().await?;
         let payload = self.image.commit_payload(self.parent)?;
         self.prepare_payload(payload).await

@@ -3,7 +3,7 @@ import { rm } from "node:fs/promises";
 import { onTestFinished, test } from "bun:test";
 import { fixedFixture } from "./fixed-fixture";
 import { clusterWorkspace, execute, nodeAddresses } from "./cluster-scenarios";
-import { buildTestServer, eventually } from "./fixtures";
+import { authToken, buildTestServer, eventually } from "./fixtures";
 import { waitForArchive, withArchive } from "./archive-fixture";
 
 buildTestServer();
@@ -146,6 +146,40 @@ test(
   120_000,
 );
 
+// A replica can read from different verified sources before and after COMMIT.
+async function readAcrossCommit(
+  url: string,
+  baton: string,
+  sql: string,
+  minimum: string,
+) {
+  const resume = () =>
+    fetch(url + "/replica/v2/pipeline", {
+      method: "POST",
+      headers: {
+        authorization: "Bearer " + authToken,
+        "content-type": "application/json",
+        "x-limebase-min-revision": minimum,
+      },
+      body: JSON.stringify({
+        baton,
+        requests: [sql, "COMMIT", sql, "DELETE FROM marker"].map((sql) => ({
+          type: "execute",
+          stmt: { sql },
+        })),
+      }),
+    });
+  const reply = await resume();
+  assert.equal(reply.status, 200);
+  const { results } = await reply.json();
+  assert.equal(results[1].type, "ok");
+  assert.equal(results[3].error.code, "SQLITE_READONLY");
+  assert.equal((await resume()).status, 400);
+  return [results[0], results[2]].map(
+    (entry) => entry.response.result.rows[0][0].value,
+  );
+}
+
 test(
   "an ordinary read refreshes a lagging replica while history replay is blocked",
   () =>
@@ -155,15 +189,33 @@ test(
       const writer = await pair.startWriter();
       let replica = await pair.startReplica();
       await eventually(() => execute(writer.url, "SELECT 1"));
-      const anchor = await execute(
+      const first = await execute(
         writer.url,
         "CREATE TABLE marker AS SELECT 1 AS n",
       );
-      await eventually(async () =>
-        assert.equal(
-          (await status(replica.url)).applied_revision,
-          Number(anchor.revision),
+      const waitApplied = (revision: string) =>
+        eventually(async () =>
+          assert.equal(
+            (await status(replica.url)).applied_revision,
+            Number(revision),
+          ),
+        );
+      await waitApplied(first.revision!);
+      const pinned = await execute(replica.url, "BEGIN TRANSACTION READONLY", {
+        read: "replica",
+        minimum: first.revision!,
+      });
+      assert(pinned.baton);
+      const anchor = await execute(writer.url, "UPDATE marker SET n=2");
+      await waitApplied(anchor.revision!);
+      assert.deepEqual(
+        await readAcrossCommit(
+          replica.url,
+          pinned.baton,
+          "SELECT n FROM marker",
+          first.revision!,
         ),
+        ["1", "2"],
       );
       await replica.stop("SIGKILL");
       const catalog = await execute(writer.url, createCatalog);
@@ -176,6 +228,29 @@ test(
       assert.equal(refreshed.archive_read_revision, Number(catalog.revision));
       assert.equal(refreshed.applied_revision, Number(anchor.revision));
       assert(gate.counts.ranged > 0);
+
+      const minimum = catalog.revision!;
+      const { baton } = await execute(
+        replica.url,
+        "BEGIN TRANSACTION READONLY",
+        {
+          read: "replica",
+          minimum,
+        },
+      );
+      assert(baton);
+      await assert.rejects(
+        execute(replica.url, lookup, {
+          read: "replica",
+          baton,
+          minimum: String(Number(minimum) + 1),
+        }),
+        /HTTP 409/,
+      );
+      assert.deepEqual(
+        await readAcrossCommit(replica.url, baton, lookup, minimum),
+        ["item-42", "item-42"],
+      );
       await replica.stop("SIGKILL");
     }),
   90_000,

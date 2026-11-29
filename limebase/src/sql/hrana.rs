@@ -14,6 +14,11 @@ pub fn sql_error(err: anyhow::Error) -> p::Error {
         Some(crate::Error::ReadOnly) => "SQLITE_READONLY",
         Some(crate::Error::Conflict(_)) => "SQLITE_BUSY",
         Some(crate::Error::Sql(error)) if crate::sql::is_write_conflict(error) => "SQLITE_BUSY",
+        Some(crate::Error::Sql(error))
+            if matches!(super::statement_error(error), turso::Error::Constraint(_)) =>
+        {
+            "SQLITE_CONSTRAINT"
+        }
         Some(crate::Error::OutcomeUnknown { .. }) => "COMMIT_OUTCOME_UNKNOWN",
         _ if err.is::<super::TransactionAborted>() => "TRANSACTION_CLOSED",
         _ if err.to_string() == "database is busy" => "SQLITE_BUSY",

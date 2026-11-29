@@ -1,4 +1,6 @@
 /target/
 /limebase-data/
+/limebase-checkpoint-index/
+/replica/
 /.limebase-demo/
 /.env

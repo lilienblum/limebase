@@ -247,7 +247,10 @@ async fn failed_guarded_dml_preserves_rollback_and_open_session() -> Result<()> 
         .execute(&engine, &mut session)
         .await;
         assert!(result.step_results[..2].iter().all(Option::is_some));
-        assert_eq!(result.step_errors[2].as_ref().unwrap().code, "SQL_ERROR");
+        assert_eq!(
+            result.step_errors[2].as_ref().unwrap().code,
+            "SQLITE_CONSTRAINT"
+        );
         assert!(result.step_results[3].is_none() && result.step_errors[3].is_none());
         assert_eq!(session.autocommit(), rollback_on_error);
         assert!(session.take_committed_receipt().is_none());

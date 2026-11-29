@@ -75,6 +75,30 @@ test("libSQL client commits a batch and rolls back a failed batch", async () => 
   expect(await bodies(client)).toEqual(["one", "two"]);
 });
 
+test("libSQL client receives insert rowids even when the value repeats", async () => {
+  const { start } = await workspace("libsql-rowids");
+  const client = connect((await start([])).url);
+  await client.batch([
+    createNotes,
+    "CREATE TABLE tags (id INTEGER PRIMARY KEY)",
+  ]);
+  const tx = await client.transaction("write");
+  const [zero, first, repeated, returning, skipped] = await tx.batch([
+    insert(0, "zero"),
+    insert(1, "one"),
+    "INSERT INTO tags DEFAULT VALUES",
+    "INSERT OR REPLACE INTO tags VALUES (1) RETURNING id",
+    "INSERT OR IGNORE INTO tags VALUES (1)",
+  ]);
+  await tx.commit();
+  expect(
+    [zero, first, repeated, returning].map((r) => r.lastInsertRowid),
+  ).toEqual([0n, 1n, 1n, 1n]);
+  expect(returning.rows[0].id).toBe(1);
+  expect(skipped.rowsAffected).toBe(0);
+  expect(skipped.lastInsertRowid).toBeUndefined();
+});
+
 async function migrationDatabase() {
   const { start } = await workspace("libsql-migrate");
   const { url } = await start([]);
@@ -161,6 +185,7 @@ test("libSQL client rolls back a failed DDL and DML migration", async () => {
     ]),
   ).rejects.toMatchObject({
     statementIndex: rebuildAuthors.length + 1,
+    code: "SQLITE_CONSTRAINT",
     message: expect.stringMatching(/UNIQUE constraint failed/i),
   });
   expect(await migrationState(url)).toEqual(before);
@@ -221,9 +246,12 @@ test("libSQL client cannot write through an automatically rolled back transactio
 
   const active = await writer.transaction("write");
   await active.execute(insert(4, "before conflict"));
-  await expect(active.execute(insert(1, "duplicate"))).rejects.toThrow(
-    /UNIQUE constraint failed/i,
-  );
+  await expect(
+    active.execute("INSERT INTO notes VALUES (1, 'duplicate') RETURNING id"),
+  ).rejects.toMatchObject({
+    code: "SQLITE_CONSTRAINT",
+    message: expect.stringMatching(/UNIQUE constraint failed/i),
+  });
   await active.execute(insert(5, "after conflict"));
   await active.commit();
   expect(await bodies(writer)).toEqual([

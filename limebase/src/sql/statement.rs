@@ -200,6 +200,11 @@ pub(super) async fn run_statement(
     want_rows: bool,
     output: &mut impl ResultRows,
 ) -> Result<p::StmtResult> {
+    // A successful insert can have rowid zero or repeat the previous table's rowid.
+    let last_insert_rowid = |affected: u64| {
+        (affected > 0 && matches!(cmd, Cmd::Stmt(Stmt::Insert { .. })))
+            .then(|| tx.connection.last_insert_rowid())
+    };
     let returning = match cmd {
         Cmd::Stmt(Stmt::Insert { returning, .. } | Stmt::Delete { returning, .. }) => {
             !returning.is_empty()
@@ -213,7 +218,9 @@ pub(super) async fn run_statement(
         return Ok(p::StmtResult {
             cols: columns(result.columns()),
             affected_row_count: result.rows_affected(),
-            last_insert_rowid: result.last_insert_rowid(),
+            last_insert_rowid: result
+                .last_insert_rowid()
+                .or_else(|| last_insert_rowid(result.rows_affected())),
             ..Default::default()
         });
     }
@@ -222,7 +229,6 @@ pub(super) async fn run_statement(
     if savepoint {
         tx.execute("SAVEPOINT limebase_returning", ()).await?;
     }
-    let before = tx.connection.last_insert_rowid();
     let mut statement_finished = false;
     let response = async {
         let mut rows = tx.query(sql, params).await?;
@@ -246,7 +252,6 @@ pub(super) async fn run_statement(
         drop(rows);
         statement_finished = true;
         encoded?;
-        let after = tx.connection.last_insert_rowid();
         let affected_row_count = if returning {
             // Turso reports zero changes for a statement with result columns.
             let result = tx.run("SELECT changes()", ()).await?;
@@ -261,7 +266,7 @@ pub(super) async fn run_statement(
         Ok(p::StmtResult {
             cols,
             affected_row_count,
-            last_insert_rowid: (after != before).then_some(after),
+            last_insert_rowid: last_insert_rowid(affected_row_count),
             ..Default::default()
         })
     }

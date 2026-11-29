@@ -242,6 +242,25 @@ impl Engine {
 }
 
 impl Session {
+    async fn commit_dirty(&mut self, tx: Transaction, permit: Option<WriterPermit>) -> Result<()> {
+        let receipt = if tx.concurrent.is_some() {
+            tx.commit().await?
+        } else {
+            if let Err(error) = tx.commit_private_sql().await {
+                // A deferred FK violation leaves the transaction open for a repair or ROLLBACK.
+                if tx.is_active().unwrap_or(false) {
+                    self.transaction = Some(tx);
+                    self.writer = permit;
+                    self.dirty = true;
+                }
+                return Err(error.into());
+            }
+            tx.prepare_committed().await?.publish().await?
+        };
+        self.record_commit(receipt);
+        Ok(())
+    }
+
     fn record_commit(&mut self, receipt: crate::Receipt) {
         self.committed_revision = Some(receipt.revision);
         self.committed_id = Some(receipt.id);
@@ -256,9 +275,13 @@ impl Session {
     }
 
     pub fn snapshot_revision(&self) -> Option<u64> {
+        self.snapshot().map(|(revision, _)| revision)
+    }
+
+    pub(crate) fn snapshot(&self) -> Option<(u64, &Database)> {
         self.transaction
             .as_ref()
-            .map(|tx| tx.receipt().revision - 1)
+            .map(|tx| (tx.receipt().revision - 1, &tx.db))
     }
 
     pub fn autocommit(&self) -> bool {
@@ -360,10 +383,10 @@ impl Session {
                     .transaction
                     .take()
                     .ok_or_else(|| anyhow!("no transaction is active"))?;
-                let _permit = self.writer.take();
+                let permit = self.writer.take();
                 let dirty = std::mem::take(&mut self.dirty);
                 if matches!(cmd, Cmd::Stmt(Stmt::Commit { .. })) && dirty {
-                    self.record_commit(tx.commit().await?);
+                    self.commit_dirty(tx, permit).await?;
                 } else {
                     tx.rollback().await?;
                 }
@@ -467,30 +490,27 @@ fn missing_imported_sequence(error: &anyhow::Error) -> bool {
     let Some(crate::Error::Sql(error)) = error.downcast_ref::<crate::Error>() else {
         return false;
     };
-    let mut cause = error;
-    while let turso::Error::BatchStatementFailed { error, .. } = cause {
-        cause = error;
-    }
-    matches!(cause, turso::Error::Error(message) if message.starts_with(
+    matches!(statement_error(error), turso::Error::Error(message) if message.starts_with(
         "Internal error: missing backing table for sequence \"__turso_internal_autoincrement_"
     ))
 }
 
+fn statement_error(mut err: &turso::Error) -> &turso::Error {
+    while let turso::Error::BatchStatementFailed { error, .. } = err {
+        err = error;
+    }
+    err
+}
+
 /// Turso 0.8.4 exposes its row conflict through the generic SQL error variant.
 pub(crate) fn is_write_conflict(error: &turso::Error) -> bool {
-    match error {
+    match statement_error(error) {
         turso::Error::Busy(_) | turso::Error::BusySnapshot(_) => true,
-        turso::Error::BatchStatementFailed { error, .. } => is_write_conflict(error),
-        _ => is_row_conflict(error),
+        cause => is_row_conflict(cause),
     }
 }
 
 pub(crate) fn is_row_conflict(error: &turso::Error) -> bool {
-    match error {
-        turso::Error::Error(message) => {
-            message == &turso::core::LimboError::WriteWriteConflict.to_string()
-        }
-        turso::Error::BatchStatementFailed { error, .. } => is_row_conflict(error),
-        _ => false,
-    }
+    matches!(statement_error(error), turso::Error::Error(message)
+        if message == &turso::core::LimboError::WriteWriteConflict.to_string())
 }
