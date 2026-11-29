@@ -28,7 +28,7 @@ pub(super) enum Outcome {
 struct Job {
     batch: Batch,
     commit: usize,
-    head: Option<crate::snapshot::RoutedHead>,
+
     reply: oneshot::Sender<Outcome>,
     publishing: Arc<Mutex<Option<Receipt>>>,
 }
@@ -81,13 +81,7 @@ impl Queue {
         sender
     }
 
-    pub(super) async fn execute(
-        &self,
-        engine: &Engine,
-        batch: Batch,
-        commit: usize,
-        head: Option<crate::snapshot::RoutedHead>,
-    ) -> Outcome {
+    pub(super) async fn execute(&self, engine: &Engine, batch: Batch, commit: usize) -> Outcome {
         let Ok(place) = engine.batch_waiters.try_acquire() else {
             return Outcome::Busy(batch);
         };
@@ -105,7 +99,6 @@ impl Queue {
         let (reply, response) = oneshot::channel();
         let publishing = Arc::new(Mutex::new(None));
         if let Err(job) = channel.send(Job {
-            head,
             batch,
             commit,
             reply,
@@ -184,10 +177,7 @@ async fn run(
             warm = None;
             continue;
         };
-        let Ok(Some(mut group)) = db
-            .try_publication_group(warm.take(), job.head.as_ref())
-            .await
-        else {
+        let Ok(mut group) = db.publication_group(warm.take()).await else {
             let _ = job.reply.send(Outcome::Direct(job.batch));
             continue;
         };
@@ -299,13 +289,6 @@ async fn reply_after_publication(
     for (index, (job, mut result, receipt)) in staged.into_iter().enumerate() {
         let outcome = match &publication {
             Ok(()) => Outcome::Finished(result, Some(receipt)),
-            Err(error)
-                if job.head.is_some() && matches!(error.as_ref(), crate::Error::Conflict(_)) =>
-            {
-                // A commit between routing and SQL won this create. Re-execute
-                // against its canonical result before returning any row counts.
-                Outcome::Direct(job.batch)
-            }
             Err(error)
                 if index > 0 && !matches!(error.as_ref(), crate::Error::OutcomeUnknown { .. }) =>
             {

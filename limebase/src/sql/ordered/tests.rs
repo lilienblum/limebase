@@ -367,7 +367,6 @@ async fn successor_stages_behind_blocked_flush_and_waits_for_its_result() -> Res
             let batch = plain(sql);
             let (reply, receive) = oneshot::channel();
             let job = super::Job {
-                head: None,
                 commit: batch.groupable_commit().unwrap(),
                 batch,
                 reply,

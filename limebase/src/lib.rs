@@ -27,31 +27,24 @@
 #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
 pub mod cluster;
 #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
-mod quorum;
-#[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
 pub use cluster::ClusterConfig;
 #[cfg(all(feature = "http", not(target_arch = "wasm32")))]
 pub mod http;
 #[cfg(all(feature = "http", not(target_arch = "wasm32")))]
-pub use http::{Limebase, LimebaseConfig};
+pub use http::{DatabaseConfig, Limebase, LimebaseConfig};
 #[cfg(not(target_arch = "wasm32"))]
 pub mod sql;
 
 mod checkpoint_blocks;
 mod checkpoint_index;
 mod cleanup;
-mod cluster_lease;
 mod commit_group;
 pub use cleanup::CleanupReport;
-pub use cluster_lease::{
-    ClusterDirectory, ClusterElection, ClusterElectionStatus, ClusterLeadership, ClusterMember,
-};
 mod image;
 #[cfg(not(target_arch = "wasm32"))]
 mod local_publication;
 #[cfg(not(target_arch = "wasm32"))]
 pub use local_publication::open_local_store;
-mod ownership;
 #[cfg(not(target_arch = "wasm32"))]
 mod paged;
 mod patch;
@@ -114,11 +107,6 @@ pub enum Error {
     Io(#[from] std::io::Error),
     #[error("invalid recovery data: {0}")]
     Invalid(String),
-    #[error("writer fenced: expected epoch {expected:?}, current epoch {current:?}")]
-    Fenced {
-        expected: Option<Receipt>,
-        current: Option<Receipt>,
-    },
     #[error("another transaction committed revision {0}")]
     Conflict(u64),
     #[error("publication outcome unknown for {receipt:?}: {source}")]
@@ -157,8 +145,6 @@ struct PublicationProgress {
 pub struct Database {
     logger: Option<Arc<dyn log::Log>>,
     store: Arc<dyn ObjectStore>,
-    #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
-    quorum_store: Option<(Arc<cluster::QuorumStore>, Path)>,
     #[cfg(not(target_arch = "wasm32"))]
     local_store: Option<Arc<object_store::local::LocalFileSystem>>,
     #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
@@ -166,17 +152,11 @@ pub struct Database {
     prefix: Path,
     key: [u8; 32],
     direct_storage: Arc<tokio::sync::OnceCell<()>>,
-    writer_epoch: Option<Receipt>,
+
     #[cfg(not(target_arch = "wasm32"))]
     mvcc: Arc<tokio::sync::Mutex<std::sync::Weak<mvcc::Writer>>>,
-    cluster_leadership: Option<Arc<ClusterLeadership>>,
-    // Only the exact database epoch restored from the archive may be superseded
-    // by a fresh quorum's first lease, whose term counter starts over.
-    restored_epoch: Arc<OnceLock<Option<Receipt>>>,
     publications: Arc<PublicationProgress>,
-    #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
-    frozen_groups: Option<commit_group::Directory>,
-    admission: Arc<tokio::sync::RwLock<()>>,
+
     read_only: bool,
     pinned_history: Option<Arc<History>>,
     replica_ready: Option<Arc<replica::ReplicaReadiness>>,
@@ -186,29 +166,13 @@ pub struct Database {
     track_uploads: bool,
     paged: bool,
     read_cache: Arc<Mutex<History>>,
-    epoch_cache: Arc<Mutex<History>>,
+    head_cache: Arc<Mutex<History>>,
     read_cache_bytes: usize,
     index_blocks: Arc<Mutex<checkpoint_blocks::BlockCache>>,
     checkpoint_index: Option<Arc<CheckpointIndex>>,
 }
 
 impl Database {
-    #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
-    fn on_replicated_store(&self, store: &Arc<cluster::QuorumStore>, namespace: Path) -> Self {
-        let view = object_store::prefix::PrefixStore::new(
-            store.clone() as Arc<dyn ObjectStore>,
-            namespace.clone(),
-        );
-        let mut db = Self::new(Arc::new(view), self.prefix.clone(), self.key)
-            .with_read_cache_bytes(self.read_cache_bytes);
-        db.quorum_store = Some((store.clone(), namespace));
-        db.logger.clone_from(&self.logger);
-        db.track_uploads = self.track_uploads;
-        db.paged = self.paged;
-        db.checkpoint_index = self.checkpoint_index.clone();
-        db
-    }
-
     /// Send Limebase diagnostics from this handle and its descendants to the
     /// supplied logger. Clones made before this call retain their own configuration.
     /// The logger can be called concurrently, including from background tasks.
@@ -267,8 +231,6 @@ impl Database {
         Self {
             logger: None,
             store,
-            #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
-            quorum_store: None,
             #[cfg(not(target_arch = "wasm32"))]
             local_store: None,
             #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
@@ -276,13 +238,10 @@ impl Database {
             prefix,
             key,
             direct_storage: Default::default(),
-            writer_epoch: None,
+
             #[cfg(not(target_arch = "wasm32"))]
             mvcc: Arc::default(),
-            cluster_leadership: None,
-            restored_epoch: Default::default(),
-            #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
-            frozen_groups: None,
+
             publications: Arc::new(PublicationProgress {
                 #[cfg(not(target_arch = "wasm32"))]
                 journal: Mutex::default(),
@@ -298,7 +257,7 @@ impl Database {
                 #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
                 last_inline: Mutex::default(),
             }),
-            admission: Arc::default(),
+
             read_only: false,
             pinned_history: None,
             replica_ready: None,
@@ -308,7 +267,7 @@ impl Database {
             track_uploads: false,
             paged: false,
             read_cache: Arc::default(),
-            epoch_cache: Arc::default(),
+            head_cache: Arc::default(),
             read_cache_bytes: 16 * 1024 * 1024,
             index_blocks: Arc::default(),
             checkpoint_index: None,
@@ -319,8 +278,6 @@ impl Database {
     /// file and directory sync. [`open_local_store`] can provision its durable root.
     /// Keep its path, ancestors, and managed directories in place while open.
     /// After an offline move or restore, open a fresh store at its destination.
-    /// Shared cluster elections implement conditional lease updates with
-    /// process-shared file locks and atomic rename.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn new_local(
         store: Arc<object_store::local::LocalFileSystem>,
@@ -381,8 +338,6 @@ impl Database {
 
 /// A stable SQL snapshot. Dropping a transaction discards its unpublished work.
 pub struct Transaction {
-    permit: Option<tokio::sync::OwnedRwLockReadGuard<()>>,
-    observed_epoch: Option<Receipt>,
     db: Database,
     connection: Connection,
     #[cfg(not(target_arch = "wasm32"))]
@@ -393,7 +348,6 @@ pub struct Transaction {
 }
 
 struct PreparedCommit {
-    _permit: Option<tokio::sync::OwnedRwLockReadGuard<()>>,
     db: Database,
     record: Record,
 }

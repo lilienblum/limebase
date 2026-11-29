@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { join } from "node:path";
+import { waitForArchive } from "../archive-fixture";
 import { clusterWorkspace, nodeAddresses } from "../cluster-scenarios";
 import { authToken, eventually, repo } from "../fixtures";
 import { runCommerce } from "./commerce";
@@ -58,7 +59,8 @@ export async function measure(
               };
             }
           : undefined,
-      afterVerification: async (_revision, browseSql) => {
+      afterVerification: async (revision, browseSql) => {
+        if (verifyEmptyDiskBrowse) await waitForArchive(node.url, revision);
         await node.stop("SIGKILL");
         const launch = performance.now();
         node = await start(true);
@@ -107,11 +109,14 @@ export async function measureBucket(
   storageDelay = 0,
 ) {
   const cluster = await clusterWorkspace("commerce", [], env, prefix, binary);
-  const [original, replacement] = nodeAddresses(2);
+  const [writer] = nodeAddresses(1);
   await measure(
     backend,
     async (emptyDisk = false) => {
-      const node = await cluster.startNode(emptyDisk ? replacement : original);
+      const node = await cluster.startNode(
+        writer,
+        emptyDisk ? { cwd: cluster.nodeDir(writer) + "-replacement" } : {},
+      );
       await eventually(async () => {
         assert.equal((await fetch(node.url + "/ready/leader")).status, 204);
       }, 120_000);

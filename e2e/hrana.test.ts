@@ -345,7 +345,7 @@ test("a forwarded cursor commits a named transaction and streams its results", a
   const follower = secondary + "/databases/orders";
   await startNode(primary);
   await leaderOf([writer]);
-  await startNode(secondary);
+  await startNode(secondary, { writerUrl: primary });
   expect(await leaderOf([writer, follower])).toBe(writer);
 
   const connection = hrana(follower);

@@ -222,7 +222,7 @@ impl Database {
     }
 
     pub(crate) async fn verify_replica_snapshot(&self, history: &mut History) -> Result<()> {
-        self.restore_transaction(history, None)
+        self.restore_transaction(history)
             .await?
             .run("SELECT count(*) FROM sqlite_schema", ())
             .await?;

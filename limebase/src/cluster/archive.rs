@@ -1,6 +1,6 @@
 //! R2 receives immutable publication groups in order from the authoritative
-//! disk or quorum. Restore verifies the same records and confirmed receipts.
-use std::{future::Future, sync::Arc, time::Instant};
+//! writer disk. Restore verifies the same records and confirmed receipts.
+use std::{sync::Arc, time::Instant};
 use uuid::Uuid;
 
 use anyhow::{Context, Result, ensure};
@@ -11,17 +11,17 @@ use object_store::path::Path;
 use sha2::Sha256;
 
 use super::{IDLE_INTERVAL, Shared, TICK};
-use crate::{Database, History, Receipt, Record, commit_group, storage::Payload};
+use crate::{Database, History, Record, commit_group, storage::Payload};
 
 mod fixed;
 pub(super) use fixed::{
     WriterArchiveChanged, bind_backup, bind_stream, fixed_archive_id, prepare_fixed,
-    prepare_fixed_writer, writer_proof,
+    prepare_fixed_writer, verified_read_tip, writer_proof,
 };
 
 fn signature(db: &Database, purpose: &[u8], value: &[u8]) -> Bytes {
     let mut mac = Hmac::<Sha256>::new_from_slice(&db.key).expect("32-byte database key");
-    mac.update(b"limebase/quorum-archive/v1\0");
+    mac.update(b"limebase/archive/v1\0");
     mac.update(purpose);
     mac.update(&[0]);
     mac.update(db.prefix.as_ref().as_bytes());
@@ -126,6 +126,36 @@ async fn confirmed_record(db: &Database, revision: u64) -> Result<Record> {
         .context("archive is missing its confirmed revision")?;
     verify_receipt(db, &record).await?;
     Ok(record)
+}
+
+pub(super) async fn verify_local_journal(db: &Database) -> Result<()> {
+    if db.journal_may_have_gap().await? {
+        // Only real sealed frames appear in this listing. Check their logical
+        // prefix without checkpoint hints, independent of physical group sizes.
+        let last = largest_after(db, &db.prefix.child("commits"), 0).await?;
+        let mut history = History::default();
+        db.scan_through(&mut history, last).await?;
+        ensure!(
+            history.revision() == last,
+            "gap in retained journal after revision {} before durable revision {last}",
+            history.revision()
+        );
+    }
+    Ok(())
+}
+
+/// Verify a whole physical group before exposing any of its logical records
+/// to a replica. A valid latest receipt cannot hide a missing earlier marker.
+pub(super) async fn confirmed_group_end(db: &Database, revision: u64, through: u64) -> Result<u64> {
+    let group = db
+        .canonical_group(db.store.as_ref(), revision)
+        .await?
+        .context("missing confirmed archive group")?;
+    let end = group.end();
+    ensure!(end <= through, "group exceeds confirmed archive watermark");
+    let last = Record::decode(group.member(end)?, end)?;
+    verify_receipt(db, &last).await?;
+    Ok(end)
 }
 
 const HINT_INTERVAL: u64 = 256;
@@ -321,68 +351,7 @@ async fn ensure_archive(db: &Database, name: Option<&str>, create: bool) -> Resu
     Ok(())
 }
 
-fn initialized(db: &Database, bytes: &[u8]) -> Result<()> {
-    let split = bytes
-        .len()
-        .checked_sub(32)
-        .context("short initialization marker")?;
-    let (encoded, tag) = bytes.split_at(split);
-    ensure!(
-        signature(db, b"initialized", encoded).as_ref() == tag,
-        "invalid quorum initialization marker"
-    );
-    let epoch: Option<Receipt> = serde_json::from_slice(encoded)?;
-    ensure!(
-        *db.restored_epoch.get_or_init(|| epoch) == epoch,
-        "quorum bootstrap epoch changed"
-    );
-    Ok(())
-}
-
-pub(super) async fn prepare_direct(root: &Database, db: &Database) -> Result<()> {
-    root.claim_direct_storage().await?;
-    db.claim_direct_storage().await?;
-    Ok(())
-}
-
-pub(super) async fn prepare(
-    authority: &Database,
-    archive: &Database,
-    name: Option<&str>,
-    deployment: impl Future<Output = Result<Uuid>>,
-) -> Result<()> {
-    let marker = authority.prefix.child("quorum-initialized");
-    if let Some(marker) = get_small(authority, &marker).await? {
-        return initialized(authority, &marker);
-    }
-    archive.claim_archive_storage(deployment.await?).await?;
-    ensure_archive(archive, name, true).await?;
-    let previous = restore_archive(authority, archive, false).await?;
-    let restored = previous.as_ref().map_or(0, |r| r.receipt.revision);
-    if authority
-        .record(restored.checked_add(1).context("revision overflow")?)
-        .await?
-        .is_some()
-    {
-        // Another member may have finished restoration and started serving SQL.
-        let winner = get_small(authority, &marker)
-            .await?
-            .context("unmarked quorum history extends beyond archive")?;
-        return initialized(authority, &winner);
-    }
-    let epoch = previous.as_ref().and_then(|record| record.epoch);
-    let mut bytes = serde_json::to_vec(&epoch)?;
-    bytes.extend(signature(authority, b"initialized", &bytes));
-    let bytes = Bytes::from(bytes);
-    immutable(authority, &marker, bytes.clone()).await?;
-    initialized(authority, &bytes)
-}
-
-async fn restore_archive(
-    authority: &Database,
-    archive: &Database,
-    reconcile_existing: bool,
-) -> Result<Option<Record>> {
+async fn restore_archive(authority: &Database, archive: &Database) -> Result<Option<Record>> {
     let (confirmed, _) = archive_tip(archive).await?;
     let confirmed_through = confirmed.as_ref().map_or(0, |r| r.receipt.revision);
     let last_group =
@@ -393,11 +362,7 @@ async fn restore_archive(
         authority,
         previous.as_ref(),
         confirmed_through,
-        if reconcile_existing {
-            CopyMode::Reconcile
-        } else {
-            CopyMode::Exact
-        },
+        CopyMode::Reconcile,
     )
     .await?
     {
@@ -414,7 +379,7 @@ async fn restore_archive(
             "restore checkpoint differs"
         );
     }
-    if reconcile_existing {
+    {
         // A stopped replica can have a newer tail than R2. Verify it from
         // the beginning of that suffix rather than trusting its tip or index.
         let last_local = largest_after(authority, &authority.prefix.child("commits"), 0).await?;
@@ -460,6 +425,13 @@ pub(super) struct Progress {
 }
 
 impl Progress {
+    pub(super) fn applied(&mut self, revision: u64) {
+        if self.applied.is_none_or(|(prior, _)| revision > prior) {
+            self.applied = Some((revision, Instant::now()));
+            self.observe();
+        }
+    }
+
     fn observe(&mut self) {
         let (Some(confirmed), Some((applied, seen))) = (self.confirmed, self.applied) else {
             return;
@@ -484,78 +456,43 @@ impl Progress {
     }
 }
 
-pub(super) async fn run(state: Arc<Shared>, authority: Database, archive: Database) {
-    let mut roles = state.elected.subscribe();
+pub(super) async fn run_fixed(
+    state: Arc<Shared>,
+    authority: Database,
+    archive: Database,
+    verified_empty: bool,
+) {
+    if verified_empty {
+        // A fresh bootstrap just inspected both full histories. Recheck the
+        // remote identity and tip when there is actually something to archive.
+        state.archive_progress.lock().unwrap().confirm(0);
+        if state
+            .position
+            .subscribe()
+            .wait_for(Option::is_some)
+            .await
+            .is_err()
+        {
+            return;
+        }
+    }
+    let mut delay = TICK;
     loop {
-        let epoch = match roles.wait_for(|role| role.writer.is_some()).await {
-            Ok(role) => role.epoch,
-            Err(_) => return,
-        };
-        tokio::select! {
-            biased;
-            change = roles.wait_for(|r| r.epoch != epoch || r.writer.is_none()) => if change.is_err() { return },
-            () = run_writer(&state, &authority, &archive, false) => return,
+        if let Err(err) = publish(&state, &authority, &archive).await {
+            authority.warn(
+                module_path!(),
+                format_args!("Archive paused for {}: {err:#}", authority.prefix),
+            );
         }
-        *state.archive_progress.lock().unwrap() = Progress::default();
+        tokio::time::sleep(delay).await;
+        delay = (delay * 2).min(IDLE_INTERVAL);
     }
 }
 
-pub(super) async fn run_fixed(state: Arc<Shared>, authority: Database, archive: Database) {
-    run_writer(&state, &authority, &archive, true).await;
-}
-
-async fn run_writer(state: &Shared, authority: &Database, archive: &Database, fixed: bool) {
-    let backup = async {
-        let mut delay = TICK;
-        loop {
-            if let Err(err) = publish(state, authority, archive, fixed).await {
-                authority.warn(
-                    module_path!(),
-                    format_args!("Archive paused for {}: {err:#}", authority.prefix),
-                );
-            }
-            tokio::time::sleep(delay).await;
-            delay = (delay * 2).min(IDLE_INTERVAL);
-        }
-    };
-    let observe = async {
-        let mut positions = state.position.subscribe();
-        loop {
-            if let Some(receipt) = *positions.borrow_and_update() {
-                let mut progress = state.archive_progress.lock().unwrap();
-                progress.applied = Some((receipt.revision, Instant::now()));
-                progress.observe();
-            }
-            if positions.changed().await.is_err() {
-                return;
-            }
-        }
-    };
-    tokio::select! {
-        () = backup => unreachable!(),
-        () = observe => (),
-    }
-}
-
-async fn publish(
-    state: &Shared,
-    authority: &Database,
-    archive: &Database,
-    fixed: bool,
-) -> Result<()> {
-    let id = if fixed {
-        fixed_archive_id(authority, state.name.as_ref().map(|n| n.as_str()))
-            .await?
-            .context("fixed writer has no backup identity")?
-    } else {
-        state
-            .control()
-            .quorum
-            .as_ref()
-            .context("archive requires a quorum")?
-            .archive_id()
-            .await?
-    };
+async fn publish(state: &Shared, authority: &Database, archive: &Database) -> Result<()> {
+    let id = fixed_archive_id(authority, state.name.as_ref().map(|n| n.as_str()))
+        .await?
+        .context("fixed writer has no backup identity")?;
     archive.verify_archive_storage(id).await?;
     ensure_archive(
         archive,
@@ -576,7 +513,7 @@ async fn publish(
         .lock()
         .unwrap()
         .confirm(tip.as_ref().map_or(0, |r| r.receipt.revision));
-    if fixed {
+    {
         // A crash after writing a group can leave its confirmation missing.
         // A manually recovered writer can group those same revisions differently.
         // Keep the existing object and confirm its exact verified contents.
@@ -590,20 +527,19 @@ async fn publish(
             tip = Some(next);
         }
     }
-    let mut changes = authority.subscribe_publications();
+    let mut positions = state.position.subscribe();
     loop {
-        changes.borrow_and_update();
-        let mode = if fixed {
-            CopyMode::PackBackup
-        } else {
-            CopyMode::Exact
-        };
-        let Some(next) = copy_group(authority, archive, tip.as_ref(), 0, mode).await? else {
-            // Writes through another handle or a cancelled notification can
-            // still advance the authoritative store.
-            let _ = tokio::time::timeout(IDLE_INTERVAL, changes.changed()).await;
+        let archived = tip.as_ref().map_or(0, |r| r.receipt.revision);
+        if positions
+            .borrow_and_update()
+            .is_none_or(|r| r.revision <= archived)
+        {
+            positions.changed().await?;
             continue;
-        };
+        }
+        let next = copy_group(authority, archive, tip.as_ref(), 0, CopyMode::PackBackup)
+            .await?
+            .context("local archive source is missing a committed revision")?;
         let receipt = next.receipt;
         confirm_receipt(archive, &next).await?;
         state
@@ -656,13 +592,7 @@ mod tests {
     };
 
     async fn prepare(authority: &Database, archive: &Database) -> Result<()> {
-        super::prepare(
-            authority,
-            archive,
-            None,
-            std::future::ready(Ok(Uuid::from_u128(17))),
-        )
-        .await
+        prepare_fixed(authority, archive, None).await
     }
 
     fn database(store: Arc<dyn ObjectStore>) -> Database {
@@ -755,107 +685,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn archive_is_exclusive_to_its_named_database_and_cluster() -> Result<()> {
-        let archive = database(Arc::new(InMemory::new()));
-        let claim = |name, id| {
-            let archive = archive.clone();
-            async move {
-                let primary = database(Arc::new(InMemory::new()));
-                super::prepare(&primary, &archive, Some(name), std::future::ready(Ok(id))).await
-            }
-        };
-        let cluster = Uuid::new_v4();
-        claim("orders", cluster).await?;
-        assert!(claim("reports", cluster).await.is_err());
-        assert!(claim("orders", Uuid::new_v4()).await.is_err());
-        claim("orders", cluster).await?;
-        let direct = database(Arc::new(InMemory::new()));
-        direct.execute("CREATE TABLE accounts(id)", ()).await?;
-        assert!(
-            super::prepare(
-                &database(Arc::new(InMemory::new())),
-                &direct,
-                Some("orders"),
-                std::future::ready(Ok(cluster))
-            )
-            .await
-            .is_err()
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn initialized_quorum_can_resume_without_contacting_the_archive() -> Result<()> {
-        let db = database(Arc::new(InMemory::new()));
-        let bucket = Arc::new(ThrottledStore::new(
-            InMemory::new(),
-            ThrottleConfig::default(),
-        ));
-        let archive = database(bucket.clone());
-        prepare(&db, &archive).await?;
-        bucket.config_mut(|cfg| cfg.wait_get_per_call = std::time::Duration::from_secs(60));
-        tokio::time::timeout(
-            std::time::Duration::from_millis(200),
-            prepare(&db, &archive),
-        )
-        .await??;
-        let empty = database(Arc::new(InMemory::new()));
-        assert!(
-            tokio::time::timeout(
-                std::time::Duration::from_millis(50),
-                prepare(&empty, &archive)
-            )
-            .await
-            .is_err()
-        );
-        assert!(
-            get_small(&empty, &empty.prefix.child("quorum-initialized"))
-                .await?
-                .is_none()
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn a_new_quorum_can_elect_a_writer_after_losing_all_voter_disks() -> Result<()> {
-        let archive = database(Arc::new(InMemory::new()));
-        let before = database(Arc::new(InMemory::new()));
-        prepare(&before, &archive).await?;
-        async fn elect(db: &Database) -> Result<crate::ClusterLeadership> {
-            let mut election = crate::ClusterElection::new(
-                db,
-                "deployment".into(),
-                "http://writer.test".into(),
-                std::time::Duration::from_secs(6),
-            )?;
-            Ok(election.tick(true).await?.leadership.unwrap())
-        }
-        let old = elect(&before).await?;
-        let (writer, _) = old.adopt(&before).await?;
-        let last = writer
-            .execute("CREATE TABLE payments AS SELECT 42 AS id", ())
-            .await?;
-        let mut previous = None;
-        while let Some(next) = copy_next(&before, &archive, previous.as_ref(), 0).await? {
-            previous = Some(next);
-        }
-        assert_eq!(previous.unwrap().receipt, last);
-        let restored = database(Arc::new(InMemory::new()));
-        prepare(&restored, &archive).await?;
-        let new = elect(&restored).await?;
-        assert_eq!(new.epoch().revision, old.epoch().revision);
-        assert_ne!(new.epoch(), old.epoch());
-        let (writer, _) = new.adopt(&restored).await?;
-        writer
-            .execute("INSERT INTO payments VALUES (43)", ())
-            .await?;
-        let tx = writer.begin().await?;
-        let mut rows = tx.query("SELECT sum(id) FROM payments", ()).await?;
-        assert_eq!(rows.next().await?.unwrap().get::<i64>(0)?, 85);
-        Ok(())
-    }
-
-    #[tokio::test]
     async fn interrupted_restore_replays_groups_on_both_sides_of_a_lookup_window() -> Result<()> {
         let source = database(Arc::new(InMemory::new()));
         let archive = database(Arc::new(InMemory::new()));
@@ -918,7 +747,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn repairing_a_confirmed_group_restores_on_the_same_quorum() -> Result<()> {
+    async fn repairing_a_confirmed_group_allows_restore() -> Result<()> {
         let archive = database(Arc::new(InMemory::new()));
         let source = database(Arc::new(InMemory::new()));
         prepare(&source, &archive).await?;
@@ -1013,7 +842,7 @@ mod tests {
             .await?;
         assert!(prepare(&wrong, &archive).await.is_err());
         assert!(
-            get_small(&wrong, &wrong.prefix.child("quorum-initialized"))
+            get_small(&wrong, &wrong.prefix.child("fixed-initialized"))
                 .await?
                 .is_none()
         );
@@ -1028,7 +857,21 @@ mod tests {
         // the archived chain, even when all of the commit objects are present.
         let empty = database(Arc::new(InMemory::new()));
         assert!(prepare(&empty, &corrupt).await.is_err());
+        assert!(
+            confirmed_group_end(&corrupt, first.receipt.revision, next.receipt.revision)
+                .await
+                .is_err()
+        );
         confirm_receipt(&corrupt, &first).await?;
+        assert_eq!(
+            confirmed_group_end(&corrupt, first.receipt.revision, next.receipt.revision).await?,
+            first.receipt.revision
+        );
+        assert!(
+            confirmed_group_end(&corrupt, next.receipt.revision, first.receipt.revision)
+                .await
+                .is_err()
+        );
         corrupt
             .store
             .delete(&corrupt.canonical_record_path(first.receipt.revision))
@@ -1036,7 +879,7 @@ mod tests {
         let empty = database(Arc::new(InMemory::new()));
         assert!(prepare(&empty, &corrupt).await.is_err());
         assert!(
-            get_small(&empty, &empty.prefix.child("quorum-initialized"))
+            get_small(&empty, &empty.prefix.child("fixed-initialized"))
                 .await?
                 .is_none()
         );

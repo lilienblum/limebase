@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, expect, onTestFinished, test } from "bun:test";
-import { CreateBucketCommand, GetObjectCommand } from "@aws-sdk/client-s3";
+import { CreateBucketCommand } from "@aws-sdk/client-s3";
 import { Wait, type StartedTestContainer } from "testcontainers";
 import { copyFile, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -11,19 +11,13 @@ import {
   expectNotes,
   leaderOf,
   nodeAddresses,
-  waitForMembers,
 } from "./cluster-scenarios";
-import {
-  authToken,
-  binary,
-  buildTestServer,
-  decodeCommit,
-  eventually,
-  httpReceipt,
-} from "./fixtures";
+import { authToken, binary, buildTestServer, eventually } from "./fixtures";
 import { RustFSContainer } from "./rustfs-container";
 import { storageConnection } from "./storage";
-import { streamRelay } from "./stream-relay";
+import { waitForArchive } from "./archive-fixture";
+import { meteredBucket } from "./storage-gateway";
+import { streamRelay, type Receipt } from "./stream-relay";
 
 const memberCount = 100;
 const blobBytes = 1024 * 1024;
@@ -82,13 +76,18 @@ async function inBatches<T>(
   return results;
 }
 
-test("100 members stream live SQL commits, resume and elect a surviving writer", async () => {
+test("100 members stream live SQL commits, resume after stream interruption and writer restart", async () => {
   const started = performance.now();
   const elapsed = () => ((performance.now() - started) / 1000).toFixed(1) + "s";
-  const { startNode, prefix } = await clusterWorkspace(
+  const archive = meteredBucket(storage.env.LIMEBASE_STORAGE_ENDPOINT!);
+  const { startNode } = await clusterWorkspace(
     "stream-scale",
     [],
-    { ...storage.env, TOKIO_WORKER_THREADS: "2" },
+    {
+      ...storage.env,
+      LIMEBASE_STORAGE_ENDPOINT: archive.endpoint,
+      TOKIO_WORKER_THREADS: "2",
+    },
     "",
     join(binaryDir!, "limebase"),
   );
@@ -116,17 +115,23 @@ test("100 members stream live SQL commits, resume and elect a surviving writer",
     "CREATE TABLE notes (body TEXT PRIMARY KEY, payload BLOB)",
   );
   const expected: string[] = [];
+  let committed: Receipt;
   const insert = async (url: string, body: string, payload = false) => {
-    const { revision } = await execute(
+    const { revision, id } = await execute(
       url,
       `INSERT INTO notes VALUES ('${body}', ${payload ? `randomblob(${blobBytes})` : "NULL"})`,
     );
     expect(revision).toMatch(/^[1-9][0-9]*$/);
+    expect(id).toMatch(/^[0-9a-f-]{36}$/);
+    committed = { revision: Number(revision), id: id! };
     expected.push(body);
-    return Number(revision);
+    return committed;
   };
   const checkLocal = (url: string) =>
-    eventually(() => expectNotes(url, expected, true), 90_000);
+    eventually(async () => {
+      expect(await appliedRevision(url)).toBe(committed.revision);
+      await expectNotes(url, expected, true);
+    }, 90_000);
   const blobHashes = async (url: string, local = false) => {
     const { result } = await execute(
       url,
@@ -141,14 +146,14 @@ test("100 members stream live SQL commits, resume and elect a surviving writer",
     });
   };
 
-  await inBatches(followers, (url) => startNode(url));
-  await inBatches(urls, (url) => waitForMembers(url, urls, true));
+  await inBatches(followers, (url) => startNode(url, { writerUrl: writer }));
   expect(await leaderOf(urls)).toBe(writer);
   await eventually(
     () => expect(relay.streams.size).toBe(memberCount - 1),
     90_000,
   );
-  const baseline = await insert(followers[0], "before slow readers");
+  const baselineReceipt = await insert(followers[0], "before slow readers");
+  const baseline = baselineReceipt.revision;
   await inBatches(urls, checkLocal);
   console.log(
     `${elapsed()} 100 local SQL copies ready, 99 open stream responses`,
@@ -161,9 +166,10 @@ test("100 members stream live SQL commits, resume and elect a surviving writer",
   brokenBody.unpipe(brokenPeer);
   slowBody.pause();
   brokenBody.pause();
+  archive.access.available = false;
   let latest = baseline;
   for (let i = 1; i <= 3; i++) {
-    latest = await insert(followers[i], "live write " + i, true);
+    latest = (await insert(followers[i], "live write " + i, true)).revision;
   }
   const lagging = await eventually(async () => {
     const revisions = await inBatches(urls, appliedRevision);
@@ -178,17 +184,20 @@ test("100 members stream live SQL commits, resume and elect a surviving writer",
   // a newer revision. Its stream remains paused throughout both reads.
   const count = "SELECT count(*) FROM notes";
   const local = await execute(lagging[0], count, { read: "replica" });
-  const fromBucket = await execute(lagging[0], count, {
+  archive.access.available = true;
+  await waitForArchive(writer, latest);
+  const fresh = await execute(lagging[0], count, {
     read: "replica",
     minimum: String(latest),
   });
   expect(Number(local.result.rows[0][0].value)).toBe(expected.length - 3);
-  expect(Number(fromBucket.result.rows[0][0].value)).toBe(expected.length);
+  expect(Number(fresh.result.rows[0][0].value)).toBe(expected.length);
   expect(await appliedRevision(lagging[0])).toBe(baseline);
   // The other 97 followers received three separate writes on their original
   // HTTP responses. A per-commit polling implementation fails this check.
-  expect(relay.cursors.length).toBe(subscriptions);
+  expect(relay.cursors.slice(subscriptions)).toEqual([]);
   expect(live.every(([body]) => relay.streams.has(body))).toBe(true);
+  archive.access.available = false;
   // The paused relay readers fill their user-space receive buffers while
   // independent followers continue consuming the multi-megabyte workload.
   const buffered = [slowBody, brokenBody].map((body) => body.readableLength);
@@ -205,19 +214,7 @@ test("100 members stream live SQL commits, resume and elect a surviving writer",
     expect(revisions.sort()).toEqual([baseline, latest].sort());
   });
 
-  const record = await storage.client.send(
-    new GetObjectCommand({
-      Bucket: bucket,
-      Key: `${prefix}/commits/${String(latest).padStart(20, "0")}`,
-    }),
-  );
-  const receipt = httpReceipt(
-    decodeCommit(await record.Body!.transformToByteArray()).receipt,
-  );
-  expect(receipt.revision).toBe(latest);
-
-  // Send a single byte of a frame header before dropping the second stream.
-  // Its next subscription must present the full last applied receipt from S3.
+  // The reconnected stream must resume from the replica's last complete frame.
   const byte = await eventually(() => {
     const part = brokenBody.read(1);
     expect(part).toHaveLength(1);
@@ -230,43 +227,36 @@ test("100 members stream live SQL commits, resume and elect a surviving writer",
   brokenPeer.destroy();
   brokenBody.destroy();
   await eventually(() =>
-    expect(relay.cursors.slice(beforeBreak)).toContainEqual(receipt),
+    expect(relay.cursors.slice(beforeBreak)).toEqual([baselineReceipt]),
   );
   await inBatches(urls, checkLocal);
-  console.log(
-    `${elapsed()} truncated stream resumed from durable receipt ${receipt.revision}/${receipt.id}, all 100 copies agree`,
-  );
-
   const hashes = await blobHashes(writer);
   expect(new Set(hashes).size).toBe(3);
-  await insert(writer, "acknowledged before crash");
-  const crash = performance.now();
-  await incumbent.stop("SIGKILL");
-  // Pin the SQL client to the same survivor throughout the election. A
-  // response can be lost after the commit, so retries use the same row key.
-  const recovered = await eventually(
-    () =>
-      execute(
-        followers[0],
-        "INSERT INTO notes(body) VALUES ('acknowledged after election') " +
-          "ON CONFLICT(body) DO UPDATE SET body=excluded.body",
-      ),
-    90_000,
-  );
-  const failoverSeconds = ((performance.now() - crash) / 1000).toFixed(2);
-  expect(recovered.revision).toMatch(/^[1-9][0-9]*$/);
-  expected.push("acknowledged after election");
-  const successor = await leaderOf(followers);
-  expect(successor).not.toBe(writer);
-  await expectNotes(successor, expected);
+  const beforeCrash = await insert(writer, "acknowledged before crash");
   await inBatches(followers, checkLocal);
-  await startWriter();
-  expect(await leaderOf(urls)).toBe(successor);
-  await checkLocal(writer);
-  await inBatches(urls, async (url) => {
+  await incumbent.stop("SIGKILL");
+  await eventually(() => expect(relay.streams.size).toBe(0));
+  const beforeRestart = relay.cursors.length;
+  await expect(
+    execute(followers[0], "INSERT INTO notes(body) VALUES ('paused')"),
+  ).rejects.toThrow();
+  await inBatches(followers, async (url) => {
+    await checkLocal(url);
     expect(await blobHashes(url, true)).toEqual(hashes);
   });
+  await startWriter();
+  await leaderOf([writer]);
+  await eventually(() => {
+    expect(relay.streams.size).toBe(followers.length);
+    expect(relay.cursors.slice(beforeRestart)).toEqual(
+      Array(followers.length).fill(beforeCrash),
+    );
+  }, 90_000);
+  await insert(followers[0], "after writer restart");
+  await inBatches(urls, checkLocal);
+  archive.access.available = true;
+  await waitForArchive(writer, committed!.revision);
   console.log(
-    `${elapsed()} first acknowledged client write ${failoverSeconds}s after killing the leader, ${expected.length} rows through revision ${recovered.revision} and three pre-crash SHA-256 blob digests verified on all 100 members including the rejoined writer`,
+    `${elapsed()} all 99 offline replicas verified three blob hashes and resumed revision ${beforeCrash.revision} after writer restart; all 100 applied the next write`,
   );
 }, 600_000);

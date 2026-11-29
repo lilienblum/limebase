@@ -18,29 +18,10 @@ impl Feed {
     async fn pending(&mut self) -> crate::Result<Option<PublishedChange>> {
         self.position.borrow_and_update();
         let state = self.state.upgrade().ok_or(Error::ReplicaWarming)?;
-        if state.control().fixed_writer.as_ref() == Some(&state.control().node) {
-            // The local DB is authoritative. A coalesced status notification may
-            // lag a returning replica; check its actual durable predecessor.
-            return state
-                .feed_cache
-                .change_after(&state.local, self.after)
-                .await;
-        }
-        let tip = state.local_position().ok_or(Error::ReplicaWarming)?;
-        if self.after == Some(tip) {
-            return Ok(None);
-        }
-        if let Some(after) = self.after
-            && after.revision >= tip.revision
-        {
-            return Err(Error::Conflict(after.revision));
-        }
-        let change = state
+        state
             .feed_cache
             .change_after(&state.local, self.after)
-            .await?
-            .ok_or_else(|| Error::Invalid("missing published local replica slot".into()))?;
-        Ok(Some(change))
+            .await
     }
 
     async fn next(&mut self) -> crate::Result<Option<PublishedChange>> {
@@ -69,21 +50,11 @@ impl Feed {
 pub const ARCHIVE_PROOF: &str = "x-limebase-archive-proof";
 
 impl Cluster {
-    /// Fixed-writer transports include this proof with successful streams and
-    /// predecessor conflicts. Elected topologies use their existing wire protocol.
-    pub async fn stream_archive_proof(&self) -> Result<Option<String>> {
+    /// Authenticated deployment identity for this writer's status and replication stream.
+    pub async fn stream_archive_proof(&self) -> Result<String> {
         let state = &self.0.state;
-        if state.control().fixed_writer.is_none() {
-            return Ok(None);
-        }
-        ensure!(
-            state.elected.borrow().writer.is_some(),
-            "fixed writer unavailable"
-        );
-        Ok(Some(
-            archive::writer_proof(&state.local, state.name.as_ref().map(DatabaseName::as_str))
-                .await?,
-        ))
+        ensure!(state.writer.get().is_some(), "fixed writer unavailable");
+        archive::writer_proof(&state.local, state.name.as_ref().map(DatabaseName::as_str)).await
     }
 
     pub async fn subscribe(
@@ -94,25 +65,12 @@ impl Cluster {
         (StatusCode, String),
     > {
         let state = &self.0.state;
-        let mut roles = state.elected.subscribe();
-        let node = state.node.clone();
-        let epoch = match roles.borrow_and_update().route(&node) {
-            Some(Route::Local { epoch, .. }) => epoch,
-            _ => {
-                return Err((
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "member is not the leader".into(),
-                ));
-            }
-        };
-        let mut lost_role = Box::pin(async move {
-            let _ = roles
-                .wait_for(|view| {
-                    view.leader.as_ref() != Some(&node)
-                        || view.writer.as_ref().map(|(_, current)| *current) != Some(epoch)
-                })
-                .await;
-        });
+        if state.writer.get().is_none() {
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                "member is not the writer".into(),
+            ));
+        }
         let mut feed = Feed {
             state: Arc::downgrade(state),
             position: state.position.subscribe(),
@@ -120,20 +78,16 @@ impl Cluster {
         };
         // Validate the predecessor while an HTTP error can still direct the peer
         // to the durable log. Caught-up peers get an immediate heartbeat.
-        let first = tokio::select! {
-            biased;
-            _ = &mut lost_role => return Err((StatusCode::SERVICE_UNAVAILABLE, "leadership changed".into())),
-            first = feed.pending() => first.map_err(|err| {
-                // An older frame can be unreadable on this mirror while its tip
-                // is still healthy. Let the peer recover that frame from storage.
-                let status = if matches!(err, Error::Conflict(_)) {
-                    StatusCode::CONFLICT
-                } else {
-                    StatusCode::SERVICE_UNAVAILABLE
-                };
-                (status, err.to_string())
-            })?,
-        };
+        let first = feed.pending().await.map_err(|err| {
+            // An older frame can be unreadable on this mirror while its tip
+            // is still healthy. Let the peer recover that frame from storage.
+            let status = if matches!(err, Error::Conflict(_)) {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::SERVICE_UNAVAILABLE
+            };
+            (status, err.to_string())
+        })?;
         let first = feed.encode(first);
         let following = stream::try_unfold(feed, |mut feed| async move {
             let next = feed.next().await.inspect_err(|err| {
@@ -152,22 +106,34 @@ impl Cluster {
             .chain(following)
             .map_ok(|chunks| stream::iter(chunks.into_iter().map(Ok::<_, Error>)))
             .try_flatten();
-        Ok(chunks.take_until(lost_role))
+        Ok(chunks)
     }
 }
 
 pub(super) async fn follow(state: &Shared, url: &Url, replica: &mut ReadReplica) -> Result<()> {
-    let reply = state
+    let mut credentials = state.control().secret.subscribe();
+    let token = credentials.borrow_and_update().clone();
+    tokio::select! {
+        biased;
+        _ = credentials.changed() => anyhow::bail!("replication token changed"),
+        result = follow_authenticated(state, url, replica, token) => result,
+    }
+}
+
+async fn follow_authenticated(
+    state: &Shared,
+    url: &Url,
+    replica: &mut ReadReplica,
+    token: Arc<str>,
+) -> Result<()> {
+    let request = state
         .control()
         .client
         .post(url.join("cluster/v1/stream")?)
-        .bearer_auth(&state.control().secret)
-        .json(&replica.position())
-        .send()
-        .await?;
-    if state.control().fixed_writer.is_some()
-        && matches!(reply.status(), StatusCode::OK | StatusCode::CONFLICT)
-    {
+        .bearer_auth(token)
+        .json(&replica.position());
+    let reply = tokio::time::timeout(Duration::from_secs(60), request.send()).await??;
+    if matches!(reply.status(), StatusCode::OK | StatusCode::CONFLICT) {
         let proof = reply
             .headers()
             .get(ARCHIVE_PROOF)
@@ -196,6 +162,8 @@ pub(super) async fn follow(state: &Shared, url: &Url, replica: &mut ReadReplica)
         if let Some(frame) = reader.next(replica).await? {
             let position = replica.apply(frame).await?;
             state.position.send_replace(Some(position));
+        } else {
+            state.cold_reads.caught_up();
         }
     }
 }
@@ -227,10 +195,8 @@ impl FrameReader {
         let mut bytes = Vec::new();
         loop {
             if self.buffered.is_empty() {
-                self.buffered = self
-                    .reply
-                    .chunk()
-                    .await?
+                self.buffered = tokio::time::timeout(Duration::from_secs(60), self.reply.chunk())
+                    .await??
                     .context("replication stream disconnected")?;
                 continue;
             }

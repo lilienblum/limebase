@@ -1,5 +1,6 @@
 import { strict as assert } from "node:assert";
 import { join } from "node:path";
+import { waitForArchive } from "../archive-fixture";
 import {
   CreateBucketCommand,
   HeadObjectCommand,
@@ -212,16 +213,19 @@ async function runRound(
     Bun.env.LIMEBASE_BENCH_BINARY ?? join(repo, "target/release/limebase"),
   );
   const nodes: Awaited<ReturnType<typeof start>>[] = [];
-  const [a, b, cold] = nodeAddresses(3);
-  async function member(url: string) {
+  const [leader, replica] = nodeAddresses(2);
+  async function member(
+    url: string,
+    directory = join(root, new URL(url).port),
+  ) {
     const node = await start(
       [
         "--s3",
-        "--bucket-election",
         "--node-url",
         url,
+        ...(url === leader ? [] : ["--writer-url", leader]),
         "--cluster-local-dir",
-        join(root, new URL(url).port),
+        directory,
       ],
       {
         listen: new URL(url).host,
@@ -236,14 +240,12 @@ async function runRound(
   }
 
   try {
-    await member(a);
-    await member(b);
-    const leader = await eventually(async () => {
-      const [first, second] = await Promise.all([a, b].map(advertisedLeader));
-      assert(first && first === second && [a, b].includes(first));
-      return first;
+    await member(leader);
+    await member(replica);
+    await eventually(async () => {
+      assert.equal(await advertisedLeader(leader), leader);
+      assert.equal(await advertisedLeader(replica), leader);
     }, 120_000);
-    const replica = leader === a ? b : a;
     for (const sql of setup) await query(leader, sql);
     const seedOrders = userCount * ordersPerUser;
     assert.deepEqual((await query(leader, checkTotals)).rows, [
@@ -381,11 +383,17 @@ async function runRound(
       ],
     ];
     assert.deepEqual((await query(leader, checkTotals)).rows, expected);
-    const failure = performance.now();
     await nodes.find((node) => node.url === leader)!.stop("SIGKILL");
-    // The client stays on its original replica endpoint. Assigning a fixed
-    // value makes it safe to retry if the write succeeded but its reply was lost.
+    // A replica remains read-only while its configured writer is offline.
     const nextValue = hotValue + 1;
+    await assert.rejects(
+      query(replica, "UPDATE users SET loyalty_points = ? WHERE id = 1", {
+        args: [nextValue],
+      }),
+      /HTTP 50[234]/,
+    );
+    const restart = performance.now();
+    await member(leader);
     const result = await eventually(
       () =>
         query(replica, "UPDATE users SET loyalty_points = ? WHERE id = 1", {
@@ -393,22 +401,23 @@ async function runRound(
         }),
       120_000,
     );
-    const failoverWriteMs = performance.now() - failure;
+    const writerRestartWriteMs = performance.now() - restart;
     assert.equal(result.changed, 1);
     assert(result.revision);
     expected[0][1]++;
     assert.deepEqual((await query(replica, checkTotals)).rows, expected);
+    await waitForArchive(leader, Number(result.revision));
     await stop();
     const boot = performance.now();
-    await member(cold);
+    await member(leader, join(root, "replacement"));
     const recovered = await eventually(async () => {
-      assert.equal(await advertisedLeader(cold), cold);
-      return (await query(cold, checkTotals)).rows;
+      assert.equal(await advertisedLeader(leader), leader);
+      return (await query(leader, checkTotals)).rows;
     }, 180_000);
     assert.deepEqual(recovered, expected);
     const coldRecoveryMs = performance.now() - boot;
     const counters = await query(
-      cold,
+      leader,
       "SELECT loyalty_points FROM users WHERE id BETWEEN 34 AND ? ORDER BY id",
       { args: [33 + workers] },
     );
@@ -419,7 +428,7 @@ async function runRound(
     assert.deepEqual(
       (
         await query(
-          cold,
+          leader,
           "SELECT id, display_name FROM users WHERE display_name LIKE 'Updated user %' ORDER BY id",
         )
       ).rows,
@@ -428,7 +437,7 @@ async function runRound(
     assert.deepEqual(
       (
         await query(
-          cold,
+          leader,
           "SELECT user_id, total_cents, status FROM orders WHERE id > ? ORDER BY id",
           { args: [seedOrders] },
         )
@@ -442,7 +451,7 @@ async function runRound(
       busy: hot.busy,
       writeSeconds: hot.seconds,
       independent,
-      failoverWriteMs,
+      writerRestartWriteMs,
       coldRecoveryMs,
     };
   } finally {

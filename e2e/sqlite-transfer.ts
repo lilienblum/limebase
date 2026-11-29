@@ -6,7 +6,6 @@ import {
   ListObjectsV2Command,
   type S3Client,
 } from "@aws-sdk/client-s3";
-import { clusterWorkspace, leaderOf, nodeAddresses } from "./cluster-scenarios";
 import { binary, encryptionKey, authToken, workspace } from "./fixtures";
 
 export function testSqliteTransfer(
@@ -17,15 +16,10 @@ export function testSqliteTransfer(
     scope: { prefix: string };
   },
 ) {
-  test("SQLite import, direct and cluster SQL, and standalone dump preserve the committed database", async () => {
+  test("SQLite import, direct SQL, and standalone dump preserve the committed database", async () => {
     const { env, scope, client, bucket } = fixture();
     const { root } = await workspace("sqlite-transfer");
-    const { startNode, prefix } = await clusterWorkspace(
-      "sqlite-transfer",
-      ["catalog"],
-      env,
-      scope.prefix,
-    );
+    const prefix = scope.prefix + "sqlite-transfer";
     const storage = ["--s3", "--storage-prefix", prefix];
     const args = [...storage, "--database", "catalog"];
     const cli = (flags: string[], key = encryptionKey) =>
@@ -96,29 +90,14 @@ export function testSqliteTransfer(
     expect(Buffer.from(encrypted).includes(Buffer.from("from the WAL"))).toBe(
       false,
     );
-    // Finish the migration with an already-fenced, named database behind a mount.
-    const [origin] = nodeAddresses(1);
-    const node = origin + "/debug/sql";
-    // The dump opens the bucket independently after the CLI write returns.
-    await startNode(node, {
-      env,
-    });
-    const url = node + "/databases/catalog";
-    await leaderOf([url]);
     const write = JSON.parse(
       await run(
         "query",
-        "--url",
-        node,
-        "--database",
-        "catalog",
-        "INSERT INTO catalog(name) VALUES ('through the leader') RETURNING id",
+        ...args,
+        "INSERT INTO catalog(name) VALUES ('through SQL') RETURNING id",
       ),
     );
     expect(write.rows).toEqual([[22]]);
-    expect(
-      (await cli(["query", ...args, "DELETE FROM catalog"])).exitCode,
-    ).not.toBe(0);
     const output = join(root, "dump.sqlite");
     const wrongKey = new Uint8Array(32).fill(9).toBase64();
     expect((await cli(["dump", ...args, output], wrongKey)).exitCode).not.toBe(
@@ -143,7 +122,7 @@ export function testSqliteTransfer(
       ).toEqual([[expectedBlob.h]]);
       expect(local.query("SELECT * FROM labels ORDER BY id").values()).toEqual([
         [1, "from the WAL"],
-        [22, "through the leader"],
+        [22, "through SQL"],
       ]);
       expect(
         local
@@ -153,7 +132,7 @@ export function testSqliteTransfer(
           .values(),
       ).toEqual([
         [980, "explicit rowid"],
-        [981, "through the leader"],
+        [981, "through SQL"],
       ]);
       expect(
         local

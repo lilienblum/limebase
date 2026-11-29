@@ -18,7 +18,8 @@ async fn request(app: App, steps: Value) -> Response {
 async fn dropping_partially_consumed_report_releases_the_snapshot() -> Result<()> {
     let app = server();
     let db = app.engine.db.clone();
-    let response = request(app, json!([{"stmt":{"sql":"WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<8192) SELECT i, zeroblob(512) FROM n"}}])).await;
+    let before = Arc::strong_count(&db.store);
+    let response = request(app.clone(), json!([{"stmt":{"sql":"WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<8192) SELECT i, zeroblob(512) FROM n"}}])).await;
     let mut body = response.into_body().into_data_stream();
     assert_eq!(
         serde_json::from_slice::<Value>(&body.next().await.unwrap()?)?["baton"],
@@ -29,17 +30,17 @@ async fn dropping_partially_consumed_report_releases_the_snapshot() -> Result<()
     assert_eq!(entries.next().unwrap()?["type"], "step_begin");
     assert_eq!(entries.next().unwrap()?["row"][0]["value"], "1");
     assert!(
-        db.admission.try_write().is_err(),
+        Arc::strong_count(&db.store) > before,
         "stream must still hold the snapshot at its first row"
     );
     drop(body);
-    assert!(db.admission.try_write().is_ok());
+    assert_eq!(Arc::strong_count(&db.store), before);
     Ok(())
 }
 
 async fn pipeline_baton(app: &App, baton: Option<&str>, requests: Value) -> Result<String> {
     let request = serde_json::from_value(json!({"baton":baton,"requests":requests}))?;
-    let response = super::super::pipeline(Extension(app.clone()), None, Json(request))
+    let response = super::super::pipeline(Extension(app.clone()), Json(request))
         .await
         .unwrap();
     let json: Value =
@@ -104,10 +105,6 @@ async fn stored_report_keeps_its_sql_when_the_client_uses_the_rotated_baton() ->
         } else {
             rotated.clone()
         };
-        assert!(
-            app.engine.db.admission.try_write().is_ok(),
-            "header precedes the snapshot"
-        );
         let first = body.next().await.unwrap()?;
         let mut entries = serde_json::Deserializer::from_slice(&first).into_iter::<Value>();
         assert_eq!(entries.next().unwrap()?["type"], "step_begin");
@@ -115,12 +112,7 @@ async fn stored_report_keeps_its_sql_when_the_client_uses_the_rotated_baton() ->
             entries.next().unwrap()?["row"][0]["value"],
             if round == 0 { "1" } else { "101" }
         );
-        if limit == 8192 {
-            assert!(
-                app.engine.db.admission.try_write().is_err(),
-                "live report holds its snapshot"
-            );
-        } else {
+        if limit != 8192 {
             let mut rest = Vec::new();
             while let Some(chunk) = body.next().await {
                 rest.extend(chunk?);
@@ -132,7 +124,6 @@ async fn stored_report_keeps_its_sql_when_the_client_uses_the_rotated_baton() ->
             assert_eq!(entries.last().unwrap()["type"], "step_end");
         }
         drop(body);
-        assert!(app.engine.db.admission.try_write().is_ok());
         if round == 0 {
             assert!(
                 app.take(Some(rotated)).is_err(),

@@ -163,6 +163,12 @@ export async function traceStorage(
         queryRounds: sequentialRounds(done.filter((c) => c.query)),
         queryRequests: calls.filter((c) => c.query).length,
         queryBytes: bytes(calls.filter((c) => c.query)),
+        queryBulkBytes: bytes(
+          calls.filter((c) => c.query && c.kind === "bulk"),
+        ),
+        queryIndexBlocksRead: new Set(
+          completedBlocks.filter((c) => c.query).map((c) => c.block!.request),
+        ).size,
         queryIndexGets: blockGets.filter((c) => c.query).length,
         queryImageGets: done.filter((c) => c.query && c.image).length,
         databaseRounds: sequentialRounds(

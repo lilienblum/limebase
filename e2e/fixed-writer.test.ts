@@ -4,14 +4,14 @@ import { test } from "bun:test";
 import { execute } from "./cluster-scenarios";
 import { buildTestServer, eventually } from "./fixtures";
 import { fixedFixture } from "./fixed-fixture";
-import { waitForArchive, withQuorumArchive } from "./quorum-fixture";
+import { waitForArchive, withArchive } from "./archive-fixture";
 
 buildTestServer();
 
 test(
   "fixed writer keeps local commits during an outage and restores the backed-up prefix after disk loss",
   () =>
-    withQuorumArchive(async (env, archive) => {
+    withArchive(async (env, archive) => {
       const pair = await fixedFixture(env);
       const { writerUrl, replicaUrl } = pair;
       const writerRows = (n: number) =>
@@ -194,7 +194,7 @@ test(
 test(
   "a fenced replacement can recover a stopped replica ahead of the archive",
   () =>
-    withQuorumArchive(async (env, archive) => {
+    withArchive(async (env, archive) => {
       const pair = await fixedFixture(env);
       const writer = await pair.startWriter();
       const replica = await pair.startReplica();
@@ -244,7 +244,7 @@ test(
       archive.access.available = true;
       // Independent deployments can share both the database key and the same
       // logical prefix. Only this replica's original archive is a valid source.
-      await withQuorumArchive(async (otherEnv) => {
+      await withArchive(async (otherEnv) => {
         const other = await fixedFixture(otherEnv);
         const otherWriter = await other.startWriter();
         await eventually(() => execute(otherWriter.url, "SELECT 1"));

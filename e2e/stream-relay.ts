@@ -9,13 +9,14 @@ import { once } from "node:events";
 
 export type Receipt = { revision: number; id: string };
 
-// Only the first elected writer is behind this relay. Its advertised mount,
-// credentials, SQL, elections and stream framing all use the production routes.
+// Only the configured writer is behind this relay. Its advertised mount,
+// credentials, SQL and stream framing all use the production routes.
 export async function streamRelay(origin: string, port: number) {
   const agent = new Agent({ keepAlive: true, maxSockets: 512 });
   const streams = new Map<IncomingMessage, ServerResponse>();
   const cursors: (Receipt | null)[] = [];
   const proxy = createServer(async (incoming, outgoing) => {
+    let cursor: Receipt | null = null;
     const upstream = request(new URL(incoming.url!, origin), {
       method: incoming.method,
       headers: incoming.headers,
@@ -34,6 +35,7 @@ export async function streamRelay(origin: string, port: number) {
         incoming.url?.endsWith("/cluster/v1/stream") &&
         body.statusCode === 200;
       if (stream) {
+        cursors.push(cursor);
         streams.set(body, outgoing);
         outgoing.on("close", () => streams.delete(body));
       }
@@ -44,7 +46,7 @@ export async function streamRelay(origin: string, port: number) {
       const chunks: Buffer[] = [];
       for await (const chunk of incoming) chunks.push(Buffer.from(chunk));
       const body = Buffer.concat(chunks);
-      cursors.push(JSON.parse(body.toString()));
+      cursor = JSON.parse(body.toString());
       upstream.end(body);
     } else {
       incoming.pipe(upstream);

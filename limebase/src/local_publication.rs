@@ -98,18 +98,6 @@ impl LocalObject {
             publications,
         })
     }
-    // Only used for the fixed lease names and UUIDs below a local election prefix.
-    pub(crate) fn child(&self, name: &str) -> Self {
-        Self {
-            path: self.path.join(name),
-            depth: self.depth + 1,
-            revision: None,
-            publications: self.publications.clone(),
-            #[cfg(test)]
-            probe: self.probe.clone(),
-        }
-    }
-
     pub(crate) fn stage(&self) -> io::Result<NamedTempFile> {
         let directory = self.path.parent().expect("local object has a directory");
         fs::create_dir_all(directory)?;

@@ -145,7 +145,7 @@ async fn streamed_checkpoint_supersedes_an_unfinished_sparse_download() -> Resul
     assert!(!warm.warm_next_batch().await?);
 
     // A writer using full checkpoints replaces every prior sparse range.
-    db.promote(None).await?;
+    db.execute("CREATE TABLE refresh(id INTEGER)", ()).await?;
     let change = db.change_after(replica.position()).await?.unwrap();
     replica.apply_change(change).await?;
     bucket.delete(&old).await?;

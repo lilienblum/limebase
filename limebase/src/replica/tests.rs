@@ -143,7 +143,7 @@ async fn cold_repair_verifies_the_whole_lineage_before_replacing_a_slot() -> Res
 
 #[cfg(feature = "cluster")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn local_mirror_reuses_only_a_confirmed_inline_successor() -> Result<()> {
+async fn replication_stream_reuses_only_a_confirmed_inline_successor() -> Result<()> {
     use object_store::throttle::{ThrottleConfig, ThrottledStore};
     use std::time::Duration;
 
@@ -152,25 +152,14 @@ async fn local_mirror_reuses_only_a_confirmed_inline_successor() -> Result<()> {
         ThrottleConfig::default(),
     ));
     let db = Database::new(store.clone(), Path::from("data"), [3; 32]).with_paged_checkpoints();
-    let mut election = crate::ClusterElection::new(
-        &db,
-        Path::from("cluster"),
-        "writer".into(),
-        Duration::from_secs(30),
-    )?;
-    let grant = election.tick(true).await?.leadership.unwrap();
-    let (writer, _) = grant.adopt(&db).await?;
+    let mut writer = db;
+    writer.fixed_disk_lock = Some(Arc::new(tempfile::tempfile()?));
     let before = writer.execute("CREATE TABLE notes(body TEXT)", ()).await?;
     let tx = writer.begin().await?;
     tx.execute("INSERT INTO notes VALUES ('durable')", ())
         .await?;
     let prepared = tx.prepare().await?;
-    assert!(
-        writer
-            .change_for_local_mirror(Some(before))
-            .await?
-            .is_none()
-    );
+    assert!(writer.change_after(Some(before)).await?.is_none());
     let committed = prepared.publish().await?;
     let expected = writer
         .change_after(Some(before))
@@ -179,13 +168,10 @@ async fn local_mirror_reuses_only_a_confirmed_inline_successor() -> Result<()> {
         .into_stream_chunks();
 
     store.config_mut(|cfg| cfg.wait_get_per_call = Duration::from_secs(30));
-    let frame = tokio::time::timeout(
-        Duration::from_secs(1),
-        writer.change_for_local_mirror(Some(before)),
-    )
-    .await
-    .unwrap()?
-    .unwrap();
+    let frame = tokio::time::timeout(Duration::from_secs(1), writer.change_after(Some(before)))
+        .await
+        .unwrap()?
+        .unwrap();
     assert_eq!(frame.receipt(), committed);
     assert_eq!(frame.into_stream_chunks(), expected);
     store.config_mut(|cfg| cfg.wait_get_per_call = Duration::ZERO);
@@ -195,23 +181,19 @@ async fn local_mirror_reuses_only_a_confirmed_inline_successor() -> Result<()> {
         ..before
     };
     assert!(matches!(
-        writer.change_for_local_mirror(Some(other)).await,
+        writer.change_after(Some(other)).await,
         Err(Error::Conflict(_))
     ));
     let later = writer
         .execute("INSERT INTO notes VALUES ('later')", ())
         .await?;
     assert_eq!(
-        writer
-            .change_for_local_mirror(Some(before))
-            .await?
-            .unwrap()
-            .receipt(),
+        writer.change_after(Some(before)).await?.unwrap().receipt(),
         committed
     );
     assert_eq!(
         writer
-            .change_for_local_mirror(Some(committed))
+            .change_after(Some(committed))
             .await?
             .unwrap()
             .receipt(),

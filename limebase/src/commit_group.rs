@@ -202,10 +202,6 @@ impl Database {
     }
 
     fn known_group(&self, revision: u64) -> (Option<(u64, u64)>, bool) {
-        #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
-        if let Some(groups) = &self.frozen_groups {
-            return groups.location(revision);
-        }
         self.publications.groups.lock().unwrap().location(revision)
     }
 

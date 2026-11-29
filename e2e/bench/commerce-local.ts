@@ -1,7 +1,7 @@
 import { join } from "node:path";
 import { test } from "bun:test";
 import { CreateBucketCommand } from "@aws-sdk/client-s3";
-import { meteredBucket } from "../cold-recovery";
+import { meteredBucket } from "../storage-gateway";
 import { workspace } from "../fixtures";
 import { storageConnection } from "../storage";
 import { binary, measure, measureBucket, timeout } from "./commerce-node";
@@ -19,7 +19,7 @@ test(
 );
 
 test(
-  "commerce on an elected RustFS leader",
+  "commerce on a fixed writer backed up to RustFS",
   () =>
     withRustFS(async (settings) => {
       const { client, env } = storageConnection(settings);

@@ -25,7 +25,7 @@ impl FromStr for DatabaseName {
 }
 
 impl DatabaseName {
-    pub(super) fn as_str(&self) -> &str {
+    pub fn as_str(&self) -> &str {
         &self.0
     }
 
@@ -51,4 +51,79 @@ impl DatabaseName {
             .extend(["databases", self.0.as_str(), ""]);
         Ok(url)
     }
+}
+
+// Resolve symlinks in the existing part of a database path before the service
+// creates its journal. Archive prefixes and new database directories can be absent.
+pub(super) fn physical_path(path: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+    let path = std::path::absolute(path)?;
+    for parent in path.ancestors() {
+        match parent.canonicalize() {
+            Ok(real) => {
+                let suffix = path.strip_prefix(parent).expect("ancestor");
+                if suffix
+                    .components()
+                    .any(|c| c == std::path::Component::ParentDir)
+                {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "cannot resolve '..' below a missing storage directory",
+                    ));
+                }
+                return Ok(real.join(suffix));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::ErrorKind::NotFound.into())
+}
+
+impl crate::Database {
+    pub(crate) fn local_history_path(&self) -> Result<Option<std::path::PathBuf>> {
+        let Some(store) = &self.local_store else {
+            return Ok(None);
+        };
+        let commits = store.path_to_filesystem(&self.prefix.child("commits"))?;
+        Ok(Some(physical_path(
+            commits.parent().expect("commit directory"),
+        )?))
+    }
+}
+
+pub(crate) fn check_storage_paths<'a>(
+    directory: &std::path::Path,
+    databases: impl IntoIterator<Item = (Option<&'a DatabaseName>, &'a crate::Database)>,
+) -> Result<()> {
+    let mut archives = Vec::new();
+    let mut mounts = Vec::new();
+    for (name, database) in databases {
+        if let Some(path) = database.local_history_path()? {
+            archives.push(path);
+        }
+        mounts.push(name.map_or_else(
+            || directory.to_path_buf(),
+            |name| name.replica_directory(directory),
+        ));
+    }
+    if archives.is_empty() {
+        return Ok(());
+    }
+    for mount in mounts {
+        let mount_path = physical_path(&mount)?;
+        ensure!(
+            !archives.iter().any(|a| mount_path.starts_with(a)),
+            "replica directory overlaps shared storage"
+        );
+        for name in ["data", "read-cache"] {
+            let path = physical_path(&mount.join(name))?;
+            ensure!(
+                !archives
+                    .iter()
+                    .any(|a| path.starts_with(a) || a.starts_with(&path)),
+                "replica {name} overlaps shared storage"
+            );
+        }
+    }
+    Ok(())
 }

@@ -5,7 +5,7 @@ import { test } from "bun:test";
 import { appliedRevision, execute } from "../cluster-scenarios";
 import { authToken, eventually, workspace } from "../fixtures";
 import { fixedFixture } from "../fixed-fixture";
-import { waitForArchive, withQuorumArchive } from "../quorum-fixture";
+import { waitForArchive, withArchive } from "../archive-fixture";
 import { runCommerce } from "./commerce";
 import { binary, timeout } from "./commerce-node";
 
@@ -60,7 +60,7 @@ for (const disconnected of [false, true]) {
   test(
     "shopping on " + mode,
     () =>
-      withQuorumArchive(async (env, archive) => {
+      withArchive(async (env, archive) => {
         const pair = await fixedFixture(env, binary);
         const writer = await pair.startWriter();
         let replica = await pair.startReplica();
@@ -72,11 +72,11 @@ for (const disconnected of [false, true]) {
           );
           assert(marker.revision);
           await waitForArchive(writer.url, Number(marker.revision));
-          await eventually(() =>
-            execute(replica.url, "SELECT id FROM control", {
-              read: "replica",
-              minimum: marker.revision!,
-            }),
+          await eventually(async () =>
+            assert.equal(
+              await appliedRevision(replica.url),
+              Number(marker.revision),
+            ),
           );
           if (disconnected) {
             await replica.stop("SIGKILL");
@@ -117,11 +117,11 @@ for (const disconnected of [false, true]) {
                   250,
                 ).then(() => Math.round(performance.now() - start)),
                 eventually(
-                  () =>
-                    execute(replica.url, "SELECT id FROM control", {
-                      read: "replica",
-                      minimum: String(lastCommit),
-                    }),
+                  async () =>
+                    assert(
+                      ((await appliedRevision(replica.url)) ?? 0) >=
+                        Number(lastCommit),
+                    ),
                   300_000,
                   100,
                 ).then(() => Math.round(performance.now() - start)),

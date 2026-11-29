@@ -1,6 +1,5 @@
 //! Private snapshots for ordered exclusive SQL transactions in one publication.
 
-use tokio::sync::OwnedRwLockReadGuard;
 use uuid::Uuid;
 
 use crate::{
@@ -16,7 +15,6 @@ pub(crate) struct WarmExclusiveSnapshot<'db> {
 
 pub(crate) struct ExclusiveGroup<'db> {
     db: &'db Database,
-    _permit: OwnedRwLockReadGuard<()>,
     history: History,
     snapshot: SnapshotEngine,
     cacheable: bool,
@@ -28,42 +26,14 @@ pub(crate) struct ExclusiveGroup<'db> {
 }
 
 impl Database {
-    pub(crate) async fn try_publication_group(
+    pub(crate) async fn publication_group(
         &self,
         warm: Option<WarmExclusiveSnapshot<'_>>,
-        head: Option<&crate::snapshot::RoutedHead>,
-    ) -> Result<Option<ExclusiveGroup<'_>>> {
-        let Ok(permit) = self.admission.clone().try_read_owned() else {
-            return Ok(None);
-        };
+    ) -> Result<ExclusiveGroup<'_>> {
         if self.is_read_only() {
             return Err(Error::ReadOnly);
         }
-        #[cfg(feature = "cluster")]
-        self.check_writer_incarnation()?;
-        // A fresh route already checked this operation's head. Only reuse the
-        // exact confirmed image and metadata; publication still checks the
-        // next immutable slot and fences the grant in the quorum entry.
-        let routed = warm.as_ref().zip(head).and_then(|(image, head)| {
-            let history = self.epoch_cache.lock().unwrap();
-            (std::ptr::eq(image.db, self)
-                && history
-                    .last()
-                    .is_some_and(|record| record.receipt == image.tip)
-                && head.matches(self, &history))
-            .then(|| (history.checkpoint_receipt(), history.metadata_cursor()))
-        });
-        let (starting_checkpoint, mut history) = match routed {
-            Some(snapshot) => snapshot,
-            None => self.scan_writer_history().await?,
-        };
-        let epoch = history.last().and_then(|r| r.epoch);
-        if epoch != self.writer_epoch {
-            return Err(Error::Fenced {
-                expected: self.writer_epoch,
-                current: epoch,
-            });
-        }
+        let (starting_checkpoint, mut history) = self.scan_history(&self.read_cache).await?;
         if let Some(index) = &self.publications.index.lock().unwrap().completed {
             history.adopt_recovery_index(index);
         }
@@ -82,17 +52,16 @@ impl Database {
             _ => SnapshotEngine::open(self, &mut history, Uuid::new_v4()).await?,
         };
         let cacheable = snapshot.fits_writer_cache(self, &history);
-        Ok(Some(ExclusiveGroup {
+        Ok(ExclusiveGroup {
             snapshot,
             cacheable,
             pending: None,
             db: self,
-            _permit: permit,
             history,
             start,
             members: Vec::new(),
             canonical_parent: Some(starting_checkpoint),
-        }))
+        })
     }
 }
 
@@ -118,11 +87,9 @@ impl<'db> ExclusiveGroup<'db> {
         // Until staging succeeds, this connection may have changed the private
         // image. A failed or cancelled member seals the group at its prior prefix.
         self.pending = Some(receipt);
-        #[cfg(feature = "cluster")]
-        self.db.check_writer_incarnation()?;
         let tx = self
             .snapshot
-            .transaction(self.db.clone(), &self.history, receipt, None)
+            .transaction(self.db.clone(), &self.history, receipt)
             .await?;
         if let Some(starting_checkpoint) = self.canonical_parent.take() {
             // Never install a pipelined, unpublished parent into the shared cursor.
@@ -231,8 +198,7 @@ mod tests {
             .await?;
         seed.commit().await?;
 
-        let mut group = db.try_publication_group(None, None).await?.unwrap();
-        assert!(db.admission.try_write().is_err());
+        let mut group = db.publication_group(None).await?;
         for sql in [
             "UPDATE a SET n=12",
             "UPDATE b SET n=3",
@@ -261,7 +227,6 @@ mod tests {
         let last = group.stage(tx).await?;
         assert!(group.publish().await?.is_none()); // Disabled cache.
 
-        assert!(db.admission.try_write().is_ok());
         assert_eq!(
             db.physical_group(db.store.as_ref(), 2)
                 .await?
@@ -273,7 +238,7 @@ mod tests {
         let mut recovered = History::default();
         for (revision, sum) in [(2, 12), (3, 15), (4, 15), (5, 6)] {
             db.scan_through(&mut recovered, revision).await?;
-            let pinned = db.restore_transaction(&mut recovered, None).await?;
+            let pinned = db.restore_transaction(&mut recovered).await?;
             assert_eq!(value(&pinned, "SELECT a.n+b.n FROM a,b").await?, sum);
             assert_eq!(
                 value(&pinned, "SELECT body<>zeroblob(262144) FROM big").await?,
@@ -287,7 +252,7 @@ mod tests {
     async fn failed_private_commit_seals_group_after_its_prepared_members() -> Result<()> {
         let db = Database::new(Arc::new(InMemory::new()), "prefix".into(), [42; 32]);
         db.execute("CREATE TABLE items(n INTEGER)", ()).await?;
-        let mut group = db.try_publication_group(None, None).await?.unwrap();
+        let mut group = db.publication_group(None).await?;
         let good = group.begin_next().await?;
         assert!(group.begin_next().await.is_err());
         good.execute("INSERT INTO items VALUES(7)", ()).await?;
@@ -322,74 +287,25 @@ mod tests {
             group.stage(tx).await?;
             Ok(file)
         };
-        let mut group = db.try_publication_group(None, None).await?.unwrap();
+        let mut group = db.publication_group(None).await?;
         let first = stage(&mut group).await?;
         let warm = group.publish().await?.expect("small confirmed image");
-        let mut group = db.try_publication_group(Some(warm), None).await?.unwrap();
+        let mut group = db.publication_group(Some(warm)).await?;
         assert!(Arc::ptr_eq(&first, &stage(&mut group).await?));
         let warm = group.publish().await?.unwrap();
 
         let clone = db.clone();
-        let mut group = clone
-            .try_publication_group(Some(warm), None)
-            .await?
-            .unwrap();
+        let mut group = clone.publication_group(Some(warm)).await?;
         let second = stage(&mut group).await?;
         assert!(!Arc::ptr_eq(&first, &second));
         let warm = group.publish().await?.unwrap();
 
         let independent = Database::new(store, db.prefix.clone(), db.key).with_paged_checkpoints();
         independent.execute("UPDATE a SET n=95", ()).await?;
-        let mut group = clone
-            .try_publication_group(Some(warm), None)
-            .await?
-            .unwrap();
+        let mut group = clone.publication_group(Some(warm)).await?;
         let tx = group.begin_next().await?;
         assert!(!Arc::ptr_eq(&second, &tx.image.file));
         assert_eq!(value(&tx, "SELECT n FROM a").await?, 95);
-        Ok(())
-    }
-
-    #[cfg(feature = "http")]
-    #[tokio::test]
-    async fn routed_group_reuses_only_the_verified_warm_image() -> Result<()> {
-        let store = Arc::new(InMemory::new());
-        let open =
-            || Database::new(store.clone(), "routed".into(), [42; 32]).with_paged_checkpoints();
-        let db = open();
-        let peer = open();
-        db.execute("CREATE TABLE items AS SELECT 1 AS n", ())
-            .await?;
-        for same_source in [true, false] {
-            let mut group = db.try_publication_group(None, None).await?.unwrap();
-            let tx = group.begin_next().await?;
-            tx.execute("UPDATE items SET n=2", ()).await?;
-            group.stage(tx).await?;
-            let warm = group.publish().await?.unwrap();
-
-            let (receipt, _) = db.ownership_head().await?.unwrap();
-            let routed = if same_source { &db } else { &peer }.routed_head(receipt);
-            // Even another handle with the exact same prefix and receipt cannot
-            // vouch for this request. Its route forces a new scan.
-            peer.execute("UPDATE items SET n=90", ()).await?;
-            let mut group = db
-                .try_publication_group(Some(warm), Some(&routed))
-                .await?
-                .unwrap();
-            let tx = group.begin_next().await?;
-            assert_eq!(
-                value(&tx, "SELECT n FROM items").await?,
-                if same_source { 2 } else { 90 }
-            );
-            tx.execute("UPDATE items SET n=n+1", ()).await?;
-            group.stage(tx).await?;
-            if same_source {
-                assert!(matches!(group.publish().await, Err(Error::Conflict(_))));
-            } else {
-                group.publish().await?;
-            }
-        }
-        assert_eq!(value(&db.begin().await?, "SELECT n FROM items").await?, 91);
         Ok(())
     }
 
@@ -403,7 +319,7 @@ mod tests {
         seed.execute("CREATE TABLE cold AS SELECT zeroblob(524288) AS body", ())
             .await?;
         seed.commit().await?;
-        let mut group = db.try_publication_group(None, None).await?.unwrap();
+        let mut group = db.publication_group(None).await?;
         let tx = group.begin_next().await?;
         tx.execute("UPDATE a SET n=1", ()).await?;
         group.stage(tx).await?;
@@ -417,7 +333,7 @@ mod tests {
         let open = || Database::new(store.clone(), "race".into(), [42; 32]);
         let db = open();
         db.execute("CREATE TABLE a AS SELECT 1 AS n", ()).await?;
-        let mut group = db.try_publication_group(None, None).await?.unwrap();
+        let mut group = db.publication_group(None).await?;
         for _ in 0..2 {
             let tx = group.begin_next().await?;
             tx.execute("UPDATE a SET n=n+1", ()).await?;

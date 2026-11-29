@@ -1,7 +1,6 @@
 //! Resolve the Hrana execution node before dispatching any part of a request.
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, OnceLock};
 
-use crate::Receipt;
 use axum::{
     Router,
     body::{Body, Bytes},
@@ -19,17 +18,18 @@ use crate::{
     http::{self, App, COMMIT_REVISION, Failure, Server},
 };
 
-use crate::cluster::{FORWARDED, WRITER_PROBE};
+const FORWARDED: &str = "x-limebase-forwarded";
+const EXPECTED_ARCHIVE: &str = "x-limebase-expected-archive";
 const MIN_REVISION: &str = "x-limebase-min-revision";
 
 /// Hrana routes for one cluster peer. A new stream defaults to the leader.
 /// A replica connection opens a read-only stream on a ready copy.
 /// Batons retain the stream's node and read mode.
-fn cluster_router(cluster: Cluster, token: String) -> Router {
+pub(super) fn cluster_router(cluster: Cluster) -> Router {
     let node = cluster.replica_session_owner();
     let sql = Arc::new(ClusterSql {
         local: Server::new(cluster.local_database(), format!("{node}.replica.")),
-        leader: Mutex::new(None),
+        leader: OnceLock::new(),
         cluster,
     });
     let routes = |mode: SqlEndpoint| {
@@ -38,51 +38,33 @@ fn cluster_router(cluster: Cluster, token: String) -> Router {
             route_query,
         ))
     };
-    routes(SqlEndpoint::Leader)
-        .nest("/replica", routes(SqlEndpoint::Replica))
-        .route_layer(middleware::from_fn_with_state(
-            Arc::new(token),
-            http::authorize,
-        ))
+    routes(SqlEndpoint::Leader).nest("/replica", routes(SqlEndpoint::Replica))
 }
 
 impl Cluster {
     /// Mount public Hrana SQL and peer traffic at the member's advertised base URL.
     pub fn router(&self, auth_token: String) -> anyhow::Result<Router> {
-        self.set_sql_token(&auth_token)?;
-        let operational = if self.single_node() {
-            super::peers::database_routes(self.clone(), Arc::new(auth_token.clone()))
-        } else {
-            self.peer_router()
-        };
-        Ok(cluster_router(self.clone(), auth_token).merge(operational))
+        super::MountedSql::cluster(self.clone()).router(auth_token)
     }
 
     /// Mount authenticated peer traffic when the host provides its own SQL interface.
     pub fn peer_router(&self) -> Router {
-        let token = Arc::new(self.peer_token().to_owned());
-        let routes = super::peers::database_routes(self.clone(), token.clone());
-        if self.database_name().is_none() {
-            routes.merge(super::peers::control_routes(
-                self.coordinator().clone(),
-                token,
-                false,
-            ))
-        } else {
-            routes
-        }
+        super::peers::database_routes(self.clone(), None)
     }
 }
 
 struct ClusterSql {
     cluster: Cluster,
     local: App,
-    leader: Mutex<Option<(Receipt, App)>>,
+    leader: OnceLock<App>,
 }
 
 enum Destination {
-    Here(App, Option<(Receipt, crate::snapshot::RoutedHead)>),
-    Peer(Url),
+    Here(App),
+    Peer {
+        url: Url,
+        expected_archive: Option<String>,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -117,6 +99,9 @@ impl ClusterSql {
         mode: SqlEndpoint,
         baton: Option<&str>,
         minimum: Option<u64>,
+        path: &str,
+        body: &[u8],
+        forwarded: bool,
     ) -> Result<Destination, Failure> {
         let owner = if let Some(baton) = baton {
             let mut fields = baton.splitn(3, '.');
@@ -134,11 +119,19 @@ impl ClusterSql {
                 let node = self
                     .cluster
                     .replica_session_url(owner)
-                    .await
                     .ok_or_else(invalid_baton)?;
                 if &node != self.cluster.node_url() {
-                    return Ok(Destination::Peer(node));
+                    return Ok(Destination::Peer {
+                        url: node,
+                        expected_archive: None,
+                    });
                 }
+            }
+            if !self.cluster.replica_admitted() {
+                return Err((
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "replica unavailable".into(),
+                ));
             }
             if let Some(baton) = baton
                 && let Some(revision) = self.local.pinned_revision(baton)?
@@ -149,23 +142,14 @@ impl ClusterSql {
                         "open transaction predates the requested revision".into(),
                     ));
                 }
-                // Continuing or closing a pinned transaction needs no fresh bucket admission.
-                let db = self.cluster.replica_reader(minimum);
                 return Ok(Destination::Here(
-                    self.local.replica_request(db.clone(), None),
-                    None,
+                    self.local
+                        .replica_request(self.cluster.local_database(), None),
                 ));
             }
-            let (db, snapshot) = self.cluster.open_replica_read(minimum).await.map_err(|_| {
-                (
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "no readable snapshot at the requested revision".into(),
-                )
-            })?;
-            return Ok(Destination::Here(
-                self.local.replica_request(db, Some(snapshot)),
-                None,
-            ));
+            return self
+                .replica_destination(minimum, !forwarded && baton.is_none())
+                .await;
         }
         if minimum.is_some() {
             return Err((
@@ -177,52 +161,78 @@ impl ClusterSql {
             .map(str::parse::<Uuid>)
             .transpose()
             .map_err(|_| invalid_baton())?;
-        let (route, head) = self
-            .cluster
-            .route_with_head()
-            .await
-            .map_err(|_| unavailable())?;
-        match route {
-            Route::Local { db, epoch } => {
+        match self.cluster.route() {
+            Ok(Route::Local { db }) => {
                 if owner.is_some_and(|id| id != self.cluster.node_id()) {
                     return Err(invalid_baton());
                 }
-                let verified = head.map(|tip| (epoch, db.routed_head(tip)));
-                let mut leader = self.leader.lock().unwrap();
-                // A renewed term can install a new writer after a transient error.
-                // Validate under the cache lock so a delayed request cannot put a retired engine back.
-                db.check_writer_incarnation().map_err(|_| unavailable())?;
-                if let Some((current, app)) = &*leader {
-                    if *current == epoch
-                        && (self.cluster.fixed()
-                            || db
-                                .cluster_leadership
-                                .as_ref()
-                                .zip(app.engine.db.cluster_leadership.as_ref())
-                                .is_some_and(|(a, b)| Arc::ptr_eq(a, b)))
-                    {
-                        return Ok(Destination::Here(app.clone(), verified));
-                    }
-                    // A concurrent route check may have already installed a newer epoch.
-                    if current.revision > epoch.revision
-                        || (current.revision == epoch.revision && *current != epoch)
-                    {
-                        return Err(unavailable());
-                    }
-                }
-                let app = Server::new(db, format!("{}.leader.", self.cluster.node_id()));
-                *leader = Some((epoch, app.clone()));
-                Ok(Destination::Here(app, verified))
+                let server = self
+                    .leader
+                    .get_or_init(|| Server::new(db, format!("{}.leader.", self.cluster.node_id())));
+                Ok(Destination::Here(server.clone()))
             }
-            // The fenced leader validates its own UUID and session on receipt.
-            // A replica can forward a new baton before its directory catches up.
-            Route::Remote(peer) => Ok(Destination::Peer(peer)),
+            Ok(Route::Remote(url)) => Ok(Destination::Peer {
+                url,
+                expected_archive: None,
+            }),
+            Err(_)
+                if owner.is_none() && crate::sql::hrana::is_single_snapshot_request(path, body) =>
+            {
+                let (db, tx) = self
+                    .cluster
+                    .open_recovering_writer_read()
+                    .await
+                    .map_err(|_| unavailable())?;
+                Ok(Destination::Here(self.local.replica_request(db, Some(tx))))
+            }
+            Err(_) => Err(unavailable()),
         }
+    }
+
+    async fn replica_destination(
+        &self,
+        minimum: u64,
+        may_proxy: bool,
+    ) -> Result<Destination, Failure> {
+        let local = async {
+            let (db, tx) = self.cluster.open_replica_read(minimum).await.ok()?;
+            Some(Destination::Here(self.local.replica_request(db, Some(tx))))
+        };
+        let writer = async {
+            let (url, proof) = self.cluster.verified_read_peer(minimum).await?;
+            Some(Destination::Peer {
+                url,
+                expected_archive: Some(proof),
+            })
+        };
+        let destination = if may_proxy && self.cluster.replica_needs_remote_read(minimum) {
+            // Either source may be offline. Only resolve the destination here;
+            // the winning transaction or peer executes the request exactly once.
+            tokio::pin!(local, writer);
+            tokio::select! {
+                Some(ready) = &mut local => Some(ready),
+                Some(ready) = &mut writer => Some(ready),
+                else => None,
+            }
+        } else if let Some(ready) = local.await {
+            Some(ready)
+        } else if may_proxy {
+            writer.await
+        } else {
+            None
+        };
+        destination.ok_or_else(|| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "no readable snapshot at the requested revision".into(),
+            )
+        })
     }
 
     async fn forward(
         &self,
         peer: Url,
+        expected_archive: Option<String>,
         mode: SqlEndpoint,
         path: &str,
         headers: &HeaderMap,
@@ -247,6 +257,9 @@ impl ClusterSql {
             .post(endpoint)
             .header(FORWARDED, "1")
             .body(body);
+        if let Some(proof) = expected_archive {
+            request = request.header(EXPECTED_ARCHIVE, proof);
+        }
         for name in [
             header::AUTHORIZATION.as_str(),
             header::CONTENT_TYPE.as_str(),
@@ -262,13 +275,7 @@ impl ClusterSql {
                 "peer request failed; write outcome may be unknown".into(),
             )
         };
-        let upstream = tokio::select! {
-            biased;
-            reply = request.send() => reply.map_err(|_| unconfirmed())?,
-            _ = self.cluster.wait_for_writer_handoff(&peer), if mode == SqlEndpoint::Leader => {
-                return Err(unconfirmed());
-            }
-        };
+        let upstream = request.send().await.map_err(|_| unconfirmed())?;
         let status = upstream.status();
         let content_type = upstream.headers().get(header::CONTENT_TYPE).cloned();
         let revision = upstream.headers().get(COMMIT_REVISION).cloned();
@@ -308,34 +315,21 @@ async fn route_query(
     }
     let envelope: Envelope = serde_json::from_slice(&body)
         .map_err(|_| (StatusCode::BAD_REQUEST, "invalid Hrana request".into()))?;
-    if parts
-        .headers
-        .get(WRITER_PROBE)
-        .is_some_and(|value| value == "coordinator")
+    if let Some(expected) = parts.headers.get(EXPECTED_ARCHIVE)
+        && (mode != SqlEndpoint::Replica
+            || sql
+                .cluster
+                .stream_archive_proof()
+                .await
+                .ok()
+                .as_deref()
+                .map(str::as_bytes)
+                != Some(expected.as_bytes()))
     {
-        let epoch = sql.cluster.coordinator_epoch().ok_or_else(unavailable)?;
-        let mut response = StatusCode::NO_CONTENT.into_response();
-        response.headers_mut().insert(
-            WRITER_PROBE,
-            epoch.id.to_string().parse().expect("UUID header"),
-        );
-        return Ok(response);
-    }
-    if parts
-        .headers
-        .get(WRITER_PROBE)
-        .is_some_and(|value| value == "ingress")
-    {
-        let mut response = StatusCode::NO_CONTENT.into_response();
-        response.headers_mut().insert(
-            WRITER_PROBE,
-            sql.cluster
-                .node_url()
-                .as_str()
-                .parse()
-                .expect("serialized HTTP base URL"),
-        );
-        return Ok(response);
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "requested replica archive differs from this writer".into(),
+        ));
     }
     let minimum = parts
         .headers
@@ -349,33 +343,33 @@ async fn route_query(
         })
         .transpose()?;
     match sql
-        .destination(mode, envelope.baton.as_deref(), minimum)
+        .destination(
+            mode,
+            envelope.baton.as_deref(),
+            minimum,
+            parts.uri.path(),
+            &body,
+            parts.headers.contains_key(FORWARDED),
+        )
         .await?
     {
-        Destination::Peer(peer) => {
-            sql.forward(peer, mode, parts.uri.path(), &parts.headers, body)
-                .await
+        Destination::Peer {
+            url,
+            expected_archive,
+        } => {
+            sql.forward(
+                url,
+                expected_archive,
+                mode,
+                parts.uri.path(),
+                &parts.headers,
+                body,
+            )
+            .await
         }
-        Destination::Here(app, verified) => {
-            let probe = parts.headers.contains_key(WRITER_PROBE);
-            let epoch = verified.map(|(epoch, head)| {
-                parts.extensions.insert(head);
-                epoch
-            });
+        Destination::Here(app) => {
             parts.extensions.insert(app);
-            let mut response = next.run(Request::from_parts(parts, Body::from(body))).await;
-            let epoch = if probe && sql.cluster.fixed() && mode == SqlEndpoint::Leader {
-                sql.cluster.writer().await.map(|writer| writer.epoch)
-            } else {
-                epoch
-            };
-            if probe && let Some(epoch) = epoch {
-                response.headers_mut().insert(
-                    WRITER_PROBE,
-                    epoch.id.to_string().parse().expect("UUID header"),
-                );
-            }
-            Ok(response)
+            Ok(next.run(Request::from_parts(parts, Body::from(body))).await)
         }
     }
 }

@@ -1,15 +1,14 @@
-//! Construct peer and forwarded-SQL HTTP clients with distinct timeouts.
+//! One connection pool per server configuration serves replication and forwarded SQL.
 
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
-use anyhow::Result;
-use reqwest::Client;
+use anyhow::{Result, ensure};
+use reqwest::{Client, Url};
 
 /// HTTP configuration shared by a member's peer probes, replication, and forwarded SQL.
 #[derive(Clone)]
 pub struct PeerTransport {
-    pub(super) control: Client,
-    pub(super) sql: Client,
+    pool: Arc<Client>,
 }
 
 impl PeerTransport {
@@ -32,19 +31,54 @@ impl PeerTransport {
         builder
     }
 
-    /// Build both clients from host-supplied settings. Forwarded writes must never
-    /// follow redirects or retry, even if the host configured other HTTP defaults.
-    pub fn from_builder(builder: impl Fn() -> reqwest::ClientBuilder) -> Result<Self> {
-        let peer = || {
-            builder()
-                .connect_timeout(Duration::from_secs(2))
-                .redirect(reqwest::redirect::Policy::none())
-                .retry(reqwest::retry::never())
-        };
+    /// Use HTTP/2 prior knowledge for directly connected peers. Plaintext
+    /// HTTP/1 proxies require the default transport instead.
+    pub fn direct_http2() -> Result<Self> {
+        Self::from_builder(|| Self::direct_builder().http2_prior_knowledge())
+    }
+
+    pub fn same_pool(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.pool, &other.pool)
+    }
+
+    pub(super) fn client(&self) -> Client {
+        self.pool.as_ref().clone()
+    }
+
+    /// Clones of the transport reuse the same sockets across database mounts.
+    /// Forwarded writes never follow redirects or retry.
+    pub fn from_builder(builder: impl FnOnce() -> reqwest::ClientBuilder) -> Result<Self> {
+        let client = builder()
+            .connect_timeout(Duration::from_secs(2))
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .build()?;
         Ok(Self {
-            control: peer().read_timeout(Duration::from_secs(60)).build()?,
-            // A SQL query can produce its first response byte only after committing.
-            sql: peer().build()?,
+            pool: Arc::new(client),
         })
     }
 }
+
+pub(super) fn normalize(url: &mut Url) -> Result<()> {
+    ensure!(
+        matches!(url.scheme(), "http" | "https")
+            && url.host().is_some()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none()
+            && url.as_str().len() <= 2048,
+        "cluster addresses must be HTTP(S) base URLs without credentials, queries or fragments"
+    );
+    ensure!(
+        url.scheme() != "https" || cfg!(feature = "replication-tls"),
+        "HTTPS peers require a build with TLS support"
+    );
+    if !url.path().ends_with('/') {
+        url.path_segments_mut().expect("HTTP base URL").push("");
+    }
+    Ok(())
+}
+
+#[cfg(all(test, feature = "http"))]
+mod tests;

@@ -1,5 +1,5 @@
-//! An elected writer can read immutable SQL payloads from its own replica.
-//! The bucket remains the source for commit slots, fencing and upload receipts.
+//! A reader can reuse verified immutable SQL payloads stored on disk.
+//! The bucket remains the source for commit slots and upload receipts.
 use std::sync::{Arc, OnceLock};
 
 use bytes::Bytes;

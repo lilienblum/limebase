@@ -1,5 +1,5 @@
 //! Attribute S3 calls to the benchmark's one-row SQL request. A spawned
-//! election, replication, or warmup task does not inherit Tokio task-locals.
+//! archive, replication, or warmup task does not inherit Tokio task-locals.
 use axum::{extract::Request, middleware::Next, response::Response};
 use object_store::{
     ClientOptions,

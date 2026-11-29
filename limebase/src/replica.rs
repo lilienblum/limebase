@@ -29,7 +29,7 @@ pub struct PublishedChange {
     payload: Bytes,
 }
 
-// The local mirror commonly follows the writer by one revision. A successful
+// A connected replica commonly follows the writer by one revision. A successful
 // inline slot PUT already supplied all of the bytes it needs.
 #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
 #[derive(Clone)]
@@ -91,6 +91,10 @@ impl Database {
     /// Fetch the next complete publication after the replica's last receipt.
     /// A mismatched receipt indicates divergent histories and fails closed.
     pub async fn change_after(&self, after: Option<Receipt>) -> Result<Option<PublishedChange>> {
+        #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
+        if self.fixed_disk_lock.is_some() {
+            return self.change_from_disk(after).await;
+        }
         self.change_from_store(after, None).await
     }
 
@@ -141,10 +145,7 @@ impl Database {
     }
 
     #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
-    pub(crate) async fn change_for_local_mirror(
-        &self,
-        after: Option<Receipt>,
-    ) -> Result<Option<PublishedChange>> {
+    async fn change_from_disk(&self, after: Option<Receipt>) -> Result<Option<PublishedChange>> {
         let latest = self.publications.last_inline.lock().unwrap().clone();
         if let Some(entry) = &latest
             && Some(entry.parent) == after
@@ -275,7 +276,7 @@ impl ReadReplica {
         db.replica_ready = None;
         db.replica_base = Default::default();
         db.read_cache = Default::default();
-        db.epoch_cache = Default::default();
+        db.head_cache = Default::default();
         if let Some(base) = crate::ReplicaBase::load(&db).await? {
             db.replica_base = std::sync::Arc::new(std::sync::OnceLock::from(base));
         }

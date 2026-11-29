@@ -9,15 +9,15 @@ description = "Embedded Turso databases with object-store durability"
 [features]
 default = ["s3"]
 s3 = ["object_store/aws"]
-cluster = [
-  "dep:reqwest",
-  "dep:openraft",
-  "dep:redb",
-  "dep:postcard",
-  "dep:serde_bytes",
-  "tokio/fs",
+cluster = ["dep:reqwest", "tokio/fs"]
+http = [
+  "cluster",
+  "dep:tower-service",
+  "dep:axum",
+  "dep:hyper-util",
+  "dep:ring",
+  "dep:subtle",
 ]
-http = ["cluster", "dep:axum", "dep:hyper-util", "dep:ring", "dep:subtle"]
 replication-tls = [
   "cluster",
   "reqwest/rustls-tls-native-roots",
@@ -51,19 +51,16 @@ libc = "0.2"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 async-trait = "0.1"
-openraft = { version = "=0.10.1", default-features = false, features = ["tokio-rt", "serde"], optional = true }
-redb = { version = "4.6", optional = true }
-serde_bytes = { version = "0.11", optional = true }
-postcard = { version = "1", default-features = false, features = ["alloc"], optional = true }
-axum = { version = "0.8", optional = true }
+axum = { version = "0.8", features = ["http2"], optional = true }
 hyper-util = { version = "0.1", features = ["service"], optional = true }
+tower-service = { version = "0.3", optional = true }
 ring = { version = "0.17", optional = true }
 subtle = { version = "2", optional = true }
 anyhow = "1"
 libsql-hrana = "0.10"
 same-file = "1"
 tempfile = "3"
-reqwest = { version = "0.12", default-features = false, features = ["json"], optional = true }
+reqwest = { version = "0.12", default-features = false, features = ["http2", "json"], optional = true }
 webpki-root-certs = { version = "1", optional = true }
 turso_parser = "=0.8.4"
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }

@@ -1,0 +1,322 @@
+import assert from "node:assert/strict";
+import { rm } from "node:fs/promises";
+import { onTestFinished, test } from "bun:test";
+import { fixedFixture } from "./fixed-fixture";
+import { clusterWorkspace, execute, nodeAddresses } from "./cluster-scenarios";
+import { buildTestServer, eventually } from "./fixtures";
+import { waitForArchive, withArchive } from "./archive-fixture";
+
+buildTestServer();
+
+function gatedPayloads(env: NodeJS.ProcessEnv) {
+  const endpoint = env.LIMEBASE_STORAGE_ENDPOINT!;
+  const counts = { blocked: 0, ranged: 0, confirmations: 0 };
+  let hold = false;
+  let holdConfirmations = false;
+  const gateway = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(req) {
+      const url = new URL(req.url);
+      if (
+        holdConfirmations &&
+        req.method === "PUT" &&
+        url.pathname.includes("/archive/through/")
+      ) {
+        counts.confirmations++;
+        return new Response(null, { status: 403 });
+      }
+      if (
+        hold &&
+        req.method === "GET" &&
+        /\/(images|patches)\//.test(url.pathname)
+      ) {
+        if (!req.headers.has("range")) {
+          counts.blocked++;
+          return new Response(null, { status: 403 });
+        }
+        counts.ranged++;
+      }
+      const reply = await fetch(endpoint + url.pathname + url.search, {
+        method: req.method,
+        headers: req.headers,
+        body: req.body && (await req.arrayBuffer()),
+        redirect: "error",
+        decompress: false,
+      });
+      if (!reply.body || req.method === "HEAD") return reply;
+      return new Response(await reply.arrayBuffer(), {
+        status: reply.status,
+        headers: reply.headers,
+      });
+    },
+  });
+  onTestFinished(() => gateway.stop(true));
+  return {
+    env: { ...env, LIMEBASE_STORAGE_ENDPOINT: gateway.url.origin },
+    counts,
+    holdConfirmations() {
+      holdConfirmations = true;
+    },
+    block() {
+      hold = true;
+    },
+    allow() {
+      hold = false;
+    },
+  };
+}
+
+const createCatalog =
+  "CREATE TABLE catalog AS WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<96) SELECT i,printf('item-%d',i) AS title,randomblob(16384) AS payload FROM seq";
+const lookup = "SELECT title FROM catalog WHERE rowid=42";
+async function checkItem(url: string, replica: boolean) {
+  const reply = await execute(url, lookup, {
+    read: replica ? "replica" : undefined,
+  });
+  assert.deepEqual(reply.result.rows, [[{ type: "text", value: "item-42" }]]);
+}
+
+async function status(url: string): Promise<{
+  write_ready: boolean;
+  applied_revision?: number;
+  archive_read_revision?: number;
+}> {
+  const result = await fetch(url + "/cluster/v1/status?brief=true", {
+    headers: { authorization: "Bearer cluster-integration-test" },
+  });
+  assert(result.ok);
+  return result.json();
+}
+
+test(
+  "an empty writer and a cold replica serve verified pages while complete payload downloads are denied",
+  () =>
+    withArchive(async (env) => {
+      const gate = gatedPayloads(env);
+      const pair = await fixedFixture(gate.env);
+      let writer = await pair.startWriter();
+      await eventually(() => execute(writer.url, "SELECT 1"));
+      await execute(writer.url, "SELECT 1", { read: "replica" });
+      await assert.rejects(
+        execute(writer.url, "SELECT 1", { read: "replica", minimum: "1" }),
+        /HTTP 503/,
+      );
+      const catalog = await execute(writer.url, createCatalog);
+      await waitForArchive(writer.url, Number(catalog.revision));
+      await writer.stop("SIGKILL");
+      await rm(pair.writerDisk, { recursive: true });
+      gate.block();
+      const replica = await pair.startReplica();
+      await eventually(() => checkItem(replica.url, true));
+      assert.equal((await status(replica.url)).applied_revision ?? 0, 0);
+      assert(gate.counts.ranged > 0);
+      assert.equal((await fetch(replica.url + "/ready")).status, 204);
+      writer = await pair.startWriter();
+      await eventually(() => checkItem(writer.url, false));
+      assert.equal((await status(writer.url)).write_ready, false);
+      await assert.rejects(
+        execute(writer.url, "INSERT INTO catalog VALUES(97,'too early',null)"),
+        /HTTP 503/,
+      );
+      await eventually(() => assert(gate.counts.blocked > 0));
+      gate.allow();
+      await eventually(
+        async () => assert.equal((await status(writer.url)).write_ready, true),
+        60_000,
+      );
+      const next = await execute(
+        writer.url,
+        "INSERT INTO catalog VALUES(97,'ready',null)",
+      );
+      await eventually(async () => {
+        const result = await execute(
+          replica.url,
+          "SELECT title FROM catalog WHERE i=97",
+          { read: "replica", minimum: next.revision! },
+        );
+        assert.deepEqual(result.result.rows, [
+          [{ type: "text", value: "ready" }],
+        ]);
+      });
+      await replica.stop("SIGKILL");
+      await writer.stop("SIGKILL");
+    }),
+  120_000,
+);
+
+test(
+  "an ordinary read refreshes a lagging replica while history replay is blocked",
+  () =>
+    withArchive(async (env) => {
+      const gate = gatedPayloads(env);
+      const pair = await fixedFixture(gate.env);
+      const writer = await pair.startWriter();
+      let replica = await pair.startReplica();
+      await eventually(() => execute(writer.url, "SELECT 1"));
+      const anchor = await execute(
+        writer.url,
+        "CREATE TABLE marker AS SELECT 1 AS n",
+      );
+      await eventually(async () =>
+        assert.equal(
+          (await status(replica.url)).applied_revision,
+          Number(anchor.revision),
+        ),
+      );
+      await replica.stop("SIGKILL");
+      const catalog = await execute(writer.url, createCatalog);
+      await waitForArchive(writer.url, Number(catalog.revision));
+      await writer.stop("SIGKILL");
+      gate.block();
+      replica = await pair.startReplica();
+      await eventually(() => checkItem(replica.url, true));
+      const refreshed = await status(replica.url);
+      assert.equal(refreshed.archive_read_revision, Number(catalog.revision));
+      assert.equal(refreshed.applied_revision, Number(anchor.revision));
+      assert(gate.counts.ranged > 0);
+      await replica.stop("SIGKILL");
+    }),
+  90_000,
+);
+
+test(
+  "a cold follower proxies a newer snapshot only to a writer that proves the same archive",
+  () =>
+    withArchive(async (env) => {
+      const [backend, replicaUrl] = nodeAddresses(2);
+      const room = await clusterWorkspace("cold-proxy", [], env);
+      let mismatch = false;
+      let forwardedReads = 0;
+      const gate = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        async fetch(req) {
+          const url = new URL(req.url);
+          if (url.pathname.endsWith("/stream"))
+            return new Response(null, { status: 503 });
+          const headers = new Headers(req.headers);
+          if (url.pathname.startsWith("/replica/")) {
+            assert.match(
+              headers.get("x-limebase-expected-archive") ?? "",
+              /^[0-9a-f]{96}$/,
+            );
+            forwardedReads++;
+            if (mismatch)
+              headers.set("x-limebase-expected-archive", "00".repeat(48));
+          }
+          const reply = await fetch(backend + url.pathname + url.search, {
+            method: req.method,
+            headers,
+            body: req.body && (await req.arrayBuffer()),
+            redirect: "error",
+          });
+          return new Response(await reply.arrayBuffer(), {
+            status: reply.status,
+            headers: reply.headers,
+          });
+        },
+      });
+      onTestFinished(() => gate.stop(true));
+      const writer = await room.startNode(gate.url.origin, {
+        listen: new URL(backend).host,
+      });
+      await eventually(() => execute(writer.url, "SELECT 1"));
+      const catalog = await execute(writer.url, createCatalog);
+      const unavailable = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        async fetch() {
+          await Bun.sleep(5000);
+          return new Response(null, { status: 403 });
+        },
+      });
+      onTestFinished(() => unavailable.stop(true));
+      const replica = await room.startNode(replicaUrl, {
+        writerUrl: writer.url,
+        env: { ...env, LIMEBASE_STORAGE_ENDPOINT: unavailable.url.origin },
+      });
+      const firstRead = performance.now();
+      await eventually(() => checkItem(replica.url, true));
+      assert(
+        performance.now() - firstRead < 2500,
+        "the cold read waited for the unresponsive bucket",
+      );
+      const write = await execute(
+        writer.url,
+        "INSERT INTO catalog VALUES(97,'new',null)",
+      );
+      const reply = await execute(
+        replica.url,
+        "SELECT title FROM catalog WHERE i=97",
+        { read: "replica", minimum: write.revision! },
+      );
+      assert.deepEqual(reply.result.rows, [[{ type: "text", value: "new" }]]);
+      assert.equal((await status(replica.url)).applied_revision ?? 0, 0);
+      assert.equal((await status(replica.url)).archive_read_revision ?? 0, 0);
+      assert(forwardedReads >= 2);
+      mismatch = true;
+      await assert.rejects(
+        execute(replica.url, lookup, {
+          read: "replica",
+          minimum: catalog.revision!,
+        }),
+        /HTTP 503/,
+      );
+      await replica.stop("SIGKILL");
+      await writer.stop("SIGKILL");
+    }),
+  90_000,
+);
+
+test(
+  "a staged archive tail is invisible to the follower and prevents strong reads during writer recovery",
+  () =>
+    withArchive(async (env) => {
+      const gate = gatedPayloads(env);
+      const pair = await fixedFixture(gate.env);
+      let writer = await pair.startWriter();
+      await eventually(() => execute(writer.url, "SELECT 1"));
+      const anchor = await execute(
+        writer.url,
+        "CREATE TABLE anchor AS SELECT 1 AS n",
+      );
+      await waitForArchive(writer.url, Number(anchor.revision));
+      gate.holdConfirmations();
+      const staged = await execute(writer.url, createCatalog);
+      await eventually(() => assert(gate.counts.confirmations > 0));
+      await writer.stop("SIGKILL");
+      await rm(pair.writerDisk, { recursive: true });
+      const replica = await pair.startReplica();
+      await eventually(async () =>
+        assert.equal(
+          (await status(replica.url)).applied_revision,
+          Number(anchor.revision),
+        ),
+      );
+      await assert.rejects(
+        execute(replica.url, "SELECT 1", {
+          read: "replica",
+          minimum: staged.revision!,
+        }),
+        /HTTP 503/,
+      );
+      const catalog = await execute(
+        replica.url,
+        "SELECT count(*) FROM sqlite_schema WHERE name='catalog'",
+        { read: "replica" },
+      );
+      assert.equal(catalog.result.rows[0][0].value, "0");
+      gate.block();
+      writer = await pair.startWriter();
+      await eventually(() => assert(gate.counts.blocked > 0));
+      await assert.rejects(
+        execute(writer.url, "SELECT n FROM anchor"),
+        /HTTP 503/,
+      );
+      assert.equal((await status(writer.url)).write_ready, false);
+      await writer.stop("SIGKILL");
+      await replica.stop("SIGKILL");
+    }),
+  90_000,
+);

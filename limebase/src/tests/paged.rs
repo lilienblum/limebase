@@ -260,7 +260,7 @@ async fn local_set_can_delegate_paged_io_to_a_runtime_worker() -> Result<()> {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn sparse_writes_and_takeovers_do_not_read_cold_ranges_or_rewrite_the_base() -> Result<()> {
+async fn sparse_writes_and_conflicts_do_not_read_cold_ranges_or_rewrite_the_base() -> Result<()> {
     let store = Arc::new(InMemory::new());
     let fresh = || database(store.clone()).with_paged_checkpoints();
     let tx = fresh().begin().await?;
@@ -280,8 +280,7 @@ async fn sparse_writes_and_takeovers_do_not_read_cold_ranges_or_rewrite_the_base
     let mut damaged = good.to_vec();
     *damaged.last_mut().unwrap() ^= 1;
     store.put(&path, damaged.into()).await?;
-    let old = fresh().promote(None).await?;
-    let writer = fresh().with_primary_epoch(old);
+    let writer = fresh();
     for _ in 0..21 {
         let update = writer
             .execute("UPDATE accounts SET balance=balance+1 WHERE id=7", ())
@@ -294,13 +293,11 @@ async fn sparse_writes_and_takeovers_do_not_read_cold_ranges_or_rewrite_the_base
     pending
         .execute("UPDATE accounts SET balance=-10 WHERE id=7", ())
         .await?;
-    let successor = fresh().promote(Some(old)).await?;
+    let successor = fresh()
+        .execute("UPDATE accounts SET balance=balance WHERE id=7", ())
+        .await?;
     assert!(matches!(pending.commit().await, Err(Error::Conflict(_))));
-    assert!(matches!(
-        writer.execute("UPDATE accounts SET balance=-2", ()).await,
-        Err(Error::Fenced { .. })
-    ));
-    let correct = fresh().with_primary_epoch(successor);
+    let correct = fresh();
     assert_eq!(balance(&correct).await?, 21);
     assert!(
         correct
@@ -312,7 +309,7 @@ async fn sparse_writes_and_takeovers_do_not_read_cold_ranges_or_rewrite_the_base
     );
     store.put(&path, good.into()).await?;
     // Eager readers can independently restore the same history and data.
-    let eager = database(store.clone()).with_primary_epoch(successor);
+    let eager = database(store.clone());
     assert_eq!(balance(&eager).await?, 21);
 
     let (_, history) = correct.scan_history(&correct.read_cache).await?;
@@ -331,7 +328,7 @@ async fn sparse_writes_and_takeovers_do_not_read_cold_ranges_or_rewrite_the_base
                 .into_history(tip, base.clone(), db)
         };
     let mut indexed = restore(&bytes, &correct)?;
-    let tx = eager.restore_transaction(&mut indexed, None).await?;
+    let tx = eager.restore_transaction(&mut indexed).await?;
     assert_eq!(
         tx.query("SELECT balance FROM accounts WHERE id=7", ())
             .await?
@@ -351,7 +348,11 @@ async fn sparse_writes_and_takeovers_do_not_read_cold_ranges_or_rewrite_the_base
     assert!(restore(&bytes, &other).is_err());
     assert!(
         crate::patch::RecoveryIndex::decode(bytes, &correct)?
-            .into_history(&writer.record(old.revision).await?.unwrap(), base, &correct)
+            .into_history(
+                &writer.record(checkpoint.revision + 1).await?.unwrap(),
+                base,
+                &correct
+            )
             .is_err()
     );
     Ok(())

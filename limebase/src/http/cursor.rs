@@ -175,7 +175,7 @@ impl CursorWriter {
             self.began = false;
             self.first_row = true;
             let result = match stmt {
-                Ok(stmt) => session.execute_to(&app.engine, stmt, self, None).await,
+                Ok(stmt) => session.execute_to(&app.engine, stmt, self).await,
                 Err(error) => Err(error),
             };
             // A later SQL error can supersede the row callback error. Once

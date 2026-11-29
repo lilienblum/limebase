@@ -11,7 +11,7 @@ use axum::Router;
 use base64::prelude::{BASE64_STANDARD, Engine as _};
 use clap::{Parser, Subcommand};
 use limebase::{
-    ClusterConfig, Database, Limebase, LimebaseConfig,
+    ClusterConfig, Database, DatabaseConfig, Limebase, LimebaseConfig,
     cluster::{DatabaseName, PeerTransport},
 };
 use object_store::{local::LocalFileSystem, path::Path};
@@ -91,32 +91,6 @@ struct Serve {
     /// Follow this fixed writer. Omit on the writer itself.
     #[arg(long, value_name = "URL", requires = "node_url")]
     writer_url: Option<reqwest::Url>,
-    /// Run the shared-bucket election deployment.
-    #[cfg(feature = "elections")]
-    #[arg(long, conflicts_with_all = ["writer_url", "voters"])]
-    bucket_election: bool,
-    /// Prefer this member's advertised URL in elections. Repeat in priority order on every node.
-    #[cfg(feature = "elections")]
-    #[arg(
-        long = "preferred-leader",
-        value_name = "URL",
-        requires = "node_url",
-        conflicts_with = "writer_url"
-    )]
-    preferred_leaders: Vec<reqwest::Url>,
-    /// A data-bearing Raft voter URL. Repeat for each voter in a fixed odd group of three or more.
-    #[cfg(feature = "elections")]
-    #[arg(
-        long = "voter",
-        value_name = "URL",
-        requires = "node_url",
-        conflicts_with = "writer_url"
-    )]
-    voters: Vec<reqwest::Url>,
-    /// Enroll this fresh disk at a lost voter's URL using a surviving majority.
-    #[cfg(feature = "elections")]
-    #[arg(long, requires = "voters", value_name = "OLD_ID")]
-    replace_voter: Option<u64>,
     /// Persistent writer or replica directory (default: ./replica).
     #[arg(long)]
     cluster_local_dir: Option<PathBuf>,
@@ -209,52 +183,39 @@ impl Serve {
             self.cluster_local_dir.is_none() || backed_up || self.node_url.is_some(),
             "use --data-dir to select the persistent disk for a standalone server; --cluster-local-dir requires --s3 or --node-url"
         );
-        #[cfg(feature = "elections")]
-        let elect = self.bucket_election;
-        #[cfg(not(feature = "elections"))]
-        let elect = false;
-        ensure!(
-            !elect || backed_up || self.node_url.is_some(),
-            "bucket elections require --s3 or --node-url"
-        );
         let connection = self.storage.connect()?;
         let prefix = self.storage.prefix()?;
-        let token = env_setting("LIMEBASE_AUTH_TOKEN")?;
-        let mut config = LimebaseConfig::new(connection.open(prefix), token)
-            .with_database_names(self.databases)?;
+        let mut config =
+            LimebaseConfig::new().with_client_token(env_setting("LIMEBASE_AUTH_TOKEN")?);
+        let unnamed = self.databases.is_empty();
+        if unnamed {
+            config.set_database(connection.open(prefix));
+        } else {
+            let databases = self.databases.into_iter().map(|name| {
+                let db = connection.open(name.storage_prefix(&prefix));
+                match &self.writer_url {
+                    Some(url) => DatabaseConfig::replica(name.as_str(), db, url.clone()),
+                    None => DatabaseConfig::leader(name.as_str(), db),
+                }
+            });
+            config.set_databases(databases)?;
+        }
         let directory = self.cluster_local_dir.unwrap_or_else(|| "replica".into());
         let mut peer = if let Some(url) = self.node_url {
             let secret = env::var("LIMEBASE_REPLICATION_TOKEN")
                 .context("set LIMEBASE_REPLICATION_TOKEN for cluster traffic")?;
-            Some(if elect {
-                ClusterConfig::bucket_election(url, directory, secret)
-            } else {
-                ClusterConfig::new(url, directory, secret)
+            let config = ClusterConfig::new(url, directory, secret);
+            Some(match self.writer_url {
+                Some(url) if unnamed => config.follow(url),
+                _ => config,
             })
         } else if backed_up {
-            Some(if elect {
-                ClusterConfig::single_node_bucket_election(directory)?
-            } else {
-                ClusterConfig::single_node(directory)?
-            })
+            Some(ClusterConfig::single_node(directory)?)
         } else {
             None
         };
         if let Some(peer) = &mut peer {
             peer.transport = Some(cli_peer_transport()?);
-            peer.writer_url = self.writer_url;
-            #[cfg(feature = "elections")]
-            {
-                ensure!(
-                    self.preferred_leaders.is_empty()
-                        || self.bucket_election
-                        || !self.voters.is_empty(),
-                    "preferred leaders require elections"
-                );
-                peer.preferred_leaders = self.preferred_leaders;
-                peer.voters = self.voters;
-                peer.replace_voter = self.replace_voter;
-            }
         } else {
             config.checkpoint_index = Some("limebase-checkpoint-index".into());
         }
@@ -284,10 +245,7 @@ async fn serve(args: Serve) -> Result<()> {
     let stop = shutdown::signal()?;
     tokio::select! {
         result = axum::serve(listener, routes).into_future() => result?,
-        result = async {
-            stop.await?;
-            service.shutdown().await
-        } => result?,
+        result = stop => result?,
     }
     Ok(())
 }
@@ -305,7 +263,6 @@ fn cli_peer_transport() -> Result<PeerTransport> {
         .with_safe_default_protocol_versions()?
         .with_platform_verifier()?
         .with_no_client_auth();
-        #[cfg(feature = "s3")] // object_store enables reqwest HTTP/2
         tls.alpn_protocols.push(b"h2".to_vec());
         tls.alpn_protocols.push(b"http/1.1".to_vec());
         return PeerTransport::from_builder(|| {

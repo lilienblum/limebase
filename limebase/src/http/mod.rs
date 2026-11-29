@@ -6,10 +6,8 @@ mod cursor;
 mod databases;
 mod peers;
 mod service;
-#[cfg(test)]
-mod tests;
 pub use crate::cluster::ClusterConfig;
-pub use service::{Limebase, LimebaseConfig};
+pub use service::{DatabaseConfig, Limebase, LimebaseConfig};
 
 use std::{
     collections::HashMap,
@@ -17,7 +15,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::sql::hrana::{dispatch_at, sql_error};
+use crate::sql::hrana::{dispatch, sql_error};
 use anyhow::Result;
 use axum::{
     Extension, Json, Router,
@@ -55,16 +53,45 @@ pub(crate) type Failure = (StatusCode, String);
 pub(crate) const COMMIT_ID: &str = "x-limebase-commit-id";
 pub(crate) const COMMIT_REVISION: &str = "x-limebase-commit-revision";
 
-fn standalone_router(db: crate::Database, token: String) -> Router {
-    let mut replica = db.clone();
-    replica.read_only = true;
-    sql_routes()
-        .layer(Extension(Server::new(db, String::new())))
-        .nest(
-            "/replica",
-            sql_routes().layer(Extension(Server::new(replica, "replica.".into()))),
-        )
-        .route_layer(middleware::from_fn_with_state(Arc::new(token), authorize))
+#[derive(Clone)]
+pub(crate) struct MountedSql {
+    sql: Router,
+    pub(crate) cluster: Option<crate::cluster::Cluster>,
+}
+
+impl MountedSql {
+    pub(crate) fn standalone(db: crate::Database) -> Self {
+        let mut replica = db.clone();
+        replica.read_only = true;
+        let sql = sql_routes()
+            .layer(Extension(Server::new(db, String::new())))
+            .nest(
+                "/replica",
+                sql_routes().layer(Extension(Server::new(replica, "replica.".into()))),
+            );
+        Self { sql, cluster: None }
+    }
+
+    pub(crate) fn cluster(cluster: crate::cluster::Cluster) -> Self {
+        Self {
+            sql: cluster::cluster_router(cluster.clone()),
+            cluster: Some(cluster),
+        }
+    }
+
+    pub(crate) fn router(&self, token: String) -> Result<Router> {
+        crate::cluster::validate_token(&token)?;
+        let token = Arc::new(token);
+        let mut sql = self
+            .sql
+            .clone()
+            .route_layer(middleware::from_fn_with_state(token.clone(), authorize));
+        if let Some(cluster) = &self.cluster {
+            let standalone = cluster.single_node().then_some(token);
+            sql = sql.merge(peers::database_routes(cluster.clone(), standalone));
+        }
+        Ok(sql)
+    }
 }
 
 pub(crate) fn sql_routes() -> Router {
@@ -79,20 +106,28 @@ pub(crate) async fn authorize(
     req: Request,
     next: Next,
 ) -> Response {
+    if authorized(&headers, &token) {
+        next.run(req).await
+    } else {
+        unauthorized()
+    }
+}
+
+fn authorized(headers: &HeaderMap, token: &str) -> bool {
     let supplied = headers
         .get(header::AUTHORIZATION)
         .and_then(|h| h.to_str().ok())
         .and_then(|s| s.split_once(' '))
         .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"));
-    if supplied.is_some_and(|(_, value)| bool::from(token.as_bytes().ct_eq(value.as_bytes()))) {
-        next.run(req).await
-    } else {
-        (
-            StatusCode::UNAUTHORIZED,
-            [(header::WWW_AUTHENTICATE, "Bearer")],
-        )
-            .into_response()
-    }
+    supplied.is_some_and(|(_, value)| bool::from(token.as_bytes().ct_eq(value.as_bytes())))
+}
+
+fn unauthorized() -> Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        [(header::WWW_AUTHENTICATE, "Bearer")],
+    )
+        .into_response()
 }
 
 impl Server {
@@ -175,7 +210,6 @@ impl Server {
 
 async fn pipeline(
     Extension(app): Extension<App>,
-    head: Option<Extension<crate::snapshot::RoutedHead>>,
     Json(body): Json<p::PipelineReqBody>,
 ) -> Result<Response, Failure> {
     let close = matches!(body.requests.last(), Some(p::StreamRequest::Close(_)));
@@ -191,19 +225,10 @@ async fn pipeline(
             "close must end the pipeline".into(),
         ));
     }
-    let mut head = head.filter(|_| body.baton.is_none());
     let mut session = app.take(body.baton)?;
     let mut results = Vec::new();
     for request in body.requests {
-        // The route's observation belongs only to this request's first
-        // operation. Even a failed or skipped write consumes it.
-        let response = dispatch_at(
-            &app.engine,
-            &mut session,
-            request,
-            head.take().map(|Extension(head)| head),
-        )
-        .await;
+        let response = dispatch(&app.engine, &mut session, request).await;
         results.push(match response {
             Ok(response) => p::StreamResult::Ok { response },
             Err(err) => p::StreamResult::Error {

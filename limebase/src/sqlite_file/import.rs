@@ -88,8 +88,7 @@ fn new_record() -> Record {
             revision: 1,
             id: Uuid::new_v4(),
         },
-        epoch: None,
-        cluster_epoch: None,
+
         sha256: [0; 32],
         payload: Payload::Checkpoint,
         ranges: None,
@@ -176,7 +175,7 @@ impl Database {
     async fn publish_import(&self, record: Record) -> Result<Receipt> {
         PreparedCommit {
             db: self.clone(),
-            _permit: None,
+
             record,
         }
         .publish()

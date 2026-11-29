@@ -441,7 +441,7 @@ async fn cold_seed_skips_obsolete_payloads_and_recovers_its_patch_tail() -> Resu
 
     let restarted = ReadReplica::local_handle(&source, local()?);
     assert!(matches!(
-        restarted.try_begin().await,
+        restarted.begin().await,
         Err(Error::ReplicaWarming)
     ));
     let wrong = authority();

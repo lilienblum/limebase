@@ -86,8 +86,8 @@ limebase --listen 0.0.0.0:8080 --node-url https://replica.example.com \
 | URL                             | Behavior                                                                                                                                                                                                      |
 | ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `/`                             | Read and write on the fixed writer. A request entering through a replica is forwarded.                                                                                                                        |
-| `/replica/`                     | Read the receiving node's locally applied snapshot.                                                                                                                                                           |
-| `/ready/leader`, `/ready/local` | Check the path to the writer or the availability of local reads.                                                                                                                                              |
+| `/replica/`                     | Read an applied local snapshot. A cold replica can use a verified archive snapshot.                                                                                                                           |
+| `/ready/leader`, `/ready/local` | Check writer availability or whether this node has applied local history.                                                                                                                                     |
 | `/cluster/v1/status`            | Inspect `applied_revision`, `archived_revision` and `oldest_unarchived_observed_ms` on the writer. Authenticate with the replication token, or the client token on a single server without an advertised URL. |
 
 The backlog age is a lower bound since the writer first observed unarchived work. An unknown archive position after a restart means the writer has yet to verify the backup. Watch available disk space during a long outage.
@@ -99,6 +99,8 @@ Use `--database NAME` on every participating node to serve named databases at `/
 The SQL service uses row-level MVCC for autocommit `INSERT`, `UPDATE`, and `DELETE`. Use `BEGIN CONCURRENT` to let multi-statement transactions update independent rows at the same time. On `SQLITE_BUSY`, retry the whole transaction. Use `BEGIN IMMEDIATE` to reserve the writer for schema changes. For an imported SQLite table that has only SQLite’s AUTOINCREMENT sequence, standalone inserts use the exclusive writer automatically. Use `BEGIN IMMEDIATE` for explicit transactions that insert into that table.
 
 A successful HTTP commit returns `x-limebase-commit-revision`. Send it as `x-limebase-min-revision` on a replica read to request a snapshot at or beyond that position. A new replica streams the committed history in order. A member returns HTTP 503 if it cannot open a verified snapshot at the requested revision. An open transaction stays on its original node and snapshot. Send its baton through the same connection URL. If the node holding an open transaction dies, start a new transaction when the writer is available. If the commit response was lost, use the request ID to check the outcome first. Requesting a newer revision inside an open replica transaction returns 409.
+
+A newly started replica can serve a lookup by fetching the required encrypted pages from a confirmed archive snapshot while replication builds its local journal. A lagging replica can refresh that snapshot in the background. `archive_read_revision` in its authenticated status identifies the snapshot available for these reads. `applied_revision` identifies its independently applied history. A replacement writer with an empty disk can serve eligible reads during recovery. Writes resume once it has verified and restored its journal.
 
 ### Retry an order after a lost response
 
@@ -120,7 +122,7 @@ ON CONFLICT(request_id) DO NOTHING;
 SELECT id FROM orders WHERE request_id = ?1 AND quantity = ?2;
 ```
 
-If the response is lost, repeat the pair. The lookup returns the original order ID if the transaction is present in the recovered history. An empty result means the request ID was used with different inputs. Keep the request ID and its original inputs for the lifetime of the retry window. [Failover test](e2e/cluster.test.ts)
+If the response is lost, repeat the pair. The lookup returns the original order ID if the transaction is present in the recovered history. An empty result means the request ID was used with different inputs. Keep the request ID and its original inputs for the lifetime of the retry window. [Writer recovery tests](e2e/fixed-writer.test.ts)
 
 ### Recover the writer
 
@@ -156,8 +158,10 @@ Enable the `http` feature on the `limebase` crate. For a fixed writer with backu
 ```rust
 use limebase::{ClusterConfig, Limebase, LimebaseConfig};
 
-let mut config = LimebaseConfig::new(archive, client_token);
-config.cluster = Some(ClusterConfig::single_node("/var/lib/limebase".into())?);
+let mut config = LimebaseConfig::new()
+    .with_client_token(client_token)
+    .with_cluster(ClusterConfig::single_node("/var/lib/limebase".into())?);
+config.set_database(archive);
 let service = Limebase::open(config).await?;
 ```
 
@@ -189,7 +193,34 @@ let app: Router = Router::new()
     .nest("/storage", service.router());
 ```
 
-To advertise the writer or run a replica, set `config.cluster` to `Some(ClusterConfig::new(node_url, local_dir, replication_token))` before opening the service. Enable `replication-tls` for HTTPS peers. The advertised URL must reach the mounted service. On a replica, set `ClusterConfig::writer_url` to the writer’s advertised base URL. The supplied database names the archive. The service stores the local journal in the configured directory. Use `let config = config.with_database_names(names)?;` to derive named databases from the root handle, or `config.add_database(name, handle)?` for individually configured stores. An embedded service opened without a cluster configuration publishes directly to its supplied store. Pass `Database::new_local` for disk-only operation. For direct Rust transactions, call `Database::begin_concurrent()` and use the receipt returned by `commit().await`. [Embedding tests](limebase/tests/http_service.rs)
+One process can lead one database and follow another. The node address, persistent directory and replication credentials are shared. Each database declares its own archive handle, role and peers. Here A leads orders with B and C as peers, and follows B for users.
+
+```rust
+use limebase::{ClusterConfig, DatabaseConfig, Limebase, LimebaseConfig};
+
+let mut config = LimebaseConfig::new()
+    .with_client_token(client_token)
+    .with_cluster(ClusterConfig::new(node_a, local_dir, replication_token));
+
+config.set_databases([
+    DatabaseConfig::leader("orders", orders_archive)
+        .with_peers([node_b.clone(), node_c]),
+    DatabaseConfig::replica("users", users_archive, node_b.clone())
+        .with_peers([node_b]),
+])?;
+let service = Limebase::open(config.clone()).await?;
+
+// A mounted HTTP router picks up new credentials on the next request.
+service.reconfigure(config.with_client_token(next_token)).await?;
+```
+
+Each node serves `/databases/NAME/` and `/databases/NAME/replica/`. Peer URLs include the server mount path. A supplied list restricts where that database can forward a session and must include its remote writer. With an empty list, a named mount can route to itself and its configured writer. The replication token authenticates peer traffic. The CLI applies one role across its database names.
+
+`set_databases` replaces the list in a configuration value. Call `reconfigure` to apply the complete configuration to a running service. It preserves sessions for retained databases and withdraws removed mounts immediately. Already admitted requests may complete. Removed workers stop without waiting for R2. Their local journals remain available for remounting. To change a mounted database’s writer role, archive or encryption key, unmount it first. Changing the designated writer also requires fencing the old writer.
+
+Pass the same `Arc<dyn ObjectStore>` to database handles that share a bucket. Each handle uses its own prefix. A two-node HTTP/2 test carried 100 databases’ replication streams and 100 forwarded writes on one TCP connection. Each database tracked its own applied revision. Enable `replication-tls` for HTTPS. For direct plaintext HTTP/2 connections, set `cluster.transport = Some(limebase::cluster::PeerTransport::direct_http2()?);` and use an HTTP/2-capable listener. [Connection-count test](limebase/src/cluster/transport/tests.rs)
+
+For a single unnamed replica, use `ClusterConfig::new(node_url, local_dir, replication_token).follow(writer_url)`. An embedded service without cluster configuration publishes directly to its supplied store. Use `Database::new_local` for disk-only operation. [Mixed-role integration test](limebase-server/tests/embedded_cluster.rs) · [Embedding tests](limebase/tests/http_service.rs)
 
 ## Development
 

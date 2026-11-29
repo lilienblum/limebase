@@ -10,9 +10,7 @@ use crate::{Database, Error, Receipt, Result, image::WorkingImage, patch::Patch}
 
 #[derive(Clone, PartialEq)]
 pub(crate) struct Record {
-    pub cluster_epoch: Option<Receipt>,
     pub ranges: Option<RangeMap>,
-    pub epoch: Option<Receipt>,
     pub receipt: Receipt,
     pub sha256: [u8; 32],
     pub payload: Payload,
@@ -344,17 +342,6 @@ impl History {
     }
 
     pub(crate) fn check_successor(previous: Option<&Record>, record: &Record) -> Result<()> {
-        // A new epoch starts at its own ownership record. A verified checkpoint
-        // or range index can start recovery in the middle of an existing epoch.
-        if let Some(previous) = previous
-            && record.epoch != previous.epoch
-            && record.epoch != Some(record.receipt)
-        {
-            return Err(Error::Invalid(format!(
-                "unexpected writer epoch at revision {}",
-                record.receipt.revision
-            )));
-        }
         if let Payload::Patch(patch) = &record.payload
             && previous.map(|r| r.receipt) != Some(patch.parent)
         {

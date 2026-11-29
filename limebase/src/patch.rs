@@ -146,16 +146,9 @@ impl Patch {
         let prefix = db.prefix.as_ref().as_bytes();
         mac.update(&(prefix.len() as u64).to_be_bytes());
         mac.update(prefix);
-        for receipt in [
-            Some(self.parent),
-            Some(record.receipt),
-            record.epoch,
-            record.cluster_epoch,
-        ] {
-            mac.update(&receipt.map_or(0, |r| r.revision).to_be_bytes());
-            if let Some(receipt) = receipt {
-                mac.update(receipt.id.as_bytes());
-            }
+        for receipt in [self.parent, record.receipt] {
+            mac.update(&receipt.revision.to_be_bytes());
+            mac.update(receipt.id.as_bytes());
         }
         mac.update(&record.sha256);
         mac.update(&[u8::from(self.inline.is_some())]);

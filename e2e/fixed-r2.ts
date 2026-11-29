@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { test } from "bun:test";
 import { execute, nodeAddresses } from "./cluster-scenarios";
 import { buildTestServer, eventually, workspace } from "./fixtures";
-import { waitForArchive } from "./quorum-fixture";
+import { waitForArchive } from "./archive-fixture";
 import { withR2FaultGateway } from "./r2-fault-gateway";
 
 buildTestServer();

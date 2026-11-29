@@ -7,7 +7,7 @@ use std::sync::{
     Arc,
     atomic::{AtomicU8, Ordering},
 };
-use tokio::sync::{Mutex, OwnedRwLockReadGuard};
+use tokio::sync::Mutex;
 use turso::core::OpenFlags;
 use turso_parser::{
     ast::{PragmaBody, Stmt},
@@ -25,8 +25,7 @@ pub(super) struct Writer {
     log: Arc<dyn turso::core::File>,
     image: WorkingImage,
     output: WorkingImage,
-    epoch: Option<Receipt>,
-    cluster_grant: Option<Receipt>,
+
     published: Mutex<Option<Published>>,
     paced_opens: AtomicU8,
     commits: std::sync::Mutex<Option<group::Queue>>,
@@ -51,33 +50,11 @@ impl Database {
     /// connections can update disjoint rows concurrently. Commit returns the
     /// actual durable revision after any intervening independent commits.
     pub async fn begin_concurrent(&self) -> Result<Transaction> {
-        self.open_concurrent(self.admission.clone().read_owned().await)
-            .await
-    }
-
-    /// As above, returning None when a writer handoff has closed admission.
-    pub async fn try_begin_concurrent(&self) -> Result<Option<Transaction>> {
-        let Ok(permit) = self.admission.clone().try_read_owned() else {
-            return Ok(None);
-        };
-        self.open_concurrent(permit).await.map(Some)
-    }
-
-    async fn open_concurrent(&self, permit: OwnedRwLockReadGuard<()>) -> Result<Transaction> {
-        #[cfg(feature = "cluster")]
-        self.check_writer_incarnation()?;
         if self.is_read_only() {
             return Err(Error::ReadOnly);
         }
-        let cluster_grant = self
-            .cluster_leadership
-            .as_deref()
-            .map(crate::ClusterLeadership::epoch);
         let mut cache = self.mvcc.lock().await;
-        while let Some(writer) = cache.upgrade()
-            && writer.epoch == self.writer_epoch
-            && writer.cluster_grant == cluster_grant
-        {
+        while let Some(writer) = cache.upgrade() {
             // After a Turso write conflict, briefly space out new snapshots.
             // A probe can still overlap publication of the preceding write.
             let pace = writer
@@ -108,7 +85,7 @@ impl Database {
                     && candidate == next
                 {
                     if receipt?.is_none() {
-                        return writer.begin(self, next, permit).await;
+                        return writer.begin(self, next).await;
                     }
                     *head = None;
                     break;
@@ -123,7 +100,7 @@ impl Database {
                 // If this writer advanced during the probe, its own confirmed
                 // commit supplies a newer snapshot within this open operation.
                 if current != next || !occupied {
-                    return writer.begin(self, current, permit).await;
+                    return writer.begin(self, current).await;
                 }
                 // A separate handle won the slot. Its successor must reopen
                 // from the canonical history before another transaction begins.
@@ -150,13 +127,6 @@ impl Database {
         };
         let scanned_from_sql = indexed.is_none();
         let (_, mut history) = self.scan_from(indexed.unwrap_or(cursor)).await?;
-        let epoch = history.last().and_then(|record| record.epoch);
-        if epoch != self.writer_epoch {
-            return Err(Error::Fenced {
-                expected: self.writer_epoch,
-                current: epoch,
-            });
-        }
         let name = format!("{}.db", uuid::Uuid::new_v4());
         let image = self.working_image(&name, &history)?;
         history.restore(self, &image).await?;
@@ -195,14 +165,13 @@ impl Database {
             log,
             image,
             output,
-            epoch,
-            cluster_grant,
+
             published: Mutex::new(Some(published)),
             paced_opens: AtomicU8::new(0),
             commits: Default::default(),
         });
         *cache = Arc::downgrade(&writer);
-        writer.begin(self, next, permit).await
+        writer.begin(self, next).await
     }
 }
 
@@ -247,19 +216,13 @@ impl Writer {
             .saturating_add(self.log.size()?))
     }
 
-    async fn begin(
-        self: &Arc<Self>,
-        db: &Database,
-        next: u64,
-        permit: OwnedRwLockReadGuard<()>,
-    ) -> Result<Transaction> {
+    async fn begin(self: &Arc<Self>, db: &Database, next: u64) -> Result<Transaction> {
         let connection = self.engine.connect()?;
         connection.execute("PRAGMA temp_store = MEMORY", ()).await?;
         connection.execute("BEGIN CONCURRENT", ()).await?;
         Ok(Transaction {
             db: db.clone(),
-            permit: Some(permit),
-            observed_epoch: self.epoch,
+
             receipt: Receipt {
                 revision: next,
                 id: uuid::Uuid::new_v4(),
@@ -299,7 +262,7 @@ impl Writer {
         if let Some(file) = &self.output.patch_file {
             file.finish_patch()?;
         }
-        tx.prepare_payload(self.epoch, false, payload).await
+        tx.prepare_payload(payload).await
     }
 }
 

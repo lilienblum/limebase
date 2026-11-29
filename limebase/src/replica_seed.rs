@@ -259,8 +259,8 @@ impl ReadReplica {
             return Ok(self.position());
         }
 
-        // Use the same bounded metadata walk and epoch checks as recovery.
-        let (_, history) = authority.scan_history(&authority.epoch_cache).await?;
+        // Use the same bounded metadata walk and parent checks as recovery.
+        let (_, history) = authority.scan_history(&authority.head_cache).await?;
         let Some(checkpoint) = history.checkpoint_receipt() else {
             return Ok(None);
         };
@@ -322,7 +322,7 @@ impl ReadReplica {
                 slots.push((revision, slot));
             }
         }
-        authority.epoch_cache.lock().unwrap().remember(history);
+        authority.head_cache.lock().unwrap().remember(history);
         // Exercise the real SQL open before publishing the seed. Every later
         // sparse range is independently verified before it reaches SQL.
         let mut verifier = self.db.clone();

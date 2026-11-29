@@ -11,8 +11,7 @@ fn receipt(revision: u64) -> Receipt {
 fn record(n: u64, payload: Payload) -> Record {
     Record {
         receipt: receipt(n),
-        epoch: None,
-        cluster_epoch: None,
+
         payload,
         ranges: None,
         sha256: [n as u8; 32],

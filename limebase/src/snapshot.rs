@@ -12,14 +12,6 @@ use uuid::Uuid;
 pub(super) const SCAN_WINDOW: u64 = 64;
 
 #[cfg(not(target_arch = "wasm32"))]
-#[derive(Clone)]
-pub(crate) struct RoutedHead {
-    receipt: Receipt,
-    epoch: Option<Receipt>,
-    source: std::sync::Weak<Mutex<History>>,
-}
-
-#[cfg(not(target_arch = "wasm32"))]
 use crate::paged;
 use crate::{
     Database, Error, Receipt, Result, Transaction,
@@ -29,18 +21,6 @@ use crate::{
     replica_seed::ReplicaBase,
     storage::{History, Record},
 };
-
-#[cfg(not(target_arch = "wasm32"))]
-impl RoutedHead {
-    pub(super) fn matches(&self, db: &Database, history: &History) -> bool {
-        self.source
-            .ptr_eq(&std::sync::Arc::downgrade(&db.read_cache))
-            && self.epoch == db.writer_epoch
-            && history
-                .last()
-                .is_some_and(|r| r.receipt == self.receipt && r.epoch == self.epoch)
-    }
-}
 
 impl Database {
     pub(super) fn record_path(&self, revision: u64) -> Path {
@@ -112,30 +92,20 @@ impl Database {
 
     /// Rebuild the latest published state into a new private Turso I/O backend.
     pub async fn begin(&self) -> Result<Transaction> {
-        let permit = self.admission.clone().read_owned().await;
-        self.open_snapshot(Some(permit)).await
+        self.open_with_cache(None).await
     }
 
-    /// Open a snapshot without waiting for transaction admission.
-    /// Returns `Ok(None)` if a writer handoff has closed admission.
-    pub async fn try_begin(&self) -> Result<Option<Transaction>> {
-        let Ok(permit) = self.admission.clone().try_read_owned() else {
-            return Ok(None);
-        };
-        self.open_snapshot(Some(permit)).await.map(Some)
-    }
-
-    pub(super) async fn open_snapshot(
-        &self,
-        permit: Option<tokio::sync::OwnedRwLockReadGuard<()>>,
-    ) -> Result<Transaction> {
-        self.open_with_cache(permit, None).await
+    #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
+    pub(crate) async fn committed_head(&self) -> Result<Option<Receipt>> {
+        let (_, history) = self.scan_history(&self.head_cache).await?;
+        let head = history.last().map(|record| record.receipt);
+        self.head_cache.lock().unwrap().remember(history);
+        Ok(head)
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) async fn begin_cached_read(&self, cache: &ReadCache) -> Result<Transaction> {
-        let permit = self.admission.clone().read_owned().await;
-        self.open_with_cache(Some(permit), Some(cache)).await
+        self.open_with_cache(Some(cache)).await
     }
 
     #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
@@ -159,42 +129,8 @@ impl Database {
         reader.begin_cached_read(cache).await
     }
 
-    #[cfg(all(feature = "http", not(target_arch = "wasm32")))]
-    pub(crate) fn routed_head(&self, receipt: Receipt) -> RoutedHead {
-        RoutedHead {
-            receipt,
-            epoch: self.writer_epoch,
-            source: std::sync::Arc::downgrade(&self.read_cache),
-        }
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) async fn begin_routed_read(
-        &self,
-        cache: &ReadCache,
-        head: &RoutedHead,
-    ) -> Result<Transaction> {
-        let permit = self.admission.clone().read_owned().await;
-        let history = {
-            let cursor = self.read_cache.lock().unwrap();
-            head.matches(self, &cursor).then(|| cursor.clone())
-        };
-        // Routing already scanned the authority for this request. A lagging
-        // or newly advanced SQL cursor still takes its usual authoritative scan.
-        if let Some(mut history) = history {
-            self.transaction_for(&mut history, Some(permit), Some(cache))
-                .await
-        } else {
-            self.open_with_cache(Some(permit), Some(cache)).await
-        }
-    }
-
-    async fn open_with_cache(
-        &self,
-        permit: Option<tokio::sync::OwnedRwLockReadGuard<()>>,
-        cache: Option<&ReadCache>,
-    ) -> Result<Transaction> {
-        let result = self.load_snapshot(permit, cache).await;
+    async fn open_with_cache(&self, cache: Option<&ReadCache>) -> Result<Transaction> {
+        let result = self.load_snapshot(cache).await;
         if let Some(ready) = &self.replica_ready
             && result
                 .as_ref()
@@ -205,21 +141,15 @@ impl Database {
         result
     }
 
-    async fn load_snapshot(
-        &self,
-        permit: Option<tokio::sync::OwnedRwLockReadGuard<()>>,
-        cache: Option<&ReadCache>,
-    ) -> Result<Transaction> {
+    async fn load_snapshot(&self, cache: Option<&ReadCache>) -> Result<Transaction> {
         if let Some(pinned) = &self.pinned_history {
-            return self
-                .transaction_for(&mut (**pinned).clone(), permit, cache)
-                .await;
+            return self.transaction_for(&mut (**pinned).clone(), cache).await;
         }
         let (starting_checkpoint, mut history) = self.scan_history(&self.read_cache).await?;
         if self.replica_ready.is_some() && history.last().is_none() {
             return Err(Error::ReplicaWarming);
         }
-        let tx = self.transaction_for(&mut history, permit, cache).await?;
+        let tx = self.transaction_for(&mut history, cache).await?;
         self.remember_snapshot(starting_checkpoint, history).await;
         Ok(tx)
     }
@@ -244,37 +174,6 @@ impl Database {
     ) -> Result<(Option<Receipt>, History)> {
         let history = cursor.lock().unwrap().clone();
         self.scan_from(history).await
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(super) async fn scan_writer_history(&self) -> Result<(Option<Receipt>, History)> {
-        #[cfg(feature = "cluster")]
-        if let Some(raft) = self
-            .quorum_store
-            .as_ref()
-            .and_then(|(store, _)| store.active())
-        {
-            return raft
-                .with_read_view(self.pinned_history_scan(&self.read_cache))
-                .await;
-        }
-        self.scan_history(&self.read_cache).await
-    }
-
-    // Capture both caches synchronously, before opening the redb transaction.
-    // A later confirmed receipt or group location can be absent at the pinned
-    // index, including when a recovery-index lookup probes a noncontiguous slot.
-    #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
-    pub(super) fn pinned_history_scan(
-        &self,
-        cursor: &Mutex<History>,
-    ) -> impl Future<Output = Result<(Option<Receipt>, History)>> + use<> {
-        let history = cursor.lock().unwrap().clone();
-        let db = Self {
-            frozen_groups: Some(self.publications.groups.lock().unwrap().clone()),
-            ..self.clone()
-        };
-        async move { db.scan_from(history).await }
     }
 
     pub(super) async fn scan_from(
@@ -339,7 +238,7 @@ impl Database {
 
     // Exponential probes reach a vacant slot or the end of the revision
     // address space. Binary search pins a known occupied slot. The
-    // sequential walk to that slot still checks every format, parent and epoch
+    // sequential walk to that slot still checks every format and parent
     // and stops at the first gap. Probes alone never authorize a snapshot.
     pub(super) async fn published_tip_after(&self, start: u64) -> Result<u64> {
         let mut low = start;
@@ -368,22 +267,15 @@ impl Database {
         Ok(low)
     }
 
-    pub(super) async fn restore_transaction(
-        &self,
-        history: &mut History,
-        permit: Option<tokio::sync::OwnedRwLockReadGuard<()>>,
-    ) -> Result<Transaction> {
-        self.transaction_for(history, permit, None).await
+    pub(super) async fn restore_transaction(&self, history: &mut History) -> Result<Transaction> {
+        self.transaction_for(history, None).await
     }
 
     async fn transaction_for(
         &self,
         history: &mut History,
-        permit: Option<tokio::sync::OwnedRwLockReadGuard<()>>,
         cache: Option<&ReadCache>,
     ) -> Result<Transaction> {
-        #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
-        self.check_writer_incarnation()?;
         let receipt = Receipt {
             revision: history
                 .revision()
@@ -400,7 +292,7 @@ impl Database {
             } else {
                 SnapshotEngine::open(&db, history, receipt.id).await?
             };
-        snapshot.transaction(db, history, receipt, permit).await
+        snapshot.transaction(db, history, receipt).await
     }
 
     pub(super) fn working_image(
@@ -468,7 +360,6 @@ impl SnapshotEngine {
         db: Database,
         history: &History,
         receipt: Receipt,
-        permit: Option<tokio::sync::OwnedRwLockReadGuard<()>>,
     ) -> Result<Transaction> {
         // Turso serializes connect() and can fault an encrypted page while
         // opening the connection. Do not pin a runtime worker behind its lock.
@@ -485,8 +376,6 @@ impl SnapshotEngine {
         connection.execute("BEGIN", ()).await?;
         Ok(Transaction {
             db,
-            permit,
-            observed_epoch: history.last().and_then(|r| r.epoch),
             connection,
             #[cfg(not(target_arch = "wasm32"))]
             concurrent: None,

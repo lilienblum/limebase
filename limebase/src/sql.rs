@@ -94,7 +94,7 @@ pub struct Engine {
 }
 
 /// Execute one autocommit statement directly against storage with the same
-/// SQL rules, fencing and result types as the HTTP endpoint.
+/// SQL rules and result types as the HTTP endpoint.
 pub async fn query_once(db: Database, sql: String) -> Result<p::StmtResult> {
     let engine = Engine::new(db);
     let mut session = Session::default();
@@ -128,7 +128,7 @@ impl Engine {
     #[cfg(feature = "http")]
     pub(crate) fn for_server(db: Database) -> Self {
         let cache_writes = !db.is_read_only();
-        // Both disk-backed and quorum-backed publications atomically create a
+        // Journal publications atomically create a
         // complete group. Concurrent clients can share that single durable commit.
         let ordered_writes = cache_writes && db.paged;
         let mut engine = Self::new(db);
@@ -198,13 +198,11 @@ impl Engine {
             return Ok((None, tx));
         }
         let writer = self.reserve(access)?;
-        // Waiting here would stop an admitted deferred transaction from reserving the writer.
         let tx = if access == Access::Concurrent {
-            self.db.try_begin_concurrent().await?
+            self.db.begin_concurrent().await?
         } else {
-            self.db.try_begin().await?
-        }
-        .ok_or_else(|| anyhow!("database is busy"))?;
+            self.db.begin().await?
+        };
         #[cfg(feature = "http")]
         if let (Some(cache), Some(generation)) = (&self.warm_writer, &tx.concurrent) {
             let mut cache = cache.lock().unwrap();
@@ -253,17 +251,8 @@ impl Session {
     }
 
     pub async fn execute(&mut self, engine: &Engine, stmt: p::Stmt) -> Result<p::StmtResult> {
-        self.execute_at(engine, stmt, None).await
-    }
-
-    pub(crate) async fn execute_at(
-        &mut self,
-        engine: &Engine,
-        stmt: p::Stmt,
-        head: Option<&crate::snapshot::RoutedHead>,
-    ) -> Result<p::StmtResult> {
         let mut rows = Vec::new();
-        let mut result = self.execute_to(engine, stmt, &mut rows, head).await?;
+        let mut result = self.execute_to(engine, stmt, &mut rows).await?;
         result.rows = rows;
         Ok(result)
     }
@@ -273,7 +262,6 @@ impl Session {
         engine: &Engine,
         stmt: p::Stmt,
         output: &mut impl ResultRows,
-        head: Option<&crate::snapshot::RoutedHead>,
     ) -> Result<p::StmtResult> {
         let sql = self.sql(stmt.sql, stmt.sql_id)?;
         let cmd = parse_one(&sql)?;
@@ -336,16 +324,7 @@ impl Session {
             return result;
         }
 
-        let (mut permit, mut tx) = if let Some(head) = head
-            && matches!(cmd, Cmd::Stmt(Stmt::Select(_)))
-        {
-            (
-                None,
-                engine.db.begin_routed_read(&engine.readers, head).await?,
-            )
-        } else {
-            engine.begin(access).await?
-        };
+        let (mut permit, mut tx) = engine.begin(access).await?;
         let mut result = run_statement(&tx, &sql, &cmd, params, want_rows, output).await;
         if access == Access::Concurrent && result.as_ref().is_err_and(missing_imported_sequence) {
             // A table imported from SQLite can have only sqlite_sequence. Turso

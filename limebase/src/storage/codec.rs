@@ -12,10 +12,6 @@ struct Commit {
     receipt: Option<ProtoReceipt>,
     #[prost(bytes = "bytes", tag = "3")]
     sha256: Bytes,
-    #[prost(message, optional, tag = "7")]
-    epoch: Option<ProtoReceipt>,
-    #[prost(message, optional, tag = "8")]
-    cluster_epoch: Option<ProtoReceipt>,
     #[prost(oneof = "WirePayload", tags = "10, 11")]
     payload: Option<WirePayload>,
 }
@@ -161,8 +157,6 @@ impl Record {
         Ok(Commit {
             receipt: Some(self.receipt.into()),
             sha256: Bytes::copy_from_slice(&self.sha256),
-            epoch: self.epoch.map(ProtoReceipt::from),
-            cluster_epoch: self.cluster_epoch.map(ProtoReceipt::from),
             payload: Some(payload),
         }
         .encode_to_vec())
@@ -190,8 +184,6 @@ impl Record {
         };
         let record = Self {
             receipt: required(commit.receipt)?,
-            epoch: commit.epoch.map(Receipt::try_from).transpose()?,
-            cluster_epoch: commit.cluster_epoch.map(Receipt::try_from).transpose()?,
             sha256: commit
                 .sha256
                 .as_ref()
@@ -204,24 +196,6 @@ impl Record {
             return Err(Error::Invalid(format!("unexpected record at {revision}")));
         }
         record.validate_inline_payload()?;
-        if let Some(epoch) = record.epoch {
-            let valid =
-                epoch.revision > 0 && (epoch.revision < revision || epoch == record.receipt);
-            if !valid {
-                return Err(Error::Invalid(format!(
-                    "invalid writer epoch at revision {revision}"
-                )));
-            }
-        }
-        if let Some(cluster) = record.cluster_epoch
-            && (record.epoch != Some(record.receipt)
-                || cluster.revision == 0
-                || cluster.id.is_nil())
-        {
-            return Err(Error::Invalid(format!(
-                "invalid cluster grant at revision {revision}"
-            )));
-        }
         Ok(record)
     }
 }
@@ -243,8 +217,6 @@ mod tests {
                 revision: 2,
                 id: Uuid::new_v4(),
             },
-            epoch: None,
-            cluster_epoch: None,
             ranges: None,
             sha256: Sha256::digest(&bytes).into(),
             payload: Payload::Patch(Patch {

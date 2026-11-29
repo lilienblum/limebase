@@ -178,7 +178,6 @@ impl Database {
     /// directory. Reusing the directory resumes the original revision, including
     /// after newer commits. Each retry verifies the saved plaintext on disk.
     pub async fn dump_sqlite_resumable(&self, state_dir: &Path) -> Result<Receipt> {
-        let permit = self.admission.clone().read_owned().await;
         let (mut history, new_pin) = match Pin::read(self, &state_dir.join("dump.pin"))? {
             Some(pin) => (pin.history(self).await?, None),
             None => {
@@ -198,7 +197,7 @@ impl Database {
                 (history, Some(pin))
             }
         };
-        let tx = self.restore_transaction(&mut history, Some(permit)).await?;
+        let tx = self.restore_transaction(&mut history).await?;
         let dump = Dump::open(tx).await?;
         if let Some(pin) = new_pin {
             // Verify the key before binding later attempts to this revision.

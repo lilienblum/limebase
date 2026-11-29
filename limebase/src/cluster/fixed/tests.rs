@@ -12,7 +12,8 @@ fn archive(prefix: &str) -> Database {
 fn a_disk_is_bound_to_its_role_and_database_for_the_lifetime_of_all_handles() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let remote = archive("db");
-    let (lock, db) = open_disk(dir.path(), &remote, None, true)?;
+    let (lock, db, fresh) = open_disk_with_freshness(dir.path(), &remote, None, true)?;
+    assert!(fresh);
     let other = db.clone();
     drop((db, lock));
     assert!(open_disk(dir.path(), &remote, None, true).is_err());
@@ -20,7 +21,8 @@ fn a_disk_is_bound_to_its_role_and_database_for_the_lifetime_of_all_handles() ->
     assert!(open_disk(dir.path(), &remote, None, false).is_err());
     assert!(open_disk(dir.path(), &archive("other"), None, true).is_err());
     assert!(open_disk(dir.path(), &remote, Some(&"named".parse()?), true).is_err());
-    assert!(open_disk(dir.path(), &remote, None, true).is_ok());
+    let (_lock, _db, fresh) = open_disk_with_freshness(dir.path(), &remote, None, true)?;
+    assert!(!fresh);
     Ok(())
 }
 
@@ -30,24 +32,64 @@ async fn only_authenticated_replica_sessions_resolve_to_peers() -> Result<()> {
     let root = tempfile::tempdir()?;
     let writer = Url::parse("http://writer.test/")?;
     let archive = archive("db");
-    let attach = |node: &str, dir: &str, key: &str| -> Result<Cluster> {
-        let mut config = ClusterConfig::new(Url::parse(node)?, root.path().join(dir), key);
-        config.writer_url = Some(writer.clone());
-        Cluster::open_configured(archive.clone(), config)
+    let attach = |node: &str, dir: &str, key: u8| -> Result<Cluster> {
+        let config = ClusterConfig::new(Url::parse(node)?, root.path().join(dir), "peers")
+            .follow(writer.clone());
+        let mut db = archive.clone();
+        db.key = [key; 32];
+        Cluster::open_configured(db, config)
     };
-    let replica = attach("http://replica.test/", "one", "peers")?;
-    let peer = attach("http://peer.test/", "two", "peers")?;
-    let other = attach("http://other.test/", "three", "wrong")?;
+    let replica = attach("http://replica.test/", "one", 21)?;
+    let peer = attach("http://peer.test/", "two", 21)?;
+    let other = attach("http://other.test/", "three", 22)?;
     let owner = replica.replica_session_owner();
     assert_eq!(
-        peer.replica_session_url(&owner).await,
+        peer.replica_session_url(&owner),
         Some(replica.node_url().clone())
     );
     let (_, sig) = owner.split_once('-').unwrap();
     let tampered = format!("{}-{sig}", hex::encode("http://third.test/"));
-    assert_eq!(peer.replica_session_url(&tampered).await, None);
-    assert_eq!(other.replica_session_url(&owner).await, None);
-    assert!(matches!(replica.route().await?, Route::Remote(url) if url == writer));
+    assert_eq!(peer.replica_session_url(&tampered), None);
+    assert_eq!(other.replica_session_url(&owner), None);
+    assert!(matches!(replica.route()?, Route::Remote(url) if url == writer));
+    let named = Cluster::open_named(
+        ["orders", "inventory"].into_iter().map(|name| {
+            (
+                name.parse().unwrap(),
+                archive.clone(),
+                DatabaseRole::Replica(writer.clone()),
+                Vec::new(),
+            )
+        }),
+        ClusterConfig::new(
+            Url::parse("http://replica.test/")?,
+            root.path().join("mounts"),
+            "peers",
+        ),
+    )?;
+    let owner = named[0].1.replica_session_owner();
+    assert!(replica_url(&named[0].1.0.state, &owner).is_some());
+    assert!(replica_url(&named[1].1.0.state, &owner).is_none());
+    let writers = Cluster::open_named(
+        std::iter::once((
+            "orders".parse()?,
+            archive,
+            DatabaseRole::Writer,
+            vec![Url::parse("http://replica.test/")?],
+        )),
+        ClusterConfig::new(writer, root.path().join("writer"), "peers"),
+    )?;
+    let writer = &writers[0].1;
+    assert!(writer.replica_session_url(&owner).is_some());
+    writer.set_database_peers(vec![])?;
+    assert!(writer.replica_session_url(&owner).is_none());
+    assert_eq!(
+        named[0]
+            .1
+            .replica_session_url(&writer.replica_session_owner()),
+        Some(writer.node_url().clone()),
+        "a named replica always trusts its configured writer"
+    );
     Ok(())
 }
 
@@ -55,6 +97,14 @@ async fn only_authenticated_replica_sessions_resolve_to_peers() -> Result<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn wrong_backup_preserves_reads_but_a_signed_writer_mismatch_quarantines_the_disk()
 -> Result<()> {
+    for status_only in [false, true] {
+        check_quarantine(status_only).await?;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "http")]
+async fn check_quarantine(status_only: bool) -> Result<()> {
     use axum::{Router, response::IntoResponse, routing::post};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -82,9 +132,10 @@ async fn wrong_backup_preserves_reads_but_a_signed_writer_mismatch_quarantines_t
     let stream = post({
         let mismatch = mismatch.clone();
         let attempts = attempts.clone();
+        let other = other.clone();
         move || {
             let proof = other.clone();
-            let online = mismatch.load(Ordering::Acquire);
+            let online = !status_only && mismatch.load(Ordering::Acquire);
             attempts.fetch_add(1, Ordering::Release);
             async move {
                 if online {
@@ -99,13 +150,23 @@ async fn wrong_backup_preserves_reads_but_a_signed_writer_mismatch_quarantines_t
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let upstream = Url::parse(&format!("http://{}/", listener.local_addr()?))?;
-    let server = tokio::spawn(
-        axum::serve(listener, Router::new().route("/cluster/v1/stream", stream)).into_future(),
-    );
+    let status_node = upstream.to_string();
+    let status = axum::routing::get(move || {
+        let json = serde_json::json!({
+            "node":status_node, "id":Uuid::nil(), "leader":status_node,
+            "write_ready":true, "local_ready":true, "applied_revision":pos.revision,
+            "seed_download_complete":true,
+        });
+        let proof = other.clone();
+        async move { ([(ARCHIVE_PROOF, proof)], axum::Json(json)) }
+    });
+    let router = Router::new()
+        .route("/cluster/v1/stream", stream)
+        .route("/cluster/v1/status", status);
+    let server = tokio::spawn(axum::serve(listener, router).into_future());
     let config = || -> Result<ClusterConfig> {
-        let mut config =
-            ClusterConfig::new(Url::parse("http://replica.test/")?, root.path(), "peers");
-        config.writer_url = Some(upstream.clone());
+        let config = ClusterConfig::new(Url::parse("http://replica.test/")?, root.path(), "peers")
+            .follow(upstream.clone());
         Ok(config)
     };
     let member = Cluster::open_configured(b.clone(), config()?)?;
@@ -125,6 +186,9 @@ async fn wrong_backup_preserves_reads_but_a_signed_writer_mismatch_quarantines_t
     .await?;
     assert!(member.begin_replica_read(pos.revision).await.is_ok());
     mismatch.store(true, Ordering::Release);
+    if status_only {
+        assert!(member.verified_read_peer(u64::MAX).await.is_none());
+    }
     tokio::time::timeout(Duration::from_secs(15), position.wait_for(Option::is_none)).await??;
     assert!(member.begin_replica_read(0).await.is_err());
     let path = member.0.state.local.prefix.child("fixed-replica-conflict");
@@ -146,7 +210,7 @@ async fn wrong_backup_preserves_reads_but_a_signed_writer_mismatch_quarantines_t
     .await??;
     // Wait for startup to inspect the durable quarantine and exit the follower task.
     tokio::time::timeout(Duration::from_secs(5), async {
-        while !restarted.0.tasks[0].is_finished() {
+        while !restarted.0.tasks.lock().unwrap()[0].is_finished() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })

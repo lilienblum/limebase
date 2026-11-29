@@ -98,13 +98,7 @@ async fn failed_local_barriers_prevent_acknowledgment() -> Result<()> {
             bytes: vec![7; 8_454_144],
             patch: None,
         };
-        let result = async {
-            tx.prepare_payload(None, false, payload)
-                .await?
-                .publish()
-                .await
-        }
-        .await;
+        let result = async { tx.prepare_payload(payload).await?.publish().await }.await;
         if failed == "commits" {
             assert!(
                 matches!(result, Err(Error::OutcomeUnknown { receipt: uncertain, .. }) if uncertain == receipt)

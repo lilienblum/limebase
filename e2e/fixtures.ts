@@ -1,7 +1,7 @@
 import { Root } from "protobufjs";
 import { createHash } from "node:crypto";
 import { beforeAll, onTestFinished } from "bun:test";
-import { link, mkdtemp, readdir, rename, rm } from "node:fs/promises";
+import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -9,37 +9,12 @@ type StoredReceipt = { revision: number; id: Uint8Array };
 
 // Decode the published bytes using the public schema and an independent runtime.
 const storageSchema = new Root().loadSync(
-  join(import.meta.dir, "../limebase/proto/cluster.proto"),
+  join(import.meta.dir, "../limebase/proto/commit.proto"),
   {
     keepCase: true,
   },
 );
 const commitType = storageSchema.lookupType("limebase.storage.v1.Commit");
-const leaseType = storageSchema.lookupType("limebase.storage.v1.ClusterLease");
-const directoryType = storageSchema.lookupType(
-  "limebase.storage.v1.MembershipDirectory",
-);
-
-export function decodeLease(bytes: Uint8Array) {
-  return leaseType.toObject(leaseType.decode(bytes), { longs: Number }) as {
-    schema: number;
-    node: string;
-    nonce: Uint8Array;
-    epoch: StoredReceipt;
-    directory?: StoredReceipt;
-  };
-}
-
-export function decodeDirectory(bytes: Uint8Array) {
-  return directoryType.toObject(directoryType.decode(bytes), {
-    longs: Number,
-  }) as {
-    schema: number;
-    version: StoredReceipt;
-    members: { id: Uint8Array; address?: string; voter: boolean }[];
-  };
-}
-
 // Read local journal frames independently of the Rust recovery implementation.
 export async function localPublications(directory: string) {
   const records = new Map<number, Uint8Array>();
@@ -92,8 +67,6 @@ export async function localPublications(directory: string) {
 export function decodeCommit(bytes: Uint8Array) {
   return commitType.toObject(commitType.decode(bytes), { longs: Number }) as {
     receipt: StoredReceipt;
-    epoch?: StoredReceipt;
-    cluster_epoch?: StoredReceipt;
     sha256: Uint8Array;
     checkpoint?: {
       index?: {
@@ -125,27 +98,17 @@ export function httpReceipt({ revision, id }: StoredReceipt) {
 
 export const repo = join(import.meta.dir, "..");
 const release = Bun.env.LIMEBASE_TEST_RELEASE === "1";
-const cargoBinary = join(
+export const binary = join(
   repo,
   "target",
   release ? "release" : "debug",
   "limebase",
 );
-export const binary = cargoBinary + "-e2e";
 let build: Promise<void> | undefined;
 async function buildFixture() {
-  await Bun.$`cargo build --locked -p limebase-server --features elections --target-dir target ${release ? ["--release"] : []}`.cwd(
+  await Bun.$`cargo build --locked -p limebase-server --target-dir target ${release ? ["--release"] : []}`.cwd(
     repo,
   );
-  // Cargo can switch the top-level binary back to default features while
-  // building the embedded Rust tests. Keep the fixture executable for this suite.
-  const staged = binary + "-" + crypto.randomUUID();
-  await link(cargoBinary, staged);
-  try {
-    await rename(staged, binary);
-  } finally {
-    await rm(staged, { force: true });
-  }
 }
 export function buildTestServer() {
   beforeAll(() => (build ??= buildFixture()), 1_200_000);

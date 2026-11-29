@@ -8,13 +8,9 @@ import { mkdtemp } from "node:fs/promises";
 import { arch, platform, release } from "node:os";
 import { join } from "node:path";
 import { decodeCommit, httpReceipt, repo, workspace } from "../fixtures";
-import {
-  execute,
-  leaderOf,
-  nodeAddresses,
-  waitForMembers,
-} from "../cluster-scenarios";
+import { execute, leaderOf, nodeAddresses } from "../cluster-scenarios";
 import { storageConnection, storageScope } from "../storage";
+import { waitForArchive } from "../archive-fixture";
 import { withRustFS } from "./rustfs";
 import { traceStorage } from "./cold-trace";
 
@@ -45,34 +41,45 @@ test(
         "cold-index",
         prefix,
         env,
-        join(repo, "target/release/limebase"),
+        Bun.env.LIMEBASE_BENCH_BINARY ?? join(repo, "target/release/limebase"),
       );
-      const [a, b, ...addresses] = nodeAddresses(runs + 2);
+      const [writer, ...addresses] = nodeAddresses(runs + 1);
       const clusterToken = "cluster-integration-test";
       const createNode = (url: string, cwd: string, childEnv = env) =>
-        start(["--s3", "--bucket-election", "--node-url", url], {
-          listen: new URL(url).host,
-          cwd,
-          env: childEnv,
-          replicationToken: clusterToken,
-        });
+        start(
+          [
+            "--s3",
+            "--node-url",
+            url,
+            ...(url === writer ? [] : ["--writer-url", writer]),
+          ],
+          {
+            listen: new URL(url).host,
+            cwd,
+            env: childEnv,
+            replicationToken: clusterToken,
+          },
+        );
       const seeds: Awaited<ReturnType<typeof createNode>>[] = [];
       try {
         await client.send(new CreateBucketCommand({ Bucket: settings.bucket }));
-        seeds.push(await createNode(a, await mkdtemp(join(root, "writer-"))));
-        await leaderOf([a]);
-        seeds.push(await createNode(b, await mkdtemp(join(root, "peer-"))));
-        await waitForMembers(a, [a, b], true);
-        const writer = await leaderOf([a, b]);
-        await execute(
+        seeds.push(
+          await createNode(writer, await mkdtemp(join(root, "writer-"))),
+        );
+        await leaderOf([writer]);
+        const schema = await execute(
           writer,
           "CREATE TABLE catalog(id INTEGER PRIMARY KEY,body BLOB)",
         );
+        // The next commit will start its own physical archive group.
+        await waitForArchive(writer, Number(schema.revision));
         const { revision } = await execute(
           writer,
           "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<4096) " +
             "INSERT INTO catalog SELECT i,zeroblob(8192) FROM n",
         );
+        if (revision === null)
+          throw new Error("missing catalog commit revision");
         expect(
           JSON.stringify(
             (await execute(writer, "EXPLAIN QUERY PLAN " + lookup)).result.rows,
@@ -85,6 +92,7 @@ test(
             { type: "text", value: "00" },
           ],
         ]);
+        await waitForArchive(writer, Number(revision));
         const object = await client.send(
           new GetObjectCommand({
             Bucket: settings.bucket,
@@ -112,7 +120,11 @@ test(
 
         const samples: (ReturnType<
           Awaited<ReturnType<typeof traceStorage>>["snapshot"]
-        > & { launchToRowMs: number; attempts: number })[] = [];
+        > & {
+          launchToRowMs: number;
+          requestToRowMs: number;
+          attempts: number;
+        })[] = [];
         for (const url of addresses) {
           const cwd = await mkdtemp(join(root, "cold-"));
           const trace = await traceStorage(
@@ -133,19 +145,27 @@ test(
             for (;;) {
               attempts++;
               try {
-                const reply = await execute(url, lookup, { read: "replica" });
-                const elapsedMs = performance.now() - launched;
+                const requested = performance.now();
+                const reply = await execute(url, lookup, {
+                  read: "replica",
+                  minimum: revision,
+                });
+                const received = performance.now();
                 const traffic = trace.snapshot();
                 expect(reply.result.rows).toEqual(expected);
-                expect(traffic.indexBlocksRead).toBeGreaterThan(0);
-                expect(traffic.indexBlocksRead).toBeLessThan(totalBlocks);
-                expect(traffic.responseBytes).toBeLessThan(index.len / 4);
+                // The replica is also replaying archived commits on its disk.
+                // Assert that the SQL path reads only the relevant ranges and
+                // report all concurrent background I/O separately.
+                expect(traffic.queryIndexBlocksRead).toBeGreaterThan(0);
+                expect(traffic.queryIndexBlocksRead).toBeLessThan(totalBlocks);
+                expect(traffic.queryBytes).toBeLessThan(index.len / 4);
                 expect(traffic.queryRounds).toBeGreaterThan(0);
                 expect(traffic.queryIndexGets).toBeGreaterThan(0);
                 expect(traffic.queryImageGets).toBeGreaterThan(0);
-                expect(traffic.bulkBytes).toBe(0);
+                expect(traffic.queryBulkBytes).toBe(0);
                 samples.push({
-                  launchToRowMs: +elapsedMs.toFixed(3),
+                  launchToRowMs: +(received - launched).toFixed(3),
+                  requestToRowMs: +(received - requested).toFixed(3),
                   attempts,
                   ...traffic,
                 });

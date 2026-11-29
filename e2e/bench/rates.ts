@@ -161,6 +161,8 @@ async function runRates(backend: string, env?: NodeJS.ProcessEnv) {
         backend,
         clients,
         restartsPerOperation,
+        coldState:
+          "first operation after restarting the writer on its retained disk",
         read: result("read"),
         write: result("write"),
         verifiedReceipts: receipts.size,

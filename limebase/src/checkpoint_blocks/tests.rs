@@ -9,8 +9,6 @@ fn database() -> Database {
 
 fn checkpoint(db: &Database, ranges: usize) -> Record {
     let mut record = Record {
-        cluster_epoch: None,
-        epoch: None,
         ranges: None,
         receipt: Receipt {
             revision: 1,
@@ -44,7 +42,6 @@ async fn inline_boundary_and_failed_sidecar_do_not_publish_a_dangling_root() -> 
     let prepared = PreparedCommit {
         db: db.clone(),
         record,
-        _permit: None,
     };
     assert!(prepared.publish().await.is_err());
     assert!(db.receipt_at(1).await?.is_none());

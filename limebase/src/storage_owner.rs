@@ -1,6 +1,6 @@
 //! Direct databases and backup archives claim an immutable owner before their
-//! first mutation. A nil UUID identifies a direct database, a random v4 UUID
-//! a voter archive, and a custom v8 UUID a fixed-writer archive.
+//! first mutation. A nil UUID identifies a direct database, a custom v8 UUID
+//! the backup archive of a fixed writer.
 use bytes::Bytes;
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
@@ -17,7 +17,7 @@ impl Database {
     }
 
     // The nil UUID denotes direct writes. Every archive belongs to the random
-    // incarnation chosen on the cluster's first enrollment.
+    // identity chosen when the archive is first used.
     fn sign_owner(&self, owner: Uuid) -> Bytes {
         let mut mac = Hmac::<Sha256>::new_from_slice(&self.key).expect("32-byte database key");
         mac.update(b"limebase/storage-owner\0");
@@ -87,20 +87,6 @@ impl Database {
     }
 
     #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
-    pub(crate) async fn claim_quorum_root(&self, proposed: Uuid) -> Result<Uuid> {
-        if proposed.is_nil() || proposed.get_version_num() == 8 {
-            return Err(Error::Invalid("invalid quorum incarnation".into()));
-        }
-        let actual = self.claim_owner(proposed).await?;
-        if actual.is_nil() || actual.get_version_num() == 8 {
-            return Err(Error::Invalid(
-                "this storage prefix belongs to a different writer mode".into(),
-            ));
-        }
-        Ok(actual)
-    }
-
-    #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
     pub(crate) async fn claim_fixed_archive(&self) -> Result<Uuid> {
         let proposed = uuid::Builder::from_custom_bytes(*Uuid::new_v4().as_bytes()).into_uuid();
         let id = self.claim_owner(proposed).await?;
@@ -110,16 +96,6 @@ impl Database {
             ));
         }
         Ok(id)
-    }
-
-    #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
-    pub(crate) async fn claim_archive_storage(&self, id: Uuid) -> Result<()> {
-        if self.claim_quorum_root(id).await? != id {
-            return Err(Error::Invalid(
-                "this archive belongs to another voter cluster".into(),
-            ));
-        }
-        Ok(())
     }
 
     #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
@@ -136,9 +112,8 @@ impl Database {
 #[cfg(all(test, feature = "http", not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
-    use crate::{ClusterElection, Limebase, LimebaseConfig, ReadReplica};
+    use crate::{Limebase, LimebaseConfig, ReadReplica};
     use object_store::{
-        ObjectStore,
         memory::InMemory,
         throttle::{ThrottleConfig, ThrottledStore},
     };
@@ -148,8 +123,7 @@ mod tests {
     async fn archive_rejects_direct_mutation_even_before_the_first_commit() -> anyhow::Result<()> {
         let store = Arc::new(InMemory::new());
         let open = || Database::new(store.clone(), "shop".into(), [37; 32]);
-        let id = Uuid::new_v4();
-        open().claim_archive_storage(id).await?;
+        let id = open().claim_fixed_archive().await?;
         assert!(
             open()
                 .execute("CREATE TABLE payments(id PRIMARY KEY)", ())
@@ -159,33 +133,14 @@ mod tests {
         assert!(open().check_import_destination().await.is_err());
         assert!(open().cleanup_uploads(true).await.is_err());
         assert!(ReadReplica::open(open()).await.is_err());
-        let db = open();
-        let mut election = ClusterElection::new(
-            &db,
-            db.prefix.clone(),
-            "writer".into(),
-            std::time::Duration::from_secs(6),
-        )?;
-        assert!(election.tick(true).await.is_err());
-        assert!(
-            Limebase::open(LimebaseConfig::new(open(), "client"))
-                .await
-                .is_err()
-        );
-        let mut config = LimebaseConfig::new(
-            Database::new(Arc::new(InMemory::new()), "root".into(), [9; 32]),
-            "client",
-        );
-        config.add_database("reports".parse()?, open())?;
+        let mut config = LimebaseConfig::new().with_client_token("client");
+        config.set_database(open());
         assert!(Limebase::open(config).await.is_err());
-        assert!(open().claim_archive_storage(Uuid::new_v4()).await.is_err());
+        let mut config = LimebaseConfig::new().with_client_token("client");
+        config.set_databases([crate::http::DatabaseConfig::leader("reports", open())])?;
+        assert!(Limebase::open(config).await.is_err());
+        assert!(open().verify_archive_storage(Uuid::new_v4()).await.is_err());
         assert!(open().receipt_at(1).await?.is_none());
-        assert!(
-            store
-                .head(&open().prefix.child("cluster").child("v1").child("lease"))
-                .await
-                .is_err()
-        );
         open().verify_archive_storage(id).await?;
         Ok(())
     }
@@ -201,21 +156,17 @@ mod tests {
             };
             let store = Arc::new(ThrottledStore::new(InMemory::new(), throttle));
             let db = || Database::new(store.clone(), "root".into(), [7; 32]);
-            let id = Uuid::new_v4();
             let direct = db();
-            let quorum = db();
+            let backup = db();
             let (a, b) = if direct_winner_first {
-                tokio::join!(biased; direct.claim_direct_storage(), quorum.claim_archive_storage(id))
+                tokio::join!(biased; direct.claim_direct_storage(), backup.claim_fixed_archive())
             } else {
-                let (b, a) = tokio::join!(biased; quorum.claim_archive_storage(id), direct.claim_direct_storage());
+                let (b, a) = tokio::join!(biased; backup.claim_fixed_archive(), direct.claim_direct_storage());
                 (a, b)
             };
             assert_ne!(a.is_ok(), b.is_ok());
             assert_eq!(db().claim_direct_storage().await.is_ok(), a.is_ok());
-            assert_eq!(
-                db().claim_quorum_root(Uuid::new_v4()).await.ok(),
-                b.is_ok().then_some(id)
-            );
+            assert_eq!(db().claim_fixed_archive().await.ok(), b.ok());
         }
         Ok(())
     }

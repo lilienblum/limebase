@@ -1,4 +1,3 @@
-mod ownership;
 #[cfg(not(target_arch = "wasm32"))]
 mod paged;
 mod recovery;
@@ -365,8 +364,6 @@ async fn s3_cluster_loss_and_cleanup() -> std::result::Result<(), Box<dyn std::e
     };
     let owner = open()?;
     seed(&owner).await?;
-    let epoch = owner.promote(None).await?;
-    let owner = owner.with_primary_epoch(epoch);
     let tx = owner.begin().await?;
     tx.execute("UPDATE accounts SET balance = 0", ()).await?;
     let losing = tx.prepare().await?;
@@ -388,15 +385,13 @@ async fn s3_cluster_loss_and_cleanup() -> std::result::Result<(), Box<dyn std::e
     // The only surviving state is in the remote prefix. Start both nodes from scratch.
     let recovered = open()?;
     assert_eq!(balance(&recovered).await?, 13);
-    let successor = recovered.promote(Some(epoch)).await?;
-    let recovered = recovered.with_primary_epoch(successor);
     assert_eq!(recovered.cleanup_uploads(false).await?.unreachable, 1);
     assert_eq!(recovered.cleanup_uploads(true).await?.unreachable, 1);
     let mut rebuilt = fresh_replica().await?;
     while let Some(change) = recovered.change_after(rebuilt.position()).await? {
         rebuilt.apply_change(change).await?;
     }
-    assert_eq!(rebuilt.position(), Some(successor));
+    assert_eq!(rebuilt.position(), Some(receipt));
     assert_eq!(balance(rebuilt.database()).await?, 13);
     assert_eq!(
         rebuilt.database().receipt_at(receipt.revision).await?,

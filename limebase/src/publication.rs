@@ -2,11 +2,11 @@
 
 use std::sync::atomic::Ordering;
 
-use object_store::{ObjectStore, PutMode, PutOptions};
+use object_store::{ObjectStore, PutMode};
 use sha2::{Digest, Sha256};
 
 use crate::{
-    ClusterLeadership, Database, Error, PreparedCommit, Receipt, Result, Transaction,
+    Database, Error, PreparedCommit, Receipt, Result, Transaction,
     checkpoint_index::CheckpointIndex,
     image::CommitPayload,
     storage::{Payload, Record},
@@ -18,21 +18,13 @@ impl Database {
         path: &object_store::path::Path,
         bytes: bytes::Bytes,
     ) -> object_store::Result<()> {
-        self.create_with_options(path, bytes, PutMode::Create.into())
-            .await
-    }
-
-    async fn create_with_options(
-        &self,
-        path: &object_store::path::Path,
-        bytes: bytes::Bytes,
-        options: PutOptions,
-    ) -> object_store::Result<()> {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(object) = self.local_object(path)? {
             return object.create(bytes).await;
         }
-        self.store.put_opts(path, bytes.into(), options).await?;
+        self.store
+            .put_opts(path, bytes.into(), PutMode::Create.into())
+            .await?;
         Ok(())
     }
 
@@ -67,51 +59,17 @@ impl Transaction {
         if self.db.is_read_only() {
             return Err(Error::ReadOnly);
         }
-        self.check_epoch(self.db.writer_epoch)?;
-        let epoch = self.observed_epoch;
-        self.prepare_for(epoch, false).await
-    }
-
-    pub(super) fn check_epoch(&self, expected: Option<Receipt>) -> Result<()> {
-        if self.observed_epoch != expected {
-            return Err(Error::Fenced {
-                expected,
-                current: self.observed_epoch,
-            });
-        }
-        Ok(())
-    }
-
-    pub(super) async fn prepare_for(
-        self,
-        epoch: Option<Receipt>,
-        transfer: bool,
-    ) -> Result<PreparedCommit> {
         // Turso's COMMIT is private. The public commit point is the slot PUT below.
         self.connection.execute("COMMIT", ()).await?;
         self.checkpoint_wal().await?;
         let payload = self.image.commit_payload(self.parent)?;
-        self.prepare_payload(epoch, transfer, payload).await
+        self.prepare_payload(payload).await
     }
 
-    pub(super) async fn prepare_payload(
-        self,
-        epoch: Option<Receipt>,
-        transfer: bool,
-        payload: CommitPayload,
-    ) -> Result<PreparedCommit> {
+    pub(super) async fn prepare_payload(self, payload: CommitPayload) -> Result<PreparedCommit> {
         self.db.claim_direct_storage().await?;
         let bytes = bytes::Bytes::from(payload.bytes);
         let mut record = Record {
-            cluster_epoch: if transfer {
-                self.db
-                    .cluster_leadership
-                    .as_deref()
-                    .map(ClusterLeadership::epoch)
-            } else {
-                None
-            },
-            epoch,
             ranges: None,
             payload: Payload::Checkpoint,
             receipt: self.receipt,
@@ -135,7 +93,6 @@ impl Transaction {
         };
         let prepared = PreparedCommit {
             db: self.db,
-            _permit: self.permit,
             record,
         };
         if prepared.record.inline_payload().is_none() {
@@ -216,24 +173,8 @@ impl PreparedCommit {
     async fn publish_bytes(&self, last: &PreparedCommit, bytes: &bytes::Bytes) -> Result<()> {
         let db = &self.db;
         let path = db.record_path(self.record.receipt.revision);
-        let options = if let Some(grant) = &db.cluster_leadership {
-            #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
-            db.check_writer_incarnation()?;
-            grant.publication_options(db).await?
-        } else {
-            PutMode::Create.into()
-        };
         let _attempt = PublicationAttempt(last);
-        if let Err(source) = db.create_with_options(&path, bytes.clone(), options).await {
-            #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
-            if let object_store::Error::Precondition { source, .. } = &source
-                && let Some(changed) = source.downcast_ref::<crate::cluster::LeaseChanged>()
-            {
-                return Err(Error::Fenced {
-                    expected: db.cluster_leadership.as_ref().map(|grant| grant.epoch()),
-                    current: changed.0,
-                });
-            }
+        if let Err(source) = db.create_immutable(&path, bytes.clone()).await {
             let observed = db.store.get(&path).await;
             if let Ok(object) = observed
                 && let Ok(observed) = object.bytes().await
@@ -245,7 +186,7 @@ impl PreparedCommit {
                             source,
                         });
                     }
-                    return self.confirm_admission();
+                    return Ok(());
                 }
                 if let Ok(Some(existing)) = db.receipt_at(self.record.receipt.revision).await
                     && existing != self.record.receipt
@@ -258,27 +199,13 @@ impl PreparedCommit {
                 source,
             });
         }
-        self.confirm_admission()
-    }
-
-    fn confirm_admission(&self) -> Result<()> {
-        #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
-        if let Err(err) = self.db.check_writer_incarnation() {
-            return Err(Error::OutcomeUnknown {
-                receipt: self.record.receipt,
-                source: object_store::Error::Generic {
-                    store: "cluster writer",
-                    source: Box::new(err),
-                },
-            });
-        }
         Ok(())
     }
 
     async fn confirmed_record(&self, record: &Record, _slot: &bytes::Bytes) {
         let db = &self.db;
-        if db.cluster_leadership.is_some() {
-            #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
+        #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
+        if db.fixed_disk_lock.is_some() {
             if let Payload::Patch(patch) = &record.payload
                 && patch.inline.is_some()
             {
@@ -289,7 +216,7 @@ impl PreparedCommit {
                         slot: _slot.clone(),
                     });
             }
-            db.epoch_cache.lock().unwrap().follow_publication(record);
+            db.head_cache.lock().unwrap().follow_publication(record);
         }
         if db.paged && record.ranges.is_some() && record.is_checkpoint() {
             CheckpointIndex::shared(db).save(record.receipt).await;
@@ -342,10 +269,6 @@ pub(crate) use exclusive::ExclusiveGroup;
 pub(crate) fn member_error(cause: std::sync::Arc<Error>, receipt: Receipt) -> Error {
     match cause.as_ref() {
         Error::Conflict(revision) => Error::Conflict(*revision),
-        Error::Fenced { expected, current } => Error::Fenced {
-            expected: *expected,
-            current: *current,
-        },
         Error::OutcomeUnknown { .. } => Error::OutcomeUnknown {
             receipt,
             source: object_store::Error::Generic {

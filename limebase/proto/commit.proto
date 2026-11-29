@@ -5,12 +5,10 @@ package limebase.storage.v1;
 // One raw Commit per numbered publication slot. Receipt, sha256, and payload
 // are mandatory. The payload field tags identify v1.
 message Commit {
-  reserved 1, 4, 5, 6, 9;
+  reserved 1, 4 to 9;
   reserved "format", "wal";
   Receipt receipt = 2;
   bytes sha256 = 3;  // 32 raw bytes of the payload's digest.
-  Receipt epoch = 7;
-  Receipt cluster_epoch = 8;
   oneof payload {
     Checkpoint checkpoint = 10;
     Patch patch = 11;

@@ -155,6 +155,30 @@ pub(super) fn segment_revision(prefix: &ObjectPath, key: &ObjectPath) -> Option<
     number(prefix, key, ".log").filter(|revision| *revision == segment_start(*revision))
 }
 
+#[cfg(feature = "cluster")]
+impl crate::Database {
+    /// Inspect physical filenames only. A gap triggers a logical check because
+    /// a segment can be preallocated before it contains any durable frames.
+    pub(crate) async fn journal_may_have_gap(&self) -> crate::Result<bool> {
+        use futures_util::TryStreamExt;
+        use object_store::ObjectStore;
+
+        let Some(disk) = &self.local_store else {
+            return Ok(false);
+        };
+        let mut segments = disk.list(Some(&self.prefix.child("commits")));
+        let mut count = 0;
+        let mut extent = 0;
+        while let Some(entry) = segments.try_next().await? {
+            if let Some(start) = segment_revision(&self.prefix, &entry.location) {
+                count += 1;
+                extent = extent.max(1 + (start - 1) / REVISIONS);
+            }
+        }
+        Ok(count < extent)
+    }
+}
+
 fn invalid(reason: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, reason)
 }

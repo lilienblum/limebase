@@ -4,6 +4,11 @@ use hmac::{Hmac, Mac};
 use sha2::Sha256;
 use std::{fs::File, io::Write};
 
+mod cold;
+pub(super) use cold::{ColdReads, open_read};
+#[cfg(feature = "http")]
+pub(super) use cold::{open_recovering_writer_read, verified_read_peer};
+
 pub(super) const ROLE_FILE: &str = ".limebase-fixed-role";
 
 /// The lock stays with every database handle, including an embedded transaction
@@ -14,6 +19,16 @@ pub(super) fn open_disk(
     name: Option<&DatabaseName>,
     writer: bool,
 ) -> Result<(File, Database)> {
+    let (lock, db, _) = open_disk_with_freshness(directory, archive, name, writer)?;
+    Ok((lock, db))
+}
+
+fn open_disk_with_freshness(
+    directory: &Path,
+    archive: &Database,
+    name: Option<&DatabaseName>,
+    writer: bool,
+) -> Result<(File, Database, bool)> {
     crate::open_local_store(directory)?;
     let lock = File::options()
         .read(true)
@@ -32,11 +47,14 @@ pub(super) fn open_disk(
     let expected = mac.finalize().into_bytes();
     let marker = directory.join(ROLE_FILE);
     let data = directory.join("data");
-    match std::fs::read(&marker) {
-        Ok(actual) => ensure!(
-            actual[..] == expected[..],
-            "database directory role, name, key or storage prefix differs"
-        ),
+    let fresh = match std::fs::read(&marker) {
+        Ok(actual) => {
+            ensure!(
+                actual[..] == expected[..],
+                "database directory role, name, key or storage prefix differs"
+            );
+            false
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             ensure!(
                 !data.try_exists()? || data.read_dir()?.next().is_none(),
@@ -46,9 +64,10 @@ pub(super) fn open_disk(
             tmp.write_all(&expected)?;
             tmp.as_file().sync_all()?;
             tmp.persist_noclobber(marker)?;
+            true
         }
         Err(e) => return Err(e.into()),
-    }
+    };
     #[cfg(unix)]
     File::open(directory)?.sync_all()?;
     let mut db = Database::new_local(
@@ -62,28 +81,30 @@ pub(super) fn open_disk(
     db.checkpoint_index.clone_from(&archive.checkpoint_index);
     db.logger.clone_from(&archive.logger);
     db.track_uploads = archive.track_uploads;
-    Ok((lock, db))
+    Ok((lock, db, fresh))
 }
 
 pub(super) fn attach(
-    coordinator: &Coordinator,
+    control: Control,
     archive: Database,
     root: &Path,
     name: Option<&DatabaseName>,
-    writer_url: &Url,
 ) -> Result<Cluster> {
-    let control = &coordinator.0.state;
-    let is_writer = writer_url == &control.node;
+    let is_writer = control.writer == control.node;
     let directory = name.map_or_else(|| root.to_owned(), |n| n.replica_directory(root));
-    let (_lock, primary) = open_disk(&directory, &archive, name, is_writer)?;
+    let (_lock, primary, fresh_disk) =
+        open_disk_with_freshness(&directory, &archive, name, is_writer)?;
     let url = |base: &Url| name.map_or_else(|| Ok(base.clone()), |n| n.member_url(base));
     let node = url(&control.node)?;
-    let leader = url(writer_url)?;
-    // This ID scopes in-process SQL sessions and streams. It confers no authority.
-    let epoch = Receipt {
-        revision: 1,
-        id: Uuid::new_v4(),
-    };
+    let leader = url(&control.writer)?;
+    let archive = archive.with_paged_checkpoints();
+    // Keep the page cache separate from the writer/replica journal. Reading
+    // an archived payload can never install an authoritative commit slot.
+    let pages = ReadReplica::on_demand_handle(
+        &archive,
+        Arc::new(crate::open_local_store(directory.join("read-cache"))?),
+    );
+    let (_, bucket_reader) = archive.replica_readers(&pages)?;
     let mut local = primary.clone();
     local.read_only = true;
     if !is_writer {
@@ -92,11 +113,13 @@ pub(super) fn attach(
     let state = Arc::new(Shared {
         prepared: watch::Sender::new(false),
         archive_progress: Default::default(),
-        coordinator: coordinator.clone(),
+        control,
+        writer: Default::default(),
+        cold_reads: ColdReads::new(fresh_disk),
         name: name.cloned(),
         node,
         local_reader: local.clone(),
-        bucket_reader: local.clone(),
+        bucket_reader,
         local,
         local_reads: Default::default(),
         bucket_reads: Default::default(),
@@ -104,58 +127,49 @@ pub(super) fn attach(
         seed_download_complete: Default::default(),
         feed_cache: Default::default(),
         local_probe_started: Default::default(),
-        elected: watch::Sender::new(DatabaseRole {
-            epoch: Some(epoch),
-            leader: Some(leader.clone()),
-            ..Default::default()
-        }),
     });
-    let tasks = if is_writer {
-        vec![tokio::spawn(serve_writer(
+    let mut tasks = Vec::new();
+    if is_writer {
+        tasks.push(tokio::spawn(serve_writer(state.clone(), primary, archive)));
+    } else {
+        tasks.push(tokio::spawn(follow_writer(
             state.clone(),
             primary,
             archive,
             leader,
-            epoch,
-        ))]
-    } else {
-        vec![
-            tokio::spawn(follow_writer(state.clone(), primary, archive, leader)),
-            tokio::spawn(monitor_local_storage(state.clone())),
-        ]
-    };
-    Ok(Cluster(Arc::new(Runtime { state, tasks })))
+        )));
+        tasks.push(tokio::spawn(monitor_local_storage(state.clone())));
+    }
+    tasks.push(tokio::spawn(cold::refresh_on_demand(state.clone())));
+    Ok(Cluster(Arc::new(Runtime {
+        state,
+        tasks: std::sync::Mutex::new(tasks),
+    })))
 }
 
-async fn serve_writer(
-    state: Arc<Shared>,
-    db: Database,
-    archive: Database,
-    leader: Url,
-    epoch: Receipt,
-) {
+async fn serve_writer(state: Arc<Shared>, db: Database, archive: Database) {
     let mut delay = TICK;
     let mut changes = db.subscribe_publications();
-    loop {
+    let verified_empty = loop {
         let prepare = async {
             let identity = if state.control().single_node {
                 "standalone"
             } else {
                 state.control().node.as_str()
             };
-            archive::prepare_fixed_writer(
+            let empty = archive::prepare_fixed_writer(
                 &db,
                 &archive,
                 state.name.as_ref().map(DatabaseName::as_str),
                 identity,
             )
             .await?;
-            let head = db.ownership_head().await?;
-            state.position.send_replace(head.map(|(tip, _)| tip));
-            anyhow::Ok(())
+            let head = db.committed_head().await?;
+            state.position.send_replace(head);
+            anyhow::Ok(empty)
         };
         match prepare.await {
-            Ok(()) => break,
+            Ok(empty) => break empty,
             Err(err) => db.warn(
                 super::LOG_TARGET,
                 format_args!("Preparing database {}: {err:#}", db.prefix),
@@ -163,44 +177,53 @@ async fn serve_writer(
         }
         tokio::time::sleep(delay).await;
         delay = (delay * 2).min(IDLE_INTERVAL);
-    }
-    state.elected.send_replace(DatabaseRole {
-        epoch: Some(epoch),
-        leader: Some(leader),
-        writer: Some((db.clone(), epoch)),
-        adoption_failed: false,
-    });
+    };
+    state
+        .writer
+        .set(db.clone())
+        .ok()
+        .expect("writer initialized once");
     state.prepared.send_replace(true);
     let track = async {
         loop {
             changes.borrow_and_update();
-            match db.ownership_head().await {
+            let uncertain = match db.committed_head().await {
                 Ok(head) => {
-                    let position = head.map(|(tip, _)| tip);
+                    if let Some(receipt) = head {
+                        state
+                            .archive_progress
+                            .lock()
+                            .unwrap()
+                            .applied(receipt.revision);
+                    }
                     state.position.send_if_modified(|previous| {
-                        if *previous == position {
+                        if *previous == head {
                             return false;
                         }
-                        *previous = position;
+                        *previous = head;
                         true
                     });
+                    // Cancellation can notify before an in-flight local append
+                    // reaches disk. Retry only while that outcome is unknown.
+                    db.attempted_revision() > head.map_or(0, |r| r.revision)
                 }
-                Err(err) => db.warn(
-                    module_path!(),
-                    format_args!("Reading fixed writer position: {err:#}"),
-                ),
-            }
-            if matches!(
-                tokio::time::timeout(IDLE_INTERVAL, changes.changed()).await,
-                Ok(Err(_))
-            ) {
-                return;
+                Err(err) => {
+                    db.warn(
+                        module_path!(),
+                        format_args!("Reading fixed writer position: {err:#}"),
+                    );
+                    true
+                }
+            };
+            tokio::select! {
+                result = changes.changed() => if result.is_err() { return; },
+                _ = tokio::time::sleep(IDLE_INTERVAL), if uncertain => (),
             }
         }
     };
     tokio::join!(
         track,
-        archive::run_fixed(state.clone(), db.clone(), archive)
+        archive::run_fixed(state.clone(), db.clone(), archive, verified_empty)
     );
 }
 
@@ -234,6 +257,7 @@ async fn follow_writer(state: Arc<Shared>, disk: Database, archive: Database, le
                 identity.is_some() || disk.record(1).await?.is_none(),
                 "stored replica history has no archive identity"
             );
+            archive::verify_local_journal(&disk).await?;
             anyhow::Ok(ReadReplica::resume_cluster(&disk, state.local.clone()).await?)
         };
         match open.await {
@@ -248,10 +272,25 @@ async fn follow_writer(state: Arc<Shared>, disk: Database, archive: Database, le
     };
     state.position.send_replace(replica.position());
     state.prepared.send_replace(true);
-    delay = TICK;
+    let mut active = state.prepared.subscribe();
+    tokio::select! {
+        biased;
+        _ = active.wait_for(|prepared| !*prepared) => (),
+        () = replicate(&state, &disk, &archive, &leader, &mut replica) => (),
+    }
+}
+
+async fn replicate(
+    state: &Shared,
+    disk: &Database,
+    archive: &Database,
+    leader: &Url,
+    replica: &mut ReadReplica,
+) {
+    let mut delay = TICK;
     loop {
         let before = replica.position();
-        if let Err(err) = stream::follow(&state, &leader, &mut replica).await {
+        if let Err(err) = stream::follow(state, leader, replica).await {
             disk.warn(
                 module_path!(),
                 format_args!("Following fixed writer {leader}: {err:#}"),
@@ -259,42 +298,40 @@ async fn follow_writer(state: Arc<Shared>, disk: Database, archive: Database, le
             if matches!(err.downcast_ref(), Some(crate::Error::Conflict(_)))
                 || err.is::<archive::WriterArchiveChanged>()
             {
-                state.prepared.send_replace(false);
-                state.position.send_replace(None);
-                let ready = state.local.replica_ready.as_ref().expect("fixed replica");
-                ready
-                    .installed
-                    .store(false, std::sync::atomic::Ordering::Release);
-                let reason = bytes::Bytes::from(err.to_string());
-                loop {
-                    match disk.create_immutable(&quarantine, reason.clone()).await {
-                        Ok(()) => return,
-                        Err(object_store::Error::AlreadyExists { .. })
-                            if disk.confirm_local_object(&quarantine).await.is_ok() =>
-                        {
-                            return;
-                        }
-                        Err(err) => disk.warn(
-                            module_path!(),
-                            format_args!("Marking divergent replica: {err}"),
-                        ),
-                    }
-                    tokio::time::sleep(IDLE_INTERVAL).await;
-                }
+                quarantine_replica(state, err.to_string()).await;
+                return;
             }
         }
         // A backup may lag this replica. Apply only complete authenticated
         // successors and retain every slot for offline recovery.
         let catch_up = async {
-            archive::bind_backup(
-                &disk,
-                &archive,
+            let Some(through) = archive::bind_backup(
+                disk,
+                archive,
                 state.name.as_ref().map(DatabaseName::as_str),
+                state.control().writer.as_str(),
             )
-            .await?;
-            while let Some(change) = archive.change_after(replica.position()).await? {
-                let position = replica.apply_change(change).await?;
-                state.position.send_replace(Some(position));
+            .await?
+            else {
+                return Ok(());
+            };
+            if let Some(local) = replica.position() {
+                verify_overlap(disk, archive, local, through).await?;
+            }
+            let mut next = replica
+                .position()
+                .map_or(1, |r| r.revision.saturating_add(1));
+            while next <= through.revision {
+                let end = archive::confirmed_group_end(archive, next, through.revision).await?;
+                for _ in next..=end {
+                    let change = archive
+                        .change_after(replica.position())
+                        .await?
+                        .context("confirmed archive group is missing a revision")?;
+                    let position = replica.apply_change(change).await?;
+                    state.position.send_replace(Some(position));
+                }
+                next = end.checked_add(1).context("archive revision overflow")?;
             }
             anyhow::Ok(())
         };
@@ -312,20 +349,79 @@ async fn follow_writer(state: Arc<Shared>, disk: Database, archive: Database, le
     }
 }
 
+// An authenticated writer can report a conflicting identity on either its
+// status route or its stream. Withdraw synchronously and finish recording the
+// conflict even if the HTTP client disconnects or its read races another source.
+async fn quarantine_replica(state: &Shared, reason: String) {
+    if !state.prepared.send_replace(false) {
+        return;
+    }
+    state.position.send_replace(None);
+    state
+        .local
+        .replica_ready
+        .as_ref()
+        .expect("fixed replica")
+        .installed
+        .store(false, std::sync::atomic::Ordering::Release);
+    let disk = state.local.clone();
+    let record = tokio::spawn(async move {
+        let path = disk.prefix.child("fixed-replica-conflict");
+        let reason = bytes::Bytes::from(reason);
+        loop {
+            match disk.create_immutable(&path, reason.clone()).await {
+                Ok(()) => return,
+                Err(object_store::Error::AlreadyExists { .. })
+                    if disk.confirm_local_object(&path).await.is_ok() =>
+                {
+                    return;
+                }
+                Err(err) => disk.warn(
+                    module_path!(),
+                    format_args!("Marking divergent replica: {err}"),
+                ),
+            }
+            tokio::time::sleep(IDLE_INTERVAL).await;
+        }
+    });
+    let _ = record.await;
+}
+
+// An independently signed checkpoint can start a new image. Check the last
+// common slot explicitly before reading or extending either local history.
+async fn verify_overlap(
+    disk: &Database,
+    archive: &Database,
+    local: Receipt,
+    through: Receipt,
+) -> Result<()> {
+    let revision = local.revision.min(through.revision);
+    let remote = if revision == through.revision {
+        Some(through)
+    } else {
+        archive::confirmed_group_end(archive, revision, through.revision).await?;
+        archive.receipt_at(revision).await?
+    }
+    .context("archive is missing the common revision")?;
+    let local = if revision == local.revision {
+        Some(local)
+    } else {
+        disk.receipt_at(revision).await?
+    };
+    ensure!(local == Some(remote), "archive and local replica diverged");
+    Ok(())
+}
+
 // Fixed replicas do not maintain a membership directory. Sign their advertised
 // database URL so a load balancer can send the next request on an open session
 // to another replica without letting client-supplied batons choose a proxy target.
 #[cfg(feature = "http")]
 fn session_mac(state: &Shared, node: &[u8]) -> Hmac<Sha256> {
-    let mut mac =
-        Hmac::<Sha256>::new_from_slice(state.control().secret.as_bytes()).expect("valid HMAC key");
+    let mut mac = Hmac::<Sha256>::new_from_slice(&state.local.key).expect("valid HMAC key");
     mac.update(b"limebase/fixed-replica-session\0");
     mac.update(
         state
-            .control()
-            .fixed_writer
-            .as_ref()
-            .unwrap()
+            .database_url(&state.control().writer)
             .as_str()
             .as_bytes(),
     );
