@@ -132,6 +132,19 @@ for mode in durable async; do
 done
 ```
 
+#### PostgreSQL comparison with 80 ms peer RTT
+
+Sixteen shoppers sent complete two-item orders directly to the writer with zero added client latency. Each figure is the median of three runs on the same Docker host. The Limebase figures come from the voter experiments above and a follow-up that reused OpenRaft’s leadership lease for async admission. PostgreSQL 18.7 used one primary and two physical streaming standbys.
+
+| When the client receives a response       | Limebase orders/s | Limebase p95 | PostgreSQL orders/s | PostgreSQL p95 |
+| ----------------------------------------- | ----------------: | -----------: | ------------------: | -------------: |
+| Writer and one peer have flushed          |              35.3 |       558 ms |               151.1 |         112 ms |
+| Writer has flushed, replication continues |              49.5 |       489 ms |               3,920 |         7.8 ms |
+
+PostgreSQL used `fsync=on`, `full_page_writes=on` and `synchronous_standby_names='ANY 1 (peer1,peer2)'`. Its two rows used `synchronous_commit=on` and `local` respectively. The local response confirms a committed transaction on the PostgreSQL primary. Limebase’s experimental local response is provisional and the conditional write can still fail. The pooled loopback HTTP adapter sent each order in one PostgreSQL protocol message. Each replication stream had 40 ms of delay in each direction. A separate query through the same TCP relay measured 92–100 ms of overhead, including scheduling. All instances shared one physical SSD. [PostgreSQL commit settings](https://www.postgresql.org/docs/18/runtime-config-wal.html#GUC-SYNCHRONOUS-COMMIT)
+
+Each PostgreSQL run timed 64 orders with one shopper and 256 with 16. The driver checked rollback, individual orders and line items, stock and points. Both standbys replayed and matched all four primary tables after each run. The fast primary-local trials were short bursts. This experiment measured healthy writes and excluded failover. [PostgreSQL trials](benchmarks/postgres-peer-80ms-2026-11-29.csv) · [Limebase durable trials](benchmarks/quorum-vs-leader-disk-80ms-2026-11-29.csv) · [Limebase async admission trials](benchmarks/async-admission-80ms-2026-11-29.csv)
+
 ### Writes across simulated regions
 
 The shopping client runs on the Docker host. It sends a two-item order either to the elected writer or to the same follower throughout a run. Every advertised voter URL passes through an HTTP relay. A relay waits half the configured delay before forwarding a request and half before returning its response headers. Connections stay open across requests. This isolates the cost of sequential peer round trips. All voters share one physical SSD. TLS handshakes, WAN jitter, bandwidth limits and delays on individual streaming body chunks are outside this experiment.
