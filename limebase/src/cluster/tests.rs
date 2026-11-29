@@ -273,3 +273,77 @@ async fn same_term_readoption_replaces_the_hrana_writer_and_expires_its_sessions
     })
     .await?
 }
+
+#[tokio::test]
+async fn writer_probes_warm_the_forwarding_connection() -> Result<()> {
+    use axum::{
+        Json, Router, extract::ConnectInfo, http::HeaderMap, response::IntoResponse, routing::post,
+    };
+    use std::net::SocketAddr;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let peer = Url::parse(&format!("http://{}/", listener.local_addr()?))?;
+    let epoch = Receipt {
+        revision: 1,
+        id: Uuid::new_v4(),
+    };
+    let (seen, mut connections) = tokio::sync::mpsc::unbounded_channel();
+    let route = post(
+        move |ConnectInfo(addr): ConnectInfo<SocketAddr>, headers: HeaderMap| {
+            let seen = seen.clone();
+            async move {
+                seen.send(addr).unwrap();
+                let proof = [(WRITER_PROBE, epoch.id.to_string())];
+                match headers.get(WRITER_PROBE).and_then(|v| v.to_str().ok()) {
+                    Some("coordinator") => (StatusCode::NO_CONTENT, proof).into_response(),
+                    Some("1") => (
+                        proof,
+                        Json(serde_json::json!({
+                            "results": [{"response": {"is_autocommit": true}}]
+                        })),
+                    )
+                        .into_response(),
+                    _ => StatusCode::NO_CONTENT.into_response(),
+                }
+            }
+        },
+    );
+    let server = Router::new().route("/v1/pipeline", route);
+    let task = tokio::spawn(
+        axum::serve(
+            listener,
+            server.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .into_future(),
+    );
+
+    let dir = tempfile::tempdir()?;
+    let db = Database::new(
+        Arc::new(object_store::memory::InMemory::new()),
+        "shop".into(),
+        [3; 32],
+    );
+    let mut cfg = ClusterConfig::new(Url::parse("http://127.0.0.1:1/")?, dir.path(), "peers");
+    cfg.single_node = true;
+    let cluster = Cluster::open_configured(db, cfg)?;
+    cluster.set_sql_token("clients")?;
+    let control = cluster.0.state.control();
+    assert!(
+        control
+            .probe_ingress(&peer, "coordinator", &epoch.id.to_string())
+            .await
+    );
+    assert!(control.probe_sql_writer(&peer, epoch).await);
+    cluster
+        .sql_client()
+        .post(peer.join("v1/pipeline")?)
+        .send()
+        .await?
+        .error_for_status()?;
+
+    let first = connections.try_recv()?;
+    assert_eq!(connections.try_recv()?, first);
+    assert_eq!(connections.try_recv()?, first);
+    task.abort();
+    Ok(())
+}

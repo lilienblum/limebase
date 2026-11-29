@@ -20,19 +20,21 @@ pub(super) async fn start(
 ) -> Result<LocalRaft> {
     // OpenRaft waits for the old leader's lease (election_timeout_max)
     // and then a randomized election timeout. Keep the combined window
-    // within 1.6s for the first choice and 3.2s for the last.
+    // within 2s for the first choice and 3.6s for the last.
     let delay = campaign_delay_ticks as u64 * 40;
     let config = Config {
         cluster_name: "limebase".into(),
-        heartbeat_interval: 160,
-        election_timeout_min: 400 + delay,
-        election_timeout_max: 800 + delay,
+        // The heartbeat RPC soft deadline is 3/4 of this interval. Allow
+        // 180 ms for a reply, including peer processing and network transit.
+        heartbeat_interval: 240,
+        election_timeout_min: 600 + delay,
+        election_timeout_max: 1000 + delay,
         enable_pre_vote: Some(true),
         broadcast_submitted_on_append: Some(true),
         enable_leader_restore: Some(false),
         // On an asymmetric partition, leave enough time for any connected
         // majority to elect, even when it contains the lowest-ranked voters.
-        quorum_loss_probe_interval: Some(3200),
+        quorum_loss_probe_interval: Some(3600),
         install_snapshot_timeout: 60_000,
         snapshot_policy: SnapshotPolicy::LogsSinceLast(4096),
         // retention::purge schedules each cut through OpenRaft after checking

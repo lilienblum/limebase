@@ -161,7 +161,8 @@ impl Control {
         let Some(token) = self.sql_token.get() else {
             return false;
         };
-        self.client
+        // Reuse this connection when the next application request is forwarded.
+        self.sql_client
             .post(url.join("v1/pipeline").expect("validated HTTP base"))
             .bearer_auth(token)
             .timeout(TICK)
@@ -189,7 +190,7 @@ impl Control {
             return false;
         };
         let Ok(reply) = self
-            .client
+            .sql_client
             .post(endpoint)
             .bearer_auth(token)
             .timeout(TICK)
