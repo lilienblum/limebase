@@ -21,8 +21,22 @@ mod tests;
 
 pub(super) enum Outcome {
     Finished(p::BatchResult, Option<Receipt>),
+    Unconfirmed(FailedCommit),
     Direct(Batch),
     Busy(Batch),
+}
+
+pub(super) struct FailedCommit {
+    result: p::BatchResult,
+    commit: usize,
+    pub(super) error: crate::Error,
+}
+
+impl FailedCommit {
+    pub(super) fn into_step_result(mut self) -> p::BatchResult {
+        self.result.step_errors[self.commit] = Some(sql_error(self.error.into()));
+        self.result
+    }
 }
 
 struct Job {
@@ -109,24 +123,22 @@ impl Queue {
         response.await.unwrap_or_else(|_| {
             let mut result = empty_result(count);
             let attempt = *publishing.lock().unwrap();
-            let (step, error) = match attempt {
-                Some(receipt) => (
+            if let Some(receipt) = attempt {
+                return Outcome::Unconfirmed(FailedCommit {
+                    result,
                     commit,
-                    crate::Error::OutcomeUnknown {
+                    error: crate::Error::OutcomeUnknown {
                         receipt,
                         source: object_store::Error::Generic {
                             store: "ordered publication",
                             source: "write worker stopped before confirming publication".into(),
                         },
-                    }
-                    .into(),
-                ),
-                None => (
-                    0,
-                    anyhow::anyhow!("write worker stopped before publication"),
-                ),
-            };
-            result.step_errors[step] = Some(sql_error(error));
+                    },
+                });
+            }
+            result.step_errors[0] = Some(sql_error(anyhow::anyhow!(
+                "write worker stopped before publication"
+            )));
             Outcome::Finished(result, None)
         })
     }
@@ -300,12 +312,16 @@ async fn reply_after_publication(
                 if index > 0 {
                     result = empty_result(job.batch.0.steps.len());
                 }
-                job.batch.failed_commit(
-                    &mut result,
+                let failure = job.batch.failed_commit(
+                    result,
                     job.commit,
                     crate::publication::member_error(error.clone(), receipt),
                 );
-                Outcome::Finished(result, None)
+                if matches!(failure.error, crate::Error::OutcomeUnknown { .. }) {
+                    Outcome::Unconfirmed(failure)
+                } else {
+                    Outcome::Finished(failure.into_step_result(), None)
+                }
             }
         };
         let _ = job.reply.send(outcome);
@@ -322,9 +338,13 @@ fn empty_result(n: usize) -> p::BatchResult {
 }
 
 impl Batch {
-    fn failed_commit(&self, result: &mut p::BatchResult, commit: usize, error: crate::Error) {
+    fn failed_commit(
+        &self,
+        mut result: p::BatchResult,
+        commit: usize,
+        error: crate::Error,
+    ) -> FailedCommit {
         result.step_results[commit] = None;
-        result.step_errors[commit] = Some(sql_error(error.into()));
         if let Some(rollback) = self.0.steps.get(commit + 1) {
             // Every SQL step before COMMIT succeeded, even if a later member
             // must withhold provisional row counts after an ambiguous publication.
@@ -338,6 +358,11 @@ impl Batch {
                 result.step_errors[commit + 1] =
                     Some(sql_error(anyhow::anyhow!("no transaction is active")));
             }
+        }
+        FailedCommit {
+            result,
+            commit,
+            error,
         }
     }
 
@@ -404,11 +429,12 @@ impl Batch {
         for (index, step) in self.0.steps[1..commit].iter().enumerate() {
             let stmt = &step.stmt;
             let sql = stmt.sql.as_deref().expect("checked SQL text");
+            let cmd = parse_one(sql)?;
             let value = run_statement(
                 &tx,
                 sql,
-                &parse_one(sql)?,
-                parameters(sql, &stmt.args, &stmt.named_args)?,
+                &cmd,
+                parameters(sql, &cmd, &stmt.args, &stmt.named_args)?,
                 false,
                 &mut Vec::new(),
             )

@@ -53,6 +53,36 @@ test("libSQL client executes parameterized CRUD over HTTP", async () => {
   expect((await client.execute(find)).rows).toEqual([]);
 });
 
+test("libSQL client binds shared bare names and honors an explicit prefix", async () => {
+  const { start } = await workspace("libsql-named-bindings");
+  const client = connect((await start([])).url);
+  const sql = "SELECT :id, @id, $id, :id";
+  const shared = await client.execute(sql, { id: 7 });
+  expect(Array.from(shared.rows[0])).toEqual([7, 7, 7, 7]);
+  const override = await client.execute(sql, { "@id": 9, id: 7 });
+  expect(Array.from(override.rows[0])).toEqual([7, 9, 7, 7]);
+  await expect(client.execute(sql, { id: 7, typo: 9 })).rejects.toThrow(
+    /unknown named argument/,
+  );
+});
+
+test("libSQL client can inspect a parameterized query plan without argument values", async () => {
+  const { start } = await workspace("libsql-explain-bindings");
+  const client = connect((await start([])).url);
+  await client.execute(createNotes);
+  const sql = "SELECT body FROM notes WHERE id = ? AND body = ?";
+  const withoutArgs = await client.execute("EXPLAIN QUERY PLAN " + sql);
+  const withArgs = await client.execute("EXPLAIN QUERY PLAN " + sql, [
+    7,
+    "text",
+  ]);
+  expect(withoutArgs.rows.length).toBeGreaterThan(0);
+  expect(withoutArgs.rows.map((r) => r.detail)).toEqual(
+    withArgs.rows.map((r) => r.detail),
+  );
+  await expect(client.execute(sql, [7])).rejects.toThrow(/bound arguments/);
+});
+
 test("libSQL client commits a batch and rolls back a failed batch", async () => {
   const { start } = await workspace("libsql-batch");
   const client = connect((await start([])).url);

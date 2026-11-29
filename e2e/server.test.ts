@@ -206,6 +206,73 @@ test("S3 is opt-in and takes its deployment settings from the environment", asyn
 });
 
 describe.serial("SQL over HTTP", () => {
+  test("standalone replica pipelines and cursors enforce minimum revisions", async () => {
+    for (const named of [false, true]) {
+      const { start } = await workspace("standalone-minimum");
+      const server = await start(named ? ["--database", "notes"] : []);
+      const url = server.url + (named ? "/databases/notes" : "");
+      const first = await execute(url, "CREATE TABLE marker AS SELECT 1 AS n");
+      const open = await execute(url, "BEGIN", {
+        read: "replica",
+        minimum: first.revision!,
+      });
+      expect(open.baton).toBeString();
+      const second = await execute(url, "UPDATE marker SET n=2");
+      const read = "SELECT n FROM marker";
+      const request = (path: string, minimum: string, baton?: string) =>
+        fetch(url + path, {
+          method: "POST",
+          headers: {
+            authorization: "Bearer " + authToken,
+            "content-type": "application/json",
+            "x-limebase-min-revision": minimum,
+          },
+          body: JSON.stringify(
+            path.endsWith("cursor")
+              ? { baton, batch: { steps: [{ stmt: { sql: read } }] } }
+              : { baton, requests: [{ type: "execute", stmt: { sql: read } }] },
+          ),
+        });
+      for (const endpoint of ["/v1/cursor", "/v1/pipeline", "/v2/pipeline"]) {
+        expect(
+          (await request("/replica" + endpoint, second.revision!, open.baton))
+            .status,
+        ).toBe(409);
+        expect(
+          (
+            await request(
+              "/replica" + endpoint,
+              String(Number(second.revision) + 1),
+            )
+          ).status,
+        ).toBe(503);
+        expect((await request("/replica" + endpoint, "bad")).status).toBe(400);
+        expect((await request(endpoint, first.revision!)).status).toBe(400);
+      }
+      const pinned = await execute(url, read, {
+        read: "replica",
+        minimum: first.revision!,
+        baton: open.baton,
+      });
+      expect(pinned.result.rows[0][0].value).toBe("1");
+      await execute(url, "COMMIT", { read: "replica", baton: pinned.baton });
+      const fresh = await request("/replica/v1/cursor", second.revision!);
+      expect(fresh.status).toBe(200);
+      const entries = (await fresh.text())
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line));
+      expect(entries.find((e) => e.type === "row").row[0].value).toBe("2");
+      await expect(
+        execute(url, "DELETE FROM marker", {
+          read: "replica",
+          minimum: second.revision!,
+        }),
+      ).rejects.toThrow(/SQLITE_READONLY/);
+      await server.stop();
+    }
+  });
+
   test("declared databases reopen existing data and isolate transactions", async () => {
     const { root, start } = await workspace("named-databases", null);
     const singleFlags = ["--storage-prefix", "main"];

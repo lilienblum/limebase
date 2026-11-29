@@ -1,5 +1,7 @@
 //! SQL statement classification, parameter binding and result conversion.
 
+use std::collections::HashMap;
+
 use anyhow::{Result, anyhow, bail, ensure};
 use libsql_hrana::proto as p;
 use turso::{Value, params::Params};
@@ -110,6 +112,31 @@ pub(super) fn foreign_keys_assignment(cmd: &Cmd) -> Result<Option<bool>> {
     }
 }
 
+/// Turso applies some settings during preparation, even for EXPLAIN. These
+/// introspection pragmas take a query argument and can use the transaction's schema.
+pub(super) fn pragma_sets_value(cmd: &Cmd) -> bool {
+    let Stmt::Pragma {
+        name,
+        body: Some(_),
+    } = cmd.stmt()
+    else {
+        return false;
+    };
+    !matches!(
+        name.name.as_str().to_ascii_lowercase().as_str(),
+        "index_info"
+            | "index_xinfo"
+            | "index_list"
+            | "foreign_key_list"
+            | "table_list"
+            | "table_info"
+            | "table_xinfo"
+            | "integrity_check"
+            | "database_list"
+            | "quick_check"
+    )
+}
+
 // SQLite numbers each distinct named parameter once. The lexer skips parameter-like text in literals and comments.
 pub(super) fn slots(sql: &str) -> Result<Vec<Option<String>>> {
     let mut slots = Vec::new();
@@ -135,35 +162,59 @@ pub(super) fn slots(sql: &str) -> Result<Vec<Option<String>>> {
     Ok(slots)
 }
 
-pub(super) fn parameters(sql: &str, args: &[p::Value], named: &[p::NamedArg]) -> Result<Params> {
+pub(super) fn parameters(
+    sql: &str,
+    cmd: &Cmd,
+    args: &[p::Value],
+    named: &[p::NamedArg],
+) -> Result<Params> {
     let slots = slots(sql)?;
     ensure!(
-        args.len() + named.len() == slots.len(),
+        args.len() + named.len() <= slots.len(),
         "incorrect number of bound arguments"
     );
-    let mut values: Vec<Option<Value>> = args
-        .iter()
-        .map(|v| value(v).map(Some))
-        .collect::<Result<_>>()?;
-    values.resize(slots.len(), None);
-    for arg in named {
-        let i = slots
-            .iter()
-            .position(|s| {
-                s.as_deref().is_some_and(|s| {
-                    s == arg.name || s.strip_prefix([':', '@', '$']) == Some(&arg.name)
-                })
-            })
-            .ok_or_else(|| anyhow!("unknown named argument"))?;
-        ensure!(values[i].is_none(), "duplicate bound argument");
-        values[i] = Some(value(&arg.value)?);
+    let mut values = args.iter().map(value).collect::<Result<Vec<_>>>()?;
+    values.resize(slots.len(), Value::Null);
+    let mut bound = args.len();
+    if !named.is_empty() {
+        let mut bindings = HashMap::with_capacity(named.len());
+        for arg in named {
+            ensure!(
+                bindings
+                    .insert(arg.name.as_str(), (&arg.value, false))
+                    .is_none(),
+                "duplicate bound argument"
+            );
+        }
+        for (index, name) in slots.iter().enumerate() {
+            let Some(name) = name.as_deref() else {
+                continue;
+            };
+            // A bare Hrana name can bind several SQLite slots. An explicit prefix
+            // overrides that fallback only for the matching slot.
+            let key = if bindings.contains_key(name) {
+                Some(name)
+            } else {
+                name.strip_prefix([':', '@', '$'])
+            };
+            if let Some((arg, used)) = key.and_then(|key| bindings.get_mut(key)) {
+                ensure!(index >= args.len(), "duplicate bound argument");
+                values[index] = value(arg)?;
+                *used = true;
+                bound += 1;
+            }
+        }
+        ensure!(
+            bindings.values().all(|(_, used)| *used),
+            "unknown named argument"
+        );
     }
-    Ok(Params::Positional(
-        values
-            .into_iter()
-            .collect::<Option<_>>()
-            .ok_or_else(|| anyhow!("missing argument"))?,
-    ))
+    // EXPLAIN prepares a program without executing it; its unbound slots remain NULL.
+    ensure!(
+        bound == slots.len() || cmd.is_explain(),
+        "incorrect number of bound arguments"
+    );
+    Ok(Params::Positional(values))
 }
 
 fn value(value: &p::Value) -> Result<Value> {

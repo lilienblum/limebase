@@ -19,8 +19,8 @@ use crate::sql::hrana::{dispatch, sql_error};
 use anyhow::Result;
 use axum::{
     Extension, Json, Router,
-    extract::{Request, State},
-    http::{HeaderMap, StatusCode, header},
+    extract::{FromRequestParts, Request, State},
+    http::{HeaderMap, StatusCode, header, request::Parts},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -52,6 +52,47 @@ pub(crate) type Failure = (StatusCode, String);
 
 pub(crate) const COMMIT_ID: &str = "x-limebase-commit-id";
 pub(crate) const COMMIT_REVISION: &str = "x-limebase-commit-revision";
+const MIN_REVISION: &str = "x-limebase-min-revision";
+
+fn minimum_revision(headers: &HeaderMap) -> Result<Option<u64>, Failure> {
+    headers
+        .get(MIN_REVISION)
+        .map(|value| {
+            value
+                .to_str()
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .ok_or((StatusCode::BAD_REQUEST, "invalid minimum revision".into()))
+        })
+        .transpose()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SqlEndpoint {
+    Leader,
+    Replica,
+}
+
+struct StandaloneMinimum(Option<u64>);
+
+impl<S: Send + Sync> FromRequestParts<S> for StandaloneMinimum {
+    type Rejection = Failure;
+
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Failure> {
+        // Cluster routing already selected a source that satisfies this header.
+        let Some(endpoint) = parts.extensions.get::<SqlEndpoint>() else {
+            return Ok(Self(None));
+        };
+        let minimum = minimum_revision(&parts.headers)?;
+        if minimum.is_some() && *endpoint == SqlEndpoint::Leader {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "minimum revision requires a replica read".into(),
+            ));
+        }
+        Ok(Self(minimum))
+    }
+}
 
 #[derive(Clone)]
 pub(crate) struct MountedSql {
@@ -65,10 +106,13 @@ impl MountedSql {
         let mut replica = db.clone();
         replica.read_only = true;
         let sql = sql_routes()
+            .layer(Extension(SqlEndpoint::Leader))
             .layer(Extension(Server::new(db, String::new())))
             .nest(
                 "/replica",
-                sql_routes().layer(Extension(Server::new(replica, "replica.".into()))),
+                sql_routes()
+                    .layer(Extension(SqlEndpoint::Replica))
+                    .layer(Extension(Server::new(replica, "replica.".into()))),
             )
             .route(
                 "/cluster/v1/diagnostics",
@@ -195,18 +239,56 @@ impl Server {
         })
     }
 
-    fn pinned_snapshot(&self, baton: &str) -> Result<Option<(u64, crate::Database)>, Failure> {
-        self.sessions
-            .lock()
-            .unwrap()
+    fn pinned_snapshot(
+        &self,
+        baton: &str,
+        minimum: u64,
+    ) -> Result<Option<(u64, crate::Database)>, Failure> {
+        let sessions = self.sessions.lock().unwrap();
+        let (_, session) = sessions
             .get(baton)
             .filter(|(expiry, _)| live(*expiry))
-            .map(|(_, session)| {
-                session
-                    .snapshot()
-                    .map(|(revision, db)| (revision, db.clone()))
-            })
-            .ok_or((StatusCode::BAD_REQUEST, "invalid or expired baton".into()))
+            .ok_or((StatusCode::BAD_REQUEST, "invalid or expired baton".into()))?;
+        let Some((revision, db)) = session.snapshot() else {
+            return Ok(None);
+        };
+        if revision < minimum {
+            return Err((
+                StatusCode::CONFLICT,
+                "open transaction predates the requested revision".into(),
+            ));
+        }
+        Ok(Some((revision, db.clone())))
+    }
+
+    async fn at_minimum(
+        self: Arc<Self>,
+        baton: Option<&str>,
+        minimum: StandaloneMinimum,
+    ) -> Result<App, Failure> {
+        let Some(minimum) = minimum.0 else {
+            return Ok(self);
+        };
+        if let Some(baton) = baton
+            && self.pinned_snapshot(baton, minimum)?.is_some()
+        {
+            return Ok(self);
+        }
+        let unavailable = || {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "no readable snapshot at the requested revision".into(),
+            )
+        };
+        let tx = self
+            .engine
+            .read_snapshot()
+            .await
+            .map_err(|_| unavailable())?;
+        if tx.receipt().revision <= minimum {
+            return Err(unavailable());
+        }
+        Ok(self.replica_request(self.engine.db.clone(), Some(tx), &self.baton_prefix))
     }
 
     fn take(&self, baton: Option<String>) -> Result<Session, Failure> {
@@ -242,6 +324,7 @@ impl Server {
 
 async fn pipeline<const V2: bool>(
     Extension(app): Extension<App>,
+    minimum: StandaloneMinimum,
     Json(body): Json<p::PipelineReqBody>,
 ) -> Result<Response, Failure> {
     let close = matches!(body.requests.last(), Some(p::StreamRequest::Close(_)));
@@ -257,6 +340,7 @@ async fn pipeline<const V2: bool>(
             "close must end the pipeline".into(),
         ));
     }
+    let app = app.at_minimum(body.baton.as_deref(), minimum).await?;
     let mut session = app.take(body.baton)?;
     if V2 {
         session.guard_automatic_rollback();

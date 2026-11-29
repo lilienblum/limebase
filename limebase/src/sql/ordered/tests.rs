@@ -74,12 +74,13 @@ fn ambiguous_group_member_reports_its_receipt_and_evaluates_rollback_conditions(
             conds: vec![begin, Error { step: 2 }],
         }));
         let commit = batch.groupable_commit().unwrap();
-        let mut result = super::empty_result(batch.0.steps.len());
-        batch.failed_commit(
-            &mut result,
-            commit,
-            crate::publication::member_error(failure.clone(), member),
-        );
+        let result = batch
+            .failed_commit(
+                super::empty_result(batch.0.steps.len()),
+                commit,
+                crate::publication::member_error(failure.clone(), member),
+            )
+            .into_step_result();
         let error = result.step_errors[commit].as_ref().unwrap();
         assert_eq!(error.code, "COMMIT_OUTCOME_UNKNOWN");
         assert!(
@@ -129,7 +130,27 @@ async fn value(db: &Database) -> Result<i64> {
         .get(0)?)
 }
 
-async fn overlapping_writes(engine: &mut Engine) -> [(Session, p::BatchResult); 2] {
+async fn overlapping_writes(
+    engine: &mut Engine,
+    stream: bool,
+) -> [(Session, Result<p::BatchResult>); 2] {
+    async fn execute(
+        batch: Batch,
+        engine: &Engine,
+        session: &mut Session,
+        stream: bool,
+    ) -> Result<p::BatchResult> {
+        if !stream {
+            return Ok(batch.execute(engine, session).await);
+        }
+        let request = p::StreamRequest::Batch(p::BatchStreamReq { batch: batch.0 });
+        let p::StreamResponse::Batch(response) =
+            crate::sql::hrana::dispatch(engine, session, request).await?
+        else {
+            panic!("expected a batch response")
+        };
+        Ok(response.result)
+    }
     // Debug staging can exceed the production latency budget even for one row.
     engine.ordered_batches.as_mut().unwrap().staging_budget = super::MAX_BATCH_WAIT;
     let mut first = Session::default();
@@ -141,8 +162,8 @@ async fn overlapping_writes(engine: &mut Engine) -> [(Session, p::BatchResult); 
         let b = guarded(&["UPDATE counters SET n=n*10 WHERE id=1 AND n=2"], true);
         assert_eq!(a.groupable_commit(), Some(2));
         assert_eq!(b.groupable_commit(), Some(2));
-        let a = a.execute(engine, &mut first);
-        let b = b.execute(engine, &mut second);
+        let a = execute(a, engine, &mut first, stream);
+        let b = execute(b, engine, &mut second, stream);
         tokio::pin!(a, b);
         assert!(futures_util::poll!(&mut a).is_pending());
         assert!(futures_util::poll!(&mut b).is_pending());
@@ -156,8 +177,8 @@ async fn overlapping_writes(engine: &mut Engine) -> [(Session, p::BatchResult); 
 async fn overlapping_plain_and_guarded_writes_share_one_durable_group() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let mut engine = server(dir.path()).await?;
-    let [(mut first, a), (mut second, b)] = overlapping_writes(&mut engine).await;
-    for result in [a, b] {
+    let [(mut first, a), (mut second, b)] = overlapping_writes(&mut engine, false).await;
+    for result in [a?, b?] {
         assert!(result.step_errors.iter().all(Option::is_none), "{result:?}");
         assert!(result.step_results[..3].iter().all(Option::is_some));
         assert!(result.step_results[3..].iter().all(Option::is_none));
@@ -185,6 +206,15 @@ async fn overlapping_plain_and_guarded_writes_share_one_durable_group() -> Resul
 
 #[tokio::test]
 async fn failed_group_flush_returns_each_uncertain_receipt_for_reconciliation() -> Result<()> {
+    verify_uncertain_receipts(false).await
+}
+
+#[tokio::test]
+async fn failed_group_flush_reports_uncertainty_for_the_whole_hrana_request() -> Result<()> {
+    verify_uncertain_receipts(true).await
+}
+
+async fn verify_uncertain_receipts(stream: bool) -> Result<()> {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let dir = tempfile::tempdir()?;
@@ -202,7 +232,7 @@ async fn failed_group_flush_returns_each_uncertain_receipt_for_reconciliation() 
             Ok(())
         }
     }));
-    let replies = overlapping_writes(&mut engine).await;
+    let replies = overlapping_writes(&mut engine, stream).await;
     assert!(flushes.load(Ordering::Relaxed) >= 3);
 
     // The independent opener can complete the interrupted barrier and read each exact receipt.
@@ -214,8 +244,16 @@ async fn failed_group_flush_returns_each_uncertain_receipt_for_reconciliation() 
     assert_eq!(group.end(), 3);
     for ((mut session, result), revision) in replies.into_iter().zip(2..=3) {
         assert!(session.take_committed_receipt().is_none());
-        assert!(result.step_results[2].is_none());
-        let error = result.step_errors[2].as_ref().unwrap();
+        let error = if stream {
+            crate::sql::hrana::sql_error(result.unwrap_err())
+        } else {
+            let mut result = result?;
+            assert!(result.step_results[2].is_none());
+            if revision == 3 {
+                assert!(result.step_results[..2].iter().all(Option::is_none));
+            }
+            result.step_errors[2].take().unwrap()
+        };
         let receipt = recovered.receipt_at(revision).await?.unwrap();
         assert_eq!(error.code, "COMMIT_OUTCOME_UNKNOWN");
         assert!(
@@ -223,9 +261,6 @@ async fn failed_group_flush_returns_each_uncertain_receipt_for_reconciliation() 
                 .message
                 .starts_with(&format!("publication outcome unknown for {receipt:?}"))
         );
-        if revision == 3 {
-            assert!(result.step_results[..2].iter().all(Option::is_none));
-        }
     }
     assert_eq!(value(&recovered).await?, 20);
     Ok(())
@@ -303,6 +338,42 @@ async fn canceling_a_queued_batch_leaves_no_late_write() -> Result<()> {
     assert!(result.step_errors.iter().all(Option::is_none), "{result:?}");
     assert_eq!(next.take_committed_receipt().unwrap().revision, 2);
     assert_eq!(value(&open(dir.path())?).await?, 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn worker_stopping_after_submission_returns_the_member_receipt() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let engine = server(dir.path()).await?;
+    let (sender, mut waiting) = tokio::sync::mpsc::channel(1);
+    let queue = engine.ordered_batches.as_ref().unwrap();
+    *queue.worker.lock().unwrap() = Some(super::Worker {
+        runtime: tokio::runtime::Handle::current().id(),
+        sender,
+    });
+    let receipt = crate::Receipt {
+        revision: 2,
+        id: uuid::Uuid::new_v4(),
+    };
+    let mut session = Session::default();
+    let batch = plain("UPDATE counters SET n=n+1 WHERE id=1");
+    let request = p::StreamRequest::Batch(p::BatchStreamReq { batch: batch.0 });
+    let stop_worker = async {
+        let ticket = waiting.recv().await.unwrap();
+        let job = super::admit(ticket, tokio::time::Instant::now() + super::MAX_BATCH_WAIT)
+            .await
+            .unwrap();
+        *job.publishing.lock().unwrap() = Some(receipt);
+        // Dropping the job loses the reply after the worker submitted publication.
+    };
+    let (result, ()) = tokio::join!(
+        crate::sql::hrana::dispatch(&engine, &mut session, request),
+        stop_worker
+    );
+    let error = crate::sql::hrana::sql_error(result.unwrap_err());
+    assert_eq!(error.code, "COMMIT_OUTCOME_UNKNOWN");
+    assert!(error.message.contains(&format!("{receipt:?}")));
+    assert!(session.take_committed_receipt().is_none());
     Ok(())
 }
 
@@ -402,7 +473,12 @@ async fn successor_stages_behind_blocked_flush_and_waits_for_its_result() -> Res
         let (first, second) = tokio::try_join!(first, second)?;
         let recovered = open(dir.path())?;
         if fail_parent {
-            assert!(matches!(first, super::Outcome::Finished(_, None)));
+            let super::Outcome::Unconfirmed(failure) = first else {
+                panic!("expected an uncertain parent publication");
+            };
+            assert!(
+                matches!(failure.error, crate::Error::OutcomeUnknown { receipt, .. } if receipt.revision == 2)
+            );
             assert!(matches!(second, super::Outcome::Direct(_)));
             assert_eq!(recovered.receipt_at(3).await?, None);
         } else {

@@ -47,7 +47,10 @@ pub async fn dispatch(
         Q::Batch(q) => {
             let batch = Batch::new(q.batch)?;
             R::Batch(p::BatchStreamResp {
-                result: batch.execute(engine, s).await,
+                result: batch
+                    .try_execute(engine, s)
+                    .await
+                    .map_err(|failure| failure.error)?,
             })
         }
         Q::StoreSql(q) => {
@@ -274,6 +277,19 @@ impl Batch {
     }
 
     pub async fn execute(self, engine: &Engine, session: &mut Session) -> p::BatchResult {
+        self.try_execute(engine, session)
+            .await
+            .unwrap_or_else(super::ordered::FailedCommit::into_step_result)
+    }
+
+    // A staged member may have committed even if its provisional results have
+    // been withheld. Hrana clients interpret absent results as skipped steps,
+    // so report that uncertainty for the whole request, with the member's receipt.
+    async fn try_execute(
+        self,
+        engine: &Engine,
+        session: &mut Session,
+    ) -> Result<p::BatchResult, super::ordered::FailedCommit> {
         let steps = if let Some(queue) = &engine.ordered_batches
             && session.autocommit()
             && !session.foreign_keys
@@ -285,8 +301,9 @@ impl Batch {
                     if let Some(receipt) = receipt {
                         session.record_commit(receipt);
                     }
-                    return result;
+                    return Ok(result);
                 }
+                super::ordered::Outcome::Unconfirmed(failure) => return Err(failure),
                 super::ordered::Outcome::Direct(batch) => batch.into_steps(engine, session).await,
                 super::ordered::Outcome::Busy(batch) => batch.steps(BatchAdmission::Busy),
             }
@@ -310,6 +327,6 @@ impl Batch {
                 Err(error) => result.step_errors[index] = Some(sql_error(error)),
             }
         }
-        result
+        Ok(result)
     }
 }

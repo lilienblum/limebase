@@ -15,12 +15,13 @@ use uuid::Uuid;
 
 use crate::{
     cluster::{Cluster, Route},
-    http::{self, App, COMMIT_REVISION, Failure, Server},
+    http::{
+        self, App, COMMIT_REVISION, Failure, MIN_REVISION, Server, SqlEndpoint, minimum_revision,
+    },
 };
 
 const FORWARDED: &str = "x-limebase-forwarded";
 const EXPECTED_ARCHIVE: &str = "x-limebase-expected-archive";
-const MIN_REVISION: &str = "x-limebase-min-revision";
 
 /// Hrana routes for one cluster peer. A new stream defaults to the leader.
 /// A replica connection opens a read-only stream on a ready copy.
@@ -66,12 +67,6 @@ enum Destination {
         url: Url,
         expected_archive: Option<String>,
     },
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SqlEndpoint {
-    Replica,
-    Leader,
 }
 
 impl SqlEndpoint {
@@ -145,14 +140,8 @@ impl ClusterSql {
                 ));
             }
             if let Some(baton) = baton
-                && let Some((revision, db)) = self.local.pinned_snapshot(baton)?
+                && let Some((revision, db)) = self.local.pinned_snapshot(baton, minimum)?
             {
-                if revision < minimum {
-                    return Err((
-                        StatusCode::CONFLICT,
-                        "open transaction predates the requested revision".into(),
-                    ));
-                }
                 // A pipeline can end this transaction and read again. Use the live
                 // journal for those reads once it has caught up to the pinned source.
                 let db = if self
@@ -364,17 +353,7 @@ async fn route_query(
             "requested replica archive differs from this writer".into(),
         ));
     }
-    let minimum = parts
-        .headers
-        .get(MIN_REVISION)
-        .map(|value| {
-            value
-                .to_str()
-                .ok()
-                .and_then(|s| s.parse::<u64>().ok())
-                .ok_or((StatusCode::BAD_REQUEST, "invalid minimum revision".into()))
-        })
-        .transpose()?;
+    let minimum = minimum_revision(&parts.headers)?;
     match sql
         .destination(
             mode,

@@ -16,7 +16,7 @@ use libsql_hrana::proto as p;
 use serde::Serialize;
 use tokio::sync::mpsc;
 
-use super::{App, Failure, Sessions, baton_expiry, with_commit_receipt};
+use super::{App, Failure, Sessions, StandaloneMinimum, baton_expiry, with_commit_receipt};
 use crate::sql::{
     ResultRows, Session,
     hrana::{Batch, sql_error},
@@ -28,9 +28,11 @@ const CHUNK_BYTES: usize = 32 * 1024;
 
 pub(super) async fn cursor(
     Extension(app): Extension<App>,
+    minimum: StandaloneMinimum,
     Json(request): Json<p::CursorReqBody>,
 ) -> Result<Response, Failure> {
     let batch = Batch::new(request.batch).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let app = app.at_minimum(request.baton.as_deref(), minimum).await?;
     let mut session = app.take(request.baton)?;
     let (body, receipt) = if let Some(mut reader) = batch.read_session(&session) {
         let (tx, rx) = mpsc::channel(1);

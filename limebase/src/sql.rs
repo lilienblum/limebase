@@ -142,6 +142,11 @@ impl Engine {
     }
 
     #[cfg(feature = "http")]
+    pub(crate) async fn read_snapshot(&self) -> crate::Result<Transaction> {
+        self.db.begin_cached_read(&self.readers).await
+    }
+
+    #[cfg(feature = "http")]
     pub(crate) fn for_server(db: Database) -> Self {
         let cache_writes = !db.is_read_only();
         // Journal publications atomically create a
@@ -242,6 +247,16 @@ impl Engine {
 }
 
 impl Session {
+    // A fresh engine also isolates database-wide settings from cached readers.
+    async fn pragma_inspection(&self, engine: &Engine, cmd: &Cmd) -> Result<Option<Transaction>> {
+        if !statement::pragma_sets_value(cmd) {
+            return Ok(None);
+        }
+        foreign_keys_assignment(cmd)?;
+        let db = self.transaction.as_ref().map_or(&engine.db, |tx| &tx.db);
+        Ok(Some(db.open_with_cache(None, self.foreign_keys).await?))
+    }
+
     async fn commit_dirty(&mut self, tx: Transaction, permit: Option<WriterPermit>) -> Result<()> {
         let receipt = if tx.concurrent.is_some() {
             tx.commit().await?
@@ -335,7 +350,7 @@ impl Session {
     ) -> Result<p::StmtResult> {
         let sql = self.sql(stmt.sql, stmt.sql_id)?;
         let cmd = parse_one(&sql)?;
-        let bind = || parameters(&sql, &stmt.args, &stmt.named_args);
+        let bind = || parameters(&sql, &cmd, &stmt.args, &stmt.named_args);
         let params = bind()?;
         match &cmd {
             Cmd::Stmt(Stmt::Begin { typ, name }) => {
@@ -396,12 +411,12 @@ impl Session {
         }
 
         let want_rows = stmt.want_rows.unwrap_or(true);
+        if cmd.is_explain()
+            && let Some(tx) = self.pragma_inspection(engine, &cmd).await?
+        {
+            return run_statement(&tx, &sql, &cmd, params, want_rows, output).await;
+        }
         if let Some(enabled) = foreign_keys_assignment(&cmd)? {
-            if cmd.is_explain() {
-                // Turso processes this pragma during preparation, even under EXPLAIN.
-                let (_, tx) = engine.begin(Access::Snapshot, self.foreign_keys).await?;
-                return run_statement(&tx, &sql, &cmd, params, want_rows, output).await;
-            }
             // SQLite only changes enforcement between transactions.
             if self.autocommit() {
                 self.foreign_keys = enabled;
@@ -456,13 +471,12 @@ impl Session {
     pub async fn describe(&self, engine: &Engine, sql: String) -> Result<p::DescribeResult> {
         let cmd = parse_one(&sql)?;
         let owned;
-        // Preparing a foreign_keys assignment can mutate a Turso connection.
-        let tx = match (&self.transaction, foreign_keys_assignment(&cmd)?) {
-            (Some(tx), None) => tx,
-            _ => {
-                owned = engine.begin(Access::Snapshot, self.foreign_keys).await?.1;
-                &owned
-            }
+        let inspection = self.pragma_inspection(engine, &cmd).await?;
+        let tx = if let Some(tx) = inspection.as_ref().or(self.transaction.as_ref()) {
+            tx
+        } else {
+            owned = engine.begin(Access::Snapshot, self.foreign_keys).await?.1;
+            &owned
         };
         let cols = tx
             .columns(&sql)

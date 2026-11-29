@@ -75,6 +75,50 @@ async fn foreign_key_checks_serialize_parent_deletes_with_child_inserts() -> Res
 }
 
 #[tokio::test]
+async fn inspecting_pragma_settings_leaves_the_transaction_writable() -> Result<()> {
+    let engine = engine();
+    let mut session = Session::default();
+    let sql = |s| p::Stmt::new(s, true);
+    session.execute(&engine, sql("BEGIN IMMEDIATE")).await?;
+    session
+        .execute(&engine, sql("CREATE TABLE notes(body TEXT)"))
+        .await?;
+    // Schema introspection must still see a table created in this transaction.
+    let info = session
+        .execute(&engine, sql("EXPLAIN PRAGMA table_info(notes)"))
+        .await?;
+    assert!(
+        info.rows
+            .iter()
+            .flat_map(|row| &row.values)
+            .any(|cell| matches!(cell, p::Value::Text { value } if value.as_ref() == "body"))
+    );
+    session
+        .describe(&engine, "PRAGMA query_only=1".into())
+        .await?;
+    session
+        .execute(&engine, sql("INSERT INTO notes VALUES ('after describe')"))
+        .await?;
+    let plan = session
+        .execute(&engine, sql("EXPLAIN PRAGMA query_only(1)"))
+        .await?;
+    assert!(!plan.rows.is_empty());
+    session
+        .execute(&engine, sql("INSERT INTO notes VALUES ('after explain')"))
+        .await?;
+    session.execute(&engine, sql("COMMIT")).await?;
+    assert_eq!(
+        session
+            .execute(&engine, sql("SELECT body FROM notes"))
+            .await?
+            .rows
+            .len(),
+        2
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn deferred_foreign_key_commit_can_be_repaired_or_rolled_back() -> Result<()> {
     let engine = engine();
     let mut writer = Session::default();

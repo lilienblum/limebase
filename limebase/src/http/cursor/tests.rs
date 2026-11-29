@@ -11,7 +11,9 @@ pub(super) fn server() -> App {
 async fn request(app: App, steps: Value) -> Response {
     let request =
         serde_json::from_value(json!({"baton": null, "batch": {"steps": steps}})).unwrap();
-    cursor(Extension(app), Json(request)).await.unwrap()
+    cursor(Extension(app), StandaloneMinimum(None), Json(request))
+        .await
+        .unwrap()
 }
 
 #[tokio::test]
@@ -40,9 +42,13 @@ async fn dropping_partially_consumed_report_releases_the_snapshot() -> Result<()
 
 async fn pipeline_baton(app: &App, baton: Option<&str>, requests: Value) -> Result<String> {
     let request = serde_json::from_value(json!({"baton":baton,"requests":requests}))?;
-    let response = super::super::pipeline::<false>(Extension(app.clone()), Json(request))
-        .await
-        .unwrap();
+    let response = super::super::pipeline::<false>(
+        Extension(app.clone()),
+        StandaloneMinimum(None),
+        Json(request),
+    )
+    .await
+    .unwrap();
     let json: Value =
         serde_json::from_slice(&axum::body::to_bytes(response.into_body(), 4096).await?)?;
     assert!(
@@ -75,7 +81,13 @@ async fn stored_report_keeps_its_sql_when_the_client_uses_the_rotated_baton() ->
             "baton":baton,"batch":{"steps":[{"stmt":{"sql_id":7,"args":[{"type":"integer","value":limit.to_string()}]}}]}
         });
         let request = serde_json::from_slice(&serde_json::to_vec(&request)?)?;
-        let response = cursor(Extension(app.clone()), Json(request)).await.unwrap();
+        let response = cursor(
+            Extension(app.clone()),
+            StandaloneMinimum(None),
+            Json(request),
+        )
+        .await
+        .unwrap();
         assert!(
             !response
                 .headers()
@@ -140,7 +152,9 @@ async fn stored_report_keeps_its_sql_when_the_client_uses_the_rotated_baton() ->
     // A stored write still completes before its revision header is emitted.
     let request =
         serde_json::from_value(json!({"baton":baton,"batch":{"steps":[{"stmt":{"sql_id":8}}]}}))?;
-    let response = cursor(Extension(app), Json(request)).await.unwrap();
+    let response = cursor(Extension(app), StandaloneMinimum(None), Json(request))
+        .await
+        .unwrap();
     assert!(
         response
             .headers()
