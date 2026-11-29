@@ -45,14 +45,23 @@ pub(in crate::cluster) struct WriterArchiveChanged {
     writer: Uuid,
 }
 
+pub(in crate::cluster) fn verify_stream_proof(
+    db: &Database,
+    name: Option<&str>,
+    proof: &str,
+) -> Result<(Uuid, Bytes)> {
+    ensure!(proof.len() == 96, "invalid archive proof length");
+    let marker = Bytes::from(hex::decode(proof)?);
+    let writer = verify_identity(db, &marker, name)?;
+    Ok((writer, marker))
+}
+
 pub(in crate::cluster) async fn bind_stream(
     db: &Database,
     name: Option<&str>,
     proof: &str,
 ) -> Result<Uuid> {
-    ensure!(proof.len() == 96, "invalid archive proof length");
-    let marker = Bytes::from(hex::decode(proof)?);
-    let writer = verify_identity(db, &marker, name)?;
+    let (writer, marker) = verify_stream_proof(db, name, proof)?;
     if let Some(replica) = fixed_archive_id(db, name).await? {
         if replica != writer {
             return Err(WriterArchiveChanged { replica, writer }.into());
@@ -80,9 +89,8 @@ pub(in crate::cluster) async fn bind_backup(
     name: Option<&str>,
     writer: &str,
 ) -> Result<Option<(Uuid, crate::Receipt)>> {
-    Ok(verified_read_tip(db, archive, name, writer, true)
-        .await?
-        .map(|(id, record)| (id, record.receipt)))
+    let (id, tip) = verified_read_tip(db, archive, name, writer, true).await?;
+    Ok(tip.map(|record| (id, record.receipt)))
 }
 
 async fn local_identity(
@@ -357,7 +365,7 @@ pub(in crate::cluster) async fn verified_read_tip(
     name: Option<&str>,
     writer: &str,
     bind_replica: bool,
-) -> Result<Option<(Uuid, Record)>> {
+) -> Result<(Uuid, Option<Record>)> {
     ensure!(
         disk.key == archive.key && disk.prefix == archive.prefix,
         "disk and archive must have the same key and storage prefix"
@@ -407,7 +415,7 @@ pub(in crate::cluster) async fn verified_read_tip(
         .await
         .context("replica archive identity differs from the backup")?;
     }
-    Ok(tip.map(|record| (id, record)))
+    Ok((id, tip))
 }
 
 #[cfg(test)]

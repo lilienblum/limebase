@@ -5,6 +5,19 @@ use std::{sync::Arc, time::Duration};
 use anyhow::{Result, ensure};
 use reqwest::{Client, Url};
 
+/// Control replies are small. A peer URL may point at a different HTTP service.
+pub(crate) async fn read_control_body(reply: &mut reqwest::Response) -> Result<Vec<u8>> {
+    let mut body = Vec::new();
+    while let Some(chunk) = reply.chunk().await? {
+        ensure!(
+            body.len() + chunk.len() <= 16 * 1024,
+            "oversized peer reply"
+        );
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
 /// HTTP configuration shared by a member's peer probes, replication, and forwarded SQL.
 #[derive(Clone)]
 pub struct PeerTransport {

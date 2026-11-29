@@ -41,6 +41,7 @@ export async function clusterWorkspace(
       env?: NodeJS.ProcessEnv;
       cwd?: string;
       writerUrl?: string;
+      peers?: string[];
     } = {},
   ) => {
     const cwd = options.cwd ?? nodeDir(url);
@@ -51,6 +52,7 @@ export async function clusterWorkspace(
         ...databases.flatMap((name) => ["--database", name]),
         "--node-url",
         url,
+        ...(options.peers ?? []).flatMap((peer) => ["--peer", peer]),
         ...(options.writerUrl ? ["--writer-url", options.writerUrl] : []),
       ],
       {

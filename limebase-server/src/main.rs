@@ -1,5 +1,6 @@
 #[cfg(feature = "s3")]
 mod bucket;
+mod management;
 #[cfg(feature = "bench-s3-trace")]
 mod query_trace;
 mod shutdown;
@@ -33,6 +34,19 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Archive the writer's current committed revision and wait for confirmation.
+    Backup {
+        #[command(flatten)]
+        target: management::Target,
+    },
+    /// Show the writer, backup checkpoint and configured replicas.
+    Status {
+        #[command(flatten)]
+        target: management::Target,
+        /// Print the full report as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Execute one SQL statement and print its result as JSON.
     Query {
         sql: String,
@@ -94,6 +108,9 @@ struct Serve {
     /// Follow this fixed writer. Omit on the writer itself.
     #[arg(long, value_name = "URL", requires = "node_url")]
     writer_url: Option<reqwest::Url>,
+    /// Other node's base URL. Repeat for each peer. Include the writer on replicas when listing peers.
+    #[arg(long = "peer", value_name = "URL", requires = "node_url")]
+    peers: Vec<reqwest::Url>,
     /// Persistent writer or replica directory (default: ./replica).
     #[arg(long)]
     cluster_local_dir: Option<PathBuf>,
@@ -144,6 +161,8 @@ fn env_setting(name: &str) -> Result<String> {
 async fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
+        Some(Command::Backup { target }) => target.backup().await?,
+        Some(Command::Status { target, json }) => target.status(json).await?,
         Some(Command::Query { sql, target, url }) => tools::query(sql, target, url).await?,
         Some(Command::Dump { file, target }) => transfer::dump(&file, target).await?,
         Some(Command::Import { file, target }) => transfer::import(&file, target).await?,
@@ -214,6 +233,7 @@ impl Serve {
                     Some(url) => DatabaseConfig::replica(name.as_str(), db, url.clone()),
                     None => DatabaseConfig::leader(name.as_str(), db),
                 }
+                .with_peers(self.peers.clone())
             });
             config.set_databases(databases)?;
         }
@@ -222,9 +242,14 @@ impl Serve {
             let secret = env::var("LIMEBASE_REPLICATION_TOKEN")
                 .context("set LIMEBASE_REPLICATION_TOKEN for cluster traffic")?;
             let config = ClusterConfig::new(url, directory, secret);
-            Some(match self.writer_url {
-                Some(url) if unnamed => config.follow(url),
-                _ => config,
+            Some(if unnamed {
+                let config = config.with_peers(self.peers);
+                match self.writer_url {
+                    Some(url) => config.follow(url),
+                    None => config,
+                }
+            } else {
+                config
             })
         } else if backed_up {
             Some(ClusterConfig::single_node(directory)?)

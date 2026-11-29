@@ -56,7 +56,7 @@ pub(super) async fn query(
     Ok(())
 }
 
-async fn remote_query(mut url: reqwest::Url, sql: String) -> Result<p::StmtResult> {
+pub(crate) fn endpoint(mut url: reqwest::Url, path: &[&str]) -> Result<reqwest::Url> {
     ensure!(
         matches!(url.scheme(), "http" | "https")
             && url.host().is_some()
@@ -66,14 +66,20 @@ async fn remote_query(mut url: reqwest::Url, sql: String) -> Result<p::StmtResul
             && url.fragment().is_none(),
         "expected an HTTP(S) database base URL"
     );
-    url.path_segments_mut()
-        .unwrap()
-        .pop_if_empty()
-        .extend(["v1", "pipeline"]);
-    let client = reqwest::Client::builder()
+    url.path_segments_mut().unwrap().pop_if_empty().extend(path);
+    Ok(url)
+}
+
+pub(crate) fn http_client() -> Result<reqwest::Client> {
+    Ok(reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
-        .build()?;
+        .build()?)
+}
+
+async fn remote_query(url: reqwest::Url, sql: String) -> Result<p::StmtResult> {
+    let url = endpoint(url, &["v1", "pipeline"])?;
+    let client = http_client()?;
     let requests = vec![
         p::StreamRequest::Execute(p::ExecuteStreamReq {
             stmt: p::Stmt::new(sql, true),

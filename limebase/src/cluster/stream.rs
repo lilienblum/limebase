@@ -53,8 +53,12 @@ pub const ARCHIVE_PROOF: &str = "x-limebase-archive-proof";
 impl Cluster {
     /// Authenticated deployment identity for this writer's status and replication stream.
     pub async fn stream_archive_proof(&self) -> Result<String> {
+        ensure!(self.0.state.writer_ready(), "fixed writer unavailable");
+        self.bound_archive_proof().await
+    }
+
+    pub(crate) async fn bound_archive_proof(&self) -> Result<String> {
         let state = &self.0.state;
-        ensure!(state.writer_ready(), "fixed writer unavailable");
         archive::writer_proof(&state.local, state.name.as_ref().map(DatabaseName::as_str)).await
     }
 

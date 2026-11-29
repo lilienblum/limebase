@@ -37,6 +37,8 @@ limebase query --url http://127.0.0.1:8080/ 'SELECT 1 AS ready'
 
 The SQL HTTP API exposes `POST /v1/pipeline` for requests and `POST /v1/cursor` for NDJSON batch results. Read-only autocommit cursors stream rows as the client consumes them. A batch that may write or continue an open transaction finishes before sending its baton and commit revision. Large results from those batches spill to an encrypted temporary file.
 
+Use the CLI or the HTTP API below to query a running server. In a client compatibility check, `@libsql/client@0.18.0` requested `/v2/pipeline` and `@tursodatabase/serverless@1.4.1` requested `/v3/` endpoints. Both received HTTP 404.
+
 ```sh
 curl http://127.0.0.1:8080/v1/pipeline \
   -H "Authorization: Bearer $LIMEBASE_AUTH_TOKEN" \
@@ -75,6 +77,7 @@ Set the same storage bucket, prefix, encryption key, client token and `LIMEBASE_
 ```sh
 # Writer
 limebase --listen 0.0.0.0:8080 --node-url https://writer.example.com \
+  --peer https://replica.example.com \
   --s3 --storage-prefix shop --cluster-local-dir /var/lib/limebase
 
 # Each replica advertises its own URL and follows the same writer.
@@ -93,6 +96,21 @@ limebase --listen 0.0.0.0:8080 --node-url https://replica.example.com \
 The backlog age is a lower bound since the writer first observed unarchived work. An unknown archive position after a restart means the writer has yet to verify the backup. Watch available disk space during a long outage.
 
 Use `--database NAME` on every participating node to serve named databases at `/databases/NAME/` and `/databases/NAME/replica/`. Append `v1/pipeline` or `v1/cursor` to the chosen base URL.
+
+### Check recovery progress or back up now
+
+```sh
+limebase status --url https://writer.example.com
+limebase backup --url https://writer.example.com
+```
+
+Both commands default to `http://127.0.0.1:8080/` and accept `--database NAME`. Set `LIMEBASE_REPLICATION_TOKEN` for advertised nodes. For a standalone server, use `LIMEBASE_AUTH_TOKEN` and leave the replication token unset.
+
+`status` shows the writer, its last confirmed backup revision, and the applied positions of this node and its configured peers. If the writer's checkpoint is unavailable, the contacted node tries to verify the archive directly. Unreachable peers and unverifiable checkpoints show up as unknown. Use `--json` for scripts. A standalone writer is identified as `local`. A disk-only server shows its local commit position.
+
+To see all replicas from the writer, repeat `--peer URL` at startup with each replica’s base URL. An explicit peer list also limits eligible handoff destinations and session forwarding. Include the writer when setting this list on a replica.
+
+`backup` captures the writer’s current commit revision, wakes its existing uploader, and waits until the archive confirms that revision. A replica bound to the same archive can forward the command. Success prints `target_revision` and `archived_revision`. If an existing confirmation already covers the target, the command returns immediately without contacting the bucket. New writes can commit throughout. If an upload fails, the writer changes, or the two-minute wait expires, the command exits with an error. Retrying is safe. The background backup continues on the active writer. A disk-only standalone server needs a separate archive configured before it can take a backup this way.
 
 ### Transactions and replica reads
 

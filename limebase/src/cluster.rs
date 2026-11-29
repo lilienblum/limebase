@@ -14,10 +14,13 @@ use uuid::Uuid;
 use crate::{Database, ReadReplica, Receipt};
 
 mod archive;
+pub use archive::BackupResult;
 mod authority;
 pub use authority::WriterGrant;
 mod databases;
 pub(crate) use databases::check_storage_paths;
+mod diagnostics;
+pub use diagnostics::{ArchiveCheckpoint, ClusterDiagnostics, MemberDiagnostics};
 mod feed_cache;
 mod fixed;
 mod handoff;
@@ -30,6 +33,7 @@ pub use databases::DatabaseName;
 use replication::monitor_local_storage;
 pub use stream::ARCHIVE_PROOF;
 pub use transport::PeerTransport;
+pub(crate) use transport::read_control_body;
 
 const LOG_TARGET: &str = module_path!();
 const TICK: Duration = Duration::from_secs(1);
@@ -191,6 +195,12 @@ fn check_writer_peer(node: &Url, writer: &Url, peers: &[Url]) -> Result<()> {
     Ok(())
 }
 
+struct Writer {
+    generation: u64,
+    db: Database,
+    backup: archive::BackupHandle,
+}
+
 struct Shared {
     #[cfg(feature = "http")]
     replica_session: std::sync::OnceLock<fixed::SessionDomain>,
@@ -200,7 +210,7 @@ struct Shared {
     control: Control,
     name: Option<DatabaseName>,
     node: Url,
-    writer: RwLock<Option<(u64, Database)>>,
+    writer: RwLock<Option<Writer>>,
     role_changed: watch::Sender<()>,
     transfer: handoff::Transfer,
     prepared: watch::Sender<bool>,
@@ -226,24 +236,21 @@ impl Shared {
         self.authority.is_writer()
     }
 
-    fn writer_db(&self) -> Option<Database> {
+    fn with_writer<R>(&self, f: impl FnOnce(&Writer) -> R) -> Option<R> {
         self.writer
             .read()
             .unwrap()
             .as_ref()
-            .and_then(|(generation, db)| {
-                (self.is_writer() && *generation == self.authority.generation()).then(|| db.clone())
-            })
+            .filter(|writer| self.is_writer() && writer.generation == self.authority.generation())
+            .map(f)
+    }
+
+    fn writer_db(&self) -> Option<Database> {
+        self.with_writer(|writer| writer.db.clone())
     }
 
     fn writer_ready(&self) -> bool {
-        self.writer
-            .read()
-            .unwrap()
-            .as_ref()
-            .is_some_and(|(generation, _)| {
-                self.is_writer() && *generation == self.authority.generation()
-            })
+        self.with_writer(|_| ()).is_some()
     }
 
     fn writer_url(&self) -> Url {
@@ -288,25 +295,27 @@ impl Shared {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct PeerStatus {
-    node: String,
-    id: Uuid,
-    leader: String,
+    pub node: String,
+    pub id: Uuid,
+    pub leader: String,
     #[serde(default)]
-    disk_id: Option<Uuid>,
+    pub disk_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive_id: Option<Uuid>,
     #[serde(default)]
-    writer_generation: u64,
-    write_ready: bool,
-    local_ready: bool,
-    applied_revision: Option<u64>,
+    pub writer_generation: u64,
+    pub write_ready: bool,
+    pub local_ready: bool,
+    pub applied_revision: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    archived_revision: Option<u64>,
+    pub archived_revision: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    oldest_unarchived_observed_ms: Option<u64>,
-    seed_download_complete: bool,
+    pub oldest_unarchived_observed_ms: Option<u64>,
+    pub seed_download_complete: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    archive_read_revision: Option<u64>,
+    pub archive_read_revision: Option<u64>,
 }
 
 #[allow(
@@ -508,6 +517,7 @@ impl Cluster {
 
     pub fn status(&self) -> PeerStatus {
         let state = &self.0.state;
+        let owner = state.authority.current();
         let position = state.local_position();
         let (archived_revision, oldest_unarchived_observed_ms) = state
             .archive_progress
@@ -517,9 +527,13 @@ impl Cluster {
         PeerStatus {
             node: state.node.to_string(),
             id: self.node_id(),
-            leader: state.database_url(&state.writer_url()).into(),
+            leader: state.database_url(&owner.writer).into(),
             disk_id: Some(state.authority.disk_id()),
-            writer_generation: state.authority.current().generation,
+            #[cfg(feature = "http")]
+            archive_id: state.replica_session.get().map(|domain| domain.archive),
+            #[cfg(not(feature = "http"))]
+            archive_id: owner.grant.as_ref().map(|grant| grant.archive_id),
+            writer_generation: owner.generation,
             write_ready: state.writer_ready(),
             local_ready: position.is_some(),
             applied_revision: position.map(|p| p.revision),

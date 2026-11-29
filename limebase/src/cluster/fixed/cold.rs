@@ -87,8 +87,8 @@ async fn refresh(state: &Shared) -> Result<()> {
         identity,
         !state.is_writer(),
     )
-    .await?
-    .context("archive has no confirmed read snapshot")?;
+    .await?;
+    let tip = tip.context("archive has no confirmed read snapshot")?;
     state.bind_session_domain(archive_id)?;
     if !state.is_writer()
         && let Some(local) = state.local_position()

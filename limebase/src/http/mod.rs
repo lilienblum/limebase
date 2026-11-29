@@ -23,7 +23,7 @@ use axum::{
     http::{HeaderMap, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::post,
+    routing::{get, post},
 };
 use libsql_hrana::proto as p;
 use subtle::ConstantTimeEq;
@@ -61,6 +61,7 @@ pub(crate) struct MountedSql {
 
 impl MountedSql {
     pub(crate) fn standalone(db: crate::Database) -> Self {
+        let diagnostics_db = db.clone();
         let mut replica = db.clone();
         replica.read_only = true;
         let sql = sql_routes()
@@ -68,6 +69,31 @@ impl MountedSql {
             .nest(
                 "/replica",
                 sql_routes().layer(Extension(Server::new(replica, "replica.".into()))),
+            )
+            .route(
+                "/cluster/v1/diagnostics",
+                get(move || {
+                    let db = diagnostics_db.clone();
+                    async move {
+                        let head = db
+                            .committed_head()
+                            .await
+                            .map_err(|err| (StatusCode::SERVICE_UNAVAILABLE, err.to_string()))?;
+                        Ok::<_, Failure>(Json(serde_json::json!({
+                            "storage_mode": "direct",
+                            "applied_revision": head.map_or(0, |r| r.revision),
+                        })))
+                    }
+                }),
+            )
+            .route(
+                "/cluster/v1/backup",
+                post(|| async {
+                    (
+                        StatusCode::CONFLICT,
+                        "no separate backup archive is configured",
+                    )
+                }),
             );
         Self { sql, cluster: None }
     }

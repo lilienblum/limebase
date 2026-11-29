@@ -229,7 +229,12 @@ async fn serve_writer(
         .expect("local reader")
         .installed
         .store(true, std::sync::atomic::Ordering::Release);
-    *state.writer.write().unwrap() = Some((role.generation, db.clone()));
+    let (backup, requests) = archive::backup_channel();
+    *state.writer.write().unwrap() = Some(Writer {
+        generation: role.generation,
+        db: db.clone(),
+        backup,
+    });
     state.prepared.send_replace(true);
     let track = async {
         loop {
@@ -270,7 +275,7 @@ async fn serve_writer(
     };
     tokio::join!(
         track,
-        archive::run_fixed(state.clone(), db.clone(), archive, verified_empty)
+        archive::run_fixed(state.clone(), db.clone(), archive, verified_empty, requests)
     );
 }
 
@@ -469,7 +474,7 @@ async fn verify_overlap(
 // to another replica without letting client-supplied batons choose a proxy target.
 #[cfg(feature = "http")]
 pub(super) struct SessionDomain {
-    archive: Uuid,
+    pub(super) archive: Uuid,
     pub(super) baton_prefix: String,
 }
 

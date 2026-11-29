@@ -13,12 +13,17 @@ use sha2::Sha256;
 use super::{IDLE_INTERVAL, Shared, TICK};
 use crate::{Database, History, Record, commit_group, storage::Payload};
 
+mod backup;
+use backup::BackupRequests;
+pub use backup::BackupResult;
+pub(super) use backup::{BackupHandle, backup_channel};
 mod fixed;
 #[cfg(test)]
 pub(super) use fixed::prepare_fixed;
 pub(super) use fixed::{
     WriterArchiveChanged, bind_backup, bind_stream, fixed_archive_id, prepare_fixed_writer,
-    prepare_transferred_writer, restore_fenced_writer, verified_read_tip, writer_proof,
+    prepare_transferred_writer, restore_fenced_writer, verified_read_tip, verify_stream_proof,
+    writer_proof,
 };
 
 fn signature(db: &Database, purpose: &[u8], value: &[u8]) -> Bytes {
@@ -463,35 +468,42 @@ pub(super) async fn run_fixed(
     authority: Database,
     archive: Database,
     verified_empty: bool,
+    mut requests: BackupRequests,
 ) {
     if verified_empty {
         // A fresh bootstrap just inspected both full histories. Recheck the
         // remote identity and tip when there is actually something to archive.
-        state.archive_progress.lock().unwrap().confirm(0);
-        if state
-            .position
-            .subscribe()
-            .wait_for(Option::is_some)
-            .await
-            .is_err()
-        {
-            return;
+        requests.confirm(&state, 0);
+        let mut positions = state.position.subscribe();
+        tokio::select! {
+            result = positions.wait_for(Option::is_some) => if result.is_err() { return; },
+            result = requests.requested.wait_for(|r| *r > 0) => if result.is_err() { return; },
         }
     }
     let mut delay = TICK;
     loop {
-        if let Err(err) = publish(&state, &authority, &archive).await {
+        if let Err(err) = publish(&state, &authority, &archive, &mut requests).await {
+            requests.requested.borrow_and_update();
+            requests.failed(&err);
             authority.warn(
                 module_path!(),
                 format_args!("Archive paused for {}: {err:#}", authority.prefix),
             );
         }
-        tokio::time::sleep(delay).await;
+        tokio::select! {
+            _ = tokio::time::sleep(delay) => (),
+            result = requests.requested.changed() => if result.is_err() { return; },
+        }
         delay = (delay * 2).min(IDLE_INTERVAL);
     }
 }
 
-async fn publish(state: &Shared, authority: &Database, archive: &Database) -> Result<()> {
+async fn publish(
+    state: &Shared,
+    authority: &Database,
+    archive: &Database,
+    requests: &mut BackupRequests,
+) -> Result<()> {
     let id = fixed_archive_id(authority, state.name.as_ref().map(|n| n.as_str()))
         .await?
         .context("fixed writer has no backup identity")?;
@@ -508,35 +520,30 @@ async fn publish(state: &Shared, authority: &Database, archive: &Database) -> Re
             authority.record(record.receipt.revision).await?.as_ref() == Some(record),
             "archive diverges from writer history"
         );
+        requests.confirm(state, record.receipt.revision);
         advance_hint(archive, hint, record.receipt.revision).await;
+    } else {
+        requests.confirm(state, 0);
     }
-    state
-        .archive_progress
-        .lock()
-        .unwrap()
-        .confirm(tip.as_ref().map_or(0, |r| r.receipt.revision));
     {
         // A crash after writing a group can leave its confirmation missing.
         // A manually recovered writer can group those same revisions differently.
         // Keep the existing object and confirm its exact verified contents.
         while let Some(next) = pending_archive_group(authority, archive, tip.as_ref()).await? {
             confirm_receipt(archive, &next).await?;
-            state
-                .archive_progress
-                .lock()
-                .unwrap()
-                .confirm(next.receipt.revision);
+            requests.confirm(state, next.receipt.revision);
             tip = Some(next);
         }
     }
     let mut positions = state.position.subscribe();
     loop {
         let archived = tip.as_ref().map_or(0, |r| r.receipt.revision);
-        if positions
-            .borrow_and_update()
-            .is_none_or(|r| r.revision <= archived)
-        {
-            positions.changed().await?;
+        let local = positions.borrow_and_update().map_or(0, |r| r.revision);
+        if local.max(*requests.requested.borrow_and_update()) <= archived {
+            tokio::select! {
+                result = positions.changed() => result?,
+                result = requests.requested.changed() => result?,
+            }
             continue;
         }
         let next = copy_group(authority, archive, tip.as_ref(), 0, CopyMode::PackBackup)
@@ -544,11 +551,7 @@ async fn publish(state: &Shared, authority: &Database, archive: &Database) -> Re
             .context("local archive source is missing a committed revision")?;
         let receipt = next.receipt;
         confirm_receipt(archive, &next).await?;
-        state
-            .archive_progress
-            .lock()
-            .unwrap()
-            .confirm(receipt.revision);
+        requests.confirm(state, receipt.revision);
         let previous = tip.as_ref().map_or(0, |r| r.receipt.revision);
         advance_hint(archive, previous, receipt.revision).await;
         tip = Some(next);
