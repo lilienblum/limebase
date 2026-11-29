@@ -1,9 +1,17 @@
 import assert from "node:assert/strict";
 import { rm } from "node:fs/promises";
+import { join, dirname } from "node:path";
+import { Database as SQLite } from "bun:sqlite";
 import { onTestFinished, test } from "bun:test";
 import { fixedFixture } from "./fixed-fixture";
 import { clusterWorkspace, execute, nodeAddresses } from "./cluster-scenarios";
-import { authToken, buildTestServer, eventually } from "./fixtures";
+import {
+  authToken,
+  binary,
+  buildTestServer,
+  encryptionKey,
+  eventually,
+} from "./fixtures";
 import { waitForArchive, withArchive } from "./archive-fixture";
 
 buildTestServer();
@@ -82,7 +90,7 @@ async function status(url: string): Promise<{
   applied_revision?: number;
   archive_read_revision?: number;
 }> {
-  const result = await fetch(url + "/cluster/v1/status?brief=true", {
+  const result = await fetch(url + "/cluster/v1/status", {
     headers: { authorization: "Bearer cluster-integration-test" },
   });
   assert(result.ok);
@@ -383,6 +391,25 @@ test(
         { read: "replica" },
       );
       assert.equal(catalog.result.rows[0][0].value, "0");
+      const cli = (...args: string[]) =>
+        Bun.$`${binary} ${args} --s3 --storage-prefix shop`
+          .env({ ...gate.env, LIMEBASE_ENCRYPTION_KEY: encryptionKey })
+          .quiet();
+      const schema =
+        "SELECT name FROM sqlite_schema WHERE type='table' ORDER BY name";
+      const queried = await cli("query", schema);
+      assert.deepEqual(JSON.parse(queried.text()).rows, [["anchor"]]);
+      const file = join(dirname(pair.writerDisk), "confirmed.sqlite");
+      await cli("dump", file);
+      const dump = new SQLite(file, { readonly: true });
+      try {
+        assert.deepEqual(dump.query(schema).values(), [["anchor"]]);
+        assert.deepEqual(dump.query("PRAGMA integrity_check").values(), [
+          ["ok"],
+        ]);
+      } finally {
+        dump.close();
+      }
       gate.block();
       assert.notEqual((await pair.recoverArchive().nothrow()).exitCode, 0);
       assert(gate.counts.blocked > 0);

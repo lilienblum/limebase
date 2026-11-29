@@ -95,6 +95,23 @@ impl Database {
         if self.fixed_disk_lock.is_some() {
             return self.change_from_disk(after).await;
         }
+        if let Some(history) = self.offline_snapshot().await?.pinned_history.as_deref() {
+            if after == history.last().map(|r| r.receipt) {
+                return Ok(None);
+            }
+            if let Some(previous) = after
+                && previous.revision >= history.revision()
+            {
+                return Err(Error::Conflict(previous.revision));
+            }
+        }
+        self.stored_change_after(after).await
+    }
+
+    pub(crate) async fn stored_change_after(
+        &self,
+        after: Option<Receipt>,
+    ) -> Result<Option<PublishedChange>> {
         self.change_from_store(after, None).await
     }
 
@@ -112,7 +129,7 @@ impl Database {
         }
         if let Some(previous) = after
             && Some(previous) != confirmed
-            && self.receipt_at(previous.revision).await? != after
+            && self.stored_receipt_at(previous.revision).await? != after
         {
             return Err(Error::Conflict(previous.revision));
         }

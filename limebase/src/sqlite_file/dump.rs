@@ -69,6 +69,13 @@ impl Pin {
 
     async fn history(&self, db: &Database) -> Result<History> {
         let missing = || Error::Invalid("pinned dump revision is missing or has changed".into());
+        if db
+            .pinned_history
+            .as_ref()
+            .is_some_and(|h| h.revision() < self.tip.revision)
+        {
+            return Err(missing());
+        }
         let base = db
             .record(self.checkpoint.revision)
             .await?
@@ -178,8 +185,9 @@ impl Database {
     /// directory. Reusing the directory resumes the original revision, including
     /// after newer commits. Each retry verifies the saved plaintext on disk.
     pub async fn dump_sqlite_resumable(&self, state_dir: &Path) -> Result<Receipt> {
+        let source = self.offline_snapshot().await?;
         let (mut history, new_pin) = match Pin::read(self, &state_dir.join("dump.pin"))? {
-            Some(pin) => (pin.history(self).await?, None),
+            Some(pin) => (pin.history(&source).await?, None),
             None => {
                 if stage_exists(&state_dir.join("dump.sqlite"))?
                     || stage_exists(&state_dir.join("dump.tags"))?
@@ -188,7 +196,10 @@ impl Database {
                         "missing pinned revision for partial dump".into(),
                     ));
                 }
-                let (_, history) = self.scan_history(&self.read_cache).await?;
+                let history = match source.pinned_history.as_deref() {
+                    Some(history) => history.clone(),
+                    None => self.scan_history(&self.read_cache).await?.1,
+                };
                 let none = || Error::Invalid("database has no committed revision".into());
                 let pin = Pin {
                     checkpoint: history.checkpoint_receipt().ok_or_else(none)?,

@@ -83,6 +83,12 @@ impl<S: Send + Sync> FromRequestParts<S> for StandaloneMinimum {
         let Some(endpoint) = parts.extensions.get::<SqlEndpoint>() else {
             return Ok(Self(None));
         };
+        if parts.headers.contains_key(cluster::EXPECTED_ARCHIVE) {
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                "standalone SQL has no fixed archive identity".into(),
+            ));
+        }
         let minimum = minimum_revision(&parts.headers)?;
         if minimum.is_some() && *endpoint == SqlEndpoint::Leader {
             return Err((

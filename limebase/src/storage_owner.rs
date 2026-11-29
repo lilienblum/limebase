@@ -51,9 +51,27 @@ impl Database {
         Ok(Some(owner))
     }
 
+    /// Journal entries and archive markers are always published after the owner.
+    /// A partial copy of either namespace is never a fresh database.
+    pub(crate) async fn checked_owner(&self) -> Result<Option<Uuid>> {
+        if let Some(owner) = self.read_owner().await? {
+            return Ok(Some(owner));
+        }
+        let contents = self.store.list_with_delimiter(Some(&self.prefix)).await?;
+        if contents.common_prefixes.iter().any(|prefix| {
+            prefix == &self.prefix.child("commits") || prefix == &self.prefix.child("archive")
+        }) {
+            // A concurrent initializer can publish between our GET and LIST.
+            return self.read_owner().await?.map(Some).ok_or_else(|| {
+                Error::Invalid("populated database is missing its storage owner".into())
+            });
+        }
+        Ok(None)
+    }
+
     async fn claim_owner(&self, proposed: Uuid) -> Result<Uuid> {
         let path = self.storage_owner_path();
-        if let Some(existing) = self.read_owner().await? {
+        if let Some(existing) = self.checked_owner().await? {
             self.confirm_local_object(&path).await?;
             return Ok(existing);
         }

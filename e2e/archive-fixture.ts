@@ -10,7 +10,7 @@ const token = "cluster-integration-test";
 export async function waitForArchive(leader: string, revision: number) {
   assert(Number.isSafeInteger(revision) && revision > 0);
   await eventually(async () => {
-    const reply = await fetch(leader + "/cluster/v1/status?brief=true", {
+    const reply = await fetch(leader + "/cluster/v1/status", {
       headers: { authorization: "Bearer " + token },
       signal: AbortSignal.timeout(2000),
     });

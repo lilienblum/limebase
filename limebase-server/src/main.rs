@@ -174,23 +174,22 @@ async fn main() -> Result<()> {
         }) => {
             use limebase::cluster::Cluster;
             let archive = target.open()?;
-            let position = if let Some(source) = from_replica_dir {
-                Cluster::recover_from_replica_at(
-                    &archive,
-                    target.database.as_ref(),
-                    &source,
-                    &cluster_local_dir,
-                    node_url,
-                )
-                .await?
-            } else {
-                Cluster::recover_from_archive(
-                    &archive,
-                    target.database.as_ref(),
-                    &cluster_local_dir,
-                    node_url,
-                )
-                .await?
+            let name = target.database.as_ref();
+            let position = match from_replica_dir {
+                Some(source) => {
+                    Cluster::recover_from_replica(
+                        &archive,
+                        name,
+                        &source,
+                        &cluster_local_dir,
+                        node_url,
+                    )
+                    .await?
+                }
+                None => {
+                    Cluster::recover_from_archive(&archive, name, &cluster_local_dir, node_url)
+                        .await?
+                }
             };
             println!(
                 "Recovered through revision {}",

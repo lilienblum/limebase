@@ -93,7 +93,7 @@ async fn refresh(state: &Shared) -> Result<()> {
     if !state.is_writer()
         && let Some(local) = state.local_position()
     {
-        verify_overlap(&state.local, db, local, tip.receipt).await?;
+        verify_overlap(state, db, local, tip.receipt).await?;
     }
     let old = reads.snapshot(0);
     if let Some((old_tip, _)) = &old {
@@ -105,31 +105,14 @@ async fn refresh(state: &Shared) -> Result<()> {
             return Ok(());
         }
         ensure!(
-            db.receipt_at(old_tip.revision).await? == Some(*old_tip),
+            db.stored_receipt_at(old_tip.revision).await? == Some(*old_tip),
             "archive no longer contains cached snapshot"
         );
     }
-    let mut history = old
+    let history = old
         .and_then(|(_, db)| db.pinned_history.as_deref().cloned())
         .unwrap_or_default();
-    if tip.is_checkpoint() {
-        // The signed tip identifies this entire image, including its range
-        // map. Older pages and metadata are not prerequisites for reading it.
-        history = crate::History::default();
-        history.push(tip.clone())?;
-    } else if history.revision() == 0
-        && let Some(index) = db.shared_recovery_index().await
-        && index.revision() <= tip.receipt.revision
-    {
-        history = index;
-    }
-    db.scan_through(&mut history, tip.receipt.revision).await?;
-    ensure!(
-        history.last() == Some(&tip),
-        "archive has a gap or differs from its confirmed tip"
-    );
-    let mut pinned = db.clone();
-    pinned.pinned_history = Some(Arc::new(history));
+    let pinned = db.at_confirmed_tip(&tip, history).await?;
     reads.checked.lock().unwrap().snapshot = Some((tip.receipt, pinned));
     Ok(())
 }
@@ -235,10 +218,7 @@ pub(in crate::cluster) async fn open_read(
 }
 
 #[cfg(feature = "http")]
-pub(in crate::cluster) async fn verified_read_peer(
-    state: &Shared,
-    minimum: u64,
-) -> Option<(Url, String)> {
+pub(in crate::cluster) async fn verified_read_peer(state: &Shared, minimum: u64) -> Option<Url> {
     if state.is_writer() || !*state.prepared.borrow() {
         return None;
     }
@@ -246,7 +226,7 @@ pub(in crate::cluster) async fn verified_read_peer(
     let response = state
         .control()
         .client
-        .get(url.join("cluster/v1/status?brief=true").ok()?)
+        .get(url.join("cluster/v1/status").ok()?)
         .bearer_auth(state.control().token())
         .timeout(TICK)
         .send()
@@ -273,7 +253,7 @@ pub(in crate::cluster) async fn verified_read_peer(
     if status.applied_revision.unwrap_or(0) < minimum {
         return None;
     }
-    (*state.prepared.borrow()).then_some((url, proof))
+    (*state.prepared.borrow()).then_some(url)
 }
 
 #[cfg(test)]

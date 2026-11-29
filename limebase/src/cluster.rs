@@ -300,11 +300,9 @@ pub struct PeerStatus {
     pub node: String,
     pub id: Uuid,
     pub leader: String,
-    #[serde(default)]
-    pub disk_id: Option<Uuid>,
+    pub disk_id: Uuid,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archive_id: Option<Uuid>,
-    #[serde(default)]
     pub writer_generation: u64,
     pub write_ready: bool,
     pub local_ready: bool,
@@ -422,6 +420,14 @@ impl Cluster {
     }
 
     #[cfg(feature = "http")]
+    pub(crate) fn cached_archive_proof(&self) -> Option<&str> {
+        self.0
+            .state
+            .replica_session
+            .get()
+            .map(|domain| domain.proof.as_str())
+    }
+    #[cfg(feature = "http")]
     pub(crate) fn replica_baton_prefix(&self) -> Option<&str> {
         self.0
             .state
@@ -481,7 +487,7 @@ impl Cluster {
                 .is_none_or(|r| r < minimum)
     }
     #[cfg(feature = "http")]
-    pub(crate) async fn verified_read_peer(&self, minimum: u64) -> Option<(Url, String)> {
+    pub(crate) async fn verified_read_peer(&self, minimum: u64) -> Option<Url> {
         fixed::verified_read_peer(&self.0.state, minimum).await
     }
 
@@ -499,7 +505,7 @@ impl Cluster {
         }
         let writer = state.database_url(&state.writer_url());
         let probe = async {
-            let status = state
+            let mut response = state
                 .control
                 .client
                 .get(writer.join("cluster/v1/status")?)
@@ -507,10 +513,26 @@ impl Cluster {
                 .timeout(TICK)
                 .send()
                 .await?
-                .error_for_status()?
-                .json::<PeerStatus>()
-                .await?;
-            anyhow::Ok(status.node == writer.as_str() && status.write_ready)
+                .error_for_status()?;
+            let status: PeerStatus =
+                serde_json::from_slice(&read_control_body(&mut response).await?)?;
+            ensure!(
+                status.node == writer.as_str() && status.write_ready,
+                "writer unavailable"
+            );
+            let proof = response
+                .headers()
+                .get(ARCHIVE_PROOF)
+                .context("missing writer archive proof")?
+                .to_str()?;
+            #[cfg(feature = "http")]
+            if let Some(expected) = self.cached_archive_proof() {
+                return Ok(expected == proof);
+            }
+            // First use can race the replication stream. Verify the peer against
+            // this disk's binding before advertising or forwarding to the writer.
+            state.bind_stream(proof).await?;
+            anyhow::Ok(true)
         };
         probe.await.unwrap_or(false)
     }
@@ -528,7 +550,7 @@ impl Cluster {
             node: state.node.to_string(),
             id: self.node_id(),
             leader: state.database_url(&owner.writer).into(),
-            disk_id: Some(state.authority.disk_id()),
+            disk_id: state.authority.disk_id(),
             #[cfg(feature = "http")]
             archive_id: state.replica_session.get().map(|domain| domain.archive),
             #[cfg(not(feature = "http"))]

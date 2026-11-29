@@ -115,13 +115,94 @@ impl Cluster {
     }
 }
 
-pub(super) async fn follow(state: &Shared, url: &Url, replica: &mut ReadReplica) -> Result<()> {
+pub(super) struct Connection {
+    after: Option<Receipt>,
+    reader: FrameReader,
+    credentials: watch::Receiver<Arc<str>>,
+}
+
+async fn connect(state: &Shared, url: &Url, after: Option<Receipt>) -> Result<Connection> {
     let mut credentials = state.control().secret.subscribe();
     let token = credentials.borrow_and_update().clone();
+    let request = state
+        .control()
+        .client
+        .post(url.join("cluster/v1/stream")?)
+        .bearer_auth(token)
+        .json(&after);
+    let reply = tokio::select! {
+        _ = credentials.changed() => anyhow::bail!("replication token changed"),
+        result = tokio::time::timeout(Duration::from_secs(60), request.send()) => result??,
+    };
+    Ok(Connection {
+        after,
+        reader: FrameReader {
+            reply,
+            buffered: Bytes::new(),
+        },
+        credentials,
+    })
+}
+
+/// During an archive read, retry the actual feed. A responsive status endpoint
+/// alone cannot establish that the writer can supply replication data.
+pub(super) async fn reconnect(state: &Shared, url: &Url) -> Connection {
+    loop {
+        tokio::time::sleep(IDLE_INTERVAL).await;
+        let after = *state.position.borrow();
+        let Ok(mut link) = connect(state, url, after).await else {
+            continue;
+        };
+        let reply = &mut link.reader.reply;
+        let proof = reply
+            .headers()
+            .get(ARCHIVE_PROOF)
+            .and_then(|h| h.to_str().ok());
+        if !proof.is_some_and(|proof| {
+            archive::verify_stream_proof(
+                &state.local,
+                state.name.as_ref().map(DatabaseName::as_str),
+                proof,
+            )
+            .is_ok()
+        }) {
+            continue;
+        }
+        match reply.status() {
+            StatusCode::CONFLICT | StatusCode::MISDIRECTED_REQUEST => return link,
+            StatusCode::OK => {
+                if let Ok(Ok(Some(bytes))) =
+                    tokio::time::timeout(Duration::from_secs(60), reply.chunk()).await
+                    && !bytes.is_empty()
+                {
+                    link.reader.buffered = bytes;
+                    return link;
+                }
+            }
+            _ => (),
+        }
+    }
+}
+
+pub(super) async fn follow(
+    state: &Shared,
+    url: &Url,
+    replica: &mut ReadReplica,
+    connection: Option<Connection>,
+) -> Result<()> {
+    let after = replica.position();
+    let Connection {
+        reader,
+        mut credentials,
+        ..
+    } = match connection.filter(|c| c.after == after) {
+        Some(link) => link,
+        None => connect(state, url, after).await?,
+    };
     tokio::select! {
         biased;
         _ = credentials.changed() => anyhow::bail!("replication token changed"),
-        result = follow_authenticated(state, url, replica, token) => result,
+        result = follow_authenticated(state, url, replica, reader) => result,
     }
 }
 
@@ -129,15 +210,9 @@ async fn follow_authenticated(
     state: &Shared,
     url: &Url,
     replica: &mut ReadReplica,
-    token: Arc<str>,
+    mut reader: FrameReader,
 ) -> Result<()> {
-    let request = state
-        .control()
-        .client
-        .post(url.join("cluster/v1/stream")?)
-        .bearer_auth(token)
-        .json(&replica.position());
-    let reply = tokio::time::timeout(Duration::from_secs(60), request.send()).await??;
+    let reply = &mut reader.reply;
     if matches!(
         reply.status(),
         StatusCode::OK | StatusCode::CONFLICT | StatusCode::MISDIRECTED_REQUEST
@@ -150,7 +225,10 @@ async fn follow_authenticated(
         state.bind_stream(proof).await?;
     }
     if reply.status() == StatusCode::MISDIRECTED_REQUEST {
-        return state.observe_grant(reply.json().await?, url).await;
+        let signed = tokio::time::timeout(IDLE_INTERVAL, super::read_control_body(reply)).await??;
+        return state
+            .observe_grant(serde_json::from_slice(&signed)?, url)
+            .await;
     }
     if reply.status() == StatusCode::CONFLICT {
         return Err(Error::Conflict(replica.position().map_or(0, |r| r.revision)).into());
@@ -160,10 +238,6 @@ async fn follow_authenticated(
         "replication peer returned {}",
         reply.status()
     );
-    let mut reader = FrameReader {
-        reply,
-        buffered: Bytes::new(),
-    };
     loop {
         if let Some(frame) = reader.next(replica).await? {
             let position = replica.apply(frame).await?;

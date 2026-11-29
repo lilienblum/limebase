@@ -35,6 +35,7 @@ pub use http::{DatabaseConfig, Limebase, LimebaseConfig};
 #[cfg(not(target_arch = "wasm32"))]
 pub mod sql;
 
+mod archive_reader;
 mod checkpoint_blocks;
 mod checkpoint_index;
 mod cleanup;
@@ -126,6 +127,7 @@ pub struct Receipt {
 }
 
 struct PublicationProgress {
+    observed_owner: OnceLock<Uuid>,
     #[cfg(not(target_arch = "wasm32"))]
     journal: Mutex<local_publication::JournalIndex>,
     groups: Mutex<commit_group::Directory>,
@@ -183,7 +185,6 @@ impl Database {
         self
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     #[track_caller]
     fn warn(&self, target: &'static str, message: std::fmt::Arguments<'_>) {
         if let Some(logger) = &self.logger {
@@ -247,6 +248,7 @@ impl Database {
             mvcc: Arc::default(),
 
             publications: Arc::new(PublicationProgress {
+                observed_owner: OnceLock::new(),
                 #[cfg(not(target_arch = "wasm32"))]
                 journal: Mutex::default(),
                 groups: Mutex::default(),

@@ -9,6 +9,178 @@ fn database(store: Arc<dyn ObjectStore>) -> Database {
     Database::new(store, "shop".into(), [19; 32]).with_paged_checkpoints()
 }
 
+#[cfg(feature = "http")]
+#[tokio::test]
+async fn standalone_diagnostics_reports_only_confirmed_archive_revisions() -> Result<()> {
+    use axum::{body::Body, http::Request};
+    use tower_service::Service;
+
+    let writer = database(Arc::new(InMemory::new()));
+    let archive = database(Arc::new(InMemory::new()));
+    prepare_fixed_writer(&writer, &archive, None, "standalone").await?;
+    let pages = crate::ReadReplica::on_demand_handle(&archive, Arc::new(InMemory::new()));
+    let (_, reader) = archive.replica_readers(&pages)?;
+    let mut config = crate::LimebaseConfig::new().with_client_token("client");
+    config.set_database(reader);
+    let service = crate::Limebase::open(config).await?;
+    let reported_revision = || async {
+        let req = Request::get("/cluster/v1/diagnostics")
+            .header("Authorization", "Bearer client")
+            .body(Body::empty())?;
+        let response = service.router().call(req).await?;
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 4096).await?;
+        let body: serde_json::Value = serde_json::from_slice(&bytes)?;
+        body["applied_revision"]
+            .as_u64()
+            .context("applied revision")
+    };
+    let receipt = writer
+        .execute("CREATE TABLE orders(id INTEGER)", ())
+        .await?;
+    let staged = copy_next(&writer, &archive, None, 0).await?.unwrap();
+    assert_eq!(reported_revision().await?, 0);
+    confirm_receipt(&archive, &staged).await?;
+    assert_eq!(reported_revision().await?, receipt.revision);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bucket_readers_keep_the_verified_snapshot_for_offline_reads() -> Result<()> {
+    let store = Arc::new(ThrottledStore::new(
+        InMemory::new(),
+        ThrottleConfig::default(),
+    ));
+    let writer = database(Arc::new(InMemory::new()));
+    let archive = database(store.clone());
+    prepare_fixed_writer(&writer, &archive, None, "standalone").await?;
+    let pages = crate::ReadReplica::on_demand_handle(&archive, Arc::new(InMemory::new()));
+    let (_, reader) = archive.replica_readers(&pages)?;
+    let first = writer
+        .execute("CREATE TABLE inventory AS SELECT 1 AS n", ())
+        .await?;
+    let initial = copy_next(&writer, &archive, None, 0).await?.unwrap();
+    confirm_receipt(&archive, &initial).await?;
+    let second = writer.execute("UPDATE inventory SET n=2", ()).await?;
+    let staged = copy_next(&writer, &archive, Some(&initial), 0)
+        .await?
+        .unwrap();
+    async fn count(db: &Database) -> Result<i64> {
+        let tx = db.begin().await?;
+        let mut rows = tx.query("SELECT n FROM inventory", ()).await?;
+        Ok(rows.next().await?.unwrap().get(0)?)
+    }
+    assert_eq!(count(&reader).await?, 1);
+    let old = reader
+        .cached_replica_snapshot(first.revision)
+        .context("first verified snapshot")?;
+    assert!(reader.cached_replica_snapshot(second.revision).is_none());
+    confirm_receipt(&archive, &staged).await?;
+    assert_eq!(count(&reader).await?, 2);
+    store.config_mut(|c| c.wait_get_per_call = std::time::Duration::from_secs(5));
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        assert_eq!(count(&old).await?, 1);
+        let current = reader
+            .cached_replica_snapshot(second.revision)
+            .context("latest verified snapshot")?;
+        assert_eq!(count(&current).await?, 2);
+        anyhow::Ok(())
+    })
+    .await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn native_archive_reads_and_receipts_stop_at_the_confirmed_group() -> Result<()> {
+    let writer = database(Arc::new(InMemory::new()));
+    let archive = database(Arc::new(InMemory::new()));
+    prepare_fixed_writer(&writer, &archive, None, "standalone").await?;
+    let first = writer
+        .execute("CREATE TABLE inventory AS SELECT 1 AS n", ())
+        .await?;
+    let first_record = copy_next(&writer, &archive, None, 0).await?.unwrap();
+    confirm_receipt(&archive, &first_record).await?;
+    let second = writer.execute("UPDATE inventory SET n = 2", ()).await?;
+    let second_record = copy_next(&writer, &archive, Some(&first_record), 0)
+        .await?
+        .unwrap();
+
+    let mut mirror = crate::ReadReplica::open_for(&archive, Arc::new(InMemory::new())).await?;
+    assert_eq!(mirror.seed_from(&archive).await?, Some(first));
+    assert_eq!(mirror.catch_up_from(&archive).await?, Some(first));
+    let tx = archive.begin().await?;
+    let read = "SELECT n FROM inventory";
+    assert_eq!(
+        tx.query(read, ())
+            .await?
+            .next()
+            .await?
+            .unwrap()
+            .get::<i64>(0)?,
+        1
+    );
+    let engine = crate::sql::Engine::new(archive.clone());
+    let mut session = crate::sql::Session::default();
+    let stmt = libsql_hrana::proto::Stmt::new(read, true);
+    let row = session.execute(&engine, stmt.clone()).await?.rows.remove(0);
+    assert!(matches!(
+        row.values.as_slice(),
+        [libsql_hrana::proto::Value::Integer { value: 1 }]
+    ));
+    assert_eq!(archive.receipt_at(second.revision).await?, None);
+    assert!(archive.change_after(Some(first)).await?.is_none());
+    assert!(archive.begin_concurrent().await.is_err());
+    assert_eq!(archive.dump_sqlite(&mut std::io::sink()).await?, first);
+    confirm_receipt(&archive, &second_record).await?;
+    assert_eq!(mirror.catch_up_from(&archive).await?, Some(second));
+    assert_eq!(archive.receipt_at(second.revision).await?, Some(second));
+    assert_eq!(
+        archive.change_after(Some(first)).await?.unwrap().receipt(),
+        second
+    );
+    let row = session.execute(&engine, stmt).await?.rows.remove(0);
+    assert!(matches!(
+        row.values.as_slice(),
+        [libsql_hrana::proto::Value::Integer { value: 2 }]
+    ));
+    assert_eq!(
+        tx.query(read, ())
+            .await?
+            .next()
+            .await?
+            .unwrap()
+            .get::<i64>(0)?,
+        1
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn incomplete_backup_cannot_be_reopened_as_an_unowned_database() -> Result<()> {
+    let writer = database(Arc::new(InMemory::new()));
+    let store = Arc::new(InMemory::new());
+    let archive = database(store.clone());
+    prepare_fixed_writer(&writer, &archive, None, "standalone").await?;
+    writer.execute("CREATE TABLE pending(n)", ()).await?;
+    copy_next(&writer, &archive, None, 0).await?.unwrap();
+    // A partial export may include only commits and their payloads, without
+    // either marker. The unconfirmed SQL must stay unavailable on a fresh handle.
+    let fragment = database(Arc::new(InMemory::new()));
+    copy_next(&archive, &fragment, None, 0).await?.unwrap();
+    assert!(fragment.begin().await.is_err());
+    assert!(fragment.begin_concurrent().await.is_err());
+    assert!(fragment.claim_fixed_archive().await.is_err());
+    assert!(fragment.read_owner().await?.is_none());
+    store.delete(&archive.storage_owner_path()).await?;
+    let reader = database(store);
+    assert!(
+        matches!(reader.begin().await, Err(crate::Error::Invalid(reason)) if reason.contains("storage owner"))
+    );
+    assert!(reader.begin_concurrent().await.is_err());
+    assert!(reader.read_owner().await?.is_none());
+    Ok(())
+}
+
 #[tokio::test]
 async fn retained_writer_refuses_a_missing_segment_before_a_durable_successor() -> Result<()> {
     let root = tempfile::tempdir()?;
@@ -112,7 +284,7 @@ async fn established_fixed_writer_restarts_offline_and_storage_modes_are_exclusi
     )
     .await??;
     assert!(
-        prepare_fixed(&reopened, &archive, Some("wrong"))
+        prepare_fixed_writer(&reopened, &archive, Some("wrong"), "https://writer/")
             .await
             .is_err()
     );
@@ -121,7 +293,7 @@ async fn established_fixed_writer_restarts_offline_and_storage_modes_are_exclusi
     assert!(
         tokio::time::timeout(
             std::time::Duration::from_millis(30),
-            prepare_fixed(&empty, &archive, Some("shop"))
+            prepare_fixed_writer(&empty, &archive, Some("shop"), "https://writer/")
         )
         .await
         .is_err()
@@ -187,10 +359,41 @@ async fn only_the_retained_standalone_writer_registers_its_first_advertised_url(
 }
 
 #[tokio::test]
+async fn recovered_standalone_can_resume_after_a_rejected_address_change() -> Result<()> {
+    let make = || database(Arc::new(InMemory::new()));
+    let (writer, archive, restored) = (make(), make(), make());
+    let original = "https://original/";
+    prepare_fixed_writer(&writer, &archive, None, original).await?;
+    let receipt = writer
+        .execute("CREATE TABLE ledger AS SELECT 42 AS balance", ())
+        .await?;
+    let change = copy_next(&writer, &archive, None, 0).await?.unwrap();
+    confirm_receipt(&archive, &change).await?;
+    restore_fenced_writer(&restored, &archive, None, "standalone", None).await?;
+    prepare_fixed_writer(&restored, &archive, None, "standalone").await?;
+
+    assert!(
+        prepare_fixed_writer(&restored, &archive, None, "https://other/")
+            .await
+            .is_err()
+    );
+    prepare_fixed_writer(&restored, &archive, None, "standalone").await?;
+    assert_eq!(restored.committed_head().await?, Some(receipt));
+    prepare_fixed_writer(&restored, &archive, None, original).await?;
+    prepare_fixed_writer(&restored, &archive, None, original).await?;
+    assert!(
+        prepare_fixed_writer(&restored, &archive, None, "standalone")
+            .await
+            .is_err()
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn fixed_restore_reconciles_differently_grouped_copies_and_rejects_forks() -> Result<()> {
     let source = database(Arc::new(InMemory::new()));
     let archive = database(Arc::new(InMemory::new()));
-    prepare_fixed(&source, &archive, None).await?;
+    prepare_fixed_writer(&source, &archive, None, "standalone").await?;
     source
         .execute("CREATE TABLE ledger(id INTEGER)", ())
         .await?;
@@ -235,11 +438,12 @@ async fn fixed_restore_reconciles_differently_grouped_copies_and_rejects_forks()
             source.prefix.clone(),
             source.key,
         );
+        candidate.claim_direct_storage().await?;
         let mut previous = None;
         for _ in 1..=replica_tip {
             previous = copy_next(&source, &candidate, previous.as_ref(), 0).await?;
         }
-        prepare_fixed(&candidate, &archive, None).await?;
+        restore_fenced_writer(&candidate, &archive, None, "standalone", None).await?;
         let expected = replica_tip.max(3);
         for revision in 1..=expected {
             assert!(source.record(revision).await? == candidate.record(revision).await?);
@@ -254,7 +458,11 @@ async fn fixed_restore_reconciles_differently_grouped_copies_and_rejects_forks()
     }
     let fork = database(Arc::new(InMemory::new()));
     fork.execute("CREATE TABLE forked(id INTEGER)", ()).await?;
-    assert!(prepare_fixed(&fork, &archive, None).await.is_err());
+    assert!(
+        restore_fenced_writer(&fork, &archive, None, "standalone", None)
+            .await
+            .is_err()
+    );
     assert!(fixed_archive_id(&fork, None).await?.is_none());
     Ok(())
 }
@@ -273,7 +481,10 @@ async fn activating_a_prepared_disk_recovers_commits_archived_after_its_last_att
     assert_eq!(base.receipt, first);
     confirm_receipt(&archive, &base).await?;
 
-    prepare_fixed(&candidate, &archive, None).await?;
+    // Recreate a crash between reconciliation and persisting the writer address.
+    candidate.claim_direct_storage().await?;
+    let id = fixed_archive_id(&writer, None).await?.unwrap();
+    reconcile(&candidate, &archive, None, id).await?;
     assert!(
         prepare_fixed_writer(&candidate, &archive, None, "https://other/")
             .await
@@ -298,6 +509,7 @@ async fn activating_a_prepared_disk_recovers_commits_archived_after_its_last_att
 async fn fixed_backup_packs_existing_slots_and_resumes_after_a_lost_confirmation() -> Result<()> {
     let primary = database(Arc::new(InMemory::new()));
     let archive = database(Arc::new(InMemory::new()));
+    prepare_fixed_writer(&primary, &archive, None, "standalone").await?;
     primary
         .execute("CREATE TABLE ledger(n INTEGER)", ())
         .await?;
@@ -320,6 +532,7 @@ async fn fixed_backup_packs_existing_slots_and_resumes_after_a_lost_confirmation
         .context("expected final group")?;
     confirm_receipt(&archive, &second).await?;
     let restored = database(Arc::new(InMemory::new()));
+    restored.claim_direct_storage().await?;
     assert_eq!(
         restore_archive(&restored, &archive).await?.unwrap().receipt,
         second.receipt
@@ -356,8 +569,8 @@ async fn a_replica_only_accepts_its_original_archive_even_with_identical_keys_an
         },
     )));
     let (a_claim, b_claim) = tokio::join!(
-        bind_stream(&raced, name, &proof_a),
-        bind_stream(&raced, name, &proof_b)
+        bind_stream(&raced, name, None, &proof_a),
+        bind_stream(&raced, name, None, &proof_b)
     );
     assert_ne!(a_claim.is_ok(), b_claim.is_ok());
     assert!(
@@ -368,19 +581,19 @@ async fn a_replica_only_accepts_its_original_archive_even_with_identical_keys_an
             .is::<WriterArchiveChanged>()
     );
     assert!(
-        bind_stream(&replica, Some("different"), &proof_a)
+        bind_stream(&replica, Some("different"), None, &proof_a)
             .await
             .is_err()
     );
     let altered = format!("{}{}", &proof_b[..32], &proof_a[32..]);
-    assert!(bind_stream(&replica, name, &altered).await.is_err());
+    assert!(bind_stream(&replica, name, None, &altered).await.is_err());
     assert_eq!(fixed_archive_id(&replica, name).await?, None);
 
     // The first stream may arrive while R2 is offline. Persist that identity
     // before applying anything, even if the backup still has zero commits.
-    bind_stream(&replica, name, &proof_a).await?;
+    bind_stream(&replica, name, None, &proof_a).await?;
     assert_eq!(bind_backup(&replica, &a, name, address).await?, None);
-    assert!(bind_stream(&replica, name, &proof_b).await.is_err());
+    assert!(bind_stream(&replica, name, None, &proof_b).await.is_err());
     assert!(bind_backup(&replica, &b, name, address).await.is_err());
     assert_eq!(fixed_archive_id(&replica, name).await?, Some(a_id));
 
@@ -404,11 +617,11 @@ async fn a_replica_only_accepts_its_original_archive_even_with_identical_keys_an
         Some((b_id, result))
     );
     assert!(
-        bind_stream(&seeded_by_backup, name, &proof_a)
+        bind_stream(&seeded_by_backup, name, None, &proof_a)
             .await
             .is_err()
     );
-    bind_stream(&seeded_by_backup, name, &proof_b).await?;
+    bind_stream(&seeded_by_backup, name, None, &proof_b).await?;
     Ok(())
 }
 
@@ -420,7 +633,7 @@ async fn explicit_restore_verifies_an_existing_archive_and_binds_only_the_destin
     let a = "http://a/";
     let b = "http://b/";
     assert!(
-        restore_fenced_writer(&restored, &archive, Some("shop"), Some(b), None)
+        restore_fenced_writer(&restored, &archive, Some("shop"), b, None)
             .await
             .is_err()
     );
@@ -432,11 +645,11 @@ async fn explicit_restore_verifies_an_existing_archive_and_binds_only_the_destin
     let item = copy_next(&source, &archive, None, 0).await?.unwrap();
     confirm_receipt(&archive, &item).await?;
     assert!(
-        restore_fenced_writer(&restored, &archive, Some("other"), Some(b), None)
+        restore_fenced_writer(&restored, &archive, Some("other"), b, None)
             .await
             .is_err()
     );
-    restore_fenced_writer(&restored, &archive, Some("shop"), Some(b), None).await?;
+    restore_fenced_writer(&restored, &archive, Some("shop"), b, None).await?;
     // A fenced restore never writes an alternate ownership record to the archive.
     assert!(
         prepare_fixed_writer(&make(), &archive, Some("shop"), b)
@@ -477,7 +690,7 @@ async fn bootstrap_is_exclusive_to_the_original_disk_even_with_an_identical_url(
                 .await
                 .is_err()
         );
-        restore_fenced_writer(&other, &archive, None, Some(address), None).await?;
+        restore_fenced_writer(&other, &archive, None, address, None).await?;
         prepare_fixed_writer(&other, &archive, None, address).await?;
     }
     Ok(())
@@ -502,14 +715,15 @@ async fn fenced_replacement_at_a_new_address_keeps_the_verified_replica_suffix()
     let receipt = writer.execute("INSERT INTO orders VALUES (72)", ()).await?;
     {
         let (_lock, replica) = fixed::open_disk(&source, &archive, None, false)?;
-        bind_stream(&replica, None, &writer_proof(&writer, None).await?).await?;
+        replica.claim_direct_storage().await?;
+        bind_stream(&replica, None, None, &writer_proof(&writer, None).await?).await?;
         let first = copy_next(&writer, &replica, None, 0).await?.unwrap();
         copy_next(&writer, &replica, Some(&first), 0)
             .await?
             .unwrap();
     }
     assert_eq!(
-        Cluster::recover_from_replica_at(
+        Cluster::recover_from_replica(
             &archive,
             None,
             &source,
@@ -533,5 +747,60 @@ async fn fenced_replacement_at_a_new_address_keeps_the_verified_replica_suffix()
         archive_tip(&archive).await?.0.unwrap().receipt,
         base.receipt
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_archive_only_follower_with_a_proven_fork_quarantines_its_disk() -> Result<()> {
+    use crate::cluster::{Cluster, ClusterConfig, fixed};
+    use std::time::Duration;
+    let root = tempfile::tempdir()?;
+    let backup = database(Arc::new(InMemory::new()));
+    let writer = database(Arc::new(InMemory::new()));
+    // Port zero keeps the writer unreachable throughout the test.
+    let origin = reqwest::Url::parse("http://127.0.0.1:0/")?;
+    prepare_fixed_writer(&writer, &backup, None, origin.as_str()).await?;
+    writer
+        .execute("CREATE TABLE ledger(amount INTEGER)", ())
+        .await?;
+    let base = copy_next(&writer, &backup, None, 0).await?.unwrap();
+    confirm_receipt(&backup, &base).await?;
+    let local_tip = {
+        let (_lock, disk) = fixed::open_disk(root.path(), &backup, None, false)?;
+        disk.claim_direct_storage().await?;
+        bind_stream(&disk, None, None, &writer_proof(&writer, None).await?).await?;
+        copy_next(&writer, &disk, None, 0).await?;
+        disk.execute("INSERT INTO ledger VALUES (10)", ()).await?
+    };
+    let config = ClusterConfig::new(
+        reqwest::Url::parse("http://replica.test/")?,
+        root.path(),
+        "peers",
+    )
+    .follow(origin);
+    let replica = Cluster::open_configured(backup.clone(), config)?;
+    let mut positions = replica.0.state.position.subscribe();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        positions.wait_for(|p| *p == Some(local_tip)),
+    )
+    .await??;
+    assert!(replica.begin_replica_read(local_tip.revision).await.is_ok());
+
+    let replacement = writer.execute("INSERT INTO ledger VALUES (20)", ()).await?;
+    assert_eq!(replacement.revision, local_tip.revision);
+    assert_ne!(replacement.id, local_tip.id);
+    let end = copy_next(&writer, &backup, Some(&base), 0).await?.unwrap();
+    confirm_receipt(&backup, &end).await?;
+    tokio::time::timeout(Duration::from_secs(5), positions.wait_for(Option::is_none)).await??;
+    assert!(replica.begin_replica_read(0).await.is_err());
+    let disk = &replica.0.state.local;
+    let marker = disk.prefix.child("fixed-replica-conflict");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while disk.store.head(&marker).await.is_err() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
     Ok(())
 }

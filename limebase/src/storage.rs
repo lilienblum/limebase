@@ -137,6 +137,7 @@ pub(crate) struct History {
 impl History {
     const COMPACT_AFTER: usize = 32;
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn follow_publication(&mut self, record: &Record) {
         if self.revision().checked_add(1) == Some(record.receipt.revision)
             && (record.is_checkpoint() || self.tail.len() + 1 < Self::COMPACT_AFTER)

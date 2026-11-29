@@ -21,7 +21,7 @@ use crate::{
 };
 
 const FORWARDED: &str = "x-limebase-forwarded";
-const EXPECTED_ARCHIVE: &str = "x-limebase-expected-archive";
+pub(super) const EXPECTED_ARCHIVE: &str = "x-limebase-expected-archive";
 
 /// Hrana routes for one cluster peer. A new stream defaults to the leader.
 /// A replica connection opens a read-only stream on a ready copy.
@@ -57,16 +57,13 @@ impl Cluster {
 struct ClusterSql {
     cluster: Cluster,
     local: App,
-    bind_session: tokio::sync::OnceCell<()>,
+    bind_session: tokio::sync::Mutex<()>,
     leader: Mutex<Option<App>>,
 }
 
 enum Destination {
     Here(App),
-    Peer {
-        url: Url,
-        expected_archive: Option<String>,
-    },
+    Peer(Url),
 }
 
 impl SqlEndpoint {
@@ -90,6 +87,20 @@ fn unavailable() -> Failure {
 }
 
 impl ClusterSql {
+    async fn forwarding_proof(&self) -> Result<&str, Failure> {
+        if let Some(proof) = self.cluster.cached_archive_proof() {
+            return Ok(proof);
+        }
+        if let Ok(_bind) = self.bind_session.try_lock() {
+            self.cluster.leader_ready().await;
+        } else {
+            // Concurrent requests share the outcome of the current cold probe,
+            // including failure while the writer is offline.
+            drop(self.bind_session.lock().await);
+        }
+        self.cluster.cached_archive_proof().ok_or_else(unavailable)
+    }
+
     async fn destination(
         &self,
         mode: SqlEndpoint,
@@ -113,24 +124,14 @@ impl ClusterSql {
                 if self.cluster.replica_baton_prefix().is_none() {
                     // A load balancer may route an existing session to a newly
                     // started replica before its first stream has connected.
-                    self.bind_session
-                        .get_or_init(|| async {
-                            self.cluster.verified_read_peer(0).await;
-                        })
-                        .await;
-                    self.cluster
-                        .replica_baton_prefix()
-                        .ok_or_else(unavailable)?;
+                    self.forwarding_proof().await?;
                 }
                 let node = self
                     .cluster
                     .replica_session_url(owner)
                     .ok_or_else(invalid_baton)?;
                 if &node != self.cluster.node_url() {
-                    return Ok(Destination::Peer {
-                        url: node,
-                        expected_archive: None,
-                    });
+                    return Ok(Destination::Peer(node));
                 }
             }
             if !self.cluster.replica_admitted() {
@@ -198,10 +199,7 @@ impl ClusterSql {
             }
             Ok(Route::Remote(url)) => {
                 cached.take();
-                Ok(Destination::Peer {
-                    url,
-                    expected_archive: None,
-                })
+                Ok(Destination::Peer(url))
             }
             Err(_) => Err(unavailable()),
         }
@@ -221,11 +219,10 @@ impl ClusterSql {
             )))
         };
         let writer = async {
-            let (url, proof) = self.cluster.verified_read_peer(minimum).await?;
-            Some(Destination::Peer {
-                url,
-                expected_archive: Some(proof),
-            })
+            self.cluster
+                .verified_read_peer(minimum)
+                .await
+                .map(Destination::Peer)
         };
         let destination = if may_proxy && self.cluster.replica_needs_remote_read(minimum) {
             // Either source may be offline. Only resolve the destination here;
@@ -254,7 +251,6 @@ impl ClusterSql {
     async fn forward(
         &self,
         peer: Url,
-        expected_archive: Option<String>,
         mode: SqlEndpoint,
         path: &str,
         headers: &HeaderMap,
@@ -278,10 +274,8 @@ impl ClusterSql {
             .sql_client()
             .post(endpoint)
             .header(FORWARDED, "1")
+            .header(EXPECTED_ARCHIVE, self.forwarding_proof().await?)
             .body(body);
-        if let Some(proof) = expected_archive {
-            request = request.header(EXPECTED_ARCHIVE, proof);
-        }
         for name in [
             header::AUTHORIZATION.as_str(),
             header::CONTENT_TYPE.as_str(),
@@ -338,19 +332,11 @@ async fn route_query(
     let envelope: Envelope = serde_json::from_slice(&body)
         .map_err(|_| (StatusCode::BAD_REQUEST, "invalid Hrana request".into()))?;
     if let Some(expected) = parts.headers.get(EXPECTED_ARCHIVE)
-        && (mode != SqlEndpoint::Replica
-            || sql
-                .cluster
-                .stream_archive_proof()
-                .await
-                .ok()
-                .as_deref()
-                .map(str::as_bytes)
-                != Some(expected.as_bytes()))
+        && sql.cluster.cached_archive_proof().map(str::as_bytes) != Some(expected.as_bytes())
     {
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,
-            "requested replica archive differs from this writer".into(),
+            "requested database archive differs from this member".into(),
         ));
     }
     let minimum = minimum_revision(&parts.headers)?;
@@ -363,19 +349,9 @@ async fn route_query(
         )
         .await?
     {
-        Destination::Peer {
-            url,
-            expected_archive,
-        } => {
-            sql.forward(
-                url,
-                expected_archive,
-                mode,
-                parts.uri.path(),
-                &parts.headers,
-                body,
-            )
-            .await
+        Destination::Peer(url) => {
+            sql.forward(url, mode, parts.uri.path(), &parts.headers, body)
+                .await
         }
         Destination::Here(app) => {
             parts.extensions.insert(app);

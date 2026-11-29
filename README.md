@@ -80,7 +80,7 @@ curl http://127.0.0.1:8080/v1/pipeline \
 
 ## Performance
 
-In the pre-handoff benchmark at `d551936`, with 16 concurrent shoppers, the writer committed **538 two-item orders/s at 46 ms p95** with one active replica and an S3-compatible backup. With both destinations disconnected it committed **940/s at 25 ms p95**. The standalone local-disk control reached **814/s at 38 ms p95**. Each run verified 12,288 orders on one Mac and SSD. The same workload previously reached **1,920/s at 12 ms p95** on a local plaintext PostgreSQL 18.7 primary.
+On build `cbe3e57`, 16 concurrent shoppers placed **538 two-item orders/s at 46 ms p95** with one active replica and an S3-compatible backup. With both destinations disconnected the writer committed **940/s at 25 ms p95**. The standalone local-disk control reached **814/s at 38 ms p95**. Each run verified 12,288 orders on one Mac and SSD. The same workload previously reached **1,920/s at 12 ms p95** on a local plaintext PostgreSQL 18.7 primary.
 
 After checking the writer’s ledger, the connected archive took another **35 seconds** to catch up and the replica’s local journal took **69 seconds**. These timings use Docker RustFS. A separate recovery drill restored a payment from Cloudflare R2 on an empty writer disk. [Workload, cold reads, and recovery results](docs/rustfs-testing.md#fixed-writer-with-asynchronous-backup)
 
@@ -101,6 +101,8 @@ Start the server with `limebase --s3` to use Amazon S3, Cloudflare R2, or RustFS
 On AWS, omit explicit credentials to use an EC2 instance profile, ECS task role, or EKS workload identity. The credential provider uses the role settings supplied by the platform.
 
 Run the writer with `--s3 --cluster-local-dir /var/lib/limebase`. A fresh volume needs access to the archive to initialize or restore. An initialized writer flushes commits locally and retries backup in order. Keep the encryption key and the volume across restarts.
+
+Exclude the active database prefix from bucket expiration rules. A full restore verifies the archived history from its first revision, including earlier commit records and confirmation markers.
 
 ## Serve a writer and replicas
 
@@ -190,8 +192,6 @@ If the request times out or its response is lost, repeat it on the same destinat
 
 ### Recover the writer
 
-Development disks created before writer handoff use an older role file. To keep their data, let the previous build finish its backup before restoring into a fresh directory.
-
 **Retained disk.** Stop or fence the original instance, attach its volume to the replacement, and start Limebase with the same key, prefix, directory and writer URL. Replicas reconnect to that URL.
 
 **Lost disk.** Disable the original writer and prevent it from restarting. If a handoff was interrupted, also fence its intended recipient before a forced replacement. Disaster recovery requires R2 even when a replica survives, because R2 can contain a newer checkpoint than that replica. Explicitly restore the latest verified backup into a new directory, then start the writer with that directory and the same node URL. A normal startup on a blank disk cannot claim an existing archive. Keep the original database key and storage prefix. For named databases, repeat with `--database NAME` for each name.
@@ -213,7 +213,7 @@ The recovery command verifies both histories, rejects conflicting revisions, and
 
 ## Query, dump, import, and clean up
 
-Use `query --url` for a running writer. A bucket dump contains the history that has reached R2. Direct import targets a fresh standalone database.
+Use `query --url` for a running writer. Direct queries and dumps of a fixed writer’s bucket read through its last confirmed backup revision. Direct import targets a fresh standalone database.
 
 ```sh
 limebase query --url https://db.example.com/databases/main/ 'SELECT 1'

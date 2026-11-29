@@ -258,7 +258,7 @@ impl PreparedCommit {
                     }
                     return Ok(());
                 }
-                if let Ok(Some(existing)) = db.receipt_at(self.record.receipt.revision).await
+                if let Ok(Some(existing)) = db.stored_receipt_at(self.record.receipt.revision).await
                     && existing != self.record.receipt
                 {
                     return Err(Error::Conflict(self.record.receipt.revision));

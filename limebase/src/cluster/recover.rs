@@ -32,7 +32,7 @@ impl Cluster {
             &writer,
             archive,
             name.map(DatabaseName::as_str),
-            Some(node_url.as_ref().map_or("standalone", reqwest::Url::as_str)),
+            node_url.as_ref().map_or("standalone", reqwest::Url::as_str),
             None,
         )
         .await?;
@@ -41,21 +41,10 @@ impl Cluster {
         Ok(tip)
     }
 
-    /// Recover a fresh writer disk after the operator has fenced the previous writer.
-    /// The source replica must be stopped. A complete reconstruction becomes visible
-    /// in the destination only after both histories and the SQL snapshot verify.
+    /// Recover a fresh writer disk after fencing the previous writer and stopping the
+    /// source replica. Supply the replacement's advertised URL, or None for a standalone
+    /// writer. The destination appears after both histories and the SQL snapshot verify.
     pub async fn recover_from_replica(
-        archive: &Database,
-        name: Option<&DatabaseName>,
-        replica_root: &Path,
-        writer_root: &Path,
-    ) -> Result<Option<Receipt>> {
-        Self::recover_from_replica_at(archive, name, replica_root, writer_root, None).await
-    }
-
-    /// Recover a stopped replica and archive into a new writer disk. Supply the
-    /// new base URL when the replacement uses a different advertised address.
-    pub async fn recover_from_replica_at(
         archive: &Database,
         name: Option<&DatabaseName>,
         replica_root: &Path,
@@ -105,6 +94,7 @@ impl Cluster {
             .context("replica and recovery archive must belong to the same deployment")?;
         let staging = stage(&target)?;
         let (_target_lock, writer) = fixed::open_disk(staging.path(), archive, name, true)?;
+        writer.claim_direct_storage().await?;
         let mut previous = None;
         while let Some(next) = archive::copy_next(&replica, &writer, previous.as_ref(), 0).await? {
             previous = Some(next);
@@ -128,7 +118,7 @@ impl Cluster {
             &writer,
             archive,
             name.map(DatabaseName::as_str),
-            node_url.as_ref().map(reqwest::Url::as_str),
+            node_url.as_ref().map_or("standalone", reqwest::Url::as_str),
             Some(origin),
         )
         .await?;
@@ -178,7 +168,7 @@ mod tests {
         let source = root.path().join("replica");
         let inside = storage.join("archive/commits/uncreated/target");
         for (replica, writer) in [(&source, &inside), (&inside, &source)] {
-            let error = Cluster::recover_from_replica(&db, None, replica, writer)
+            let error = Cluster::recover_from_replica(&db, None, replica, writer, None)
                 .await
                 .unwrap_err();
             assert!(
@@ -189,13 +179,13 @@ mod tests {
         assert!(!storage.join("archive").exists());
         let unresolved = root.path().join("new/../bucket/archive/commits/target");
         assert!(
-            Cluster::recover_from_replica(&db, None, &source, &unresolved)
+            Cluster::recover_from_replica(&db, None, &source, &unresolved, None)
                 .await
                 .is_err()
         );
         assert!(!root.path().join("new").exists());
         let inside = source.join("new/target");
-        let error = Cluster::recover_from_replica(&db, None, &source, &inside)
+        let error = Cluster::recover_from_replica(&db, None, &source, &inside, None)
             .await
             .unwrap_err();
         assert!(

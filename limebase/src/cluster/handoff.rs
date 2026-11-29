@@ -177,9 +177,7 @@ impl Cluster {
                 status.node == source.as_str(),
                 "handoff reached a different writer URL"
             );
-            let source_id = status
-                .disk_id
-                .context("source disk does not support writer handoff")?;
+            let source_id = status.disk_id;
             // Drain the existing replication backlog while the writer still serves.
             // Only the tail produced during catch-up needs a publication pause.
             if status.write_ready

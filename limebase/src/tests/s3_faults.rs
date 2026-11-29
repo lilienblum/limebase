@@ -280,7 +280,7 @@ async fn warm_read_request_counts() -> Result<()> {
         let before = faults.gets.load(Ordering::Relaxed);
         assert_eq!(balance(&reader).await?, 11);
         let after = faults.gets.load(Ordering::Relaxed);
-        assert_eq!(after - before, 4); // Two records, one absent slot and one payload.
+        assert_eq!(after - before, 5); // Owner, two records, one absent slot and one payload.
         assert_eq!(balance(&reader.clone()).await?, 11);
         assert_eq!(faults.gets.load(Ordering::Relaxed) - after, warm_gets);
     }
@@ -385,9 +385,9 @@ async fn checkpoint_index_restart_request_counts() -> Result<()> {
         .execute("UPDATE accounts SET balance = 42", ())
         .await?;
 
-    // Scan slots 1..=34 (or 32..=34 from the index), including the first
-    // vacant slot. Only the checkpoint needs a separate payload GET.
-    for (reader, expected_gets) in [(open(), 35), (open().with_checkpoint_index(dir.path()), 4)] {
+    // A new reader checks its owner once. Scan slots 1..=34 (or 32..=34
+    // from the index), including the vacant slot and the separate checkpoint payload.
+    for (reader, expected_gets) in [(open(), 36), (open().with_checkpoint_index(dir.path()), 5)] {
         let before = faults.gets.load(Ordering::Relaxed);
         assert_eq!(balance(&reader).await?, 42);
         assert_eq!(faults.gets.load(Ordering::Relaxed) - before, expected_gets);

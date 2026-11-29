@@ -26,12 +26,9 @@ test(
         await Promise.all(
           mounts.map((mount) =>
             eventually(async () => {
-              const reply = await fetch(
-                mount + "/cluster/v1/status?brief=true",
-                {
-                  headers: { authorization: "Bearer cluster-integration-test" },
-                },
-              );
+              const reply = await fetch(mount + "/cluster/v1/status", {
+                headers: { authorization: "Bearer cluster-integration-test" },
+              });
               assert(reply.ok);
               const status = await reply.json();
               assert(status.write_ready && status.archived_revision === 0);
@@ -45,8 +42,7 @@ test(
           assert.equal(totals.requests, before);
         });
         const startupRequests = totals.requests;
-        // The healthy local S3 fixture uses twelve requests per fresh mount.
-        // Allow an extra request per mount while guarding repeated bootstrap scans.
+        // Thirteen requests cover a fresh mount, including the ownership preflight.
         assert(
           startupRequests <= 13 * mounts.length,
           "unexpected archive initialization traffic",

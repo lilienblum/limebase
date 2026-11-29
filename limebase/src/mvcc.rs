@@ -53,6 +53,9 @@ impl Database {
         if self.is_read_only() {
             return Err(Error::ReadOnly);
         }
+        // This is an explicit write transaction. Reserve the direct namespace
+        // before the MVCC engine reads any slots that could belong to a backup.
+        self.claim_direct_storage().await?;
         let mut cache = self.mvcc.lock().await;
         while let Some(writer) = cache.upgrade() {
             // After a Turso write conflict, briefly space out new snapshots.

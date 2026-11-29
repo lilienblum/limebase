@@ -242,6 +242,11 @@ impl ReadReplica {
     /// An empty authority returns `None`. An initialized replica keeps its
     /// current position after verifying it against the authority.
     pub async fn seed_from(&mut self, authority: &Database) -> Result<Option<Receipt>> {
+        let authority = &*authority.offline_snapshot().await?;
+        self.seed_from_view(authority).await
+    }
+
+    async fn seed_from_view(&mut self, authority: &Database) -> Result<Option<Receipt>> {
         if self.db.prefix != authority.prefix || self.db.key != authority.key {
             return Err(Error::Invalid(
                 "replica authority prefix or key mismatch".into(),
@@ -260,7 +265,10 @@ impl ReadReplica {
         }
 
         // Use the same bounded metadata walk and parent checks as recovery.
-        let (_, history) = authority.scan_history(&authority.head_cache).await?;
+        let history = match authority.pinned_history.as_deref() {
+            Some(pinned) => pinned.clone(),
+            None => authority.scan_history(&authority.head_cache).await?.1,
+        };
         let Some(checkpoint) = history.checkpoint_receipt() else {
             return Ok(None);
         };
@@ -350,12 +358,16 @@ impl ReadReplica {
     /// so continuous writes cannot postpone the handoff to the live stream.
     /// Every successfully installed revision is a durable restart point.
     pub async fn catch_up_from(&mut self, authority: &Database) -> Result<Option<Receipt>> {
+        let authority = &*authority.offline_snapshot().await?;
         let resumed = self.position().is_some();
-        let Some(mut position) = self.seed_from(authority).await? else {
+        let Some(mut position) = self.seed_from_view(authority).await? else {
             return Ok(None);
         };
         if resumed {
-            let target = authority.published_tip_after(position.revision).await?;
+            let target = match authority.pinned_history.as_deref() {
+                Some(history) => history.revision(),
+                None => authority.published_tip_after(position.revision).await?,
+            };
             while position.revision < target {
                 let change = authority
                     .change_after(Some(position))

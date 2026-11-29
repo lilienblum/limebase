@@ -154,7 +154,7 @@ async fn check_quarantine(status_only: bool) -> Result<()> {
         .await?;
     {
         let (_lock, disk) = open_disk(root.path(), &a, None, false)?;
-        archive::bind_stream(&disk, None, &good).await?;
+        archive::bind_stream(&disk, None, None, &good).await?;
         let mut replica = ReadReplica::open(disk).await?;
         replica
             .apply_change(source_a.change_after(None).await?.unwrap())
@@ -189,6 +189,7 @@ async fn check_quarantine(status_only: bool) -> Result<()> {
     let status = axum::routing::get(move || {
         let json = serde_json::json!({
             "node":status_node, "id":Uuid::nil(), "leader":status_node,
+            "disk_id":Uuid::nil(), "writer_generation":0,
             "write_ready":true, "local_ready":true, "applied_revision":pos.revision,
             "seed_download_complete":true,
         });

@@ -42,7 +42,7 @@ async fn wait_for(client: &Client, url: &Url, field: &str, expected: Value) -> R
     timeout(Duration::from_secs(10), async {
         loop {
             let status: Value = client
-                .get(url.join("cluster/v1/status?brief=true")?)
+                .get(url.join("cluster/v1/status")?)
                 .bearer_auth("peers")
                 .send()
                 .await?

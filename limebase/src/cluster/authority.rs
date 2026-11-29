@@ -190,6 +190,15 @@ impl Authority {
         self.id
     }
 
+    pub(super) fn granted_archive(&self) -> Option<Uuid> {
+        self.marker
+            .read()
+            .unwrap()
+            .grant
+            .as_ref()
+            .map(|g| g.archive_id)
+    }
+
     pub(super) fn generation(&self) -> u64 {
         self.marker
             .read()

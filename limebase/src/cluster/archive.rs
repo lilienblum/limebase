@@ -3,12 +3,12 @@
 use std::{sync::Arc, time::Instant};
 use uuid::Uuid;
 
+use crate::archive_reader::{
+    archive_path, archive_tip, get_small, largest_after, receipt_path, signature, verify_receipt,
+};
 use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
-use futures_util::TryStreamExt;
-use hmac::{Hmac, Mac};
 use object_store::path::Path;
-use sha2::Sha256;
 
 use super::{IDLE_INTERVAL, Shared, TICK};
 use crate::{Database, History, Record, commit_group, storage::Payload};
@@ -18,38 +18,13 @@ use backup::BackupRequests;
 pub use backup::BackupResult;
 pub(super) use backup::{BackupHandle, backup_channel};
 mod fixed;
-#[cfg(test)]
-pub(super) use fixed::prepare_fixed;
+#[cfg(feature = "http")]
+pub(super) use fixed::fixed_identity;
 pub(super) use fixed::{
     WriterArchiveChanged, bind_backup, bind_stream, fixed_archive_id, prepare_fixed_writer,
     prepare_transferred_writer, restore_fenced_writer, verified_read_tip, verify_stream_proof,
     writer_proof,
 };
-
-fn signature(db: &Database, purpose: &[u8], value: &[u8]) -> Bytes {
-    let mut mac = Hmac::<Sha256>::new_from_slice(&db.key).expect("32-byte database key");
-    mac.update(b"limebase/archive/v1\0");
-    mac.update(purpose);
-    mac.update(&[0]);
-    mac.update(db.prefix.as_ref().as_bytes());
-    mac.update(&[0]);
-    mac.update(value);
-    Bytes::copy_from_slice(&mac.finalize().into_bytes())
-}
-
-async fn get_small(db: &Database, path: &Path) -> Result<Option<Bytes>> {
-    match db.store.get(path).await {
-        Ok(object) => {
-            ensure!(
-                object.meta.size <= 128,
-                "oversized archive marker at {path}"
-            );
-            Ok(Some(object.bytes().await?))
-        }
-        Err(object_store::Error::NotFound { .. }) => Ok(None),
-        Err(err) => Err(err.into()),
-    }
-}
 
 async fn immutable(db: &Database, path: &Path, bytes: Bytes) -> Result<()> {
     if let Err(error) = db.create_immutable(path, bytes.clone()).await {
@@ -65,74 +40,9 @@ async fn immutable(db: &Database, path: &Path, bytes: Bytes) -> Result<()> {
     Ok(())
 }
 
-fn archive_path(db: &Database) -> Path {
-    db.prefix.child("archive")
-}
-
-fn receipt_path(db: &Database, revision: u64) -> Path {
-    archive_path(db)
-        .child("through")
-        .child(format!("{revision:020}"))
-}
-
 async fn confirm_receipt(db: &Database, record: &Record) -> Result<()> {
     let path = receipt_path(db, record.receipt.revision);
     immutable(db, &path, signature(db, b"through", &record.encode()?)).await
-}
-
-async fn verify_receipt(db: &Database, record: &Record) -> Result<()> {
-    let revision = record.receipt.revision;
-    let stored = get_small(db, &receipt_path(db, revision)).await?;
-    ensure!(
-        stored == Some(signature(db, b"through", &record.encode()?)),
-        "archive receipt mismatch at {revision}"
-    );
-    Ok(())
-}
-
-async fn largest_after(db: &Database, prefix: &Path, after: u64) -> Result<u64> {
-    let mut offset = (after > 0).then(|| prefix.child(format!("{after:020}")));
-    let mut objects = match &offset {
-        Some(key) => db.store.list_with_offset(Some(prefix), key),
-        None => db.store.list(Some(prefix)),
-    };
-    let mut max = after;
-    loop {
-        let meta = match objects.try_next().await {
-            Ok(Some(meta)) => meta,
-            Ok(None) => return Ok(max),
-            Err(err) if offset.take().is_some() => {
-                // Some S3-compatible services reject StartAfter. The optional
-                // hint must still allow the ordinary full-list recovery path.
-                db.warn(
-                    module_path!(),
-                    format_args!("Cannot list archive suffix at {prefix}: {err}"),
-                );
-                objects = db.store.list(Some(prefix));
-                continue;
-            }
-            Err(err) => return Err(err.into()),
-        };
-        let name = meta
-            .location
-            .filename()
-            .context("missing archive object name")?;
-        let revision: u64 = name.parse().context("invalid archive object name")?;
-        ensure!(
-            revision > 0 && name == format!("{revision:020}"),
-            "invalid archive revision"
-        );
-        max = max.max(revision);
-    }
-}
-
-async fn confirmed_record(db: &Database, revision: u64) -> Result<Record> {
-    let record = db
-        .record(revision)
-        .await?
-        .context("archive is missing its confirmed revision")?;
-    verify_receipt(db, &record).await?;
-    Ok(record)
 }
 
 pub(super) async fn verify_local_journal(db: &Database) -> Result<()> {
@@ -184,43 +94,6 @@ async fn advance_hint(db: &Database, previous: u64, revision: u64) {
             module_path!(),
             format_args!("Cannot update archive hint for {}: {err:#}", db.prefix),
         );
-    }
-}
-
-async fn read_hint(db: &Database) -> Result<Option<Record>> {
-    let Some(bytes) = get_small(db, &archive_path(db).child("tip")).await? else {
-        return Ok(None);
-    };
-    ensure!(bytes.len() == 40, "invalid archive hint length");
-    let (revision, tag) = bytes.split_at(8);
-    ensure!(
-        signature(db, b"tip", revision).as_ref() == tag,
-        "invalid archive hint tag"
-    );
-    let revision = u64::from_be_bytes(revision.try_into()?);
-    ensure!(revision > 0, "invalid archive hint revision");
-    Ok(Some(confirmed_record(db, revision).await?))
-}
-
-// The mutable hint is only a verified lower bound. A delayed PUT from an old
-// writer or a crash between the marker and hint can always leave it behind.
-async fn archive_tip(db: &Database) -> Result<(Option<Record>, u64)> {
-    let hint = match read_hint(db).await {
-        Ok(hint) => hint,
-        Err(err) => {
-            db.warn(
-                module_path!(),
-                format_args!("Ignoring archive hint for {}: {err:#}", db.prefix),
-            );
-            None
-        }
-    };
-    let after = hint.as_ref().map_or(0, |r| r.receipt.revision);
-    let revision = largest_after(db, &archive_path(db).child("through"), after).await?;
-    if revision == after {
-        Ok((hint, after))
-    } else {
-        Ok((Some(confirmed_record(db, revision).await?), after))
     }
 }
 
@@ -596,10 +469,6 @@ mod tests {
         throttle::{ThrottleConfig, ThrottledStore},
     };
 
-    async fn prepare(authority: &Database, archive: &Database) -> Result<()> {
-        prepare_fixed(authority, archive, None).await
-    }
-
     fn database(store: Arc<dyn ObjectStore>) -> Database {
         Database::new(store, "shop".into(), [19; 32]).with_paged_checkpoints()
     }
@@ -634,7 +503,7 @@ mod tests {
         ));
         let db = database(store.clone());
         let source = database(Arc::new(InMemory::new()));
-        prepare(&source, &db).await?;
+        prepare_fixed_writer(&source, &db, None, "standalone").await?;
         source
             .execute("CREATE TABLE ledger(id INTEGER PRIMARY KEY)", ())
             .await?;
@@ -675,7 +544,7 @@ mod tests {
         write_hint(&db, expected.revision + 1).await?;
         assert_eq!(archive_tip(&reopened).await?.0.unwrap().receipt, expected);
         let restored = database(Arc::new(InMemory::new()));
-        prepare(&restored, &reopened).await?;
+        restore_fenced_writer(&restored, &reopened, None, "standalone", None).await?;
         assert_eq!(
             restored.receipt_at(expected.revision).await?,
             Some(expected)
@@ -693,7 +562,7 @@ mod tests {
     async fn interrupted_restore_replays_groups_on_both_sides_of_a_lookup_window() -> Result<()> {
         let source = database(Arc::new(InMemory::new()));
         let archive = database(Arc::new(InMemory::new()));
-        prepare(&source, &archive).await?;
+        prepare_fixed_writer(&source, &archive, None, "standalone").await?;
         let mut receipts = vec![
             source
                 .execute("CREATE TABLE ledger(id INTEGER)", ())
@@ -726,6 +595,7 @@ mod tests {
         }
         let restored = database(Arc::new(InMemory::new()));
         // A crash committed one restored group but missed its initialization marker.
+        restored.claim_direct_storage().await?;
         assert_eq!(
             copy_next(&archive, &restored, None, 0)
                 .await?
@@ -733,7 +603,7 @@ mod tests {
                 .receipt,
             receipts[15]
         );
-        prepare(&restored, &archive).await?;
+        restore_fenced_writer(&restored, &archive, None, "standalone", None).await?;
         for start in [1, 17] {
             let key = source.canonical_record_path(start);
             assert_eq!(
@@ -755,7 +625,7 @@ mod tests {
     async fn repairing_a_confirmed_group_allows_restore() -> Result<()> {
         let archive = database(Arc::new(InMemory::new()));
         let source = database(Arc::new(InMemory::new()));
-        prepare(&source, &archive).await?;
+        prepare_fixed_writer(&source, &archive, None, "standalone").await?;
         source
             .execute("CREATE TABLE ledger AS SELECT 42 AS amount", ())
             .await?;
@@ -781,14 +651,18 @@ mod tests {
             .await?;
         archive.store.put(&slot, other.encode()?.into()).await?;
         let restored = database(Arc::new(InMemory::new()));
-        assert!(prepare(&restored, &archive).await.is_err());
+        assert!(
+            restore_fenced_writer(&restored, &archive, None, "standalone", None)
+                .await
+                .is_err()
+        );
         assert!(restored.record(1).await?.is_none());
         assert!(matches!(
             restored.store.head(&path).await,
             Err(object_store::Error::NotFound { .. })
         ));
         archive.store.put(&slot, first.encode()?.into()).await?;
-        prepare(&restored, &archive).await?;
+        restore_fenced_writer(&restored, &archive, None, "standalone", None).await?;
         assert_eq!(
             restored.receipt_at(next.receipt.revision).await?,
             Some(next.receipt)
@@ -810,7 +684,7 @@ mod tests {
             source.prefix.clone(),
             source.key,
         );
-        prepare(&source, &archive).await?;
+        prepare_fixed_writer(&source, &archive, None, "standalone").await?;
         source
             .execute("CREATE TABLE orders(id INTEGER PRIMARY KEY, body BLOB)", ())
             .await?;
@@ -833,7 +707,7 @@ mod tests {
         );
         confirm_receipt(&archive, &next).await?;
         let restored = database(Arc::new(InMemory::new()));
-        prepare(&restored, &archive).await?;
+        restore_fenced_writer(&restored, &archive, None, "standalone", None).await?;
         assert_eq!(restored.receipt_at(newest.revision).await?, Some(newest));
         let tx = restored.begin().await?;
         let mut rows = tx
@@ -845,7 +719,11 @@ mod tests {
         wrong
             .execute("CREATE TABLE elsewhere(id INTEGER)", ())
             .await?;
-        assert!(prepare(&wrong, &archive).await.is_err());
+        assert!(
+            restore_fenced_writer(&wrong, &archive, None, "standalone", None)
+                .await
+                .is_err()
+        );
         assert!(
             get_small(&wrong, &wrong.prefix.child("fixed-initialized"))
                 .await?
@@ -853,7 +731,8 @@ mod tests {
         );
 
         let corrupt = database(Arc::new(InMemory::new()));
-        ensure_archive(&corrupt, None, true).await?;
+        let bootstrap = database(Arc::new(InMemory::new()));
+        prepare_fixed_writer(&bootstrap, &corrupt, None, "standalone").await?;
         copy_next(&source, &corrupt, None, 0).await?;
         copy_next(&source, &corrupt, Some(&first), 0).await?;
         confirm_receipt(&corrupt, &next).await?;
@@ -861,7 +740,11 @@ mod tests {
         // A later valid watermark cannot conceal a missing confirmation inside
         // the archived chain, even when all of the commit objects are present.
         let empty = database(Arc::new(InMemory::new()));
-        assert!(prepare(&empty, &corrupt).await.is_err());
+        assert!(
+            restore_fenced_writer(&empty, &corrupt, None, "standalone", None)
+                .await
+                .is_err()
+        );
         assert!(
             confirmed_group_end(&corrupt, first.receipt.revision, next.receipt.revision)
                 .await
@@ -882,7 +765,11 @@ mod tests {
             .delete(&corrupt.canonical_record_path(first.receipt.revision))
             .await?;
         let empty = database(Arc::new(InMemory::new()));
-        assert!(prepare(&empty, &corrupt).await.is_err());
+        assert!(
+            restore_fenced_writer(&empty, &corrupt, None, "standalone", None)
+                .await
+                .is_err()
+        );
         assert!(
             get_small(&empty, &empty.prefix.child("fixed-initialized"))
                 .await?

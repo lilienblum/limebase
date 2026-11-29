@@ -5,8 +5,7 @@ import { readFileSync } from "node:fs";
 
 type Operation = "overhead" | "browse" | "history" | "checkout";
 type Phase = Operation | "mixed";
-type CacheState =
-  "hot" | "hot-replica" | "fresh-connection" | "retained-restart";
+type CacheState = "hot" | "fresh-connection" | "retained-restart";
 type PhaseEvent = {
   state: "start" | "end";
   phase: Phase;
@@ -21,7 +20,6 @@ type Options = {
   checkoutWriters?: number[];
   ordersPerWriterRound?: number;
   freshConnections?: boolean;
-  readyReplica?: (catalogQuery: string) => Promise<string>;
   restartBeforeRequest?: (
     lastCommit: number,
   ) => Promise<{ url: string; readyMs: number }>;
@@ -114,7 +112,7 @@ function rows(result: Result): (string | number)[][] {
     }),
   );
 }
-export function isLoopback(url: URL) {
+function isLoopback(url: URL) {
   return ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
 }
 function endpoint(input: string) {
@@ -222,8 +220,8 @@ function connection(
     statements: Statement[],
     atomic = false,
     freshConnection = false,
-    location = target(),
   ) {
+    const location = target();
     if (limits !== defaultLimits)
       assert(
         isLoopback(location),
@@ -352,39 +350,6 @@ function connection(
     },
   };
 }
-// Use the shopping driver's transaction shape and error classification for the
-// untimed crash probes. Keep ambiguous requests in a separate result category.
-export async function tryLocalTransaction(
-  url: string,
-  token: string,
-  sql: string[],
-) {
-  const target = endpoint(url);
-  assert(isLoopback(target));
-  const db = connection(() => target, defaultLimits, token);
-  try {
-    const { results, commitRevision } = await db.request(
-      sql.map((s) => stmt(s)),
-      true,
-    );
-    assert(results.every((r) => r.affected_row_count === 1));
-    assert(commitRevision, "missing commit receipt");
-    return { outcome: "ack" as const };
-  } catch (err) {
-    if (
-      err instanceof SqlError &&
-      err.safeToRetry &&
-      /^SQLITE_BUSY(?:_.*)?$/.test(err.code)
-    )
-      return { outcome: "rejected" as const };
-    if (
-      err instanceof Unconfirmed ||
-      (err instanceof SqlError && err.code === "COMMIT_OUTCOME_UNKNOWN")
-    )
-      return { outcome: "unknown" as const };
-    throw err;
-  }
-}
 function latency(samples: number[]) {
   if (!samples.length) return null;
   const sorted = [...samples].sort((a, b) => a - b);
@@ -406,7 +371,6 @@ export async function runCommerce({
   checkoutWriters,
   ordersPerWriterRound,
   freshConnections = false,
-  readyReplica,
   restartBeforeRequest,
 }: Options) {
   assert([1, 2, 3].includes(rounds), "rounds must be 1, 2, or 3");
@@ -435,12 +399,13 @@ export async function runCommerce({
       isLoopback(endpoint(url)),
       "extended workload requires a loopback endpoint",
     );
-    // Each round runs both concurrency settings. Only browse also runs on a replica.
+    // Each round runs all three read phases at both concurrency levels.
     const extraReads =
       2 *
       rounds *
       (Math.max(0, readSamples - counts.overhead) +
-        (readyReplica ? 3 : 2) * Math.max(0, readSamples - counts.browse));
+        Math.max(0, readSamples - counts.browse) +
+        Math.max(0, readSamples - counts.history));
     counts.overhead = counts.history = counts.browse = readSamples;
     limits = {
       ...defaultLimits,
@@ -729,15 +694,6 @@ export async function runCommerce({
       clients: i % 2 ? [...writers].reverse() : writers,
       phases: checkoutWriters ? ["checkout"] : operations,
     }));
-    if (readyReplica)
-      schedule.push(
-        ...series(rounds).map((i) => ({
-          round: i + 1,
-          state: "hot-replica" as const,
-          clients: i % 2 ? [8, 1] : [1, 8],
-          phases: ["browse" as const],
-        })),
-      );
     if (freshConnections)
       schedule.push({
         round: rounds + 1,
@@ -752,12 +708,8 @@ export async function runCommerce({
         clients: [1],
         phases: ["browse", "checkout"],
       });
-    let replica: URL | undefined;
     for (const { round, state, clients, phases } of schedule) {
-      if (state === "hot-replica" && !replica) {
-        replica = endpoint(await readyReplica!(browseSql));
-      }
-      const hot = state === "hot" || state === "hot-replica";
+      const hot = state === "hot";
       for (const concurrency of clients) {
         for (const phase of phases) {
           phaseName = `${phase} c${concurrency} r${round}`;
@@ -776,7 +728,6 @@ export async function runCommerce({
           resultSet.set(key, result);
           const samplesInRound = {
             hot: checkoutWriters ? sweepSamples(concurrency) : counts[phase],
-            "hot-replica": counts[phase],
             "fresh-connection": freshConnectionSamples,
             "retained-restart": restartSamples,
           }[state];
@@ -893,12 +844,7 @@ export async function runCommerce({
                         : op === "history"
                           ? stmt(historySql, customer)
                           : stmt("SELECT 1");
-                    const r = await db.request(
-                      [s],
-                      false,
-                      !hot,
-                      state === "hot-replica" ? replica : undefined,
-                    );
+                    const r = await db.request([s], false, !hot);
                     result.samples.push({
                       operation: op,
                       ms: performance.now() - since,

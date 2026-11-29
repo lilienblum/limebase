@@ -306,6 +306,13 @@ async fn follow_writer(state: Arc<Shared>, disk: Database, archive: Database, le
                 archive::fixed_archive_id(&disk, state.name.as_ref().map(DatabaseName::as_str))
                     .await?;
             ensure!(
+                state
+                    .authority
+                    .granted_archive()
+                    .is_none_or(|grant| identity == Some(grant)),
+                "replica archive identity differs from its handoff grant"
+            );
+            ensure!(
                 identity.is_some() || disk.record(1).await?.is_none(),
                 "stored replica history has no archive identity"
             );
@@ -344,9 +351,10 @@ async fn replicate(
     replica: &mut ReadReplica,
 ) {
     let mut delay = TICK;
+    let mut connection = None;
     loop {
         let before = replica.position();
-        if let Err(err) = stream::follow(state, leader, replica).await {
+        if let Err(err) = stream::follow(state, leader, replica, connection.take()).await {
             disk.warn(
                 module_path!(),
                 format_args!("Following fixed writer {leader}: {err:#}"),
@@ -373,7 +381,7 @@ async fn replicate(
             };
             state.bind_session_domain(archive_id)?;
             if let Some(local) = replica.position() {
-                verify_overlap(disk, archive, local, through).await?;
+                verify_overlap(state, archive, local, through).await?;
             }
             let mut next = replica
                 .position()
@@ -382,7 +390,7 @@ async fn replicate(
                 let end = archive::confirmed_group_end(archive, next, through.revision).await?;
                 for _ in next..=end {
                     let change = archive
-                        .change_after(replica.position())
+                        .stored_change_after(replica.position())
                         .await?
                         .context("confirmed archive group is missing a revision")?;
                     let position = replica.apply_change(change).await?;
@@ -392,11 +400,17 @@ async fn replicate(
             }
             anyhow::Ok(())
         };
-        if let Ok(Err(err)) = tokio::time::timeout(IDLE_INTERVAL, catch_up).await {
-            disk.warn(
-                module_path!(),
-                format_args!("Archive catch-up paused: {err:#}"),
-            );
+        tokio::select! {
+            result = catch_up => {
+                if let Err(err) = result {
+                    disk.warn(module_path!(), format_args!("Archive catch-up paused: {err:#}"));
+                }
+            }
+            link = stream::reconnect(state, leader) => {
+                connection = Some(link);
+                delay = TICK;
+                continue;
+            }
         }
         if replica.position() != before {
             delay = TICK;
@@ -447,7 +461,7 @@ async fn quarantine_replica(state: &Shared, reason: String) {
 // An independently signed checkpoint can start a new image. Check the last
 // common slot explicitly before reading or extending either local history.
 async fn verify_overlap(
-    disk: &Database,
+    state: &Shared,
     archive: &Database,
     local: Receipt,
     through: Receipt,
@@ -457,15 +471,24 @@ async fn verify_overlap(
         Some(through)
     } else {
         archive::confirmed_group_end(archive, revision, through.revision).await?;
-        archive.receipt_at(revision).await?
+        archive.stored_receipt_at(revision).await?
     }
     .context("archive is missing the common revision")?;
     let local = if revision == local.revision {
         Some(local)
     } else {
-        disk.receipt_at(revision).await?
-    };
-    ensure!(local == Some(remote), "archive and local replica diverged");
+        state.local.receipt_at(revision).await?
+    }
+    .context("replica is missing the common revision")?;
+    if local != remote {
+        // The two authenticated histories disagree. Continuing to serve the
+        // old branch after discovering the mismatch would expose discarded rows.
+        let err = anyhow::anyhow!("archive and local replica diverged at revision {revision}");
+        if !state.is_writer() {
+            quarantine_replica(state, err.to_string()).await;
+        }
+        return Err(err);
+    }
     Ok(())
 }
 
@@ -475,6 +498,7 @@ async fn verify_overlap(
 #[cfg(feature = "http")]
 pub(super) struct SessionDomain {
     pub(super) archive: Uuid,
+    pub(super) proof: String,
     pub(super) baton_prefix: String,
 }
 
@@ -490,6 +514,11 @@ impl Shared {
                 let sig = session_mac(self, _id, node).finalize().into_bytes();
                 SessionDomain {
                     archive: _id,
+                    proof: hex::encode(archive::fixed_identity(
+                        &self.local,
+                        _id,
+                        self.name.as_ref().map(DatabaseName::as_str),
+                    )),
                     baton_prefix: format!("{}-{}.replica.", hex::encode(node), hex::encode(sig)),
                 }
             });
@@ -502,6 +531,7 @@ impl Shared {
         let id = archive::bind_stream(
             &self.local,
             self.name.as_ref().map(DatabaseName::as_str),
+            self.authority.granted_archive(),
             proof,
         )
         .await?;

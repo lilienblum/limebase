@@ -122,6 +122,11 @@ impl Database {
             return Err(Error::ReadOnly);
         }
         if apply {
+            // Every tracked upload claims direct storage before creating its intent.
+            // An unused prefix has nothing to collect and can still become an archive.
+            if self.read_owner().await?.is_none() {
+                return Ok(CleanupReport::default());
+            }
             self.claim_direct_storage().await?;
         }
         let mut report = CleanupReport::default();
@@ -199,6 +204,21 @@ mod tests {
     use super::*;
     use object_store::{ObjectStore, memory::InMemory};
     use std::sync::Arc;
+
+    #[cfg(feature = "cluster")]
+    #[tokio::test]
+    async fn applying_cleanup_to_an_unused_prefix_leaves_it_available_for_a_writer_archive()
+    -> Result<()> {
+        let db = Database::new(Arc::new(InMemory::new()), "shop".into(), [7; 32]);
+        let report = db.cleanup_uploads(true).await?;
+        assert_eq!(
+            (report.published, report.unresolved, report.unreachable),
+            (0, 0, 0)
+        );
+        assert!(db.read_owner().await?.is_none());
+        let owner = db.claim_fixed_archive().await?;
+        db.verify_archive_storage(owner).await
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn checkpoint_index_uploads_follow_their_authenticated_image_intent() -> Result<()> {

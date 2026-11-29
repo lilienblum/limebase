@@ -1,12 +1,171 @@
 import assert from "node:assert/strict";
 import { rm, stat } from "node:fs/promises";
-import { test } from "bun:test";
-import { execute } from "./cluster-scenarios";
-import { buildTestServer, eventually } from "./fixtures";
+import { onTestFinished, test } from "bun:test";
+import {
+  appliedRevision,
+  clusterWorkspace,
+  execute,
+  nodeAddresses,
+} from "./cluster-scenarios";
+import { buildTestServer, eventually, workspace } from "./fixtures";
 import { fixedFixture } from "./fixed-fixture";
 import { waitForArchive, withArchive } from "./archive-fixture";
 
 buildTestServer();
+
+test(
+  "a replica finishes a slow archive read and follows a returning writer during a stalled read",
+  () =>
+    withArchive(async (env) => {
+      const room = await clusterWorkspace("slow-archive", [], env);
+      const [writerUrl, replicaUrl] = nodeAddresses(2);
+      let writer = await room.startNode(writerUrl);
+      const first = await eventually(() =>
+        execute(writerUrl, "CREATE TABLE ledger(id INTEGER PRIMARY KEY)"),
+      );
+      await waitForArchive(writerUrl, Number(first.revision));
+      await writer.stop("SIGKILL");
+
+      let slow = 0;
+      let stalled = false;
+      const started = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      const gateway = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        idleTimeout: 0,
+        async fetch(req) {
+          const url = new URL(req.url);
+          if (req.method === "GET" && url.pathname.endsWith("/storage-owner")) {
+            if (stalled) {
+              started.resolve();
+              await release.promise;
+            } else {
+              slow++;
+              await Bun.sleep(6500);
+            }
+          }
+          return fetch(
+            env.LIMEBASE_STORAGE_ENDPOINT + url.pathname + url.search,
+            {
+              method: req.method,
+              headers: req.headers,
+              body: req.body && (await req.arrayBuffer()),
+            },
+          );
+        },
+      });
+      onTestFinished(() => {
+        release.resolve();
+        gateway.stop(true);
+      });
+      const reader = await room.startNode(replicaUrl, {
+        writerUrl,
+        env: { ...env, LIMEBASE_STORAGE_ENDPOINT: gateway.url.origin },
+      });
+      await eventually(
+        async () =>
+          assert.equal(
+            await appliedRevision(replicaUrl),
+            Number(first.revision),
+          ),
+        24_000,
+      );
+      assert(slow > 0);
+      stalled = true;
+      await started.promise;
+      writer = await room.startNode(writerUrl);
+      const next = await eventually(() =>
+        execute(writerUrl, "INSERT INTO ledger VALUES(2)"),
+      );
+      await eventually(
+        async () =>
+          assert.equal(
+            await appliedRevision(replicaUrl),
+            Number(next.revision),
+          ),
+        15_000,
+      );
+      release.resolve();
+      await reader.stop("SIGKILL");
+      await writer.stop("SIGKILL");
+    }),
+  75_000,
+);
+
+test("a retained replica refuses main SQL when its writer URL is reused for another database", async () => {
+  const { root, start } = await workspace("reused-writer", "shop");
+  const [writer, replica] = nodeAddresses(2);
+  const launch = (
+    url: string,
+    disk: string,
+    archive: string,
+    follows?: string,
+  ) =>
+    start(
+      [
+        "--data-dir",
+        root + "/" + archive,
+        "--node-url",
+        url,
+        "--cluster-local-dir",
+        root + "/" + disk,
+        ...(follows ? ["--writer-url", follows] : []),
+      ],
+      { listen: new URL(url).host, replicationToken: "peers" },
+    );
+  const startReplica = () => launch(replica, "reader", "archive-a", writer);
+  const schema = "CREATE TABLE payments(id INTEGER PRIMARY KEY)";
+  const first = await launch(writer, "writer-a", "archive-a");
+  let reader = await startReplica();
+  await eventually(() => execute(writer, schema));
+  await eventually(() => execute(replica, "INSERT INTO payments VALUES(1)"));
+  await eventually(async () =>
+    assert.deepEqual(
+      (await execute(replica, "SELECT id FROM payments", { read: "replica" }))
+        .result.rows,
+      [[{ type: "integer", value: "1" }]],
+    ),
+  );
+  await first.stop("SIGKILL");
+  // The new deployment shares the URL, keys, credentials, SQL schema and prefix.
+  const other = await launch(writer, "writer-b", "archive-b");
+  await eventually(() => execute(writer, schema));
+  const check = async () => {
+    assert.equal((await fetch(replica + "/ready/leader")).status, 503);
+    await assert.rejects(
+      execute(replica, "INSERT INTO payments VALUES(2)"),
+      /HTTP 503/,
+    );
+    await assert.rejects(
+      execute(replica, "SELECT * FROM payments"),
+      /HTTP 503/,
+    );
+    assert.deepEqual(
+      (await execute(writer, "SELECT * FROM payments")).result.rows,
+      [],
+    );
+  };
+  await check();
+  await reader.stop("SIGKILL");
+  reader = await startReplica();
+  await check();
+  await other.stop("SIGKILL");
+  const direct = await start(["--data-dir", root + "/direct"], {
+    listen: new URL(writer).host,
+  });
+  await execute(writer, schema);
+  await check();
+  await direct.stop("SIGKILL");
+  const original = await launch(writer, "writer-a", "archive-a");
+  await eventually(() => execute(replica, "INSERT INTO payments VALUES(3)"));
+  assert.deepEqual(
+    (await execute(writer, "SELECT id FROM payments ORDER BY id")).result.rows,
+    [[{ type: "integer", value: "1" }], [{ type: "integer", value: "3" }]],
+  );
+  await original.stop("SIGKILL");
+  await reader.stop("SIGKILL");
+}, 60_000);
 
 test(
   "fixed writer keeps local commits during an outage and restores the backed-up prefix after disk loss",
@@ -258,6 +417,20 @@ test(
         assert.match(mismatched.stderr.toString(), /same deployment/);
         await assert.rejects(stat(pair.writerDisk), { code: "ENOENT" });
       });
+      // A completed restore can immediately serve its verified replica suffix on
+      // a standalone writer, even if the archive is lost before its first boot.
+      const standaloneDisk = pair.writerDisk + "-standalone";
+      await pair.recoverStandalone(standaloneDisk);
+      archive.access.available = false;
+      const standalone = await pair.startStandalone(standaloneDisk);
+      await eventually(async () =>
+        assert.deepEqual(
+          (await execute(standalone.url, rows)).result.rows,
+          expected,
+        ),
+      );
+      await standalone.stop("SIGKILL");
+      archive.access.available = true;
       await pair.recover();
       assert.notEqual(
         (await pair.recover().nothrow()).exitCode,

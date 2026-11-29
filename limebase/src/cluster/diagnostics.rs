@@ -206,7 +206,7 @@ fn validate(
         && let Some(grant) = &owner.grant
     {
         ensure!(
-            status.disk_id == Some(grant.target_id),
+            status.disk_id == grant.target_id,
             "writer disk differs from the handoff grant"
         );
     }
@@ -335,9 +335,9 @@ mod tests {
         }))?;
         let check = |reply: &PeerStatus| validate(reply, &node, &node, &owner, Some(archive));
         check(&reply)?;
-        reply.disk_id = Some(Uuid::new_v4());
+        reply.disk_id = Uuid::new_v4();
         assert!(check(&reply).is_err());
-        reply.disk_id = Some(disk);
+        reply.disk_id = disk;
         reply.archive_id = Some(Uuid::new_v4());
         assert!(check(&reply).is_err());
         reply.archive_id = Some(archive);
@@ -361,6 +361,7 @@ mod tests {
         let proof = archive::writer_proof(&other_disk, None).await?;
         let body = serde_json::json!({
             "node": writer, "leader": writer, "id": Uuid::new_v4(), "write_ready": true,
+            "disk_id": Uuid::new_v4(), "writer_generation": 0,
             "local_ready": true, "applied_revision": 71, "archived_revision": 71, "seed_download_complete": true
         });
         let online = Router::new().route(
@@ -434,7 +435,7 @@ mod tests {
         );
 
         let proof = archive::writer_proof(&original_disk, None).await?;
-        let expected = archive::bind_stream(&cold.local_database(), None, &proof).await?;
+        let expected = archive::bind_stream(&cold.local_database(), None, None, &proof).await?;
         drop(cold);
         let restarted = Cluster::open_configured(memory_db(3), config)?;
         restarted.stop_workers().await;
@@ -489,6 +490,12 @@ mod tests {
         let report = node.diagnostics().await;
         assert!(
             matches!(report.archive, ArchiveCheckpoint::Unknown { reason } if reason.contains("differs"))
+        );
+        assert!(!node.leader_ready().await);
+        assert!(
+            archive::fixed_archive_id(&node.local_database(), None)
+                .await?
+                .is_none()
         );
         server.abort();
         Ok(())

@@ -17,16 +17,26 @@ export async function fixedFixture(
       { listen: new URL(url).host, replicationToken },
     );
   }
+  function recoverReplica(
+    destination: string,
+    backupEnv: NodeJS.ProcessEnv,
+    flags: string[],
+  ) {
+    return Bun.$`${executable} recover --s3 --storage-prefix shop --from-replica-dir ${replicaDisk} --cluster-local-dir ${destination} ${flags}`
+      .env({ ...backupEnv, LIMEBASE_ENCRYPTION_KEY: encryptionKey })
+      .quiet();
+  }
   return {
     writerUrl,
     replicaUrl,
     writerDisk,
     replicaDisk,
     recover: (destination = writerDisk, backupEnv = env) =>
-      Bun.$`${executable} recover --s3 --storage-prefix shop --from-replica-dir ${replicaDisk} --cluster-local-dir ${destination}`
-        .env({ ...backupEnv, LIMEBASE_ENCRYPTION_KEY: encryptionKey })
-        .quiet(),
-    startStandalone: () => start(["--s3", "--cluster-local-dir", writerDisk]),
+      recoverReplica(destination, backupEnv, ["--node-url", writerUrl]),
+    recoverStandalone: (destination: string) =>
+      recoverReplica(destination, env, []),
+    startStandalone: (directory = writerDisk) =>
+      start(["--s3", "--cluster-local-dir", directory]),
     startWriter: (directory = writerDisk) =>
       startNode(writerUrl, directory, []),
     recoverArchive: (destination = writerDisk) =>
@@ -40,7 +50,7 @@ export async function fixedFixture(
     startReplica: () =>
       startNode(replicaUrl, replicaDisk, ["--writer-url", writerUrl]),
     async backupStatus() {
-      const res = await fetch(writerUrl + "/cluster/v1/status?brief=true", {
+      const res = await fetch(writerUrl + "/cluster/v1/status", {
         headers: { authorization: "Bearer " + replicationToken },
         signal: AbortSignal.timeout(2000),
       });

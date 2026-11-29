@@ -54,7 +54,7 @@ def sql(base, index, statement, read_only=False):
 
 
 def revision(base, index, key):
-    url = f"{base}/databases/t{index}/cluster/v1/status?brief=true"
+    url = f"{base}/databases/t{index}/cluster/v1/status"
     return request(url, token="bench-peers").get(key)
 
 

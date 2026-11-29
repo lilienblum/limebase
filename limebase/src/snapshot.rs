@@ -81,6 +81,19 @@ impl Database {
 
     /// Inspect an uncertain outcome. A vacant slot may still have a PUT in flight.
     pub async fn receipt_at(&self, revision: u64) -> Result<Option<Receipt>> {
+        if self
+            .offline_snapshot()
+            .await?
+            .pinned_history
+            .as_ref()
+            .is_some_and(|h| revision > h.revision())
+        {
+            return Ok(None);
+        }
+        self.stored_receipt_at(revision).await
+    }
+
+    pub(crate) async fn stored_receipt_at(&self, revision: u64) -> Result<Option<Receipt>> {
         let Some(group) = self.record_group(revision).await? else {
             return Ok(None);
         };
@@ -97,6 +110,11 @@ impl Database {
 
     #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
     pub(crate) async fn committed_head(&self) -> Result<Option<Receipt>> {
+        if self.read_only
+            && let Some(history) = &self.offline_snapshot().await?.pinned_history
+        {
+            return Ok(history.last().map(|record| record.receipt));
+        }
         let (_, history) = self.scan_history(&self.head_cache).await?;
         let head = history.last().map(|record| record.receipt);
         self.head_cache.lock().unwrap().remember(history);
@@ -134,7 +152,8 @@ impl Database {
         cache: Option<&ReadCache>,
         foreign_keys: bool,
     ) -> Result<Transaction> {
-        let result = self.load_snapshot(cache, foreign_keys).await;
+        let source = self.offline_snapshot().await?;
+        let result = source.load_snapshot(cache, foreign_keys).await;
         if let Some(ready) = &self.replica_ready
             && result
                 .as_ref()
@@ -151,9 +170,15 @@ impl Database {
         foreign_keys: bool,
     ) -> Result<Transaction> {
         if let Some(pinned) = &self.pinned_history {
-            return self
-                .transaction_for(&mut (**pinned).clone(), cache, foreign_keys)
-                .await;
+            let mut history = (**pinned).clone();
+            let tx = self
+                .transaction_for(&mut history, cache, foreign_keys)
+                .await?;
+            // A bucket-backed reader can reopen this verified snapshot during an outage.
+            if self.read_only && self.writer_cache.is_some() && self.replica_ready.is_none() {
+                self.read_cache.lock().unwrap().remember(history);
+            }
+            return Ok(tx);
         }
         let (starting_checkpoint, mut history) = self.scan_history(&self.read_cache).await?;
         if self.replica_ready.is_some() && history.last().is_none() {

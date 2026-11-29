@@ -94,7 +94,7 @@ export async function advertisedLeader(url: string): Promise<string | null> {
 }
 
 export async function appliedRevision(url: string): Promise<number | null> {
-  const status = await peerGet(url, "status?brief=true");
+  const status = await peerGet(url, "status");
   expect(status.node).toBe(url + "/");
   return status.applied_revision;
 }

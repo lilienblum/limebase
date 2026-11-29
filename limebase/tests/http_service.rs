@@ -98,11 +98,7 @@ async fn replacing_named_mounts_preserves_client_auth_logging_and_peer_settings(
     let service = Limebase::open(config).await?;
     let server = tokio::spawn(axum::serve(listener, service.router()).into_future());
     let client = Client::new();
-    let status = |name: &str| {
-        client.get(format!(
-            "{base}/databases/{name}/cluster/v1/status?brief=true"
-        ))
-    };
+    let status = |name: &str| client.get(format!("{base}/databases/{name}/cluster/v1/status"));
     assert_eq!(
         status("old")
             .bearer_auth("mount-peers")
