@@ -57,6 +57,86 @@ impl Disk {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn power_cut_at_each_preparation_and_rollover_barrier_preserves_acknowledged_frames()
+-> Result<()> {
+    use object_store::ObjectStore;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    // Empty staging inode, directory, frame, watermark.
+    for interrupted in 1..=5 {
+        let live = tempfile::tempdir()?;
+        let root_inode = fs::metadata(live.path())?.ino();
+        let db = Database::new_local(
+            Arc::new(open_local_store(live.path())?),
+            "orders".into(),
+            [5; 32],
+        );
+        let disk = Arc::new(Mutex::new(Disk::default()));
+        let probe: SyncProbe = Arc::new({
+            let disk = disk.clone();
+            move |path, file| disk.lock().unwrap().barrier(path, file)
+        });
+        *db.publications.local_sync_probe.lock().unwrap() = Some(probe);
+        db.create_immutable(&db.record_path(128), "128".into())
+            .await?;
+
+        let next = db.local_object(&db.record_path(257))?.unwrap().path;
+        let barriers = Arc::new(AtomicUsize::new(0));
+        *db.publications.local_sync_probe.lock().unwrap() = Some(Arc::new({
+            let disk = disk.clone();
+            let barriers = barriers.clone();
+            move |path, file| {
+                let mut disk = disk.lock().unwrap();
+                if (path == next || Some(path) == next.parent())
+                    && barriers.fetch_add(1, Ordering::Relaxed) + 1 == interrupted
+                {
+                    disk.offline = true;
+                }
+                disk.barrier(path, file)
+            }
+        }));
+        db.create_immutable(&db.record_path(129), "129".into())
+            .await?;
+        wait_for_preparation(&db).await;
+        let ack = db
+            .create_immutable(&db.record_path(257), "257".into())
+            .await
+            .is_ok();
+        assert_eq!(ack, interrupted == 5, "cut {interrupted}");
+        if ack {
+            assert_eq!(barriers.load(Ordering::Relaxed), 4);
+        }
+        let recovered = tempfile::tempdir()?;
+        disk.lock()
+            .unwrap()
+            .restore_directory(root_inode, recovered.path())?;
+        let cold = Database::new_local(
+            Arc::new(open_local_store(recovered.path())?),
+            "orders".into(),
+            [5; 32],
+        );
+        for revision in [128, 129, 257] {
+            let key = cold.record_path(revision);
+            let result = cold.store.get(&key).await;
+            if revision != 257 || ack {
+                assert_eq!(
+                    result?.bytes().await?,
+                    revision.to_string(),
+                    "cut {interrupted}"
+                );
+            } else {
+                assert!(
+                    matches!(result, Err(object_store::Error::NotFound { .. })),
+                    "cut {interrupted}"
+                );
+                cold.create_immutable(&key, "retried".into()).await?;
+                assert_eq!(cold.store.get(&key).await?.bytes().await?, "retried");
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn reopen(
     disk: &Mutex<Disk>,
     root_inode: u64,

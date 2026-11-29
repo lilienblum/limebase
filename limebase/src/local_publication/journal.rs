@@ -160,19 +160,25 @@ fn invalid(reason: &str) -> io::Error {
 }
 
 #[derive(Default)]
-pub(crate) struct JournalIndex(VecDeque<(PathBuf, Arc<Mutex<Segment>>)>);
+pub(crate) struct JournalIndex {
+    segments: VecDeque<(PathBuf, Arc<Mutex<Segment>>)>,
+    last_attempted_start: u64,
+    pub(super) preparing: bool,
+}
 
 impl JournalIndex {
     fn segment(progress: &PublicationProgress, path: &std::path::Path) -> Arc<Mutex<Segment>> {
         let mut index = progress.journal.lock().unwrap();
-        if let Some((_, segment)) = index.0.iter().find(|(p, _)| p == path) {
+        if let Some((_, segment)) = index.segments.iter().find(|(p, _)| p == path) {
             return segment.clone();
         }
-        if index.0.len() == 4 {
-            index.0.pop_front();
+        if index.segments.len() == 4 {
+            index.segments.pop_front();
         }
         let segment = Arc::default();
-        index.0.push_back((path.to_owned(), Arc::clone(&segment)));
+        index
+            .segments
+            .push_back((path.to_owned(), Arc::clone(&segment)));
         segment
     }
 }
@@ -284,6 +290,41 @@ impl Segment {
 }
 
 impl LocalObject {
+    // Start at most one job per database handle and attempt each successor
+    // once. Foreground rollover can always install or confirm it independently.
+    fn prepare_next(&self, revision: u64) {
+        let start = segment_start(revision);
+        if revision - start < REVISIONS / 2 {
+            return;
+        }
+        let Some(next) = start.checked_add(REVISIONS) else {
+            return;
+        };
+        {
+            let mut index = self.publications.journal.lock().unwrap();
+            if index.preparing || next <= index.last_attempted_start {
+                return;
+            }
+            index.preparing = true;
+            index.last_attempted_start = next;
+        }
+        let mut object = self.clone();
+        object.path.set_file_name(segment_name(next));
+        object.revision = Some(next);
+        tokio::task::spawn_blocking(move || {
+            let _ = object.with_segment(true, |segment, _| {
+                // Installation fully synced the empty inode before linking it.
+                // If a writer already sealed a frame it owns the final barrier.
+                if segment.end == DATA && segment.durable.is_none() {
+                    object.sync_directories()?;
+                    segment.durable = Some(DATA);
+                }
+                Ok(())
+            });
+            object.publications.journal.lock().unwrap().preparing = false;
+        });
+    }
+
     pub(super) fn with_segment<T>(
         &self,
         append: bool,
@@ -388,7 +429,9 @@ impl LocalObject {
             });
             segment.end = end;
             segment.confirm(self, file)
-        })
+        })?;
+        self.prepare_next(revision);
+        Ok(())
     }
 
     pub(super) fn journal_read(&self, head: bool) -> io::Result<(u64, [u8; 32], Bytes)> {

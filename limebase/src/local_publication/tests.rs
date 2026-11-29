@@ -4,6 +4,18 @@ use std::sync::{Arc, Mutex};
 
 #[cfg(unix)]
 mod power_cut;
+mod rollover;
+
+async fn wait_for_preparation(db: &Database) {
+    use std::time::Duration;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while db.publications.journal.lock().unwrap().preparing {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("journal preparation must finish");
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn local_checkpoint_flushes_payload_pack_and_slot_in_order() -> Result<()> {
