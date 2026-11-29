@@ -102,6 +102,36 @@ Each cell is the median of three full sweeps per mode and route, with the client
 
 A separate fault test blocked the next numbered entry before either follower could receive it, with the archive offline. The ordinary write waited until both paths were unblocked and subsequently survived the loss of the writer. The client then received an async acceptance for a new entry while replication was blocked again. Killing the writer and removing its disk erased that accepted order. A surviving leader recovered the exact earlier ledger and accepted a new write. A conditional operation can also fail at quorum apply after local acceptance. [Leader-loss test](https://github.com/lilienblum/limebase/blob/0071cfd874d27df555fe10a5cd62508d2f90617f/e2e/bench/leader-disk-proof.ts)
 
+#### Matched writes with 80 ms peer RTT
+
+Every advertised voter address used an HTTP relay with 40 ms of delay before forwarding and another 40 ms before returning response headers. The shopping client reached its entry node directly. A request entering through a follower also incurred the delay on its hop to the writer. All three voters ran on the same Docker host and SSD. The archive was offline during the timed writes and recovery. The benchmark simulates fixed peer RTT and excludes WAN jitter and packet loss.
+
+The table gives medians from three sweeps per mode and route on fresh clusters. The added RTT measured 85.3–93.1 ms across the 12 clusters, including relay overhead. A write was one two-item shopping order. Latency includes client retries.
+
+| Client entry | Shoppers | Durable commits/s | Async accepts/s | Durable p95 | Async p95 |
+| ------------ | -------: | ----------------: | --------------: | ----------: | --------: |
+| Leader       |        1 |               3.8 |             5.0 |      365 ms |    319 ms |
+| Leader       |        8 |              21.7 |            31.2 |      551 ms |    455 ms |
+| Leader       |       16 |              35.3 |            39.8 |      558 ms |    501 ms |
+| Leader       |       32 |              43.1 |            48.5 |      987 ms |  1,042 ms |
+| Leader       |       64 |              42.7 |            43.7 |    2,672 ms |  2,625 ms |
+| Follower     |        1 |               2.9 |             4.1 |      457 ms |    368 ms |
+| Follower     |       16 |              35.9 |            35.7 |      645 ms |    559 ms |
+
+At 16 direct shoppers, async accepted 12.5% more orders per second and saved 57 ms at p95. Both modes served under 9% of their direct-network rates. Early responses still share the writer's ordered publication path. The worker can stage a successor batch while its predecessor is in flight, but waits for that predecessor to commit before publishing the successor.
+
+All 6,912 durable orders received quorum confirmations. All 6,912 async orders received provisional acceptances and later committed. Every cluster reconciled its ledger before the writer kill and after its disk was removed. No order exhausted its busy retries. Across 12 kills, electing a replacement took 2.17–3.24 s. The first new quorum-confirmed write took 9.31–12.16 s from the kill, including client retries. [Per-run rates, p95, p99, receipt counts and failover timings](benchmarks/quorum-vs-leader-disk-80ms-2026-11-29.csv)
+
+To reproduce either mode, build the [benchmark revision](https://github.com/lilienblum/limebase/tree/a3192aba04df81db5d44dea94432b5aa91ed2338) for Linux and run the following from that checkout.
+
+```sh
+export LIMEBASE_DOCKER_BINARY=/absolute/path/to/linux/limebase
+export COMMERCE_CHECKOUT_SAMPLES=32
+for mode in durable async; do
+  COMMERCE_BENCH_ACK="$mode" bun test ./e2e/bench/commerce-writers.ts -t 'with 80 ms added per peer round trip'
+done
+```
+
 ### Writes across simulated regions
 
 The shopping client runs on the Docker host. It sends a two-item order either to the elected writer or to the same follower throughout a run. Every advertised voter URL passes through an HTTP relay. A relay waits half the configured delay before forwarding a request and half before returning its response headers. Connections stay open across requests. This isolates the cost of sequential peer round trips. All voters share one physical SSD. TLS handshakes, WAN jitter, bandwidth limits and delays on individual streaming body chunks are outside this experiment.

@@ -112,7 +112,7 @@ async function measureRelayDelay(directUrl: string, relayUrl: string) {
   return +delays.sort((a, b) => a - b)[4].toFixed(1);
 }
 
-for (const rttMs of [undefined, 0, 40, 120]) {
+for (const rttMs of [undefined, 0, 40, 80, 120]) {
   const network =
     rttMs === undefined
       ? "without a peer relay"
