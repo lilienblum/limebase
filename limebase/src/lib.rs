@@ -157,6 +157,8 @@ struct PublicationProgress {
 pub struct Database {
     logger: Option<Arc<dyn log::Log>>,
     store: Arc<dyn ObjectStore>,
+    #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
+    quorum_store: Option<(Arc<cluster::QuorumStore>, Path)>,
     #[cfg(not(target_arch = "wasm32"))]
     local_store: Option<Arc<object_store::local::LocalFileSystem>>,
     prefix: Path,
@@ -170,6 +172,8 @@ pub struct Database {
     // by a fresh quorum's first lease, whose term counter starts over.
     restored_epoch: Arc<OnceLock<Option<Receipt>>>,
     publications: Arc<PublicationProgress>,
+    #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
+    frozen_groups: Option<commit_group::Directory>,
     admission: Arc<tokio::sync::RwLock<()>>,
     read_only: bool,
     pinned_history: Option<Arc<History>>,
@@ -188,9 +192,14 @@ pub struct Database {
 
 impl Database {
     #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
-    fn on_replicated_store(&self, store: Arc<dyn ObjectStore>) -> Self {
-        let mut db = Self::new(store, self.prefix.clone(), self.key)
+    fn on_replicated_store(&self, store: &Arc<cluster::QuorumStore>, namespace: Path) -> Self {
+        let view = object_store::prefix::PrefixStore::new(
+            store.clone() as Arc<dyn ObjectStore>,
+            namespace.clone(),
+        );
+        let mut db = Self::new(Arc::new(view), self.prefix.clone(), self.key)
             .with_read_cache_bytes(self.read_cache_bytes);
+        db.quorum_store = Some((store.clone(), namespace));
         db.logger.clone_from(&self.logger);
         db.track_uploads = self.track_uploads;
         db.paged = self.paged;
@@ -256,6 +265,8 @@ impl Database {
         Self {
             logger: None,
             store,
+            #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
+            quorum_store: None,
             #[cfg(not(target_arch = "wasm32"))]
             local_store: None,
             prefix,
@@ -266,6 +277,8 @@ impl Database {
             mvcc: Arc::default(),
             cluster_leadership: None,
             restored_epoch: Default::default(),
+            #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
+            frozen_groups: None,
             publications: Arc::new(PublicationProgress {
                 #[cfg(not(target_arch = "wasm32"))]
                 journal: Mutex::default(),

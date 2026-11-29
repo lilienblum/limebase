@@ -5,7 +5,7 @@ import { execute } from "../cluster-scenarios";
 import { withDockerQuorum } from "../docker-quorum";
 import { authToken, eventually } from "../fixtures";
 import { leaderTerm, quorumStatus, waitForArchive } from "../quorum-fixture";
-import { runCommerce } from "./commerce";
+import { runCommerce, tryLocalTransaction } from "./commerce";
 
 // Each caller uses one immutable key. A lost response can be reconciled on
 // the next attempt without inserting a second row.
@@ -54,61 +54,106 @@ async function recordAfterKill(
   };
 }
 
+// Compare every returned receipt to the survivor. Requests whose reply was lost
+// may have committed, but both rows of each transaction must have the same fate.
+async function verifyInFlight(
+  url: string,
+  settled: PromiseSettledResult<
+    Awaited<ReturnType<typeof tryLocalTransaction>> & { id: number }
+  >[],
+  outstandingAtKill: number,
+) {
+  const reply = await execute(url, "SELECT id FROM probe WHERE abs(id)>=100");
+  const ids = new Set<number>(
+    reply.result.rows.map((row: { value: string }[]) => Number(row[0].value)),
+  );
+  const counts = {
+    outstandingAtKill,
+    acked: 0,
+    rejected: 0,
+    unknown: 0,
+    unknownCommitted: 0,
+  };
+  for (const item of settled) {
+    if (item.status === "rejected") throw item.reason;
+    const { id, outcome } = item.value;
+    const persisted = ids.delete(id);
+    assert.equal(
+      ids.delete(-id),
+      persisted,
+      `partial transaction for probe ${id}`,
+    );
+    if (outcome === "ack") {
+      assert(persisted, `missing acknowledged probe ${id}`);
+      counts.acked++;
+    } else if (outcome === "rejected") {
+      assert(!persisted, `rejected probe ${id} was applied`);
+      counts.rejected++;
+    } else {
+      counts.unknown++;
+      if (persisted) counts.unknownCommitted++;
+    }
+  }
+  assert(counts.acked > 0);
+  assert.equal(ids.size, 0, "unexpected probe IDs");
+  return counts;
+}
+
 for (const rttMs of [0, 40, 120]) {
-  test(
-    `concurrent shopping writes with ${rttMs} ms added per peer round trip`,
-    async () => {
-      const binary = Bun.env.LIMEBASE_DOCKER_BINARY;
-      assert(binary);
-      await withDockerQuorum(
-        binary,
-        async (cluster) => {
-          const writer = await cluster.writer();
-          const follower = cluster.nodes.find((n) => n !== writer)!;
-          await eventually(async () => {
-            for (const n of cluster.nodes) await execute(n.url, "SELECT 1");
-          }, 60_000);
-          const initial = await execute(
-            writer.url,
-            "CREATE TABLE probe(id INTEGER PRIMARY KEY)",
-          );
-          await waitForArchive(writer.url, Number(initial.revision));
-          await cluster.blockArchive();
-          const term = await leaderTerm(writer.url);
-          const delays = [];
-          for (let i = 0; i < 9; i++) {
-            const start = performance.now();
-            await quorumStatus(writer.url);
-            const direct = performance.now() - start;
-            const relayed = performance.now();
-            await quorumStatus(writer.relayUrl!);
-            delays.push(performance.now() - relayed - direct);
-          }
-          const measuredRttMs = +delays.sort((a, b) => a - b)[4].toFixed(1);
-          assert(
-            measuredRttMs >= rttMs - 5,
-            "expected delay on advertised peer address",
-          );
-          async function traffic(reset = false) {
-            const total = {
-              raft: { requests: 0, sockets: 0 },
-              sql: { requests: 0, sockets: 0 },
-            };
-            for (const node of cluster.nodes) {
-              const res = await fetch(node.relayUrl + "/_bench/traffic", {
-                method: reset ? "DELETE" : "GET",
-              });
-              assert(res.ok);
-              const json = (await res.json()) as Partial<typeof total>;
-              for (const kind of ["raft", "sql"] as const) {
-                total[kind].requests += json[kind]?.requests ?? 0;
-                total[kind].sockets += json[kind]?.sockets ?? 0;
-              }
+  for (const route of ["direct", "forwarded"] as const) {
+    test(
+      `concurrent shopping writes with ${rttMs} ms added per peer round trip (${route})`,
+      async () => {
+        const binary = Bun.env.LIMEBASE_DOCKER_BINARY;
+        assert(binary);
+        await withDockerQuorum(
+          binary,
+          async (cluster) => {
+            const writer = await cluster.writer();
+            const follower = cluster.nodes.find((n) => n !== writer)!;
+            await eventually(async () => {
+              for (const n of cluster.nodes) await execute(n.url, "SELECT 1");
+            }, 60_000);
+            const initial = await execute(
+              writer.url,
+              "CREATE TABLE probe(id INTEGER PRIMARY KEY)",
+            );
+            await waitForArchive(writer.url, Number(initial.revision));
+            await cluster.blockArchive();
+            const term = await leaderTerm(writer.url);
+            const delays = [];
+            for (let i = 0; i < 9; i++) {
+              const start = performance.now();
+              await quorumStatus(writer.url);
+              const direct = performance.now() - start;
+              const relayed = performance.now();
+              await quorumStatus(writer.relayUrl!);
+              delays.push(performance.now() - relayed - direct);
             }
-            return total;
-          }
-          for (const ingress of [writer, follower]) {
-            const route = ingress === writer ? "direct" : "forwarded";
+            const measuredRttMs = +delays.sort((a, b) => a - b)[4].toFixed(1);
+            assert(
+              measuredRttMs >= rttMs - 5,
+              "expected delay on advertised peer address",
+            );
+            async function traffic(reset = false) {
+              const total = {
+                raft: { requests: 0, sockets: 0 },
+                sql: { requests: 0, sockets: 0 },
+              };
+              for (const node of cluster.nodes) {
+                const res = await fetch(node.relayUrl + "/_bench/traffic", {
+                  method: reset ? "DELETE" : "GET",
+                });
+                assert(res.ok);
+                const json = (await res.json()) as Partial<typeof total>;
+                for (const kind of ["raft", "sql"] as const) {
+                  total[kind].requests += json[kind]?.requests ?? 0;
+                  total[kind].sockets += json[kind]?.sockets ?? 0;
+                }
+              }
+              return total;
+            }
+            const ingress = route === "direct" ? writer : follower;
             const windows: (Awaited<ReturnType<typeof traffic>> & {
               concurrency: number;
               round: number;
@@ -117,16 +162,27 @@ for (const rttMs of [0, 40, 120]) {
             let failover:
               | {
                   electionMs: number;
+                  overlap: Awaited<ReturnType<typeof verifyInFlight>>;
                   firstSurvivorWriteMs: number;
                   clients: Awaited<ReturnType<typeof recordAfterKill>>[];
                 }
               | undefined;
+            const writerCounts =
+              route === "direct" ? [1, 8, 16, 32, 64] : [1, 16];
+            const onlyCount = Bun.env.COMMERCE_WRITER_COUNT;
+            const checkoutWriters =
+              onlyCount === undefined
+                ? writerCounts
+                : writerCounts.filter((count) => String(count) === onlyCount);
+            assert(
+              checkoutWriters.length,
+              "selected writer count is unavailable for this route",
+            );
             const results = await runCommerce({
               url: ingress.url,
               token: authToken,
               rounds: 2,
-              checkoutWriters:
-                ingress === writer ? [1, 8, 16, 32, 64] : [1, 16],
+              checkoutWriters,
               async onPhase(event) {
                 if (event.state === "start") {
                   await traffic(true);
@@ -150,31 +206,65 @@ for (const rttMs of [0, 40, 120]) {
                   assert.equal(await leaderTerm(writer.url), term);
                 }
               },
-              afterVerification:
-                route === "direct"
-                  ? undefined
-                  : async () => {
-                      const start = performance.now();
-                      await cluster.kill(writer);
-                      const [electionMs, short, long] = await Promise.all([
-                        cluster
-                          .writer()
-                          .then(() => Math.round(performance.now() - start)),
-                        recordAfterKill(follower.url, 1, 2500, start),
-                        recordAfterKill(follower.url, 2, 30_000, start),
-                      ]);
-                      failover = {
-                        electionMs,
-                        firstSurvivorWriteMs: Math.min(
-                          short.elapsedMs,
-                          long.elapsedMs,
-                        ),
-                        clients: [short, long],
-                      };
-                      return follower.url;
-                    },
+              async afterVerification() {
+                // An extra burst is outside every timed window. Kill on its first
+                // receipt, while other batches can still be awaiting publication.
+                const ids = Array.from({ length: 24 }, (_, i) => 100 + i);
+                let completed = 0;
+                const writes = ids.map(async (id) => {
+                  const result = await tryLocalTransaction(
+                    ingress.url,
+                    authToken,
+                    [
+                      `INSERT INTO probe VALUES (${id})`,
+                      `INSERT INTO probe VALUES (${-id})`,
+                    ],
+                  );
+                  completed++;
+                  return { id, ...result };
+                });
+                // Observe all rejections even if the first receipt never arrives.
+                const outcomes = Promise.allSettled(writes);
+                await Promise.any(
+                  writes.map(async (w) => {
+                    const receipt = await w;
+                    assert.equal(receipt.outcome, "ack");
+                  }),
+                );
+                const outstanding = ids.length - completed;
+                const start = performance.now();
+                await cluster.kill(writer);
+                assert(
+                  outstanding > 0,
+                  "expected pending batches at leader kill",
+                );
+                const [electionMs, short, long, settled] = await Promise.all([
+                  cluster
+                    .writer()
+                    .then(() => Math.round(performance.now() - start)),
+                  recordAfterKill(follower.url, 1, 2500, start),
+                  recordAfterKill(follower.url, 2, 30_000, start),
+                  outcomes,
+                  cluster.destroyDisk(writer),
+                ]);
+                const overlap = await verifyInFlight(
+                  follower.url,
+                  settled,
+                  outstanding,
+                );
+                failover = {
+                  electionMs,
+                  firstSurvivorWriteMs: Math.min(
+                    short.elapsedMs,
+                    long.elapsedMs,
+                  ),
+                  clients: [short, long],
+                  overlap,
+                };
+                return follower.url;
+              },
             });
-            assert(results.verification.passed);
+            assert(results.verification.recoveredStateVerified);
             for (const measurement of results.measurements) {
               const offered = windows
                 .filter((w) => w.concurrency === measurement.concurrency)
@@ -221,13 +311,13 @@ for (const rttMs of [0, 40, 120]) {
                 ),
               }),
             );
-          }
-        },
-        { rttMs },
-      );
-    },
-    15 * 60_000,
-  );
+          },
+          { rttMs },
+        );
+      },
+      15 * 60_000,
+    );
+  }
 }
 
 // Separate the Raft election from an HTTP request already waiting on the old

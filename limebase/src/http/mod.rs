@@ -17,7 +17,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::sql::hrana::{dispatch, sql_error};
+use crate::sql::hrana::{dispatch_at, sql_error};
 use anyhow::Result;
 use axum::{
     Extension, Json, Router,
@@ -197,13 +197,13 @@ async fn pipeline(
     for request in body.requests {
         // The route's observation belongs only to this request's first
         // operation. Even a failed or skipped write consumes it.
-        let response = match (head.take(), request) {
-            (Some(Extension(head)), p::StreamRequest::Execute(q)) => session
-                .execute_at(&app.engine, q.stmt, Some(&head))
-                .await
-                .map(|result| p::StreamResponse::Execute(p::ExecuteStreamResp { result })),
-            (_, request) => dispatch(&app.engine, &mut session, request).await,
-        };
+        let response = dispatch_at(
+            &app.engine,
+            &mut session,
+            request,
+            head.take().map(|Extension(head)| head),
+        )
+        .await;
         results.push(match response {
             Ok(response) => p::StreamResult::Ok { response },
             Err(err) => p::StreamResult::Error {

@@ -237,6 +237,7 @@ function connection(
     usage.httpRequests++;
     usage.requestBytes += bytes;
     let entries: ResponseEntry[];
+    let commitRevision: number | undefined;
     const unconfirmed = (detail = "") =>
       new Unconfirmed(
         `No confirmed ${atomic ? "transaction" : "query"} response${detail}; request was not replayed`,
@@ -265,6 +266,7 @@ function connection(
       if (revision !== null) {
         const value = Number(revision);
         assert(Number.isSafeInteger(value) && value > 0);
+        commitRevision = value;
         lastCommit = Math.max(lastCommit, value);
       }
       entries = JSON.parse(data).results;
@@ -334,7 +336,11 @@ function connection(
         "incomplete transaction",
       );
     }
-    return { results: atomic ? completed.slice(1, -1) : completed, sqlMs };
+    return {
+      results: atomic ? completed.slice(1, -1) : completed,
+      sqlMs,
+      commitRevision,
+    };
   }
   return {
     usage,
@@ -344,6 +350,39 @@ function connection(
       cleanup = true;
     },
   };
+}
+// Use the shopping driver's transaction shape and error classification for the
+// untimed crash probes. Keep ambiguous requests in a separate result category.
+export async function tryLocalTransaction(
+  url: string,
+  token: string,
+  sql: string[],
+) {
+  const target = endpoint(url);
+  assert(isLoopback(target));
+  const db = connection(() => target, defaultLimits, token);
+  try {
+    const { results, commitRevision } = await db.request(
+      sql.map((s) => stmt(s)),
+      true,
+    );
+    assert(results.every((r) => r.affected_row_count === 1));
+    assert(commitRevision, "missing commit receipt");
+    return { outcome: "ack" as const };
+  } catch (err) {
+    if (
+      err instanceof SqlError &&
+      err.safeToRetry &&
+      /^SQLITE_BUSY(?:_.*)?$/.test(err.code)
+    )
+      return { outcome: "rejected" as const };
+    if (
+      err instanceof Unconfirmed ||
+      (err instanceof SqlError && err.code === "COMMIT_OUTCOME_UNKNOWN")
+    )
+      return { outcome: "unknown" as const };
+    throw err;
+  }
 }
 function latency(samples: number[]) {
   if (!samples.length) return null;
@@ -799,6 +838,11 @@ export async function runCommerce({
                           r.results.map((x) => x.affected_row_count),
                           [2, 1, 1, 2],
                         );
+                        if (checkoutWriters)
+                          assert(
+                            r.commitRevision,
+                            "missing quorum write receipt",
+                          );
                         sqlMs = r.sqlMs;
                         break;
                       } catch (e) {

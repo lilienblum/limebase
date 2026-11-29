@@ -76,7 +76,7 @@ impl Disk {
                 last = Some(entry.log_id);
                 let outcome = match entry.payload {
                     EntryPayload::Blank => Outcome::Missing,
-                    EntryPayload::Normal(cmd) => mutate(&tx, index, cmd.resolve()?)?,
+                    EntryPayload::Normal(cmd) => mutate(&tx, entry.log_id, cmd.resolve()?)?,
                     EntryPayload::Membership(membership) => {
                         let membership = Membership::new(last, membership);
                         self.check_membership(&membership)?;

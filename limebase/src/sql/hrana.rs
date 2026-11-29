@@ -30,6 +30,15 @@ pub async fn dispatch(
     s: &mut Session,
     request: p::StreamRequest,
 ) -> Result<p::StreamResponse> {
+    dispatch_at(engine, s, request, None).await
+}
+
+pub(crate) async fn dispatch_at(
+    engine: &Engine,
+    s: &mut Session,
+    request: p::StreamRequest,
+    head: Option<crate::snapshot::RoutedHead>,
+) -> Result<p::StreamResponse> {
     use p::{StreamRequest as Q, StreamResponse as R};
     Ok(match request {
         Q::Close(_) => R::Close(Default::default()),
@@ -37,12 +46,12 @@ pub async fn dispatch(
             is_autocommit: s.autocommit(),
         }),
         Q::Execute(q) => R::Execute(p::ExecuteStreamResp {
-            result: s.execute(engine, q.stmt).await?,
+            result: s.execute_at(engine, q.stmt, head.as_ref()).await?,
         }),
         Q::Batch(q) => {
             let batch = Batch::new(q.batch)?;
             R::Batch(p::BatchStreamResp {
-                result: batch.execute(engine, s).await,
+                result: batch.execute_at(engine, s, head).await,
             })
         }
         Q::StoreSql(q) => {
@@ -266,11 +275,20 @@ impl Batch {
     }
 
     pub async fn execute(self, engine: &Engine, session: &mut Session) -> p::BatchResult {
+        self.execute_at(engine, session, None).await
+    }
+
+    pub(crate) async fn execute_at(
+        self,
+        engine: &Engine,
+        session: &mut Session,
+        head: Option<crate::snapshot::RoutedHead>,
+    ) -> p::BatchResult {
         let steps = if let Some(queue) = &engine.ordered_batches
             && session.autocommit()
             && let Some(commit) = self.groupable_commit()
         {
-            match queue.execute(engine, self, commit).await {
+            match queue.execute(engine, self, commit, head).await {
                 super::ordered::Outcome::Finished(result, receipt) => {
                     if let Some(receipt) = receipt {
                         session.record_commit(receipt);

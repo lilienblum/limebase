@@ -15,6 +15,7 @@ pub(super) const SCAN_WINDOW: u64 = 64;
 #[derive(Clone)]
 pub(crate) struct RoutedHead {
     receipt: Receipt,
+    epoch: Option<Receipt>,
     source: std::sync::Weak<Mutex<History>>,
 }
 
@@ -28,6 +29,18 @@ use crate::{
     replica_seed::ReplicaBase,
     storage::{History, Record},
 };
+
+#[cfg(not(target_arch = "wasm32"))]
+impl RoutedHead {
+    pub(super) fn matches(&self, db: &Database, history: &History) -> bool {
+        self.source
+            .ptr_eq(&std::sync::Arc::downgrade(&db.read_cache))
+            && self.epoch == db.writer_epoch
+            && history
+                .last()
+                .is_some_and(|r| r.receipt == self.receipt && r.epoch == self.epoch)
+    }
+}
 
 impl Database {
     pub(super) fn record_path(&self, revision: u64) -> Path {
@@ -150,6 +163,7 @@ impl Database {
     pub(crate) fn routed_head(&self, receipt: Receipt) -> RoutedHead {
         RoutedHead {
             receipt,
+            epoch: self.writer_epoch,
             source: std::sync::Arc::downgrade(&self.read_cache),
         }
     }
@@ -163,13 +177,7 @@ impl Database {
         let permit = self.admission.clone().read_owned().await;
         let history = {
             let cursor = self.read_cache.lock().unwrap();
-            (head
-                .source
-                .ptr_eq(&std::sync::Arc::downgrade(&self.read_cache))
-                && cursor
-                    .last()
-                    .is_some_and(|r| r.receipt == head.receipt && r.epoch == self.writer_epoch))
-            .then(|| cursor.clone())
+            head.matches(self, &cursor).then(|| cursor.clone())
         };
         // Routing already scanned the authority for this request. A lagging
         // or newly advanced SQL cursor still takes its usual authoritative scan.
@@ -236,6 +244,37 @@ impl Database {
     ) -> Result<(Option<Receipt>, History)> {
         let history = cursor.lock().unwrap().clone();
         self.scan_from(history).await
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) async fn scan_writer_history(&self) -> Result<(Option<Receipt>, History)> {
+        #[cfg(feature = "cluster")]
+        if let Some(raft) = self
+            .quorum_store
+            .as_ref()
+            .and_then(|(store, _)| store.active())
+        {
+            return raft
+                .with_read_view(self.pinned_history_scan(&self.read_cache))
+                .await;
+        }
+        self.scan_history(&self.read_cache).await
+    }
+
+    // Capture both caches synchronously, before opening the redb transaction.
+    // A later confirmed receipt or group location can be absent at the pinned
+    // index, including when a recovery-index lookup probes a noncontiguous slot.
+    #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
+    pub(super) fn pinned_history_scan(
+        &self,
+        cursor: &Mutex<History>,
+    ) -> impl Future<Output = Result<(Option<Receipt>, History)>> + use<> {
+        let history = cursor.lock().unwrap().clone();
+        let db = Self {
+            frozen_groups: Some(self.publications.groups.lock().unwrap().clone()),
+            ..self.clone()
+        };
+        async move { db.scan_from(history).await }
     }
 
     pub(super) async fn scan_from(

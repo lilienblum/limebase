@@ -47,6 +47,13 @@ impl Lease {
     }
 }
 
+#[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
+pub(crate) fn quorum_lease_epoch(bytes: &[u8]) -> Option<Receipt> {
+    (bytes.len() as u64 <= MAX_LEASE_BYTES)
+        .then(|| Lease::decode(bytes).ok().map(|lease| lease.epoch))
+        .flatten()
+}
+
 fn valid_node(node: &str) -> bool {
     !node.trim().is_empty() && node.len() <= 2048
 }
@@ -175,6 +182,31 @@ impl ClusterLeadership {
                 expected: Some(self.epoch),
                 current,
             })
+    }
+
+    // A shared Raft group can validate its SQL grant in the entry that creates
+    // the slot. Independent stores still need their own authoritative check.
+    pub(crate) async fn publication_options(
+        &self,
+        _db: &Database,
+    ) -> Result<object_store::PutOptions> {
+        #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
+        if let Some((coordinator, namespace)) = &self.store.owner.quorum_store
+            && _db
+                .quorum_store
+                .as_ref()
+                .is_some_and(|(store, _)| Arc::ptr_eq(store, coordinator))
+        {
+            let lease: Path = namespace.parts().chain(self.store.path.parts()).collect();
+            let mut options: object_store::PutOptions = PutMode::Create.into();
+            options.extensions.insert(crate::quorum::LeaseGuard {
+                key: lease.to_string(),
+                epoch: self.epoch,
+            });
+            return Ok(options);
+        }
+        self.verify().await?;
+        Ok(PutMode::Create.into())
     }
 
     /// Verify the cluster term against the authoritative store on demand.

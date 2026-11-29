@@ -25,6 +25,8 @@ const LIST_PAGE: usize = 128;
 type LogId = LogIdOf<TypeConfig>;
 type Snapshot = SnapshotOf<TypeConfig, SnapshotFile>;
 
+pub(super) struct ObjectView(redb::ReadOnlyTable<&'static str, (u64, &'static [u8])>);
+
 #[derive(Clone)]
 pub(super) struct Disk {
     db: Arc<Database>,
@@ -153,12 +155,21 @@ impl Disk {
         })
     }
 
+    pub(super) fn object_view(&self) -> Result<ObjectView> {
+        Ok(ObjectView(self.db.begin_read()?.open_table(OBJECTS)?))
+    }
+
     pub(super) fn query(&self, command: &Command) -> Result<Outcome> {
-        let tx = self.db.begin_read()?;
-        let objects = tx.open_table(OBJECTS)?;
+        self.object_view()?.query(command)
+    }
+}
+
+impl ObjectView {
+    pub(super) fn query(&self, command: &Command) -> Result<Outcome> {
+        let objects = &self.0;
         match command {
             Command::ReadPart { key, version, part } => {
-                blob::read_part(&objects, key, *version, *part)
+                blob::read_part(objects, key, *version, *part)
             }
             Command::Get { key } => Ok(match objects.get(key.as_str())? {
                 Some(v) => {
@@ -212,8 +223,24 @@ impl Disk {
     }
 }
 
-fn mutate(tx: &WriteTransaction, index: u64, cmd: Command) -> Result<Outcome> {
+fn mutate(tx: &WriteTransaction, id: LogId, cmd: Command) -> Result<Outcome> {
+    let index = id.index;
     let mut objects = tx.open_table(OBJECTS)?;
+    if let Some(guard) = cmd.lease_guard() {
+        // Validate and publish in the same applied entry. A new leader can
+        // receive a forwarded old request before it has installed its SQL lease.
+        let current = objects.get(guard.key.as_str())?.and_then(|v| {
+            let (version, bytes) = v.value();
+            (version != 0)
+                .then(|| crate::cluster_lease::quorum_lease_epoch(bytes))
+                .flatten()
+        });
+        if current != Some(guard.epoch) || id.leader_id.term != guard.epoch.revision {
+            return Ok(Outcome::LeaseChanged(
+                current.filter(|epoch| epoch.revision == id.leader_id.term),
+            ));
+        }
+    }
     blob::prune(&mut objects, index)?;
     let (key, value, condition) = match cmd {
         Command::Stage { value } => return blob::stage(&mut objects, index, &value),

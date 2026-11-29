@@ -108,7 +108,7 @@ fn decode(db: &Database, start: u64, mut bytes: Bytes) -> Result<Group> {
 
 // Locations bound random access and avoid a backwards walk for the next
 // publication. Neither receipt lookup nor a new scan may trust cached bytes.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Directory {
     recent: VecDeque<(u64, u64)>,
 }
@@ -160,7 +160,7 @@ impl Database {
         // groupings for the same logical revisions.
         let shared = std::ptr::eq(store, self.store.as_ref());
         let (known, successor) = if shared {
-            self.publications.groups.lock().unwrap().location(revision)
+            self.known_group(revision)
         } else {
             (None, false)
         };
@@ -199,6 +199,14 @@ impl Database {
             self.remember_publication(group.start, group.end());
         }
         Ok(found)
+    }
+
+    fn known_group(&self, revision: u64) -> (Option<(u64, u64)>, bool) {
+        #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
+        if let Some(groups) = &self.frozen_groups {
+            return groups.location(revision);
+        }
+        self.publications.groups.lock().unwrap().location(revision)
     }
 
     pub(super) fn remember_publication(&self, start: u64, end: u64) {

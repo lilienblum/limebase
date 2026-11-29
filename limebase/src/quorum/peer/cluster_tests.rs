@@ -170,6 +170,43 @@ async fn pair() -> Result<Pair> {
 }
 
 #[tokio::test]
+async fn one_read_index_pins_all_object_reads_through_a_concurrent_write() -> Result<()> {
+    let group = pair().await?;
+    let leader = &group.leader;
+    let key = "cart-total".to_owned();
+    let get = Command::Get { key: key.clone() };
+    let put = Command::Put {
+        key,
+        condition: Condition::Absent,
+        value: vec![42],
+    };
+    leader
+        .with_read_view(async {
+            assert!(matches!(
+                leader.execute(get.clone()).await.unwrap(),
+                Outcome::Missing
+            ));
+            // A new task represents an independent client, outside the pinned read.
+            let writer = leader.clone();
+            let concurrent = put.clone();
+            let reply = tokio::spawn(async move { writer.execute(concurrent).await })
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(matches!(reply, Outcome::Stored(_)));
+            assert!(matches!(
+                leader.execute(get.clone()).await.unwrap(),
+                Outcome::Missing
+            ));
+            assert!(leader.execute(put).await.is_err());
+            Ok(())
+        })
+        .await?;
+    assert!(matches!(leader.execute(get).await?, Outcome::Object(o) if o.value == [42]));
+    Ok(())
+}
+
+#[tokio::test]
 async fn two_fresh_voters_bootstrap_and_forward_without_the_first_voter() -> Result<()> {
     let group = pair().await?;
     let version = group

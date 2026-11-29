@@ -25,6 +25,7 @@ mod election;
 mod feed_cache;
 mod maintenance;
 mod quorum_store;
+pub(crate) use quorum_store::{LeaseChanged, QuorumStore};
 mod replication;
 mod stream;
 mod transport;
@@ -266,8 +267,7 @@ impl Cluster {
                 let namespace = object_store::path::Path::from("databases").child(
                     name.map_or_else(|| "_".to_owned(), |name| format!("named-{}", name.as_str())),
                 );
-                let store = PrefixStore::new(quorum.clone() as Arc<dyn ObjectStore>, namespace);
-                authority.on_replicated_store(Arc::new(store))
+                authority.on_replicated_store(quorum, namespace)
             }
             None => authority,
         }
@@ -716,12 +716,22 @@ impl Shared {
             .owned_leadership()
             .filter(|lease| lease.epoch() == term)
             .context("node no longer owns this generation")?;
-        let head = tokio::time::timeout(timeout, async {
-            let (_, head) = tokio::try_join!(lease.verify(), db.ownership_head())?;
-            anyhow::Ok(head)
-        })
-        .await
-        .context("writer epoch check timed out")??;
+        let verify = async {
+            if let Some(store) = &self.control().quorum {
+                let node = store.node().await?;
+                let scan = db.pinned_history_scan(&db.epoch_cache);
+                let (_, (_, history)) = node
+                    .with_read_view(async { tokio::try_join!(lease.verify(), scan) })
+                    .await?;
+                Ok::<_, anyhow::Error>(db.remember_ownership(history))
+            } else {
+                let (_, head) = tokio::try_join!(lease.verify(), db.ownership_head())?;
+                Ok(head)
+            }
+        };
+        let head = tokio::time::timeout(timeout, verify)
+            .await
+            .context("writer epoch check timed out")??;
         let (tip, current) = head.context("database has no published writer")?;
         ensure!(current == Some(epoch), "database epoch changed");
         Ok(tip)

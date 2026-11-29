@@ -34,10 +34,17 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const MAILBOX: usize = 256;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct LeaseGuard {
+    pub key: String,
+    pub epoch: crate::Receipt,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Condition {
     Any,
     Absent,
     Version(u64),
+    AbsentWithLease(LeaseGuard),
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -96,8 +103,26 @@ impl fmt::Debug for Command {
 }
 
 impl Command {
-    fn payload_bytes(&self) -> usize {
+    fn lease_guard(&self) -> Option<&LeaseGuard> {
         match self {
+            Self::Put {
+                condition: Condition::AbsentWithLease(guard),
+                ..
+            }
+            | Self::Assemble {
+                condition: Condition::AbsentWithLease(guard),
+                ..
+            }
+            | Self::Delete {
+                condition: Condition::AbsentWithLease(guard),
+                ..
+            } => Some(guard),
+            _ => None,
+        }
+    }
+
+    fn payload_bytes(&self) -> usize {
+        let bytes = match self {
             Self::Stage { value } => value.len(),
             Self::Put { key, value, .. } => key.len() + value.len(),
             Self::Assemble { key, parts, .. } => {
@@ -105,12 +130,24 @@ impl Command {
             }
             Self::Delete { key, .. } | Self::Get { key } | Self::ReadPart { key, .. } => key.len(),
             Self::List { prefix, after } => prefix.len() + after.as_ref().map_or(0, String::len),
-        }
+        };
+        bytes + self.lease_guard().map_or(0, |guard| guard.key.len())
     }
 
     // A deterministic request error must never enter Raft: every voter would
     // otherwise encounter the same invalid operation when replaying its log.
     fn validate(&self) -> Result<()> {
+        if let Some(guard) = self.lease_guard() {
+            ensure!(
+                !guard.key.is_empty()
+                    && guard.key.len() <= 16 * 1024
+                    && !guard.key.starts_with('!')
+                    && guard.epoch.revision > 0
+                    && !guard.epoch.id.is_nil()
+                    && !matches!(self, Self::Delete { .. }),
+                "invalid quorum publication guard"
+            );
+        }
         let key = match self {
             Self::Put { key, value, .. } => {
                 ensure!(value.len() <= driver::MAX_OBJECT, "quorum object too large");
@@ -173,6 +210,7 @@ pub enum Outcome {
     Object(Object),
     Objects { entries: Vec<Meta>, more: bool },
     Deleted,
+    LeaseChanged(Option<crate::Receipt>),
 }
 
 // SQL leases use the numeric Raft term as their fencing token. Each term
@@ -204,6 +242,12 @@ struct Service {
 
 #[derive(Clone)]
 pub struct Quorum(Arc<Service>);
+
+tokio::task_local! {
+    // All reads in one metadata operation see the same applied log prefix.
+    // Bind it to this service instance, including when multiple clusters share a runtime.
+    static READ_VIEW: (Quorum, Arc<disk::ObjectView>);
+}
 
 /// Opening stable state is separate from joining the network. A voter cannot
 /// vote until the deployment registry binds its URL to this disk incarnation.
@@ -378,7 +422,46 @@ impl Quorum {
             .context("unknown quorum voter")
     }
 
+    /// Prove leadership once, then pin the applied state for a multi-object read.
+    /// The scope ends before SQL execution, publication or a later request.
+    pub(crate) async fn with_read_view<T>(
+        &self,
+        read: impl Future<Output = crate::Result<T>>,
+    ) -> crate::Result<T> {
+        let open = async {
+            let permit = self
+                .0
+                .requests
+                .try_acquire()
+                .context("quorum service busy")?;
+            self.0
+                .raft
+                .ensure_linearizable(ReadPolicy::ReadIndex)
+                .await?;
+            let disk = self.0.disk.clone();
+            let view = tokio::task::spawn_blocking(move || disk.object_view()).await??;
+            Ok::<_, anyhow::Error>((permit, view))
+        };
+        let (_permit, view) = tokio::time::timeout(REQUEST_TIMEOUT, open)
+            .await
+            .context("quorum read timed out")
+            .and_then(|result| result)
+            .map_err(|source| object_store::Error::Generic {
+                store: "quorum read",
+                source: source.into(),
+            })?;
+        READ_VIEW.scope((self.clone(), Arc::new(view)), read).await
+    }
+
     pub async fn execute(&self, command: Command) -> Result<Outcome> {
+        if let Some(view) = READ_VIEW
+            .try_with(|(node, view)| Arc::ptr_eq(&self.0, &node.0).then(|| view.clone()))
+            .ok()
+            .flatten()
+        {
+            command.validate()?;
+            return tokio::task::spawn_blocking(move || view.query(&command)).await?;
+        }
         let id = self.leader_id().context("quorum election in progress")?;
         if id == self.node_id() {
             return self.execute_local(command).await;

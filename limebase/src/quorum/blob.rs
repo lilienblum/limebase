@@ -98,7 +98,7 @@ pub(super) fn prune(objects: &mut Objects<'_>, index: u64) -> Result<()> {
 pub(super) fn allows(condition: &Condition, version: Option<u64>) -> bool {
     match condition {
         Condition::Any => true,
-        Condition::Absent => version.is_none(),
+        Condition::Absent | Condition::AbsentWithLease(_) => version.is_none(),
         Condition::Version(expected) => version == Some(*expected),
     }
 }

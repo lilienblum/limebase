@@ -566,7 +566,7 @@ async fn restored_blob_can_claim_pending_parts_and_reclaim_only_unowned_bytes() 
     };
     let run = |index, cmd| -> Result<_> {
         let tx = dst.db.begin_write()?;
-        let out = mutate(&tx, index, cmd)?;
+        let out = mutate(&tx, log_id(1, index), cmd)?;
         tx.commit()?;
         Ok(out)
     };
@@ -637,7 +637,7 @@ fn expired_staging_marker_is_unclaimable_while_waiting_for_reclamation() -> Resu
     let disk = Disk::open(dir.path(), 1, [7; 32], true, 3)?;
     let tx = disk.db.begin_write()?;
     for index in 1..=2 {
-        mutate(&tx, index, Command::Stage { value: vec![5] })?;
+        mutate(&tx, log_id(1, index), Command::Stage { value: vec![5] })?;
     }
     let publish = || Command::Assemble {
         key: "stale".into(),
@@ -645,7 +645,7 @@ fn expired_staging_marker_is_unclaimable_while_waiting_for_reclamation() -> Resu
         parts: vec![2],
     };
     assert!(matches!(
-        mutate(&tx, blob::STAGING_WINDOW + 2, publish())?,
+        mutate(&tx, log_id(1, blob::STAGING_WINDOW + 2), publish())?,
         Outcome::Missing
     ));
     {
@@ -654,10 +654,98 @@ fn expired_staging_marker_is_unclaimable_while_waiting_for_reclamation() -> Resu
         assert!(objects.get("!part/00000000000000000002")?.is_some());
     }
     assert!(matches!(
-        mutate(&tx, blob::STAGING_WINDOW + 3, publish())?,
+        mutate(&tx, log_id(1, blob::STAGING_WINDOW + 3), publish())?,
         Outcome::Missing
     ));
     assert_eq!(tx.open_table(OBJECTS)?.len()?, 0);
     tx.commit()?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn slot_creation_requires_the_applied_sql_lease_and_the_entry_term() -> Result<()> {
+    use crate::quorum::LeaseGuard;
+    use object_store::{ObjectStore, memory::InMemory, path::Path};
+
+    let store = Arc::new(InMemory::new());
+    let db = crate::Database::new(store.clone(), "deployment".into(), [6; 32]);
+    let mut election = crate::ClusterElection::new(
+        &db,
+        db.storage_prefix().clone(),
+        "writer".into(),
+        std::time::Duration::from_secs(30),
+    )?;
+    let epoch = election.tick(true).await?.epoch.unwrap();
+    let path = Path::from("deployment/cluster/v1/lease");
+    let bytes = store.get(&path).await?.bytes().await?;
+    let key = format!("coordination/{path}");
+    let guard = |epoch| {
+        Condition::AbsentWithLease(LeaseGuard {
+            key: key.clone(),
+            epoch,
+        })
+    };
+    let put = |epoch, slot: &str| Command::Put {
+        key: slot.into(),
+        value: vec![7],
+        condition: guard(epoch),
+    };
+    let dir = tempfile::tempdir()?;
+    let disk = Disk::open(dir.path(), 1, [7; 32], true, 3)?;
+    let tx = disk.db.begin_write()?;
+    let run = |term, index, cmd| mutate(&tx, log_id(term, index), cmd);
+    let term = epoch.revision;
+    assert!(matches!(
+        run(term, 1, put(epoch, "a"))?,
+        Outcome::LeaseChanged(None)
+    ));
+    run(
+        term,
+        2,
+        Command::Put {
+            key: key.clone(),
+            value: bytes.to_vec(),
+            condition: Condition::Absent,
+        },
+    )?;
+    let impostor = crate::Receipt {
+        id: Uuid::new_v4(),
+        ..epoch
+    };
+    assert!(
+        matches!(run(term, 3, put(impostor, "a"))?, Outcome::LeaseChanged(Some(e)) if e == epoch)
+    );
+    assert!(matches!(run(term, 4, put(epoch, "a"))?, Outcome::Stored(4)));
+    assert!(matches!(
+        run(term, 5, put(epoch, "a"))?,
+        Outcome::Precondition
+    ));
+
+    // The new leader hasn't installed its SQL lease yet. The old receipt is
+    // still stored, but a newly proposed old-term mutation must fail.
+    assert!(matches!(
+        run(term + 1, 6, put(epoch, "b"))?,
+        Outcome::LeaseChanged(None)
+    ));
+    run(term + 1, 7, Command::Stage { value: vec![9] })?;
+    assert!(matches!(
+        run(
+            term + 1,
+            8,
+            Command::Assemble {
+                key: "c".into(),
+                condition: guard(epoch),
+                parts: vec![7],
+            }
+        )?,
+        Outcome::LeaseChanged(None)
+    ));
+    tx.commit()?;
+    for key in ["b", "c"] {
+        assert!(matches!(
+            disk.query(&Command::Get { key: key.into() })?,
+            Outcome::Missing
+        ));
+    }
     Ok(())
 }

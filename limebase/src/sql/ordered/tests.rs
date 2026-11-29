@@ -327,3 +327,96 @@ async fn an_unpolled_waiter_cannot_hold_a_staged_receipt_indefinitely() -> Resul
     assert_eq!(value(&open(dir.path())?).await?, 2);
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn successor_stages_behind_blocked_flush_and_waits_for_its_result() -> Result<()> {
+    use std::sync::Mutex;
+    use tokio::sync::oneshot;
+
+    for fail_parent in [false, true] {
+        let dir = tempfile::tempdir()?;
+        let mut engine = server(dir.path()).await?;
+        engine.ordered_batches.as_mut().unwrap().staging_budget = Duration::from_secs(1);
+        let db = &engine.db;
+        let segment = db.local_object(&db.record_path(2))?.unwrap().path;
+        let (release, blocked) = std::sync::mpsc::channel();
+        let blocked = Mutex::new(Some(blocked));
+        let entered = Arc::new(tokio::sync::Notify::new());
+        *db.publications.local_sync_probe.lock().unwrap() = Some(Arc::new({
+            let entered = entered.clone();
+            move |path, _| {
+                if path == segment {
+                    if let Some(blocked) = blocked.lock().unwrap().take() {
+                        entered.notify_one();
+                        blocked.recv_timeout(Duration::from_secs(5)).unwrap();
+                    }
+                    if fail_parent {
+                        return Err(std::io::Error::other("blocked parent flush failed"));
+                    }
+                }
+                Ok(())
+            }
+        }));
+        let queue = engine.ordered_batches.as_ref().unwrap().sender(&engine);
+        let issue_ticket = || {
+            let (ticket, admitted) = oneshot::channel();
+            queue.try_send(ticket).unwrap();
+            admitted
+        };
+        let job = |sql| {
+            let batch = plain(sql);
+            let (reply, receive) = oneshot::channel();
+            let job = super::Job {
+                head: None,
+                commit: batch.groupable_commit().unwrap(),
+                batch,
+                reply,
+                publishing: Arc::default(),
+            };
+            (job, receive)
+        };
+        let (parent, mut first) = job("UPDATE counters SET n=n+1");
+        issue_ticket().await?.unwrap().send(parent).ok().unwrap();
+        tokio::time::timeout(Duration::from_secs(3), entered.notified()).await?;
+
+        // The third admission happens only after the second request has staged
+        // successfully against the private n=2. The first flush is still held.
+        let (child, mut second) = job("UPDATE counters SET n=n*10 WHERE n=2");
+        let child_admitted = issue_ticket();
+        let third = issue_ticket();
+        child_admitted.await?.unwrap().send(child).ok().unwrap();
+        let unused = tokio::time::timeout(Duration::from_secs(3), third).await??;
+        drop(unused);
+        assert!(matches!(
+            first.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        assert!(matches!(
+            second.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        assert_eq!(db.read_cache.lock().unwrap().revision(), 1);
+        release.send(())?;
+        let (first, second) = tokio::try_join!(first, second)?;
+        let recovered = open(dir.path())?;
+        if fail_parent {
+            assert!(matches!(first, super::Outcome::Finished(_, None)));
+            assert!(matches!(second, super::Outcome::Direct(_)));
+            assert_eq!(recovered.receipt_at(3).await?, None);
+        } else {
+            for (outcome, revision) in [(first, 2), (second, 3)] {
+                let super::Outcome::Finished(result, Some(receipt)) = outcome else {
+                    panic!("missing acknowledgment for revision {revision}");
+                };
+                assert_eq!(receipt.revision, revision);
+                assert_eq!(
+                    result.step_results[1].as_ref().unwrap().affected_row_count,
+                    1
+                );
+                assert_eq!(recovered.receipt_at(revision).await?, Some(receipt));
+            }
+            assert_eq!(value(&recovered).await?, 20);
+        }
+    }
+    Ok(())
+}

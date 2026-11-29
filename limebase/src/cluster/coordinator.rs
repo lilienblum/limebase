@@ -103,10 +103,7 @@ impl Coordinator {
         );
         let deployment = deployment_prefix.to_string();
         let coordination = quorum.as_ref().map(|store| {
-            authority.on_replicated_store(Arc::new(PrefixStore::new(
-                store.clone() as Arc<dyn ObjectStore>,
-                object_store::path::Path::from("coordination"),
-            )))
+            authority.on_replicated_store(store, object_store::path::Path::from("coordination"))
         });
         let election = ClusterElection::new(
             coordination.as_ref().unwrap_or(authority),

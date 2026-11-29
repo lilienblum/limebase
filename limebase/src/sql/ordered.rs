@@ -28,6 +28,7 @@ pub(super) enum Outcome {
 struct Job {
     batch: Batch,
     commit: usize,
+    head: Option<crate::snapshot::RoutedHead>,
     reply: oneshot::Sender<Outcome>,
     publishing: Arc<Mutex<Option<Receipt>>>,
 }
@@ -80,7 +81,13 @@ impl Queue {
         sender
     }
 
-    pub(super) async fn execute(&self, engine: &Engine, batch: Batch, commit: usize) -> Outcome {
+    pub(super) async fn execute(
+        &self,
+        engine: &Engine,
+        batch: Batch,
+        commit: usize,
+        head: Option<crate::snapshot::RoutedHead>,
+    ) -> Outcome {
         let Ok(place) = engine.batch_waiters.try_acquire() else {
             return Outcome::Busy(batch);
         };
@@ -98,6 +105,7 @@ impl Queue {
         let (reply, response) = oneshot::channel();
         let publishing = Arc::new(Mutex::new(None));
         if let Err(job) = channel.send(Job {
+            head,
             batch,
             commit,
             reply,
@@ -176,83 +184,150 @@ async fn run(
             warm = None;
             continue;
         };
-        let Ok(Some(mut group)) = db.try_publication_group(warm.take()).await else {
+        let Ok(Some(mut group)) = db
+            .try_publication_group(warm.take(), job.head.as_ref())
+            .await
+        else {
             let _ = job.reply.send(Outcome::Direct(job.batch));
             continue;
         };
-        let mut next = Some(job);
-        let mut staged = Vec::new();
-        // Once a member is ready, give queued work a short opportunity to join.
-        // This deadline is cooperative while Turso is executing synchronous SQL.
-        let mut deadline = None;
-        // A failed or abandoned request must not keep the writer turn indefinitely.
-        for index in 0..crate::commit_group::WINDOW {
-            let Some(job) = next.take() else { break };
-            if !job.reply.is_closed() {
-                let stage = job.batch.stage(&mut group, job.commit);
-                let prepared = match deadline {
-                    Some(end) => tokio::time::timeout_at(end, stage)
-                        .await
-                        .ok()
-                        .and_then(Result::ok),
-                    None => stage.await.ok(),
-                };
-                match prepared {
-                    Some((result, receipt)) => staged.push((job, result, receipt)),
-                    None => {
-                        // Nothing from this request has been published. Execute normally
-                        // to preserve SQL error, rollback and open-baton semantics.
-                        let _ = job.reply.send(Outcome::Direct(job.batch));
-                        break;
+        let staged = stage_jobs(&mut group, job, staging_budget, &mut waiting).await;
+        if staged.is_empty() {
+            continue;
+        }
+        let publication = reply_after_publication(group.publish_prefix(), staged);
+        // Overlap at most one successor per writer turn. Other engine paths can
+        // then take their turn, even under sustained ordered-batch traffic.
+        if group.reusable() && !group.is_full() {
+            tokio::pin!(publication);
+            let ticket = tokio::select! {
+                biased;
+                confirmed = &mut publication => {
+                    if confirmed {
+                        warm = group.into_warm();
                     }
+                    continue;
                 }
-            }
-            let end = *deadline.get_or_insert_with(|| tokio::time::Instant::now() + staging_budget);
-            if group.is_full()
-                || index + 1 == crate::commit_group::WINDOW
-                || tokio::time::Instant::now() >= end
-            {
-                break;
-            }
-            let Ok(ticket) = waiting.try_recv() else {
-                break;
+                ticket = waiting.recv() => ticket,
             };
-            next = admit(ticket, end).await;
-        }
-        for (job, _, receipt) in &staged {
-            *job.publishing.lock().unwrap() = Some(*receipt);
-        }
-        let publication = group
-            .publish()
-            .await
-            .map(|snapshot| warm = snapshot)
-            .map_err(Arc::new);
-        for (index, (job, mut result, receipt)) in staged.into_iter().enumerate() {
-            let outcome = match &publication {
-                Ok(()) => Outcome::Finished(result, Some(receipt)),
-                Err(error)
-                    if index > 0
-                        && !matches!(error.as_ref(), crate::Error::OutcomeUnknown { .. }) =>
+            let prepare = async {
+                if let Some(ticket) = ticket
+                    && let Some(job) =
+                        admit(ticket, tokio::time::Instant::now() + staging_budget).await
                 {
-                    // No member was published. Re-evaluate against canonical history so
-                    // this client's result cannot expose an unpublished predecessor.
-                    Outcome::Direct(job.batch)
+                    return stage_jobs(&mut group, job, staging_budget, &mut waiting).await;
                 }
-                Err(error) => {
-                    if index > 0 {
-                        result = empty_result(job.batch.0.steps.len());
-                    }
-                    job.batch.failed_commit(
-                        &mut result,
-                        job.commit,
-                        crate::publication::member_error(error.clone(), receipt),
-                    );
-                    Outcome::Finished(result, None)
-                }
+                Vec::new()
             };
-            let _ = job.reply.send(outcome);
+            let (confirmed, next) = tokio::join!(publication, prepare);
+            if !confirmed {
+                // Their numbered slot was never submitted. Discard every
+                // private result, including row counts based on the lost prefix.
+                for (job, _, _) in next {
+                    let _ = job.reply.send(Outcome::Direct(job.batch));
+                }
+                continue;
+            }
+            if !next.is_empty() && !reply_after_publication(group.publish_prefix(), next).await {
+                continue;
+            }
+            warm = group.into_warm();
+        } else if publication.await {
+            warm = group.into_warm();
         }
     }
+}
+
+type Staged = (Job, p::BatchResult, Receipt);
+
+async fn stage_jobs(
+    group: &mut ExclusiveGroup<'_>,
+    job: Job,
+    staging_budget: Duration,
+    waiting: &mut mpsc::Receiver<Ticket>,
+) -> Vec<Staged> {
+    let mut next = Some(job);
+    let mut staged = Vec::new();
+    // Once a member is ready, give queued work a short opportunity to join.
+    // This deadline is cooperative while Turso is executing synchronous SQL.
+    let mut deadline = None;
+    // A failed or abandoned request must not keep the writer turn indefinitely.
+    for index in 0..crate::commit_group::WINDOW {
+        let Some(job) = next.take() else { break };
+        if !job.reply.is_closed() {
+            let stage = job.batch.stage(group, job.commit);
+            let prepared = match deadline {
+                Some(end) => tokio::time::timeout_at(end, stage)
+                    .await
+                    .ok()
+                    .and_then(Result::ok),
+                None => stage.await.ok(),
+            };
+            match prepared {
+                Some((result, receipt)) => staged.push((job, result, receipt)),
+                None => {
+                    // Nothing from this request has been published. Execute normally
+                    // to preserve SQL error, rollback and open-baton semantics.
+                    let _ = job.reply.send(Outcome::Direct(job.batch));
+                    break;
+                }
+            }
+        }
+        let end = *deadline.get_or_insert_with(|| tokio::time::Instant::now() + staging_budget);
+        if group.is_full()
+            || index + 1 == crate::commit_group::WINDOW
+            || tokio::time::Instant::now() >= end
+        {
+            break;
+        }
+        let Ok(ticket) = waiting.try_recv() else {
+            break;
+        };
+        next = admit(ticket, end).await;
+    }
+    staged
+}
+
+async fn reply_after_publication(
+    publication: impl Future<Output = crate::Result<()>>,
+    staged: Vec<Staged>,
+) -> bool {
+    for (job, _, receipt) in &staged {
+        *job.publishing.lock().unwrap() = Some(*receipt);
+    }
+    let publication = publication.await.map_err(Arc::new);
+    for (index, (job, mut result, receipt)) in staged.into_iter().enumerate() {
+        let outcome = match &publication {
+            Ok(()) => Outcome::Finished(result, Some(receipt)),
+            Err(error)
+                if job.head.is_some() && matches!(error.as_ref(), crate::Error::Conflict(_)) =>
+            {
+                // A commit between routing and SQL won this create. Re-execute
+                // against its canonical result before returning any row counts.
+                Outcome::Direct(job.batch)
+            }
+            Err(error)
+                if index > 0 && !matches!(error.as_ref(), crate::Error::OutcomeUnknown { .. }) =>
+            {
+                // No member was published. Re-evaluate against canonical history so
+                // this client's result cannot expose an unpublished predecessor.
+                Outcome::Direct(job.batch)
+            }
+            Err(error) => {
+                if index > 0 {
+                    result = empty_result(job.batch.0.steps.len());
+                }
+                job.batch.failed_commit(
+                    &mut result,
+                    job.commit,
+                    crate::publication::member_error(error.clone(), receipt),
+                );
+                Outcome::Finished(result, None)
+            }
+        };
+        let _ = job.reply.send(outcome);
+    }
+    publication.is_ok()
 }
 
 fn empty_result(n: usize) -> p::BatchResult {

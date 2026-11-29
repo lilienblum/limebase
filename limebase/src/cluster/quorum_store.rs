@@ -26,7 +26,11 @@ use crate::{
     quorum::{Command, Condition, MAX_PARTS, Outcome, PART_BYTES, Quorum},
 };
 
-pub(super) struct QuorumStore {
+#[derive(Debug, thiserror::Error)]
+#[error("SQL writer no longer owns the quorum lease")]
+pub(crate) struct LeaseChanged(pub Option<crate::Receipt>);
+
+pub(crate) struct QuorumStore {
     raft: OnceCell<(Quorum, Uuid)>,
     root: std::path::PathBuf,
     local: String,
@@ -99,7 +103,7 @@ impl QuorumStore {
         })
     }
 
-    pub(super) fn active(&self) -> Option<&Quorum> {
+    pub(crate) fn active(&self) -> Option<&Quorum> {
         self.raft.get().map(|(node, _)| node)
     }
 
@@ -229,7 +233,11 @@ impl ObjectStore for QuorumStore {
     ) -> Result<PutResult> {
         let condition = match &opts.mode {
             PutMode::Overwrite => Condition::Any,
-            PutMode::Create => Condition::Absent,
+            PutMode::Create => opts
+                .extensions
+                .get::<crate::quorum::LeaseGuard>()
+                .cloned()
+                .map_or(Condition::Absent, Condition::AbsentWithLease),
             PutMode::Update(v) => {
                 Condition::Version(v.e_tag.as_deref().and_then(|s| s.parse().ok()).ok_or_else(
                     || Error::Precondition {
@@ -275,6 +283,10 @@ impl ObjectStore for QuorumStore {
             Outcome::Stored(version) => Ok(PutResult {
                 e_tag: Some(version.to_string()),
                 version: None,
+            }),
+            Outcome::LeaseChanged(current) => Err(Error::Precondition {
+                path: path.to_string(),
+                source: Box::new(LeaseChanged(current)),
             }),
             Outcome::Precondition if opts.mode == PutMode::Create => Err(Error::AlreadyExists {
                 path: path.to_string(),

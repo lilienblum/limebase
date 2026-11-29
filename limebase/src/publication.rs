@@ -2,7 +2,7 @@
 
 use std::sync::atomic::Ordering;
 
-use object_store::{ObjectStore, PutMode};
+use object_store::{ObjectStore, PutMode, PutOptions};
 use sha2::{Digest, Sha256};
 
 use crate::{
@@ -18,13 +18,21 @@ impl Database {
         path: &object_store::path::Path,
         bytes: bytes::Bytes,
     ) -> object_store::Result<()> {
+        self.create_with_options(path, bytes, PutMode::Create.into())
+            .await
+    }
+
+    async fn create_with_options(
+        &self,
+        path: &object_store::path::Path,
+        bytes: bytes::Bytes,
+        options: PutOptions,
+    ) -> object_store::Result<()> {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(object) = self.local_object(path)? {
             return object.create(bytes).await;
         }
-        self.store
-            .put_opts(path, bytes.into(), PutMode::Create.into())
-            .await?;
+        self.store.put_opts(path, bytes.into(), options).await?;
         Ok(())
     }
 
@@ -208,13 +216,24 @@ impl PreparedCommit {
     async fn publish_bytes(&self, last: &PreparedCommit, bytes: &bytes::Bytes) -> Result<()> {
         let db = &self.db;
         let path = db.record_path(self.record.receipt.revision);
-        if let Some(grant) = &db.cluster_leadership {
+        let options = if let Some(grant) = &db.cluster_leadership {
             #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
             db.check_writer_incarnation()?;
-            grant.verify().await?;
-        }
+            grant.publication_options(db).await?
+        } else {
+            PutMode::Create.into()
+        };
         let _attempt = PublicationAttempt(last);
-        if let Err(source) = db.create_immutable(&path, bytes.clone()).await {
+        if let Err(source) = db.create_with_options(&path, bytes.clone(), options).await {
+            #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
+            if let object_store::Error::Precondition { source, .. } = &source
+                && let Some(changed) = source.downcast_ref::<crate::cluster::LeaseChanged>()
+            {
+                return Err(Error::Fenced {
+                    expected: db.cluster_leadership.as_ref().map(|grant| grant.epoch()),
+                    current: changed.0,
+                });
+            }
             let observed = db.store.get(&path).await;
             if let Ok(object) = observed
                 && let Ok(observed) = object.bytes().await

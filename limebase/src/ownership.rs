@@ -1,6 +1,6 @@
 //! Ordered writer ownership. The transfer receipt is the new epoch and a
 //! subsequent transfer creates a fresh one, even when moving back to a node.
-use crate::{Database, PreparedCommit, Receipt, Result};
+use crate::{Database, History, PreparedCommit, Receipt, Result};
 
 impl Database {
     /// Attach an epoch returned by a successful promotion or handoff. Every
@@ -25,9 +25,16 @@ impl Database {
 
     pub(crate) async fn ownership_head(&self) -> Result<Option<(Receipt, Option<Receipt>)>> {
         let (_, history) = self.scan_history(&self.epoch_cache).await?;
+        Ok(self.remember_ownership(history))
+    }
+
+    pub(super) fn remember_ownership(
+        &self,
+        history: History,
+    ) -> Option<(Receipt, Option<Receipt>)> {
         let head = history.last().map(|record| (record.receipt, record.epoch));
         self.epoch_cache.lock().unwrap().remember(history);
-        Ok(head)
+        head
     }
 
     /// Replace a crashed primary or activate fencing on a standalone database.
