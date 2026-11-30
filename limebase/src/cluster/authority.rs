@@ -13,7 +13,7 @@ use std::{
     io::{Read, Write},
     path::{Path, PathBuf},
     sync::{
-        RwLock,
+        Arc, RwLock,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -44,6 +44,8 @@ struct Marker {
     // An authenticated response at the selected URL identified another archive.
     #[serde(default)]
     rejected_primary: bool,
+    #[serde(default)]
+    verified_epoch: u64,
     disk_id: Uuid,
     created_as_writer: bool,
     // Once a handoff involves this disk, its node URL is part of its identity.
@@ -60,6 +62,7 @@ pub(super) struct Authority {
     marker: RwLock<Marker>,
     writer: AtomicBool,
     poisoned: AtomicBool,
+    pub(super) replica_readiness: Arc<crate::replica::ReplicaReadiness>,
 }
 
 fn marker_mac(db: &Database, name: Option<&DatabaseName>) -> Hmac<Sha256> {
@@ -98,6 +101,7 @@ pub(super) fn open(
     let fresh_marker = || Marker {
         location: None,
         rejected_primary: false,
+        verified_epoch: 0,
         disk_id: Uuid::new_v4(),
         created_as_writer: writer,
         node: None,
@@ -160,12 +164,33 @@ pub(super) fn open(
                     .map_or(writer, |l| l.disk == marker.disk_id),
             ),
             poisoned: AtomicBool::new(false),
+            replica_readiness: {
+                let ready = crate::replica::ReplicaReadiness::default();
+                ready
+                    .history_unverified
+                    .store(marker.history_unverified(), Ordering::Release);
+                Arc::new(ready)
+            },
             marker: RwLock::new(marker),
         }),
     ))
 }
 
 impl Marker {
+    fn epoch(&self) -> u64 {
+        let generation = self
+            .grant
+            .as_ref()
+            .map(|g| g.generation)
+            .or_else(|| self.location.as_ref().map(|r| r.generation))
+            .unwrap_or(0);
+        super::discovery::recovery_epoch(generation)
+    }
+
+    fn history_unverified(&self) -> bool {
+        self.rejected_primary || self.epoch() > self.verified_epoch
+    }
+
     fn location(&self) -> Option<Location> {
         self.grant
             .as_ref()
@@ -234,6 +259,7 @@ pub(super) fn prepare_replacement(
     };
     marker.node = Some(primary);
     marker.location = Some(route.clone());
+    marker.verified_epoch = marker.epoch();
     persist(directory, &key, &marker)?;
     Ok(route)
 }
@@ -244,6 +270,31 @@ enum Action {
 }
 
 impl Authority {
+    // Only the full local cursor can clear a recovery fence. A late proof for a
+    // previous selection cannot release the reads of a new generation.
+    pub(super) fn confirm_history(&self, generation: u64) -> Result<()> {
+        if !self
+            .replica_readiness
+            .history_unverified
+            .load(Ordering::Acquire)
+        {
+            return Ok(());
+        }
+        let mut marker = self.marker.write().unwrap();
+        self.check_health()?;
+        if !marker.rejected_primary
+            && marker.epoch() > marker.verified_epoch
+            && marker
+                .location()
+                .is_some_and(|route| route.generation == generation)
+        {
+            let mut next = marker.clone();
+            next.verified_epoch = next.epoch();
+            self.save(&mut marker, next)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn check_health(&self) -> Result<()> {
         ensure!(
             !self.poisoned.load(Ordering::Acquire),
@@ -349,6 +400,21 @@ impl Authority {
         Ok(true)
     }
 
+    pub(super) fn accept_returned_primary(&self, generation: u64) -> Result<bool> {
+        let mut marker = self.marker.write().unwrap();
+        self.check_health()?;
+        if self.is_writer()
+            || !marker.rejected_primary
+            || marker.location().map_or(0, |l| l.generation) != generation
+        {
+            return Ok(false);
+        }
+        let mut next = marker.clone();
+        next.rejected_primary = false;
+        self.save(&mut marker, next)?;
+        Ok(true)
+    }
+
     pub(super) fn relinquish(&self, grant: &WriterGrant) -> Result<()> {
         self.record(grant, Action::Relinquish)
     }
@@ -417,6 +483,8 @@ impl Authority {
         next.location = None;
         next.grant = Some(grant.clone());
         next.rejected_primary = false;
+        // Both handoff participants verified the frozen tip before transfer.
+        next.verified_epoch = next.epoch();
         self.save(&mut marker, next)?;
         self.writer
             .store(grant.target_id == self.id, Ordering::Release);
@@ -429,8 +497,14 @@ impl Authority {
             // next boot re-reads and syncs the actual marker before acting on it.
             self.poisoned.store(true, Ordering::Release);
             self.writer.store(false, Ordering::Release);
+            self.replica_readiness
+                .history_unverified
+                .store(true, Ordering::Release);
             return Err(error.context("persisting writer authority; restart with this disk"));
         }
+        self.replica_readiness
+            .history_unverified
+            .store(next.history_unverified(), Ordering::Release);
         *marker = next;
         Ok(())
     }

@@ -93,7 +93,7 @@ pub(super) fn attach(
     let (_, bucket_reader) = archive.replica_readers(&pages)?;
     let mut local = primary.clone();
     local.read_only = true;
-    local.replica_ready = Some(Default::default());
+    local.replica_ready = Some(authority.replica_readiness.clone());
     let state = Arc::new(Shared {
         #[cfg(feature = "http")]
         replica_session: Default::default(),
@@ -327,9 +327,17 @@ async fn follow_writer(
             }
         }
         if role.rejected_primary {
-            // Only a newer, authenticated selection for this disk's archive
-            // can reopen the replica. A successful selection restarts this role.
-            if let Err(e) = state.discover_primary().await {
+            // Either a signed move or the original primary accepting this exact
+            // disk's cursor can clear an endpoint mismatch. A local fork stays
+            // quarantined by the separate check above.
+            let (discovery, _) = tokio::join!(
+                state.discover_primary(),
+                tokio::time::timeout(
+                    IDLE_INTERVAL,
+                    stream::recheck_returned_primary(&state, &disk, &role)
+                )
+            );
+            if let Err(e) = discovery {
                 disk.warn(
                     module_path!(),
                     format_args!("Looking up the replacement primary: {e:#}"),
@@ -435,6 +443,9 @@ async fn replicate(
             state.bind_session_domain(archive_id)?;
             if let Some(local) = replica.position() {
                 verify_overlap(state, archive, local, through).await?;
+                if through.revision >= local.revision {
+                    state.authority.confirm_history(generation)?;
+                }
             }
             let verifier = replica.replay_verifier();
             {

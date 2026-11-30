@@ -100,6 +100,8 @@ impl Failures {
 #[derive(Default)]
 pub(crate) struct ReplicaReadiness {
     pub(crate) installed: AtomicBool,
+    // A fenced restore can abandon commits that had reached this disk.
+    pub(crate) history_unverified: AtomicBool,
     next_probe: AtomicU64,
     failures: Mutex<Failures>,
 }
@@ -130,8 +132,16 @@ impl Database {
     /// has passed verification since its most recent read failure.
     pub fn replica_available(&self) -> bool {
         self.replica_ready.as_ref().is_some_and(|ready| {
-            ready.installed.load(Ordering::Acquire) && ready.failures.lock().unwrap().is_empty()
+            !ready.history_unverified.load(Ordering::Acquire)
+                && ready.installed.load(Ordering::Acquire)
+                && ready.failures.lock().unwrap().is_empty()
         })
+    }
+
+    pub(crate) fn pending_replica_history(&self) -> bool {
+        self.replica_ready
+            .as_ref()
+            .is_some_and(|ready| ready.history_unverified.load(Ordering::Acquire))
     }
 
     /// Check the local files required by the published snapshot. Healthy

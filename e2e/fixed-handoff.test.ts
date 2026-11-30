@@ -409,6 +409,94 @@ test(
 );
 
 test(
+  "a fenced recovery hides an unarchived replica suffix while its replacement is offline",
+  () =>
+    withArchive(async (env, archive) => {
+      const [a, b, c, d] = nodeAddresses(4);
+      const room = await clusterWorkspace("discard-unarchived", [], env);
+      const primary = await room.startNode(a);
+      const follow = (url: string) => room.startNode(url, { writerUrl: a });
+      let ahead = await follow(b);
+      let matching = await follow(c);
+      await eventually(() =>
+        execute(a, "CREATE TABLE ledger(id INTEGER PRIMARY KEY)"),
+      );
+      const saved = await execute(a, "INSERT INTO ledger VALUES (1)");
+      await waitForArchive(a, Number(saved.revision));
+      for (const node of [b, c]) {
+        await eventually(async () =>
+          assert.equal(await appliedRevision(node), Number(saved.revision)),
+        );
+      }
+      await matching.stop("SIGKILL");
+      archive.access.available = false;
+      const lost = await execute(a, "INSERT INTO ledger VALUES (99)");
+      await eventually(async () =>
+        assert.equal(await appliedRevision(b), Number(lost.revision)),
+      );
+      await expectLedger(b, [1, 99], true);
+      const pinned = await execute(b, "BEGIN", { read: "replica" });
+      assert(pinned.baton);
+      await primary.stop("SIGKILL");
+
+      archive.access.available = true;
+      await room.recover(d, room.nodeDir(d));
+      matching = await follow(c);
+      for (const node of [b, c]) {
+        await eventually(async () =>
+          assert.equal(await advertisedPrimary(node), d),
+        );
+        await eventually(() => expectLedger(node, [1], true));
+      }
+      assert.equal(await appliedRevision(b), null);
+      // The old transaction may still see its own snapshot. Once it ends, a
+      // second query in the same HTTP request must use a verified source.
+      const pipeline = await fetch(b + "/replica/v1/pipeline", {
+        method: "POST",
+        headers: {
+          authorization: "Bearer " + authToken,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          baton: pinned.baton,
+          requests: [
+            "SELECT count(*) FROM ledger",
+            "COMMIT",
+            "SELECT count(*) FROM ledger",
+          ].map((sql) => ({ type: "execute", stmt: { sql } })),
+        }),
+      });
+      assert.equal(pipeline.status, 200);
+      const { results } = await pipeline.json();
+      assert.deepEqual(
+        results.map((entry: { type: string }) => entry.type),
+        ["ok", "ok", "ok"],
+      );
+      assert.equal(results[0].response.result.rows[0][0].value, "2");
+      assert.equal(results[2].response.result.rows[0][0].value, "1");
+      await eventually(async () =>
+        assert.equal(await appliedRevision(c), Number(saved.revision)),
+      );
+      await Promise.all([ahead.stop("SIGKILL"), matching.stop("SIGKILL")]);
+
+      archive.access.available = false;
+      ahead = await follow(b);
+      matching = await follow(c);
+      assert.equal(await advertisedPrimary(b), d);
+      await eventually(() => expectLedger(c, [1], true));
+      assert.equal(await appliedRevision(b), null);
+      // A cached verified archive snapshot is fine. A new read can never expose 99.
+      try {
+        await expectLedger(b, [1], true);
+      } catch (error) {
+        assert.match(String(error), /HTTP 503/);
+      }
+      await Promise.all([ahead.stop("SIGKILL"), matching.stop("SIGKILL")]);
+    }),
+  120_000,
+);
+
+test(
   "replicas rediscover a fenced replacement at a new URL and remember it offline",
   () =>
     withArchive(async (env, archive) => {

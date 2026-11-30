@@ -181,6 +181,13 @@ impl ClusterSql {
                     .is_some_and(|p| p.revision >= revision)
                 {
                     self.cluster.local_database()
+                } else if db.pending_replica_history() {
+                    // The existing transaction owns its snapshot. After COMMIT,
+                    // a second statement in the pipeline must open a verified source.
+                    self.cluster
+                        .open_replica_read(minimum)
+                        .await
+                        .map_or(db, |(db, _)| db)
                 } else {
                     db
                 };

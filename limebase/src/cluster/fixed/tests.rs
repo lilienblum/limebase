@@ -26,6 +26,55 @@ fn a_disk_is_bound_to_its_role_and_database_for_the_lifetime_of_all_handles() ->
     Ok(())
 }
 
+#[tokio::test]
+async fn a_retained_database_handle_cannot_open_a_new_snapshot_across_unverified_recovery()
+-> Result<()> {
+    let root = tempfile::tempdir()?;
+    let bucket = archive("db");
+    let source = archive("db");
+    let writer = Url::parse("http://primary.test/")?;
+    let selected = Url::parse("http://replacement.test/")?;
+    archive::prepare_fixed_writer(&source, &bucket, None, writer.as_str()).await?;
+    let id = archive::fixed_archive_id(&source, None).await?.unwrap();
+    let cluster = Cluster::open_configured(
+        bucket,
+        ClusterConfig::new(Url::parse("http://replica.test/")?, root.path(), "peers")
+            .follow(writer),
+    )?;
+    cluster.stop_workers().await;
+    let state = &cluster.0.state;
+    let handle = cluster.local_database();
+    let mut replica = ReadReplica::resume_cluster(&state.primary, handle.clone()).await?;
+    source
+        .execute("CREATE TABLE t AS SELECT 5 AS n", ())
+        .await?;
+    replica
+        .apply_change(source.change_after(None).await?.unwrap())
+        .await?;
+    let pinned = handle.begin().await?;
+
+    let generation = 1 << 32;
+    state.authority.learn(&discovery::Location {
+        archive: id,
+        disk: Uuid::new_v4(),
+        primary: selected,
+        generation,
+    })?;
+    pinned.run("SELECT n FROM t", ()).await?;
+    assert!(matches!(
+        handle.begin().await,
+        Err(crate::Error::ReplicaWarming)
+    ));
+    state.authority.confirm_history(generation - 1)?;
+    assert!(matches!(
+        handle.begin().await,
+        Err(crate::Error::ReplicaWarming)
+    ));
+    state.authority.confirm_history(generation)?;
+    handle.begin().await?.run("SELECT n FROM t", ()).await?;
+    Ok(())
+}
+
 #[cfg(feature = "http")]
 #[tokio::test]
 async fn only_authenticated_replica_sessions_resolve_to_peers() -> Result<()> {

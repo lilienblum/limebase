@@ -258,8 +258,14 @@ impl Database {
         cache: Option<&ReadCache>,
         foreign_keys: bool,
     ) -> Result<Transaction> {
+        if self.pending_replica_history() {
+            return Err(Error::ReplicaWarming);
+        }
         let source = self.offline_snapshot().await?;
         let result = source.load_snapshot(cache, foreign_keys).await;
+        if self.pending_replica_history() {
+            return Err(Error::ReplicaWarming);
+        }
         if let Some(ready) = &self.replica_ready
             && result
                 .as_ref()

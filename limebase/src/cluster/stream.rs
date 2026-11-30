@@ -135,6 +135,34 @@ pub(super) struct Connection {
     credentials: watch::Receiver<Arc<str>>,
 }
 
+// A 200 stream response means the primary has verified the supplied receipt.
+// Checking only its status would allow a different history at the same URL.
+pub(super) async fn recheck_returned_primary(
+    state: &Shared,
+    disk: &Database,
+    role: &authority::AuthorityState,
+) -> Result<()> {
+    let url = state.database_url(&role.writer);
+    let after = disk.committed_head().await?;
+    let link = connect(state, &url, after).await?;
+    let reply = &link.reader.reply;
+    ensure!(
+        reply.status() == StatusCode::OK,
+        "selected primary has not accepted the replica's history"
+    );
+    let proof = reply
+        .headers()
+        .get(ARCHIVE_PROOF)
+        .context("missing archive proof")?
+        .to_str()?;
+    let id = state.bind_stream(proof).await?;
+    state.check_primary_stream(&url, id, false, reply.headers().get(PRIMARY_LOCATION))?;
+    if state.authority.accept_returned_primary(role.generation)? {
+        state.role_changed.send_replace(());
+    }
+    Ok(())
+}
+
 async fn connect(state: &Shared, url: &Url, after: Option<Receipt>) -> Result<Connection> {
     let mut credentials = state.control().secret.subscribe();
     let token = credentials.borrow_and_update().clone();
@@ -250,9 +278,14 @@ async fn follow_authenticated(
             .context("fixed writer omitted archive identity")?
             .to_str()?;
         let id = state.bind_stream(proof).await?;
-        state.check_primary_stream(url, id, redirect, reply.headers().get(PRIMARY_LOCATION))?;
+        let generation =
+            state.check_primary_stream(url, id, redirect, reply.headers().get(PRIMARY_LOCATION))?;
         if redirect {
             return Ok(());
+        }
+        // The selected primary serves 200 only after checking our exact cursor.
+        if reply.status() == StatusCode::OK {
+            state.authority.confirm_history(generation)?;
         }
     }
     if reply.status() == StatusCode::CONFLICT {

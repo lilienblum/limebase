@@ -11,6 +11,10 @@ pub const PRIMARY_LOCATION: &str = "x-limebase-primary-location";
 const EPOCH: u64 = 1 << 32;
 const LIMIT: usize = 4096;
 
+pub(super) fn recovery_epoch(generation: u64) -> u64 {
+    generation / EPOCH
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub(super) struct Location {
     pub archive: Uuid,
@@ -207,13 +211,13 @@ impl Shared {
         archive_id: Uuid,
         redirect: bool,
         header: Option<&reqwest::header::HeaderValue>,
-    ) -> Result<()> {
+    ) -> Result<u64> {
         let Some(value) = header else {
             ensure!(
                 !redirect && self.authority.location().is_none(),
                 "primary omitted its selected disk identity"
             );
-            return Ok(());
+            return Ok(0);
         };
         ensure!(value.len() <= LIMIT * 2, "oversized primary header");
         let name = self.name.as_ref().map(DatabaseName::as_str);
@@ -227,7 +231,7 @@ impl Shared {
                 self.learn_location(&location, archive_id)?,
                 "redirect does not advance the primary generation"
             );
-            return Ok(());
+            return Ok(location.generation);
         }
         ensure!(
             self.database_url(&location.primary) == *url,
@@ -238,7 +242,7 @@ impl Shared {
             self.authority.location().as_ref() == Some(&location),
             "stream is from a previous primary"
         );
-        Ok(())
+        Ok(location.generation)
     }
 
     fn learn_location(&self, location: &Location, id: Uuid) -> Result<bool> {
