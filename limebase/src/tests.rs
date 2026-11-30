@@ -12,6 +12,18 @@ use std::process::Command;
 
 const KEY: [u8; 32] = [0x5a; 32];
 
+#[cfg(all(not(target_arch = "wasm32"), any(feature = "http", feature = "s3")))]
+pub(crate) async fn wait_for_writer_release(writer: &std::sync::Weak<mvcc::Writer>) {
+    // A commit reply can arrive before its publication worker drops the writer.
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while writer.strong_count() != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("idle writer remained in use after publication");
+}
+
 #[cfg(feature = "s3")]
 fn s3_test_builder() -> AmazonS3Builder {
     use object_store::aws::AmazonS3ConfigKey as Key;

@@ -477,6 +477,8 @@ async fn server_reuses_sequential_writes_and_releases_its_idle_engine() -> Resul
     let open = || Database::new(store.clone(), "warm".into(), [42; 32]).with_paged_checkpoints();
     let db = open();
     let server = Engine::for_server(db.clone());
+    let cache = server.warm_writer.as_ref().unwrap();
+    let cached_writer = || Arc::downgrade(cache.lock().unwrap().writer.as_ref().unwrap());
     let mut client = Session::default();
     db.execute("CREATE TABLE counters(value INTEGER)", ())
         .await?;
@@ -487,23 +489,22 @@ async fn server_reuses_sequential_writes_and_releases_its_idle_engine() -> Resul
             p::Stmt::new("INSERT INTO counters VALUES (0)", false),
         )
         .await?;
-    let first = db.mvcc.lock().await.clone();
-    assert!(first.upgrade().is_some());
+    let first = cached_writer();
     server.sweep_engines();
     client.execute(&server, update.clone()).await?;
     server.sweep_engines();
-    assert!(first.ptr_eq(&*db.mvcc.lock().await));
-    assert!(first.upgrade().is_some());
+    assert!(first.ptr_eq(&cached_writer()));
 
     open().execute("UPDATE counters SET value=40", ()).await?;
     client.execute(&server, update).await?;
-    assert!(first.upgrade().is_none());
-    let latest = db.mvcc.lock().await.clone();
-    assert!(latest.upgrade().is_some());
+    let latest = cached_writer();
+    assert!(!first.ptr_eq(&latest));
+    crate::tests::wait_for_writer_release(&first).await;
     server.sweep_engines();
-    assert!(latest.upgrade().is_some());
+    assert!(latest.ptr_eq(&cached_writer()));
     server.sweep_engines();
-    assert!(latest.upgrade().is_none());
+    assert!(cache.lock().unwrap().writer.is_none());
+    crate::tests::wait_for_writer_release(&latest).await;
     let reader = open().begin().await?;
     let mut rows = reader.query("SELECT value FROM counters", ()).await?;
     assert_eq!(rows.next().await?.unwrap().get::<i64>(0)?, 41);
@@ -541,7 +542,8 @@ async fn warm_cache_budgets_materialized_pages_and_skips_large_full_images() -> 
         }
         tx.rollback().await?;
         drop(permit);
-        assert_eq!(db.mvcc.lock().await.upgrade().is_some(), sparse);
+        let cache = server.warm_writer.as_ref().unwrap();
+        assert_eq!(cache.lock().unwrap().writer.is_some(), sparse);
     }
     Ok(())
 }

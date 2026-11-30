@@ -401,6 +401,7 @@ async fn checkpoint_index_restart_request_counts() -> Result<()> {
     Ok(())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "writes to the configured S3-compatible test bucket"]
 async fn confirmed_local_writes_bound_strong_reads_and_evicted_writer_reopens() -> Result<()> {
@@ -424,8 +425,9 @@ async fn confirmed_local_writes_bound_strong_reads_and_evicted_writer_reopens() 
             .await?;
         tx.commit().await?;
     }
+    let writer = db.mvcc.lock().await.clone();
     drop(pinned);
-    assert!(db.mvcc.lock().await.upgrade().is_none());
+    wait_for_writer_release(&writer).await;
     db.wait_for_index_worker().await;
     assert_eq!(db.read_cache.lock().unwrap().revision(), 96);
     let before = faults.gets.load(Ordering::Relaxed);
