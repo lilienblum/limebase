@@ -143,6 +143,7 @@ pub(super) async fn recheck_returned_primary(
     role: &authority::AuthorityState,
 ) -> Result<()> {
     let url = state.database_url(&role.writer);
+    state.local.drain_replica_appends().await;
     let after = disk.committed_head().await?;
     let link = connect(state, &url, after).await?;
     let reply = &link.reader.reply;
@@ -241,6 +242,7 @@ pub(super) async fn reconnect(state: &Shared, url: &Url) -> Connection {
 pub(super) async fn follow(
     state: &Shared,
     url: &Url,
+    role_generation: u64,
     replica: &mut ReadReplica,
     connection: Option<Connection>,
 ) -> Result<()> {
@@ -256,13 +258,14 @@ pub(super) async fn follow(
     tokio::select! {
         biased;
         _ = credentials.changed() => anyhow::bail!("replication token changed"),
-        result = follow_authenticated(state, url, replica, reader) => result,
+        result = follow_authenticated(state, url, role_generation, replica, reader) => result,
     }
 }
 
 async fn follow_authenticated(
     state: &Shared,
     url: &Url,
+    role_generation: u64,
     replica: &mut ReadReplica,
     mut reader: FrameReader,
 ) -> Result<()> {
@@ -280,7 +283,9 @@ async fn follow_authenticated(
         let id = state.bind_stream(proof).await?;
         let generation =
             state.check_primary_stream(url, id, redirect, reply.headers().get(PRIMARY_LOCATION))?;
-        if redirect {
+        // A new selection restarts this role and drains its pending disk appends
+        // before that role supplies a cursor. This reply still used the old one.
+        if redirect || generation != role_generation {
             return Ok(());
         }
         // The selected primary serves 200 only after checking our exact cursor.

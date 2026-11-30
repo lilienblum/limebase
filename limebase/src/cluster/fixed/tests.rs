@@ -75,6 +75,67 @@ async fn a_retained_database_handle_cannot_open_a_new_snapshot_across_unverified
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fenced_recovery_verifies_the_tip_after_a_cancelled_append_finishes() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let source = archive("db");
+    let cluster = Cluster::open_configured(
+        archive("db"),
+        ClusterConfig::new(Url::parse("http://replica.test/")?, root.path(), "peers")
+            .follow(Url::parse("http://primary.test/")?),
+    )?;
+    cluster.stop_workers().await;
+    let state = &cluster.0.state;
+    let local = cluster.local_database();
+    let mut replica = ReadReplica::resume_cluster(&state.primary, local.clone()).await?;
+    let lost = source.execute("CREATE TABLE abandoned(n)", ()).await?;
+    let change = source.change_after(None).await?.unwrap();
+    let slot = local.local_object(&local.record_path(1))?.unwrap().path;
+    let (entered, wait) = tokio::sync::oneshot::channel();
+    let (release, resume) = std::sync::mpsc::channel();
+    let pause = std::sync::Mutex::new(Some((entered, resume)));
+    *local.publications.local_sync_probe.lock().unwrap() = Some(Arc::new(move |path, _| {
+        if path == slot
+            && let Some((entered, resume)) = pause.lock().unwrap().take()
+        {
+            let _ = entered.send(());
+            resume
+                .recv_timeout(Duration::from_secs(10))
+                .map_err(std::io::Error::other)?;
+        }
+        Ok(())
+    }));
+    let apply = tokio::spawn(async move { replica.apply_change(change).await });
+    tokio::time::timeout(Duration::from_secs(10), wait).await??;
+    apply.abort();
+    assert!(apply.await.unwrap_err().is_cancelled());
+    state.authority.learn(&discovery::Location {
+        archive: Uuid::new_v4(),
+        disk: Uuid::new_v4(),
+        primary: Url::parse("http://restored.test/")?,
+        generation: 1 << 32,
+    })?;
+    let verify = ReadReplica::resume_cluster(&state.primary, local);
+    tokio::pin!(verify);
+    let early = tokio::time::timeout(Duration::from_millis(150), &mut verify).await;
+    release.send(())?;
+    let reopened = match early {
+        Ok(result) => result?,
+        Err(_) => verify.await?,
+    };
+    assert_eq!(
+        reopened.position(),
+        Some(lost),
+        "the cursor omitted a pending append from the retired stream"
+    );
+    let restored = archive("db");
+    assert!(matches!(
+        restored.change_after(reopened.position()).await,
+        Err(crate::Error::Conflict(_))
+    ));
+    Ok(())
+}
+
 #[cfg(feature = "http")]
 #[tokio::test]
 async fn only_authenticated_replica_sessions_resolve_to_peers() -> Result<()> {

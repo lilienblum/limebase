@@ -92,6 +92,7 @@ pub(super) fn attach(
     );
     let (_, bucket_reader) = archive.replica_readers(&pages)?;
     let mut local = primary.clone();
+    local.publication_gate = Some(Default::default());
     local.read_only = true;
     local.replica_ready = Some(authority.replica_readiness.clone());
     let state = Arc::new(Shared {
@@ -402,7 +403,9 @@ async fn replicate(
     let mut connection = None;
     loop {
         let before = replica.position();
-        if let Err(err) = stream::follow(state, primary, replica, connection.take()).await {
+        if let Err(err) =
+            stream::follow(state, primary, generation, replica, connection.take()).await
+        {
             disk.warn(
                 module_path!(),
                 format_args!("Following fixed writer {primary}: {err:#}"),

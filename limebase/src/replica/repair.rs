@@ -9,6 +9,9 @@ use crate::{Database, Error, History, ReadReplica, Record, ReplicaBase, Result};
 
 impl ReadReplica {
     pub(crate) async fn resume_cluster(authority: &Database, local: Database) -> Result<Self> {
+        // A cancelled subscription can leave a detached disk append. Settle
+        // its cursor before the next role verifies the retained journal.
+        local.drain_replica_appends().await;
         local.claim_direct_storage().await?;
         let opened = Self::open(local.clone()).await;
         // A gap ends the ordinary sequential scan. Detect a later local slot

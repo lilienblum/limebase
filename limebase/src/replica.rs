@@ -792,7 +792,11 @@ impl ReadReplica {
                     };
                     match self
                         .db
-                        .create_immutable(&self.db.record_path(start), bytes)
+                        .create_immutable_holding(
+                            &self.db.record_path(start),
+                            bytes,
+                            self.db.publication_permit().await?,
+                        )
                         .await
                     {
                         Ok(()) => {

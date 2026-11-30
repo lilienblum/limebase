@@ -21,7 +21,7 @@ impl Database {
         self.create_immutable_holding(path, bytes, ()).await
     }
 
-    async fn create_immutable_holding(
+    pub(crate) async fn create_immutable_holding(
         &self,
         path: &object_store::path::Path,
         bytes: bytes::Bytes,
@@ -67,6 +67,12 @@ impl Database {
 pub(crate) struct PublicationPause(tokio::sync::OwnedRwLockWriteGuard<bool>);
 
 #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
+type DiskPermit = (
+    tokio::sync::OwnedRwLockReadGuard<bool>,
+    std::sync::Arc<std::fs::File>,
+);
+
+#[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
 impl PublicationPause {
     /// Permanently retire this writer incarnation, including outstanding SQL sessions.
     pub(crate) fn retire(mut self) {
@@ -95,6 +101,31 @@ impl Database {
             return Err(Error::ReadOnly);
         }
         Ok(PublicationPause(pause))
+    }
+
+    pub(crate) async fn publication_permit(&self) -> Result<Option<DiskPermit>> {
+        let Some(gate) = &self.publication_gate else {
+            return Ok(None);
+        };
+        let permit = gate.clone().read_owned().await;
+        if *permit {
+            return Err(Error::ReadOnly);
+        }
+        // Keep the gate and disk lock through the blocking append, even if
+        // the SQL request or the replication stream is cancelled.
+        Ok(Some((
+            permit,
+            self.fixed_disk_lock
+                .as_ref()
+                .expect("gated local disk")
+                .clone(),
+        )))
+    }
+
+    pub(crate) async fn drain_replica_appends(&self) {
+        if let Some(gate) = &self.publication_gate {
+            drop(gate.write().await);
+        }
     }
 }
 
@@ -234,17 +265,7 @@ impl PreparedCommit {
         let db = &self.db;
         let path = db.record_path(self.record.receipt.revision);
         #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
-        let permit = if let Some(gate) = &db.publication_gate {
-            let permit = gate.clone().read_owned().await;
-            if *permit {
-                return Err(Error::ReadOnly);
-            }
-            // A cancelled SQL request can leave its blocking disk append running.
-            // Keep both the handoff permit and the directory lock through that append.
-            Some((permit, db.fixed_disk_lock.clone()))
-        } else {
-            None
-        };
+        let permit = db.publication_permit().await?;
         #[cfg(not(all(feature = "cluster", not(target_arch = "wasm32"))))]
         let permit = ();
         let attempt = PublicationAttempt(last);

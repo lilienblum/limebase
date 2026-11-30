@@ -1,6 +1,7 @@
 import { createClient, type Client, type Transaction } from "@libsql/client";
 import { expect, onTestFinished, test } from "bun:test";
 import {
+  appliedRevision,
   clusterWorkspace,
   execute,
   nodeAddresses,
@@ -357,6 +358,11 @@ test("libSQL client forwards transactions and reads committed data on the replic
   const replica = connect(followerUrl + "/replica/");
   await writer.execute(createNotes);
   await eventually(async () => expect(await bodies(replica)).toEqual([]));
+  const schemaRevision = await eventually(async () => {
+    const tip = await appliedRevision(writerUrl);
+    expect(tip).not.toBeNull();
+    return Number(tip);
+  });
 
   const tx = await follower.transaction("write");
   await tx.execute(insert(1, "committed"));
@@ -380,6 +386,13 @@ test("libSQL client forwards transactions and reads committed data on the replic
     code: "SQLITE_READONLY",
   });
   expect(await bodies(writer)).toEqual(["committed"]);
+  // A cold /replica/ read can be forwarded. Wait for the follower's own
+  // journal to contain the transaction before taking the primary offline.
+  await eventually(async () => {
+    const tip = await appliedRevision(writerUrl);
+    expect(Number(tip)).toBeGreaterThan(schemaRevision);
+    expect(await appliedRevision(followerUrl)).toBe(tip);
+  });
   await primary.stop();
   expect(await bodies(replica)).toEqual(["committed"]);
 }, 60_000);
