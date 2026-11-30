@@ -733,3 +733,154 @@ async fn rejected_returning_value_rolls_back_only_its_statement() -> Result<()> 
     ));
     Ok(())
 }
+
+#[cfg(feature = "http")]
+#[tokio::test]
+async fn sync_push_replay_is_idempotent_and_conflicting_schema_keeps_the_watermark() -> Result<()> {
+    use turso_sync_engine::database_sync_operations::{
+        TURSO_SYNC_CREATE_TABLE, TURSO_SYNC_UPSERT_LAST_CHANGE_ID,
+    };
+    fn push(sql: &[&str], change: i64) -> super::hrana::Batch {
+        let mut statements = vec![
+            p::Stmt::new("BEGIN IMMEDIATE", false),
+            p::Stmt::new(TURSO_SYNC_CREATE_TABLE, false),
+        ];
+        statements.extend(sql.iter().map(|s| p::Stmt::new(*s, false)));
+        let mut progress = p::Stmt::new(TURSO_SYNC_UPSERT_LAST_CHANGE_ID, false);
+        progress.args = vec![
+            p::Value::Text {
+                value: "client".into(),
+            },
+            p::Value::Integer { value: 0 },
+            p::Value::Integer { value: change },
+        ];
+        statements.extend([progress, p::Stmt::new("COMMIT", false)]);
+        super::hrana::Batch::new(p::Batch {
+            steps: statements
+                .into_iter()
+                .enumerate()
+                .map(|(i, stmt)| p::BatchStep {
+                    stmt,
+                    condition: (i > 0).then(|| p::BatchCond::Not {
+                        cond: Box::new(p::BatchCond::IsAutocommit {}),
+                    }),
+                })
+                .collect(),
+            ..Default::default()
+        })
+        .unwrap()
+    }
+    let engine = engine();
+    let mut client = Session::default();
+    for sql in [
+        "CREATE TABLE counter(n INTEGER)",
+        "INSERT INTO counter VALUES (0)",
+    ] {
+        client.execute(&engine, p::Stmt::new(sql, false)).await?;
+    }
+    let increment = "UPDATE counter SET n=n+1";
+    let add = "ALTER TABLE counter ADD COLUMN title TEXT DEFAULT 'ok'";
+    for _ in 0..2 {
+        let reply = push(&[increment, add], 1)
+            .execute(&engine, &mut client)
+            .await;
+        assert!(reply.step_errors.iter().all(Option::is_none));
+    }
+    let reply = push(&[add, increment], 2)
+        .execute(&engine, &mut client)
+        .await;
+    assert!(reply.step_errors.iter().all(Option::is_none));
+    for invalid in ["ALTER TABLE counter ADD COLUMN title INTEGER", "COMMIT"] {
+        let reply = push(&[increment, invalid], 3)
+            .execute(&engine, &mut client)
+            .await;
+        assert!(reply.step_errors.last().unwrap().is_some());
+        assert!(client.autocommit());
+    }
+    let result = client
+        .execute(
+            &engine,
+            p::Stmt::new(
+                "SELECT n, change_id FROM counter,turso_sync_last_change_id",
+                true,
+            ),
+        )
+        .await?;
+    assert!(matches!(
+        &result.rows[0].values[..],
+        [
+            p::Value::Integer { value: 2 },
+            p::Value::Integer { value: 2 }
+        ]
+    ));
+
+    let table = "CREATE TABLE IF NOT EXISTS plans (code TEXT UNIQUE)";
+    let index = "CREATE INDEX IF NOT EXISTS plans_code ON plans(code)";
+    for change in [3, 4] {
+        let reply = push(&[table, index], change)
+            .execute(&engine, &mut client)
+            .await;
+        assert!(
+            reply.step_errors.iter().all(Option::is_none),
+            "{:?}",
+            reply.step_errors
+        );
+    }
+    client
+        .execute(
+            &engine,
+            p::Stmt::new("CREATE TABLE audited (code TEXT, tag TEXT NOT NULL)", false),
+        )
+        .await?;
+    for incompatible in [
+        "CREATE TABLE IF NOT EXISTS plans (code TEXT)",
+        "CREATE UNIQUE INDEX IF NOT EXISTS plans_code ON plans(code)",
+        "CREATE TABLE IF NOT EXISTS audited (code TEXT)",
+    ] {
+        let reply = push(&[increment, incompatible], 5)
+            .execute(&engine, &mut client)
+            .await;
+        assert!(reply.step_errors.last().unwrap().is_some());
+        let result = client
+            .execute(
+                &engine,
+                p::Stmt::new(
+                    "SELECT n, change_id FROM counter,turso_sync_last_change_id",
+                    true,
+                ),
+            )
+            .await?;
+        assert!(matches!(
+            &result.rows[0].values[..],
+            [
+                p::Value::Integer { value: 2 },
+                p::Value::Integer { value: 4 }
+            ]
+        ));
+    }
+
+    // Ordinary Hrana batches retain SQLite's continuation after a statement error.
+    let mut ordinary = batch([
+        "BEGIN IMMEDIATE",
+        increment,
+        "SELECT missing FROM counter",
+        increment,
+        "COMMIT",
+    ]);
+    for step in &mut ordinary.0.steps[1..] {
+        step.condition = Some(p::BatchCond::Not {
+            cond: Box::new(p::BatchCond::IsAutocommit {}),
+        });
+    }
+    let reply = ordinary.execute(&engine, &mut client).await;
+    assert!(reply.step_errors[2].is_some());
+    assert!(reply.step_results[4].is_some());
+    let result = client
+        .execute(&engine, p::Stmt::new("SELECT n FROM counter", true))
+        .await?;
+    assert!(matches!(
+        &result.rows[0].values[..],
+        [p::Value::Integer { value: 4 }]
+    ));
+    Ok(())
+}

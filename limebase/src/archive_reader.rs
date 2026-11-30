@@ -44,11 +44,19 @@ pub(crate) fn receipt_path(db: &Database, revision: u64) -> Path {
         .child(format!("{revision:020}"))
 }
 
-pub(crate) async fn verify_receipt(db: &Database, record: &Record) -> Result<()> {
-    let revision = record.receipt.revision;
+pub(crate) async fn verify_receipt(db: &Database, revision: u64, slot: &[u8]) -> Result<()> {
     let stored = get_small(db, &receipt_path(db, revision)).await?;
+    check_receipt(db, revision, slot, stored)
+}
+
+pub(crate) fn check_receipt(
+    db: &Database,
+    revision: u64,
+    slot: &[u8],
+    stored: Option<Bytes>,
+) -> Result<()> {
     ensure!(
-        stored == Some(signature(db, b"through", &record.encode()?)),
+        stored == Some(signature(db, b"through", slot)),
         "archive receipt mismatch at {revision}"
     );
     Ok(())
@@ -90,16 +98,16 @@ pub(crate) async fn largest_after(db: &Database, prefix: &Path, after: u64) -> R
     }
 }
 
-async fn confirmed_record(db: &Database, revision: u64) -> Result<Record> {
-    let record = db
-        .record(revision)
-        .await?
-        .context("archive is missing its confirmed revision")?;
-    verify_receipt(db, &record).await?;
-    Ok(record)
+async fn confirmed_record(db: &Database, revision: u64) -> Result<(Record, Bytes)> {
+    let marker = receipt_path(db, revision);
+    let (slot, tag) =
+        futures_util::future::join(db.record_bytes(revision), get_small(db, &marker)).await;
+    let slot = slot?.context("archive is missing its confirmed revision")?;
+    check_receipt(db, revision, &slot, tag?)?;
+    Ok((db.decode_record(&slot, revision)?, slot))
 }
 
-async fn read_hint(db: &Database) -> Result<Option<Record>> {
+async fn read_hint(db: &Database) -> Result<Option<(Record, Bytes)>> {
     let Some(bytes) = get_small(db, &archive_path(db).child("tip")).await? else {
         return Ok(None);
     };
@@ -117,6 +125,11 @@ async fn read_hint(db: &Database) -> Result<Option<Record>> {
 // The mutable hint is only a verified lower bound. A delayed PUT from an old
 // writer or a crash between the marker and hint can always leave it behind.
 pub(crate) async fn archive_tip(db: &Database) -> Result<(Option<Record>, u64)> {
+    let (tip, hint) = archive_tip_with_slot(db).await?;
+    Ok((tip.map(|(record, _)| record), hint))
+}
+
+pub(crate) async fn archive_tip_with_slot(db: &Database) -> Result<(Option<(Record, Bytes)>, u64)> {
     let hint = match read_hint(db).await {
         Ok(hint) => hint,
         Err(err) => {
@@ -127,7 +140,7 @@ pub(crate) async fn archive_tip(db: &Database) -> Result<(Option<Record>, u64)> 
             None
         }
     };
-    let after = hint.as_ref().map_or(0, |r| r.receipt.revision);
+    let after = hint.as_ref().map_or(0, |(r, _)| r.receipt.revision);
     let revision = largest_after(db, &archive_path(db).child("through"), after).await?;
     if revision == after {
         Ok((hint, after))
@@ -158,7 +171,7 @@ impl Database {
         tip: &Record,
         mut history: History,
     ) -> Result<Self> {
-        if tip.is_checkpoint() {
+        if tip.is_checkpoint() && history.last() != Some(tip) {
             // The signed tip identifies this entire image, including its range
             // map. Older pages and metadata are not prerequisites for reading it.
             history = crate::History::default();

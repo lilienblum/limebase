@@ -230,7 +230,7 @@ impl Serve {
                 let db = connection.open(name.storage_prefix(&prefix));
                 match &self.writer_url {
                     Some(url) => DatabaseConfig::replica(name.as_str(), db, url.clone()),
-                    None => DatabaseConfig::leader(name.as_str(), db),
+                    None => DatabaseConfig::primary(name.as_str(), db),
                 }
                 .with_peers(self.peers.clone())
             });

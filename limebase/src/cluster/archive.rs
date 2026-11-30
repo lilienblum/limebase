@@ -11,22 +11,25 @@ use bytes::Bytes;
 use object_store::path::Path;
 
 use super::{IDLE_INTERVAL, Shared, TICK};
-use crate::{Database, History, Record, commit_group, storage::Payload};
+use crate::{Database, History, Receipt, Record, commit_group, storage::Payload};
 
 mod backup;
 use backup::BackupRequests;
 pub use backup::BackupResult;
 pub(super) use backup::{BackupHandle, backup_channel};
 mod fixed;
+pub(in crate::cluster) mod prefetch;
+mod read_snapshot;
 #[cfg(feature = "http")]
 pub(super) use fixed::fixed_identity;
 pub(super) use fixed::{
-    WriterArchiveChanged, bind_backup, bind_stream, fixed_archive_id, prepare_fixed_writer,
-    prepare_transferred_writer, restore_fenced_writer, verified_read_tip, verify_stream_proof,
-    writer_proof,
+    WriterArchiveChanged, bind_backup, bind_read_disk, bind_stream, fixed_archive_id,
+    prepare_fixed_writer, prepare_transferred_writer, read_binding, restore_fenced_writer,
+    verified_read_snapshot, verified_read_tip, verify_stream_proof, writer_proof,
 };
+pub(super) use read_snapshot::read_snapshot;
 
-async fn immutable(db: &Database, path: &Path, bytes: Bytes) -> Result<()> {
+pub(super) async fn immutable(db: &Database, path: &Path, bytes: Bytes) -> Result<()> {
     if let Err(error) = db.create_immutable(path, bytes.clone()).await {
         let Ok(existing) = db.store.get(path).await else {
             return Err(error.into());
@@ -40,9 +43,29 @@ async fn immutable(db: &Database, path: &Path, bytes: Bytes) -> Result<()> {
     Ok(())
 }
 
+async fn confirm_slot(db: &Database, revision: u64, slot: &[u8]) -> Result<()> {
+    // Decoding and re-encoding protobuf can discard optional fields or
+    // reorder a valid wire representation. Sign the installed bytes.
+    immutable(
+        db,
+        &receipt_path(db, revision),
+        signature(db, b"through", slot),
+    )
+    .await
+}
+
+#[cfg(test)]
 async fn confirm_receipt(db: &Database, record: &Record) -> Result<()> {
-    let path = receipt_path(db, record.receipt.revision);
-    immutable(db, &path, signature(db, b"through", &record.encode()?)).await
+    let revision = record.receipt.revision;
+    let slot = db
+        .record_bytes(revision)
+        .await?
+        .context("missing fixture slot")?;
+    ensure!(
+        Record::decode(&slot, revision)? == *record,
+        "fixture slot mismatch"
+    );
+    confirm_slot(db, revision, &slot).await
 }
 
 pub(super) async fn verify_local_journal(db: &Database) -> Result<()> {
@@ -63,16 +86,34 @@ pub(super) async fn verify_local_journal(db: &Database) -> Result<()> {
 
 /// Verify a whole physical group before exposing any of its logical records
 /// to a replica. A valid latest receipt cannot hide a missing earlier marker.
-pub(super) async fn confirmed_group_end(db: &Database, revision: u64, through: u64) -> Result<u64> {
+pub(super) async fn confirmed_group(
+    db: &Database,
+    revision: u64,
+    through: u64,
+) -> Result<commit_group::Group> {
     let group = db
         .canonical_group(db.store.as_ref(), revision)
         .await?
         .context("missing confirmed archive group")?;
+    verify_group(db, group, through, None).await
+}
+
+async fn verify_group(
+    db: &Database,
+    group: commit_group::Group,
+    through: u64,
+    end_receipt: Option<Result<Bytes>>,
+) -> Result<commit_group::Group> {
     let end = group.end();
     ensure!(end <= through, "group exceeds confirmed archive watermark");
-    let last = Record::decode(group.member(end)?, end)?;
-    verify_receipt(db, &last).await?;
-    Ok(end)
+    let slot = group.member(end)?;
+    if let Some(stored) = end_receipt {
+        crate::archive_reader::check_receipt(db, end, slot, Some(stored?))?;
+    } else {
+        verify_receipt(db, end, slot).await?;
+    }
+    Record::decode(slot, end)?;
+    Ok(group)
 }
 
 const HINT_INTERVAL: u64 = 256;
@@ -108,7 +149,7 @@ pub(super) async fn copy_next(
     copy_group(src, dst, previous, confirmed_through, CopyMode::Exact).await
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum CopyMode {
     Exact,
     Reconcile,
@@ -126,6 +167,21 @@ async fn copy_group(
         .map_or(0, |r| r.receipt.revision)
         .checked_add(1)
         .context("archive revision overflow")?;
+    let Some(group) = next_group(src, start, mode).await? else {
+        return Ok(None);
+    };
+    Ok(
+        install_group(src, dst, previous, start, &group, confirmed_through, mode)
+            .await?
+            .pop(),
+    )
+}
+
+async fn next_group(
+    src: &Database,
+    start: u64,
+    mode: CopyMode,
+) -> Result<Option<commit_group::Group>> {
     let Some(mut group) = src.canonical_group(src.store.as_ref(), start).await? else {
         return Ok(None);
     };
@@ -144,10 +200,30 @@ async fn copy_group(
             group.slots.extend(successor.slots);
         }
     }
+    Ok(Some(group))
+}
+
+async fn install_group(
+    src: &Database,
+    dst: &Database,
+    previous: Option<&Record>,
+    start: u64,
+    group: &commit_group::Group,
+    confirmed_through: u64,
+    mode: CopyMode,
+) -> Result<Vec<Record>> {
     let mut records = Vec::with_capacity(group.slots.len());
     for revision in start..=group.end() {
         let record = Record::decode(group.member(revision)?, revision)?;
         History::check_successor(records.last().or(previous), &record)?;
+        if revision == start
+            && mode == CopyMode::Reconcile
+            && record.is_checkpoint()
+            && let Some(parent) = previous
+        {
+            src.verify_checkpoint_predecessor(group, parent.receipt)
+                .await?;
+        }
         if let Payload::Patch(patch) = &record.payload {
             patch.verify(src, &record)?;
         }
@@ -161,10 +237,13 @@ async fn copy_group(
             group.end() <= confirmed_through,
             "archive confirmation falls inside a group"
         );
-        verify_receipt(src, records.last().context("empty archive group")?).await?;
+        verify_receipt(src, group.end(), group.member(group.end())?).await?;
     }
     for record in &records {
         if record.inline_payload().is_none() {
+            if mode == CopyMode::Reconcile && dst.restore_archive_image(src, record).await? {
+                continue;
+            }
             let bytes = record.read_verified(src).await?;
             if let Some(map) = record.ranges.as_ref().filter(|m| m.blocks.is_empty()) {
                 ensure!(
@@ -182,10 +261,10 @@ async fn copy_group(
         // writer archived them in a single group. Compare logical records.
         for record in &records {
             let revision = record.receipt.revision;
-            match dst.record(revision).await? {
+            match dst.record_bytes(revision).await? {
                 Some(existing) => {
                     ensure!(
-                        existing == *record,
+                        existing == *group.member(revision)?,
                         "recovered writer differs from archive at revision {revision}"
                     );
                     missing = revision
@@ -211,7 +290,7 @@ async fn copy_group(
         immutable(dst, &dst.canonical_record_path(missing), bytes).await?;
         dst.remember_publication(missing, group.end());
     }
-    Ok(records.pop())
+    Ok(records)
 }
 
 async fn ensure_archive(db: &Database, name: Option<&str>, create: bool) -> Result<()> {
@@ -236,7 +315,7 @@ async fn restore_archive(authority: &Database, archive: &Database) -> Result<Opt
     let confirmed_through = confirmed.as_ref().map_or(0, |r| r.receipt.revision);
     let last_group =
         largest_after(archive, &archive.prefix.child("commits"), confirmed_through).await?;
-    let mut previous = None;
+    let mut previous = prefetch::restore(authority, archive, confirmed_through).await?;
     while let Some(next) = copy_group(
         archive,
         authority,
@@ -387,24 +466,56 @@ async fn publish(
         false,
     )
     .await?;
-    let (mut tip, hint) = archive_tip(archive).await?;
-    if let Some(ref record) = tip {
+    let (confirmed, changes) = tokio::sync::watch::channel(None);
+    let name = state.name.as_ref().map(|name| name.as_str());
+    tokio::select! {
+        result = publish_groups(state, authority, archive, requests, &confirmed) => result,
+        () = read_snapshot::run(authority, archive, id, name, changes) => Ok(()),
+    }
+}
+
+async fn publish_groups(
+    state: &Shared,
+    authority: &Database,
+    archive: &Database,
+    requests: &mut BackupRequests,
+    confirmed: &tokio::sync::watch::Sender<Option<read_snapshot::Confirmed>>,
+) -> Result<()> {
+    let (confirmed_tip, hint) = crate::archive_reader::archive_tip_with_slot(archive).await?;
+    let mut checkpoint: Option<Receipt> = None;
+    let mut tip = if let Some((record, confirmed_slot)) = confirmed_tip {
+        let revision = record.receipt.revision;
         ensure!(
-            authority.record(record.receipt.revision).await?.as_ref() == Some(record),
+            authority.record_bytes(revision).await?.as_ref() == Some(&confirmed_slot),
             "archive diverges from writer history"
         );
         requests.confirm(state, record.receipt.revision);
+        if record.is_checkpoint() {
+            checkpoint = Some(record.receipt);
+        }
+        confirmed.send_replace(Some(read_snapshot::Confirmed {
+            checkpoint,
+            tip: record.receipt,
+        }));
         advance_hint(archive, hint, record.receipt.revision).await;
+        Some(record)
     } else {
         requests.confirm(state, 0);
-    }
+        None
+    };
     {
         // A crash after writing a group can leave its confirmation missing.
         // A manually recovered writer can group those same revisions differently.
         // Keep the existing object and confirm its exact verified contents.
-        while let Some(next) = pending_archive_group(authority, archive, tip.as_ref()).await? {
-            confirm_receipt(archive, &next).await?;
+        while let Some(next) = confirm_pending_group(authority, archive, tip.as_ref()).await? {
             requests.confirm(state, next.receipt.revision);
+            if next.is_checkpoint() {
+                checkpoint = Some(next.receipt);
+            }
+            confirmed.send_replace(Some(read_snapshot::Confirmed {
+                checkpoint,
+                tip: next.receipt,
+            }));
             tip = Some(next);
         }
     }
@@ -419,19 +530,40 @@ async fn publish(
             }
             continue;
         }
-        let next = copy_group(authority, archive, tip.as_ref(), 0, CopyMode::PackBackup)
+        let start = archived
+            .checked_add(1)
+            .context("archive revision overflow")?;
+        let group = next_group(authority, start, CopyMode::PackBackup)
             .await?
             .context("local archive source is missing a committed revision")?;
+        let mut records = install_group(
+            authority,
+            archive,
+            tip.as_ref(),
+            start,
+            &group,
+            0,
+            CopyMode::PackBackup,
+        )
+        .await?;
+        if let Some(base) = records.iter().rev().find(|r| r.is_checkpoint()) {
+            checkpoint = Some(base.receipt);
+        }
+        let next = records.pop().context("empty archive group")?;
         let receipt = next.receipt;
-        confirm_receipt(archive, &next).await?;
+        confirm_slot(archive, receipt.revision, group.member(receipt.revision)?).await?;
         requests.confirm(state, receipt.revision);
+        confirmed.send_replace(Some(read_snapshot::Confirmed {
+            checkpoint,
+            tip: receipt,
+        }));
         let previous = tip.as_ref().map_or(0, |r| r.receipt.revision);
         advance_hint(archive, previous, receipt.revision).await;
         tip = Some(next);
     }
 }
 
-async fn pending_archive_group(
+async fn confirm_pending_group(
     authority: &Database,
     archive: &Database,
     tip: Option<&Record>,
@@ -448,15 +580,17 @@ async fn pending_archive_group(
     };
     let mut previous = tip.cloned();
     for revision in start..=group.end() {
-        let record = Record::decode(group.member(revision)?, revision)?;
+        let slot = group.member(revision)?;
+        let record = Record::decode(slot, revision)?;
         History::check_successor(previous.as_ref(), &record)?;
         ensure!(
-            authority.record(revision).await?.as_ref() == Some(&record),
+            authority.record_bytes(revision).await?.as_ref() == Some(slot),
             "unconfirmed archive group differs from writer at revision {revision}"
         );
         record.read_verified(archive).await?;
         previous = Some(record);
     }
+    confirm_slot(archive, group.end(), group.member(group.end())?).await?;
     Ok(previous)
 }
 
@@ -471,6 +605,48 @@ mod tests {
 
     fn database(store: Arc<dyn ObjectStore>) -> Database {
         Database::new(store, "shop".into(), [19; 32]).with_paged_checkpoints()
+    }
+
+    #[tokio::test]
+    async fn archive_replay_can_publish_inline_prefix_before_fetching_large_payload() -> Result<()>
+    {
+        use crate::replica::ReadReplica;
+
+        let db = database(Arc::new(InMemory::new()));
+        let first = db.execute("CREATE TABLE items(body BLOB)", ()).await?;
+        let small = db.execute("INSERT INTO items VALUES (X'01')", ()).await?;
+        let large = db
+            .execute("INSERT INTO items VALUES (zeroblob(524288))", ())
+            .await?;
+        let record = db.record(large.revision).await?.unwrap();
+        assert!(record.inline_payload().is_none());
+        let group = commit_group::Group {
+            start: small.revision,
+            slots: vec![
+                db.record_bytes(small.revision).await?.unwrap(),
+                db.record_bytes(large.revision).await?.unwrap(),
+            ],
+        };
+        db.store.delete(&record.path(&db.prefix)).await?;
+        let local = database(Arc::new(InMemory::new()));
+        let mut replica = ReadReplica::open(local.clone()).await?;
+        let base = commit_group::Group {
+            start: first.revision,
+            slots: vec![db.record_bytes(first.revision).await?.unwrap()],
+        };
+        replica.apply_archive_batch(&db, &base, &local).await?;
+        assert_eq!(
+            replica.apply_archive_batch(&db, &group, &local).await?,
+            small
+        );
+        assert!(
+            replica
+                .apply_archive_batch(&db, &group, &local)
+                .await
+                .is_err()
+        );
+        assert_eq!(replica.position(), Some(small));
+        Ok(())
     }
 
     #[test]
@@ -746,17 +922,19 @@ mod tests {
                 .is_err()
         );
         assert!(
-            confirmed_group_end(&corrupt, first.receipt.revision, next.receipt.revision)
+            confirmed_group(&corrupt, first.receipt.revision, next.receipt.revision)
                 .await
                 .is_err()
         );
         confirm_receipt(&corrupt, &first).await?;
         assert_eq!(
-            confirmed_group_end(&corrupt, first.receipt.revision, next.receipt.revision).await?,
+            confirmed_group(&corrupt, first.receipt.revision, next.receipt.revision)
+                .await?
+                .end(),
             first.receipt.revision
         );
         assert!(
-            confirmed_group_end(&corrupt, next.receipt.revision, first.receipt.revision)
+            confirmed_group(&corrupt, next.receipt.revision, first.receipt.revision)
                 .await
                 .is_err()
         );

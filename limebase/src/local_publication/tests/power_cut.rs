@@ -16,6 +16,147 @@ struct Disk {
     offline: bool,
 }
 
+#[cfg(feature = "cluster")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retired_segment_survives_power_cuts_at_both_replacement_barriers() -> Result<()> {
+    use crate::{Record, commit_group};
+    use futures_util::TryStreamExt;
+    use object_store::{ObjectStore, memory::InMemory};
+    use uuid::Uuid;
+
+    let archive = Database::new(Arc::new(InMemory::new()), "orders".into(), [8; 32]);
+    let slots: Vec<_> = (1..=257)
+        .map(|revision| {
+            let record = Record {
+                receipt: Receipt {
+                    revision,
+                    id: Uuid::new_v4(),
+                },
+                ranges: None,
+                payload: crate::storage::Payload::Checkpoint,
+                sha256: [7; 32],
+            };
+            Ok((record.receipt, Bytes::from(record.encode()?)))
+        })
+        .collect::<Result<_>>()?;
+    for window in slots[..256].chunks(16) {
+        let start = window[0].0.revision;
+        let group: Vec<_> = window.iter().map(|(_, b)| b.clone()).collect();
+        archive
+            .create_immutable(
+                &archive.record_path(start),
+                commit_group::encode(&archive, start, &group)?,
+            )
+            .await?;
+    }
+    let open = |path: &Path| -> Result<Database> {
+        let db = Database::new_local(
+            Arc::new(open_local_store(path)?),
+            archive.prefix.clone(),
+            archive.key,
+        );
+        db.set_journal_archive(&archive)?;
+        Ok(db)
+    };
+    for cut in ["staged inode", "segment directory", "after cleanup"] {
+        let live = tempfile::tempdir()?;
+        let root = live.path().canonicalize()?;
+        let inode = fs::metadata(&root)?.ino();
+        let db = open(&root)?;
+        let disk = Arc::new(Mutex::new(Disk::default()));
+        *db.publications.local_sync_probe.lock().unwrap() = Some(Arc::new({
+            let disk = disk.clone();
+            move |p, f| disk.lock().unwrap().barrier(p, f)
+        }));
+        // Local and archive pack the same receipts at different boundaries.
+        for group in slots.chunks(8) {
+            let start = group[0].0.revision;
+            let entries: Vec<_> = group.iter().map(|(_, b)| b.clone()).collect();
+            let frame = if entries.len() == 1 {
+                entries[0].clone()
+            } else {
+                commit_group::encode(&db, start, &entries)?
+            };
+            db.create_immutable(&db.record_path(start), frame).await?;
+        }
+        wait_for_preparation(&db).await;
+        let first = db.local_object(&db.record_path(1))?.unwrap().path;
+        let first_size = fs::metadata(&first)?.len();
+        let original = db.store.get(&db.record_path(9)).await?.bytes().await?;
+        let before: Vec<_> = db
+            .store
+            .list(Some(&db.prefix.child("commits")))
+            .try_collect()
+            .await?;
+        disk.lock().unwrap().cut_at = match cut {
+            "staged inode" => Some(first.clone()),
+            "segment directory" => first.parent().map(Path::to_owned),
+            _ => None,
+        };
+        let compacted = db.reclaim_journal_segment(1, slots[256].0).await.is_ok();
+        assert_eq!(compacted, cut == "after cleanup");
+        let recovered = tempfile::tempdir()?;
+        disk.lock()
+            .unwrap()
+            .restore_directory(inode, recovered.path())?;
+        let cold = open(recovered.path())?;
+        let size = fs::metadata(cold.local_object(&cold.record_path(1))?.unwrap().path)?.len();
+        if compacted {
+            assert!(size < first_size / 8);
+        } else {
+            assert_eq!(size, first_size);
+        }
+        assert_eq!(
+            cold.store.get(&cold.record_path(9)).await?.bytes().await?,
+            original
+        );
+        assert_eq!(cold.stored_receipt_at(256).await?, Some(slots[255].0));
+        assert_eq!(cold.stored_receipt_at(257).await?, Some(slots[256].0));
+        cold.reclaim_journal_segment(1, slots[256].0).await?;
+        assert_eq!(cold.first_live_journal_segment().await?, Some(257));
+        let mut positions: Vec<_> = cold
+            .store
+            .list(Some(&cold.prefix.child("commits")))
+            .try_collect()
+            .await?;
+        positions.sort_by(|a, b| a.location.cmp(&b.location));
+        let mut expected = before;
+        expected.sort_by(|a, b| a.location.cmp(&b.location));
+        assert_eq!(positions, expected);
+        assert!(matches!(
+            cold.create_immutable(&cold.record_path(255), slots[254].1.clone())
+                .await,
+            Err(object_store::Error::AlreadyExists { .. })
+        ));
+
+        // A missing archived group is a storage fault. The local index can
+        // still resolve all receipt IDs, including members inside a group.
+        if compacted {
+            archive.store.delete(&archive.record_path(1)).await?;
+            assert_eq!(cold.stored_receipt_at(13).await?, Some(slots[12].0));
+            assert!(matches!(
+                cold.store.get(&cold.record_path(9)).await,
+                Err(object_store::Error::Generic { .. })
+            ));
+            assert!(cold.store.head(&cold.record_path(9)).await.is_ok());
+            let mut fork: Vec<_> = slots[..16].iter().map(|(_, bytes)| bytes.clone()).collect();
+            let mut other = Record::decode(&fork[12], 13)?;
+            other.receipt.id = Uuid::new_v4();
+            fork[12] = other.encode()?.into();
+            archive
+                .create_immutable(
+                    &archive.record_path(1),
+                    commit_group::encode(&archive, 1, &fork)?,
+                )
+                .await?;
+            let error = cold.store.get(&cold.record_path(9)).await.unwrap_err();
+            assert!(error.to_string().contains("disagrees at revision 9"));
+            assert_eq!(cold.stored_receipt_at(13).await?, Some(slots[12].0));
+        }
+    }
+    Ok(())
+}
+
 impl Disk {
     fn barrier(&mut self, path: &Path, file: &File) -> io::Result<()> {
         if self.offline || self.cut_at.as_deref() == Some(path) {

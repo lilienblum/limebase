@@ -279,3 +279,37 @@ async fn coalesced_index_reuses_groups_after_the_writer_compacted_its_suffix() -
     assert!(latest.pack_digests().any(|digest| digest == retained));
     Ok(())
 }
+
+#[cfg(feature = "cluster")]
+#[tokio::test]
+async fn archive_read_snapshot_bounds_its_inline_map_without_spilling_to_packs() -> Result<()> {
+    let db = Database::new(Arc::new(InMemory::new()), Path::from("shop"), [42; 32]);
+    let limit = RecoveryIndex::ARCHIVE_INLINE_EXTENTS as u64;
+    let len = (limit + 1) * RANGE;
+    let mut base = record(1, Payload::Checkpoint);
+    base.ranges = Some(crate::patch::manifest_from_hashes(
+        &db,
+        &base,
+        len,
+        &vec![2; 32 * len.div_ceil(crate::patch::CHECKPOINT_RANGE) as usize],
+    ));
+    for changed in [655, limit, limit + 1] {
+        let mut history = History::default();
+        let tip = patch(&db, 2, (0..changed).collect(), len, len);
+        history.push(base.clone())?;
+        history.push(tip.clone())?;
+        let root = history.inline_recovery_index(&db).await?;
+        if changed > limit {
+            assert!(root.is_none());
+            continue;
+        }
+        let root = root.unwrap();
+        assert!(RecoveryIndex::decode(root.clone(), &db).is_err());
+        let read = RecoveryIndex::decode_archive(root, &db)?;
+        assert_eq!(read.pack_digests().count(), 0);
+        let history = read.into_history(&tip, base.clone(), &db)?;
+        assert_eq!(history.range_owner(changed - 1), Some(tip.receipt));
+        assert_eq!(history.range_owner(changed), Some(base.receipt));
+    }
+    Ok(())
+}

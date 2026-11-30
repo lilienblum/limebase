@@ -94,6 +94,22 @@ impl Database {
     }
 
     pub(crate) async fn stored_receipt_at(&self, revision: u64) -> Result<Option<Receipt>> {
+        // A segment can switch from live frames to a receipt index during
+        // this lookup. Keep its representation stable until confirmation.
+        #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
+        let _slot =
+            crate::local_publication::JournalPin::new(self, revision.saturating_sub(1), revision);
+        #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
+        if self.publications.journal_archive.get().is_some()
+            && (self.retention_checkpoint.is_none()
+                || self
+                    .retention_receipt()
+                    .await?
+                    .is_some_and(|checkpoint| revision < checkpoint.revision))
+            && let Some(receipt) = self.retired_journal_receipt(revision).await?
+        {
+            return Ok(Some(receipt));
+        }
         let Some(group) = self.record_group(revision).await? else {
             return Ok(None);
         };
@@ -108,6 +124,24 @@ impl Database {
         self.open_with_cache(None, false).await
     }
 
+    /// Protect selection of a live history until its engine has pinned the
+    /// exact page sources. Segments below the current verified image can still
+    /// be retired while SQL opens. Select or rebase the history *after* this pin.
+    #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
+    pub(crate) async fn pin_snapshot_open(
+        &self,
+    ) -> Result<Option<crate::local_publication::JournalPin>> {
+        if self.retention_checkpoint.is_none() {
+            return Ok(None);
+        }
+        let floor = self.retention_receipt().await?.map_or(0, |r| r.revision);
+        Ok(crate::local_publication::JournalPin::new(
+            self,
+            floor,
+            u64::MAX,
+        ))
+    }
+
     #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
     pub(crate) async fn committed_head(&self) -> Result<Option<Receipt>> {
         if self.read_only
@@ -115,6 +149,7 @@ impl Database {
         {
             return Ok(history.last().map(|record| record.receipt));
         }
+        let _opening = self.pin_snapshot_open().await?;
         let (_, history) = self.scan_history(&self.head_cache).await?;
         let head = history.last().map(|record| record.receipt);
         self.head_cache.lock().unwrap().remember(history);
@@ -137,17 +172,88 @@ impl Database {
         }
         // The mirror verifies and installs each revision before announcing its
         // receipt. At that exact position its history is already a pinned read.
+        let _opening = self.pin_snapshot_open().await?;
         let mut reader = self.clone();
-        {
-            let history = self.read_cache.lock().unwrap();
-            if history.last().is_some_and(|r| r.receipt == position) {
-                reader.pinned_history = Some(std::sync::Arc::new(history.clone()));
-            }
+        let mut history = self.read_cache.lock().unwrap().clone();
+        if self.refresh_live_history(&mut history).await? {
+            self.read_cache.lock().unwrap().remember(history.clone());
         }
-        reader.begin_cached_read(cache).await
+        if history
+            .last()
+            .is_some_and(|r| r.receipt == position || r.receipt.revision > position.revision)
+        {
+            reader.pinned_history = Some(std::sync::Arc::new(history));
+        }
+        reader.open_sql_snapshot(Some(cache), false).await
+    }
+
+    #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
+    pub(crate) async fn refresh_live_history(&self, history: &mut History) -> Result<bool> {
+        let Some(base) = self.retention_base().await? else {
+            return Ok(false);
+        };
+        if base.receipt.revision > history.revision() {
+            // This node already verified a newer position than the caller sampled.
+            *history = History::from_retention(base)?;
+            return Ok(true);
+        }
+        self.rebase_from_checkpoint(history, base).await
+    }
+
+    /// Keep the reader's exact tip while switching its page sources to the
+    /// verified image. An idle replica may never receive another publication.
+    #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
+    pub(crate) async fn rebase_retained_history(&self, history: &mut History) -> Result<bool> {
+        let Some(base) = self.retention_base().await? else {
+            return Ok(false);
+        };
+        self.rebase_from_checkpoint(history, base).await
+    }
+
+    #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
+    async fn rebase_from_checkpoint(
+        &self,
+        history: &mut History,
+        base: std::sync::Arc<Record>,
+    ) -> Result<bool> {
+        let tip = history.last().map(|r| r.receipt);
+        if base.receipt.revision > history.revision()
+            || history
+                .checkpoint_receipt()
+                .is_some_and(|old| old.revision >= base.receipt.revision)
+        {
+            return Ok(false);
+        }
+        let mut rebased = History::from_retention(base)?;
+        self.scan_through(&mut rebased, history.revision()).await?;
+        if rebased.last().map(|r| r.receipt) != tip {
+            return Err(Error::Invalid(
+                "checkpoint differs from the applied history".into(),
+            ));
+        }
+        *history = rebased;
+        Ok(true)
     }
 
     pub(crate) async fn open_with_cache(
+        &self,
+        cache: Option<&ReadCache>,
+        foreign_keys: bool,
+    ) -> Result<Transaction> {
+        #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
+        let _opening = if let Some(history) = self.pinned_history.as_ref() {
+            crate::local_publication::JournalPin::new(
+                self,
+                history.checkpoint_receipt().map_or(0, |r| r.revision),
+                history.revision(),
+            )
+        } else {
+            self.pin_snapshot_open().await?
+        };
+        self.open_sql_snapshot(cache, foreign_keys).await
+    }
+
+    async fn open_sql_snapshot(
         &self,
         cache: Option<&ReadCache>,
         foreign_keys: bool,
@@ -217,6 +323,17 @@ impl Database {
         &self,
         mut history: History,
     ) -> Result<(Option<Receipt>, History)> {
+        #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
+        if self.retention_checkpoint.is_some()
+            && let Some(anchor) = self.retention_base().await?
+            && history
+                .checkpoint_receipt()
+                .is_none_or(|old| old.revision < anchor.receipt.revision)
+        {
+            // The sealed tail from this physical image can be replayed wholly
+            // from disk, even during an archive outage and with all hints lost.
+            history = History::from_retention(anchor)?;
+        }
         if history.last().is_none() {
             if let Some(base) = self.replica_base.get().filter(|b| b.indexed) {
                 history = self.read_recovery_index(&base.index_path(self)).await?;

@@ -119,7 +119,7 @@ export async function measureBucket(
       if (emptyDisk) await cluster.recover(writer, cwd);
       const node = await cluster.startNode(writer, { cwd });
       await eventually(async () => {
-        assert.equal((await fetch(node.url + "/ready/leader")).status, 204);
+        assert.equal((await fetch(node.url + "/ready/primary")).status, 204);
       }, 120_000);
       return node;
     },

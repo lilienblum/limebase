@@ -445,3 +445,293 @@ async fn authenticated_changes_resume_after_partial_delivery() -> Result<()> {
     assert!(matches!(tx.commit().await, Err(Error::ReadOnly)));
     Ok(())
 }
+
+#[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
+#[tokio::test]
+async fn regrouped_retries_keep_every_verified_receipt() -> Result<()> {
+    let source = db("regroup", 3).with_paged_checkpoints();
+    let first = source.execute("CREATE TABLE counts(n INTEGER)", ()).await?;
+    let disk = db("regroup", 3).with_paged_checkpoints();
+    let mut installed = ReadReplica::open(disk.clone()).await?;
+    installed.apply(frame(&source, None).await?).await?;
+    // The second handle represents a caller cancelled just before a group
+    // append completed. Its transport still starts from the previous receipt.
+    let mut retry = ReadReplica::open(disk.clone()).await?;
+    let mut receipts = vec![first];
+    let mut frames = Vec::new();
+    for n in 1..=6 {
+        let after = receipts.last().copied();
+        receipts.push(source.execute("INSERT INTO counts VALUES (?)", [n]).await?);
+        frames.push(frame(&source, after).await?);
+    }
+    let received = |start: usize, end: usize| {
+        (start..end)
+            .map(|i| VerifiedChange::from_frame(&disk, Some(receipts[i]), frames[i].clone()))
+            .collect::<Result<Vec<_>>>()
+    };
+
+    // A damaged later payload leaves the entire staged interval unexposed.
+    let mut bad = received(0, 3)?;
+    bad[2].payload = Bytes::from_static(b"damaged");
+    assert!(installed.apply_verified(bad, None).await.is_err());
+    assert_eq!(installed.position(), Some(first));
+    assert!(disk.record(first.revision + 1).await?.is_none());
+
+    installed.apply_verified(received(0, 4)?, None).await?;
+    // Retry only one, then a batch spanning the middle of the old physical
+    // group and two new revisions. The disk holds exactly two groups.
+    assert_eq!(retry.apply(frames[0].clone()).await?, receipts[1]);
+    assert_eq!(
+        retry.apply_verified(received(1, 6)?, None).await?,
+        receipts[6]
+    );
+    let reopened = ReadReplica::open(disk.clone()).await?;
+    assert_eq!(reopened.position(), Some(receipts[6]));
+    let first_group = disk
+        .physical_group(disk.store.as_ref(), receipts[1].revision)
+        .await?
+        .unwrap();
+    let second_group = disk
+        .physical_group(disk.store.as_ref(), receipts[5].revision)
+        .await?
+        .unwrap();
+    assert_eq!(first_group.end(), receipts[4].revision);
+    assert_eq!(second_group.end(), receipts[6].revision);
+    let local = ReadReplica::local_handle(&source, disk.store.clone()).with_paged_checkpoints();
+    let _ = ReadReplica::resume_for(&source, local.clone()).await?;
+    local.check_replica_storage(receipts[6]).await?;
+    for receipt in receipts {
+        assert_eq!(disk.receipt_at(receipt.revision).await?, Some(receipt));
+    }
+    Ok(())
+}
+
+#[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn post_seed_group_survives_directory_eviction_and_reopen() -> Result<()> {
+    let source = db("seed-window", 3).with_paged_checkpoints();
+    source.execute("CREATE TABLE notes(n INTEGER)", ()).await?;
+    let seed = source
+        .execute("CREATE TABLE counter(n INTEGER)", ())
+        .await?;
+    let store = Arc::new(InMemory::new());
+    let local = || ReadReplica::on_demand_handle(&source, store.clone()).with_read_cache_bytes(0);
+    let mut replica = ReadReplica::resume_for(&source, local()).await?;
+    assert_eq!(replica.seed_from(&source).await?, Some(seed));
+
+    let mut after = seed;
+    let mut batch = Vec::new();
+    let mut receipts = Vec::new();
+    for sql in [
+        "INSERT INTO notes VALUES (1)",
+        "INSERT INTO notes VALUES (2)",
+        "INSERT INTO counter VALUES (0)",
+    ] {
+        let tip = source.execute(sql, ()).await?;
+        batch.push(VerifiedChange::from_frame(
+            replica.database(),
+            Some(after),
+            frame(&source, Some(after)).await?,
+        )?);
+        receipts.push(tip);
+        after = tip;
+    }
+    replica.apply_verified(batch, None).await?;
+    let interior = receipts[1];
+    // Single publications in the same local journal evict its early group.
+    for _ in 0..=crate::commit_group::WINDOW * 2 {
+        let tip = source.execute("UPDATE counter SET n=n+1", ()).await?;
+        replica.apply(frame(&source, Some(after)).await?).await?;
+        after = tip;
+    }
+    assert!(
+        replica
+            .database()
+            .known_group(interior.revision)
+            .0
+            .is_none()
+    );
+    assert_eq!(
+        replica.database().receipt_at(interior.revision).await?,
+        Some(interior)
+    );
+    drop(replica);
+
+    let replica = ReadReplica::resume_for(&source, local()).await?;
+    assert_eq!(replica.position(), Some(after));
+    let cached = source.clone().with_replica_cache(replica.database())?;
+    let group = cached
+        .canonical_group(replica.database().store.as_ref(), interior.revision)
+        .await?
+        .unwrap();
+    assert_eq!(
+        (group.start, group.end()),
+        (receipts[0].revision, receipts[2].revision)
+    );
+    assert_eq!(cached.receipt_at(interior.revision).await?, Some(interior));
+    let tx = replica.database().begin().await?;
+    let mut rows = tx.query("SELECT sum(n) FROM notes", ()).await?;
+    assert_eq!(rows.next().await?.unwrap().get::<i64>(0)?, 3);
+    Ok(())
+}
+
+#[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_group_can_verify_prior_inline_schema_pages_with_the_cache_disabled() -> Result<()> {
+    let source = db("private-pages", 3).with_paged_checkpoints();
+    let tx = source.begin().await?;
+    tx.execute("CREATE TABLE inventory(n INTEGER)", ()).await?;
+    tx.execute("INSERT INTO inventory VALUES (0)", ()).await?;
+    // A schema spanning multiple pages lets DDL touch a leaf that a later
+    // update omits. Reading sqlite_schema still needs that unpublished leaf.
+    for i in 0..50 {
+        tx.execute(
+            &format!("CREATE TABLE t{i}(v TEXT DEFAULT '{}')", "a".repeat(480)),
+            (),
+        )
+        .await?;
+    }
+    let base = tx.commit().await?;
+    let ddl = source.execute("CREATE TABLE new_table(v TEXT)", ()).await?;
+    let tip = source.execute("UPDATE inventory SET n=7", ()).await?;
+    let disk = db("private-pages", 3)
+        .with_paged_checkpoints()
+        .with_read_cache_bytes(0);
+    let mut replica = ReadReplica::open(disk.clone()).await?;
+    replica.apply(frame(&source, None).await?).await?;
+    let first = VerifiedChange::from_frame(&disk, Some(base), frame(&source, Some(base)).await?)?;
+    assert!(first.record.inline_payload().is_some());
+    let second = VerifiedChange::from_frame(&disk, Some(ddl), frame(&source, Some(ddl)).await?)?;
+    let verifier = replica.replay_verifier();
+    assert!(verifier.snapshot_ranges.is_none());
+    assert_eq!(
+        replica
+            .apply_verified(vec![first, second], Some(&verifier))
+            .await?,
+        tip
+    );
+    let read = replica.database().begin().await?;
+    let mut rows = read.query("SELECT n FROM inventory", ()).await?;
+    assert_eq!(rows.next().await?.unwrap().get::<i64>(0)?, 7);
+    Ok(())
+}
+
+#[cfg(feature = "cluster")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replica_rejects_an_unreadable_intermediate_snapshot_even_if_the_next_repairs_it()
+-> Result<()> {
+    let writer = db("inventory", 4).with_paged_checkpoints();
+    let base = writer.execute("CREATE TABLE stock(id INTEGER)", ()).await?;
+    let disk = db("inventory", 4).with_paged_checkpoints();
+    let mut replica = ReadReplica::open(disk.clone()).await?;
+    replica.apply(frame(&writer, None).await?).await?;
+
+    let mut after = Some(base);
+    let mut changes = Vec::new();
+    for version in 1..=5 {
+        let next = writer
+            .execute(&format!("PRAGMA user_version = {version}"), ())
+            .await?;
+        let mut record = writer.record(next.revision).await?.unwrap();
+        let crate::storage::Payload::Patch(mut patch) = record.payload.clone() else {
+            panic!("expected a page patch");
+        };
+        assert_eq!(patch.indices.first(), Some(&0));
+        if version == 2 {
+            // Valid transport and patch signatures around a broken encrypted schema page.
+            // The following genuine patch replaces the same page, so checking only
+            // the last revision would accept this group.
+            let mut payload = patch.inline.as_ref().unwrap().to_vec();
+            let page = crate::patch::RANGE as usize;
+            payload[..page].fill(0xC5);
+            let mut hashes = patch.hashes.to_vec();
+            hashes[..32].copy_from_slice(&Sha256::digest(&payload[..page]));
+            record.sha256 = Sha256::digest(&payload).into();
+            patch.inline = Some(payload.into());
+            patch.sign(&writer, &record, &hashes);
+            record.payload = crate::storage::Payload::Patch(patch);
+        }
+        let publication = writer.replication_frame(after, next, &record.encode()?, Bytes::new());
+        changes.push(VerifiedChange::from_publication(&disk, after, publication)?);
+        after = Some(next);
+    }
+    let verifier = replica.replay_verifier();
+    assert!(
+        replica
+            .apply_verified(changes, Some(&verifier))
+            .await
+            .is_err()
+    );
+    assert_eq!(replica.position(), Some(base));
+    assert!(disk.record(base.revision + 1).await?.is_none());
+    assert_eq!(ReadReplica::open(disk).await?.position(), Some(base));
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn reusing_a_schema_probe_checks_its_read_pages_length_and_patch_signature() -> Result<()> {
+    use crate::{
+        patch::{Patch, RANGE},
+        storage::Payload,
+    };
+    let db = db("footprint", 4);
+    let parent = Receipt {
+        revision: 1,
+        id: uuid::Uuid::new_v4(),
+    };
+    let base = Record {
+        receipt: parent,
+        payload: Payload::Checkpoint,
+        ranges: None,
+        sha256: [0; 32],
+    };
+    let group = VerificationGroup::new(vec![]);
+    let len = 80 * RANGE;
+    // No backing checkpoint: a fresh SQL probe must fail. Only a proven
+    // unchanged schema with a valid patch can succeed in this fixture.
+    for (page, preserved, previous, valid_mac, reuses) in [
+        (3, len, len, true, true),
+        (3, len, len, false, false),
+        (3, len - RANGE, len, true, false),
+        (3, len, len - RANGE, true, false),
+        (1, len, len, true, false),
+        (2, len, len, true, false),
+        (65, len, len, true, false),
+    ] {
+        group.observe_read(2 * RANGE - 1, 2);
+        let mut candidate = History::default();
+        candidate.push(base.clone())?;
+        let mut record = Record {
+            receipt: Receipt {
+                revision: 2,
+                id: uuid::Uuid::new_v4(),
+            },
+            ..base.clone()
+        };
+        let mut patch = Patch {
+            parent,
+            preserved,
+            len,
+            indices: vec![page],
+            inline: None,
+            hashes: Bytes::new(),
+            mac: Bytes::new(),
+        };
+        patch.sign(&db, &record, &[5; 32]);
+        if !valid_mac {
+            patch.mac = Bytes::from_static(&[0; 32]);
+        }
+        record.payload = Payload::Patch(patch);
+        candidate.push(record)?;
+        assert_eq!(
+            group
+                .verify_snapshot(&db, &mut candidate, Some(previous))
+                .await
+                .is_ok(),
+            reuses,
+            "page {page}, preserved {preserved}, previous {previous}, valid_mac {valid_mac}"
+        );
+    }
+    Ok(())
+}

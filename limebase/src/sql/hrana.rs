@@ -1,4 +1,7 @@
 //! Execute Hrana stream operations against a Limebase SQL session.
+#[cfg(feature = "http")]
+mod sync_push;
+
 use crate::sql::{Engine, Session};
 use anyhow::{Result, bail, ensure};
 use libsql_hrana::proto as p;
@@ -290,6 +293,10 @@ impl Batch {
         engine: &Engine,
         session: &mut Session,
     ) -> Result<p::BatchResult, super::ordered::FailedCommit> {
+        #[cfg(feature = "http")]
+        if session.autocommit() && self.is_sync_push() {
+            return Ok(self.execute_sync_push(engine, session).await);
+        }
         let steps = if let Some(queue) = &engine.ordered_batches
             && session.autocommit()
             && !session.foreign_keys

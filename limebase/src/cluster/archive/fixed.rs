@@ -357,8 +357,75 @@ async fn verify_bound_address(
     Ok(())
 }
 
+// A read accelerator is disposable. The live owner and bootstrap writer, and
+// the existing disk binding, remain authoritative even when a valid signed
+// snapshot from another archive was copied into this prefix.
+pub(in crate::cluster) async fn read_binding(
+    disk: &Database,
+    archive: &Database,
+    name: Option<&str>,
+    writer: &str,
+) -> Result<Uuid> {
+    ensure!(
+        disk.key == archive.key && disk.prefix == archive.prefix,
+        "disk and archive must have the same key and storage prefix"
+    );
+    let local_id = fixed_archive_id(disk, name).await?;
+    let owner = async {
+        archive
+            .read_owner()
+            .await?
+            .context("missing backup storage owner")
+    };
+    let address = async {
+        // A retained replica follows its archive across writer handoffs. Only
+        // a first archive-only read requires the original bootstrap address.
+        if local_id.is_some() {
+            return Ok(None);
+        }
+        Ok(Some(
+            get_small(archive, &archive_path(archive).child("writer-address"))
+                .await?
+                .context("archive has no activated writer")?,
+        ))
+    };
+    let (id, (), bound) = tokio::try_join!(owner, ensure_archive(archive, name, false), address)?;
+    ensure!(id.get_version_num() == 8, "invalid backup storage owner");
+    ensure!(
+        local_id.is_none_or(|local| local == id),
+        "disk is bound to a different archive"
+    );
+    if let Some(bound) = bound {
+        let expected = address_tag(archive, id, writer);
+        let standalone = address_tag(archive, id, "standalone");
+        if let Err(original) = verify_bound_address(archive, &bound, &standalone, &expected).await
+            && !crate::cluster::discovery::was_selected(archive, name, id, writer).await?
+        {
+            return Err(original);
+        }
+    }
+    Ok(id)
+}
+
+pub(in crate::cluster) async fn bind_read_disk(
+    disk: &Database,
+    name: Option<&str>,
+    id: Uuid,
+) -> Result<()> {
+    // Serialize first use with bind_stream's create-only local marker. A
+    // simultaneously reachable peer may carry a different archive UUID.
+    immutable(
+        disk,
+        &disk.prefix.child("fixed-initialized"),
+        fixed_identity(disk, id, name),
+    )
+    .await
+    .context("replica archive identity differs from the backup")
+}
+
 /// Inspect an activated archive without claiming a destination or making a
-/// partially restored writer eligible for SQL.
+/// partially restored writer eligible for SQL. Restore and replay always use
+/// the canonical durable watermark.
 pub(in crate::cluster) async fn verified_read_tip(
     disk: &Database,
     archive: &Database,
@@ -366,45 +433,69 @@ pub(in crate::cluster) async fn verified_read_tip(
     writer: &str,
     bind_replica: bool,
 ) -> Result<(Uuid, Option<Record>)> {
-    ensure!(
-        disk.key == archive.key && disk.prefix == archive.prefix,
-        "disk and archive must have the same key and storage prefix"
-    );
-    let id = archive
-        .read_owner()
-        .await?
-        .context("missing backup storage owner")?;
-    ensure!(id.get_version_num() == 8, "invalid backup storage owner");
-    ensure_archive(archive, name, false).await?;
-    let local_id = fixed_archive_id(disk, name).await?;
-    ensure!(
-        local_id.is_none_or(|local| local == id),
-        "disk is bound to a different archive"
-    );
-    if local_id.is_none() {
-        // A first archive-only read still needs the bootstrap writer binding.
-        // A retained replica has already persisted its authenticated archive
-        // UUID and can follow the same history across a change in writer URL.
-        let expected = address_tag(archive, id, writer);
-        let standalone = address_tag(archive, id, "standalone");
-        let bound = get_small(archive, &archive_path(archive).child("writer-address"))
-            .await?
-            .context("archive has no activated writer")?;
-        verify_bound_address(archive, &bound, &standalone, &expected).await?;
-    }
+    let id = read_binding(disk, archive, name, writer).await?;
     let tip = archive.confirmed_snapshot_tip().await?;
     if bind_replica && tip.is_some() {
-        // Serialize first use with bind_stream's create-only local marker. A
-        // simultaneously reachable peer may carry a different archive UUID.
-        immutable(
-            disk,
-            &disk.prefix.child("fixed-initialized"),
-            fixed_identity(disk, id, name),
-        )
-        .await
-        .context("replica archive identity differs from the backup")?;
+        bind_read_disk(disk, name, id).await?;
     }
     Ok((id, tip))
+}
+
+/// A replica may serve any confirmed snapshot covering its read fence. With
+/// no suitable index, use the ordinary archive discovery and verification.
+pub(in crate::cluster) async fn verified_read_snapshot(
+    disk: &Database,
+    archive: &Database,
+    name: Option<&str>,
+    writer: &str,
+    bind_replica: bool,
+    minimum: u64,
+) -> Result<(Uuid, Record, Option<History>)> {
+    let (binding, index) = tokio::join!(
+        read_binding(disk, archive, name, writer),
+        super::read_snapshot(archive, name)
+    );
+    let id = binding?;
+    let mut indexed = index
+        .ok()
+        .flatten()
+        .filter(|(owner, _)| *owner == id)
+        .map(|(_, history)| history);
+    let tip = if let Some(anchor) = indexed.as_ref().and_then(History::last)
+        && anchor.receipt.revision >= minimum
+    {
+        anchor.clone()
+    } else {
+        let tip = archive
+            .confirmed_snapshot_tip()
+            .await?
+            .context("archive has no confirmed read snapshot")?;
+        // A slightly older index can save a cold reader thousands of group
+        // fetches. Match its exact anchor before walking the canonical suffix.
+        if let Some(anchor) = indexed.as_ref().and_then(History::last) {
+            let usable = !tip.is_checkpoint()
+                && anchor.receipt.revision <= tip.receipt.revision
+                && if anchor.receipt.revision == tip.receipt.revision {
+                    anchor == &tip
+                } else {
+                    archive
+                        .record(anchor.receipt.revision)
+                        .await
+                        .ok()
+                        .flatten()
+                        .as_ref()
+                        == Some(anchor)
+                };
+            if !usable {
+                indexed = None;
+            }
+        }
+        tip
+    };
+    if bind_replica {
+        bind_read_disk(disk, name, id).await?;
+    }
+    Ok((id, tip, indexed))
 }
 
 #[cfg(test)]

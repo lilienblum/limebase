@@ -160,7 +160,7 @@ mod tests {
         config.set_database(open());
         assert!(Limebase::open(config).await.is_err());
         let mut config = LimebaseConfig::new().with_client_token("client");
-        config.set_databases([crate::http::DatabaseConfig::leader("reports", open())])?;
+        config.set_databases([crate::http::DatabaseConfig::primary("reports", open())])?;
         assert!(Limebase::open(config).await.is_err());
         assert!(open().verify_archive_storage(Uuid::new_v4()).await.is_err());
         assert!(open().receipt_at(1).await?.is_none());

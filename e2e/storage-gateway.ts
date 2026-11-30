@@ -18,7 +18,11 @@ export function meteredBucket(
     sent: 0,
     requests: 0,
     commitPuts: 0,
+    commitGets: 0,
     confirmationPuts: 0,
+    readSnapshotPuts: 0,
+    readSnapshotPutBytes: 0,
+    readSnapshotGets: 0,
   };
   const checkpoint = { ranges: 0, fullTransfers: 0, bulkBytes: 0, bulkGets: 0 };
   const access = {
@@ -69,10 +73,19 @@ export function meteredBucket(
         redirect: "manual",
         decompress: false,
       });
+      if (request.method === "GET") {
+        if (/\/commits\/\d{20}$/.test(url.pathname)) totals.commitGets++;
+        if (url.pathname.endsWith("/archive/read-snapshot"))
+          totals.readSnapshotGets++;
+      }
       if (upstream.ok && request.method === "PUT") {
         if (/\/commits\/\d{20}$/.test(url.pathname)) totals.commitPuts++;
         if (/\/archive\/through\/\d{20}$/.test(url.pathname))
           totals.confirmationPuts++;
+        if (url.pathname.endsWith("/archive/read-snapshot")) {
+          totals.readSnapshotPuts++;
+          totals.readSnapshotPutBytes += body?.byteLength ?? 0;
+        }
       }
       if (request.method === "GET" && url.pathname.includes("/images/")) {
         if (upstream.status === 206) checkpoint.ranges++;

@@ -13,6 +13,7 @@ use object_store::{
     GetOptions, GetResult, GetResultPayload, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
     PutMode, PutMultipartOptions, PutOptions, PutPayload, PutResult, Result,
 };
+use sha2::{Digest, Sha256};
 use std::{fmt, sync::Arc, time::UNIX_EPOCH};
 
 #[derive(Clone)]
@@ -52,6 +53,44 @@ impl JournalStore {
             e_tag: Some(hex::encode(digest)),
             version: None,
         }
+    }
+
+    async fn archived_frame(
+        &self,
+        start: u64,
+        end: u64,
+        len: u64,
+        digest: [u8; 32],
+    ) -> crate::Result<Bytes> {
+        let archive = self.progress.journal_archive.get().ok_or_else(|| {
+            crate::Error::Invalid("archived journal frame requires its backup".into())
+        })?;
+        let mut slots = Vec::with_capacity((end - start + 1) as usize);
+        let mut next = start;
+        while next <= end {
+            let group = archive
+                .canonical_group(archive.store.as_ref(), next)
+                .await?
+                .ok_or_else(|| {
+                    crate::Error::Invalid(format!("missing archived revision {next}"))
+                })?;
+            let through = group.end().min(end);
+            for revision in next..=through {
+                slots.push(group.member(revision)?.clone());
+            }
+            next = through + 1;
+        }
+        let bytes = if slots.len() == 1 {
+            slots.pop().unwrap()
+        } else {
+            crate::commit_group::encode(archive, start, &slots)?
+        };
+        if bytes.len() as u64 != len || Sha256::digest(&bytes)[..] != digest {
+            return Err(crate::Error::Invalid(format!(
+                "archived journal disagrees at revision {start}"
+            )));
+        }
+        Ok(bytes)
     }
 
     async fn expand(&self, physical: ObjectMeta) -> Result<Vec<ObjectMeta>> {
@@ -156,8 +195,18 @@ impl ObjectStore for JournalStore {
                 source: Box::new(e),
             })?
             .unwrap_or(0..size);
+        let bytes = match bytes {
+            journal::FrameData::Local(bytes) => bytes,
+            journal::FrameData::Archived { start, end } => self
+                .archived_frame(start, end, size, digest)
+                .await
+                .map_err(|e| object_store::Error::Generic {
+                    store: "retired journal",
+                    source: Box::new(e),
+                })?,
+        };
         let bytes = if options.head {
-            Bytes::new()
+            bytes
         } else {
             bytes.slice(range.start as usize..range.end as usize)
         };

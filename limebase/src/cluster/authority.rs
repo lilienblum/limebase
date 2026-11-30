@@ -1,6 +1,9 @@
 //! Local, crash-durable ownership of one database. The old writer records a grant
 //! before it can send it. Only the named target disk can accept that grant.
-use super::{Control, Database, DatabaseName, Receipt, Url, Uuid, fixed::ROLE_FILE, transport};
+use super::{
+    Control, Database, DatabaseName, Receipt, Url, Uuid, discovery::Location, fixed::ROLE_FILE,
+    transport,
+};
 use anyhow::{Context, Result, ensure};
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
@@ -31,10 +34,16 @@ pub(super) struct AuthorityState {
     pub writer: Url,
     pub generation: u64,
     pub grant: Option<WriterGrant>,
+    pub rejected_primary: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Marker {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    location: Option<Location>,
+    // An authenticated response at the selected URL identified another archive.
+    #[serde(default)]
+    rejected_primary: bool,
     disk_id: Uuid,
     created_as_writer: bool,
     // Once a handoff involves this disk, its node URL is part of its identity.
@@ -84,51 +93,29 @@ pub(super) fn open(
 ) -> Result<(bool, Option<Authority>)> {
     // The caller holds the exclusive disk lock throughout loading and mutation.
     let key = marker_mac(db, name);
-    let path = directory.join(ROLE_FILE);
+    let marker = load(directory, &key)?;
+    let fresh = marker.is_none();
     let fresh_marker = || Marker {
+        location: None,
+        rejected_primary: false,
         disk_id: Uuid::new_v4(),
         created_as_writer: writer,
         node: None,
         grant: None,
     };
-    let (fresh, marker) = match File::open(&path) {
-        Ok(file) => {
-            const LIMIT: u64 = 32 * 1024;
-            let mut bytes = Vec::new();
-            file.take(LIMIT + 1).read_to_end(&mut bytes)?;
-            ensure!(
-                bytes.len() as u64 <= LIMIT,
-                "oversized database role marker"
-            );
-            let (tag, body) = bytes
-                .split_at_checked(32)
-                .context("invalid database role marker")?;
-            let mut mac = key.clone();
-            mac.update(body);
-            mac.verify_slice(tag)
-                .context("database directory role, name, key or storage prefix differs")?;
-            (false, serde_json::from_slice::<Marker>(body)?)
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            let data = directory.join("data");
-            ensure!(
-                !data.try_exists()? || data.read_dir()?.next().is_none(),
-                "unmarked database directory contains data"
-            );
+    let marker = match marker {
+        Some(marker) => marker,
+        None => {
             if let Some(c) = control {
                 super::check_writer_peer(&c.node, &c.writer, &c.peers.read().unwrap())?;
             }
             let marker = fresh_marker();
             persist(directory, &key, &marker)?;
-            (true, marker)
+            marker
         }
-        Err(error) => return Err(error.into()),
     };
     if let Some(c) = control {
-        let writer = marker
-            .grant
-            .as_ref()
-            .map_or(&c.writer, |grant| &grant.target);
+        let writer = marker.writer(&c.writer);
         super::check_writer_peer(&c.node, writer, &c.peers.read().unwrap())?;
     }
     match (&marker.grant, control) {
@@ -138,6 +125,18 @@ pub(super) fn open(
         ),
         (Some(grant), None) => ensure!(
             writer == (grant.target_id == marker.disk_id),
+            "database directory has a different role"
+        ),
+        (None, Some(c)) if marker.location.is_some() => ensure!(
+            marker.node.as_ref() == Some(&c.node) && !c.single_node,
+            "discovered database disk is bound to its advertised node"
+        ),
+        (None, None) if marker.location.is_some() => ensure!(
+            writer
+                == marker
+                    .location
+                    .as_ref()
+                    .is_some_and(|l| l.disk == marker.disk_id),
             "database directory has a different role"
         ),
         (None, _) => ensure!(
@@ -157,9 +156,8 @@ pub(super) fn open(
             bootstrap_writer: c.writer.clone(),
             writer: AtomicBool::new(
                 marker
-                    .grant
-                    .as_ref()
-                    .map_or(writer, |g| g.target_id == marker.disk_id),
+                    .location()
+                    .map_or(writer, |l| l.disk == marker.disk_id),
             ),
             poisoned: AtomicBool::new(false),
             marker: RwLock::new(marker),
@@ -167,10 +165,82 @@ pub(super) fn open(
     ))
 }
 
-enum Action<'a> {
+impl Marker {
+    fn location(&self) -> Option<Location> {
+        self.grant
+            .as_ref()
+            .map(Location::from)
+            .or_else(|| self.location.clone())
+    }
+    fn writer<'a>(&'a self, initial: &'a Url) -> &'a Url {
+        self.grant
+            .as_ref()
+            .map(|g| &g.target)
+            .or_else(|| self.location.as_ref().map(|l| &l.primary))
+            .unwrap_or(initial)
+    }
+}
+
+fn load(directory: &Path, key: &Hmac<Sha256>) -> Result<Option<Marker>> {
+    match File::open(directory.join(ROLE_FILE)) {
+        Ok(file) => {
+            const LIMIT: u64 = 32 * 1024;
+            let mut bytes = Vec::new();
+            file.take(LIMIT + 1).read_to_end(&mut bytes)?;
+            ensure!(
+                bytes.len() as u64 <= LIMIT,
+                "oversized database role marker"
+            );
+            let (tag, body) = bytes
+                .split_at_checked(32)
+                .context("invalid database role marker")?;
+            let mut mac = (*key).clone();
+            mac.update(body);
+            mac.verify_slice(tag)
+                .context("database directory role, name, key or storage prefix differs")?;
+            Ok(Some(serde_json::from_slice::<Marker>(body)?))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let data = directory.join("data");
+            ensure!(
+                !data.try_exists()? || data.read_dir()?.next().is_none(),
+                "unmarked database directory contains data"
+            );
+            Ok(None)
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+pub(super) fn prepare_replacement(
+    directory: &Path,
+    db: &Database,
+    name: Option<&DatabaseName>,
+    archive: Uuid,
+    primary: Url,
+    generation: u64,
+) -> Result<Location> {
+    let key = marker_mac(db, name);
+    let mut marker = load(directory, &key)?.context("missing restored disk identity")?;
+    ensure!(
+        marker.created_as_writer && marker.grant.is_none() && marker.location.is_none(),
+        "expected a newly restored primary"
+    );
+    let route = Location {
+        archive,
+        primary: primary.clone(),
+        disk: marker.disk_id,
+        generation,
+    };
+    marker.node = Some(primary);
+    marker.location = Some(route.clone());
+    persist(directory, &key, &marker)?;
+    Ok(route)
+}
+
+enum Action {
     Relinquish,
     Acquire,
-    Observe(&'a Url),
 }
 
 impl Authority {
@@ -190,32 +260,93 @@ impl Authority {
         self.id
     }
 
-    pub(super) fn granted_archive(&self) -> Option<Uuid> {
+    pub(super) fn writer_url(&self) -> Url {
         self.marker
             .read()
             .unwrap()
-            .grant
-            .as_ref()
-            .map(|g| g.archive_id)
+            .writer(&self.bootstrap_writer)
+            .clone()
+    }
+
+    pub(super) fn granted_archive(&self) -> Option<Uuid> {
+        self.location().map(|l| l.archive)
+    }
+
+    pub(super) fn location(&self) -> Option<Location> {
+        self.marker.read().unwrap().location()
     }
 
     pub(super) fn generation(&self) -> u64 {
-        self.marker
-            .read()
-            .unwrap()
+        let marker = self.marker.read().unwrap();
+        marker
             .grant
             .as_ref()
-            .map_or(0, |g| g.generation)
+            .map(|g| g.generation)
+            .or_else(|| marker.location.as_ref().map(|l| l.generation))
+            .unwrap_or(0)
     }
 
     pub(super) fn current(&self) -> AuthorityState {
         let marker = self.marker.read().unwrap();
-        let grant = marker.grant.as_ref();
         AuthorityState {
-            writer: grant.map_or_else(|| self.bootstrap_writer.clone(), |g| g.target.clone()),
-            generation: grant.map_or(0, |g| g.generation),
-            grant: grant.cloned(),
+            writer: marker.writer(&self.bootstrap_writer).clone(),
+            generation: marker.location().map_or(0, |l| l.generation),
+            grant: marker.grant.clone(),
+            rejected_primary: marker.rejected_primary,
         }
+    }
+
+    // A delayed status response from the old URL cannot withdraw a newer role.
+    // Keep the read gate change under the same lock as the durable observation.
+    pub(super) fn reject_primary(&self, generation: u64, withdraw: impl FnOnce()) -> Result<()> {
+        let mut marker = self.marker.write().unwrap();
+        self.check_health()?;
+        if self.is_writer()
+            || marker.rejected_primary
+            || marker.location().map_or(0, |l| l.generation) != generation
+        {
+            return Ok(());
+        }
+        let mut next = marker.clone();
+        next.rejected_primary = true;
+        let result = self.save(&mut marker, next);
+        withdraw();
+        result
+    }
+
+    // Discovery can only re-route a replica. Only a verified grant or the
+    // explicit, fenced recovery command can make a disk writable.
+    pub(super) fn learn(&self, location: &Location) -> Result<bool> {
+        let mut marker = self.marker.write().unwrap();
+        self.check_health()?;
+        ensure!(
+            !self.is_writer(),
+            "a primary cannot acquire authority from discovery"
+        );
+        if let Some(old) = marker.location() {
+            ensure!(
+                old.archive == location.archive,
+                "primary location belongs to another archive"
+            );
+            if old.generation >= location.generation {
+                ensure!(
+                    old.generation != location.generation || old == *location,
+                    "conflicting primary locations"
+                );
+                return Ok(false);
+            }
+        }
+        ensure!(
+            location.disk != self.id && location.primary != self.node,
+            "a replica cannot promote itself through discovery"
+        );
+        let mut next = marker.clone();
+        next.node = Some(self.node.clone());
+        next.grant = None;
+        next.location = Some(location.clone());
+        next.rejected_primary = false;
+        self.save(&mut marker, next)?;
+        Ok(true)
     }
 
     pub(super) fn relinquish(&self, grant: &WriterGrant) -> Result<()> {
@@ -230,11 +361,7 @@ impl Authority {
         self.record(grant, Action::Acquire)
     }
 
-    pub(super) fn observe(&self, grant: &WriterGrant, reporter: &Url) -> Result<()> {
-        self.record(grant, Action::Observe(reporter))
-    }
-
-    fn validate(&self, marker: &Marker, grant: &WriterGrant, action: Action<'_>) -> Result<()> {
+    fn validate(&self, marker: &Marker, grant: &WriterGrant, action: Action) -> Result<()> {
         ensure!(
             grant.source != grant.target && grant.source_id != grant.target_id,
             "handoff requires two distinct nodes and disks"
@@ -253,60 +380,33 @@ impl Authority {
                 grant.target_id == self.id && grant.target == self.node,
                 "handoff target is not this disk"
             ),
-            Action::Observe(_) => ensure!(
-                grant.target_id != self.id
-                    && grant.source_id != self.id
-                    && grant.source != self.node
-                    && grant.target != self.node,
-                "a handoff participant cannot observe its own grant"
-            ),
         }
         self.check_health()?;
         if marker.grant.as_ref() == Some(grant) {
             return Ok(());
         }
-        let previous = marker.grant.as_ref();
-        let writer = previous.map_or(&self.bootstrap_writer, |g| &g.target);
-        let generation = previous.map_or(0, |g| g.generation);
+        let previous = marker.location();
+        let writer = marker.writer(&self.bootstrap_writer);
+        let generation = previous.as_ref().map_or(0, |l| l.generation);
         ensure!(grant.generation > generation, "stale handoff generation");
-        if let Action::Observe(reporter) = action {
-            ensure!(
-                reporter == writer && writer != &self.node,
-                "handoff announcement did not come from this replica's current writer"
-            );
-        }
-        let adjacent = generation.checked_add(1) == Some(grant.generation);
-        // A fresh follower need not have seen previous generations. A retained
-        // observer can also learn a later redirect from its authenticated writer.
-        // Neither case permits skipping a generation when issuing a grant.
-        if !matches!(action, Action::Observe(_)) || adjacent {
-            ensure!(
-                writer == &grant.source,
-                "grant did not come from the current writer"
-            );
-        }
+        ensure!(
+            writer == &grant.source,
+            "grant did not come from the current writer"
+        );
         if matches!(action, Action::Relinquish) {
             ensure!(
-                adjacent,
+                generation.checked_add(1) == Some(grant.generation),
                 "handoff generation does not follow the previous grant"
             );
         }
         if let Some(prior) = previous {
-            ensure!(
-                prior.archive_id == grant.archive_id,
-                "handoff archive changed"
-            );
-            if adjacent || matches!(action, Action::Acquire) {
-                ensure!(
-                    prior.target_id == grant.source_id,
-                    "handoff source disk changed"
-                );
-            }
+            ensure!(prior.archive == grant.archive_id, "handoff archive changed");
+            ensure!(prior.disk == grant.source_id, "handoff source disk changed");
         }
         Ok(())
     }
 
-    fn record(&self, grant: &WriterGrant, action: Action<'_>) -> Result<()> {
+    fn record(&self, grant: &WriterGrant, action: Action) -> Result<()> {
         let mut marker = self.marker.write().unwrap();
         self.validate(&marker, grant, action)?;
         if marker.grant.as_ref() == Some(grant) {
@@ -314,7 +414,16 @@ impl Authority {
         }
         let mut next = marker.clone();
         next.node = Some(self.node.clone());
+        next.location = None;
         next.grant = Some(grant.clone());
+        next.rejected_primary = false;
+        self.save(&mut marker, next)?;
+        self.writer
+            .store(grant.target_id == self.id, Ordering::Release);
+        Ok(())
+    }
+
+    fn save(&self, marker: &mut Marker, next: Marker) -> Result<()> {
         if let Err(error) = persist(&self.directory, &self.mac, &next) {
             // Rename may already have succeeded when directory sync fails. The
             // next boot re-reads and syncs the actual marker before acting on it.
@@ -322,8 +431,6 @@ impl Authority {
             self.writer.store(false, Ordering::Release);
             return Err(error.context("persisting writer authority; restart with this disk"));
         }
-        self.writer
-            .store(grant.target_id == self.id, Ordering::Release);
         *marker = next;
         Ok(())
     }
@@ -397,7 +504,7 @@ mod tests {
                 .is_err()
         );
         assert!(spectator.acquire(&grant).is_err());
-        spectator.observe(&grant, &grant.source)?;
+        assert!(spectator.learn(&Location::from(&grant))?);
         target.acquire(&grant)?;
         target.acquire(&grant)?;
         drop(target);
@@ -444,10 +551,9 @@ mod tests {
             target_id: Uuid::new_v4(),
             ..next.clone()
         };
-        assert!(spectator.observe(&third, &next.target).is_err());
-        spectator.observe(&third, &grant.target)?;
+        assert!(spectator.learn(&Location::from(&third))?);
         assert_eq!(spectator.current().writer, third.target);
-        assert!(spectator.observe(&next, &grant.target).is_err());
+        assert!(!spectator.learn(&Location::from(&next))?);
         assert!(promoted.acquire(&grant).is_err());
         Ok(())
     }

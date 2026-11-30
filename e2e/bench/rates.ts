@@ -27,7 +27,7 @@ async function persistentServer(env?: NodeJS.ProcessEnv) {
     const node = await startNode(url);
     await eventually(
       async () => {
-        const response = await fetch(url + "/ready/leader");
+        const response = await fetch(url + "/ready/primary");
         assert.equal(response.status, 204);
       },
       60_000,
@@ -180,7 +180,7 @@ test(
   600_000,
 );
 test(
-  "retained-drive SQL throughput on a bucket leader",
+  "retained-drive SQL throughput on a bucket primary",
   () =>
     withRustFS(async (settings) => {
       const { client, env } = storageConnection(settings);

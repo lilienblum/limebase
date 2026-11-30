@@ -6,6 +6,7 @@ mod cursor;
 mod databases;
 mod peers;
 mod service;
+mod sync;
 pub use crate::cluster::ClusterConfig;
 pub use service::{DatabaseConfig, Limebase, LimebaseConfig};
 
@@ -45,6 +46,7 @@ fn live(expiry: Option<Instant>) -> bool {
 pub(crate) struct Server {
     engine: Engine,
     sessions: Arc<Sessions>,
+    sync_size: Mutex<Option<(Option<crate::Receipt>, u32)>>,
     baton_prefix: String,
 }
 pub(crate) type App = Arc<Server>;
@@ -69,7 +71,7 @@ fn minimum_revision(headers: &HeaderMap) -> Result<Option<u64>, Failure> {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SqlEndpoint {
-    Leader,
+    Primary,
     Replica,
 }
 
@@ -90,7 +92,7 @@ impl<S: Send + Sync> FromRequestParts<S> for StandaloneMinimum {
             ));
         }
         let minimum = minimum_revision(&parts.headers)?;
-        if minimum.is_some() && *endpoint == SqlEndpoint::Leader {
+        if minimum.is_some() && *endpoint == SqlEndpoint::Primary {
             return Err((
                 StatusCode::BAD_REQUEST,
                 "minimum revision requires a replica read".into(),
@@ -111,8 +113,8 @@ impl MountedSql {
         let diagnostics_db = db.clone();
         let mut replica = db.clone();
         replica.read_only = true;
-        let sql = sql_routes()
-            .layer(Extension(SqlEndpoint::Leader))
+        let sql = writer_routes()
+            .layer(Extension(SqlEndpoint::Primary))
             .layer(Extension(Server::new(db, String::new())))
             .nest(
                 "/replica",
@@ -177,6 +179,10 @@ pub(crate) fn sql_routes() -> Router {
         .route("/v1/cursor", post(cursor::cursor))
 }
 
+fn writer_routes() -> Router {
+    sql_routes().route("/pull-updates", post(sync::pull))
+}
+
 pub(crate) async fn authorize(
     State(token): State<Arc<String>>,
     headers: HeaderMap,
@@ -212,6 +218,7 @@ impl Server {
         let app = Arc::new(Self {
             engine: Engine::for_server(db),
             sessions: Default::default(),
+            sync_size: Mutex::default(),
             baton_prefix,
         });
         let weak = Arc::downgrade(&app);
@@ -241,6 +248,7 @@ impl Server {
         Arc::new(Self {
             engine: Engine::with_snapshot(db, first),
             sessions: self.sessions.clone(),
+            sync_size: Mutex::default(),
             baton_prefix: baton_prefix.to_owned(),
         })
     }

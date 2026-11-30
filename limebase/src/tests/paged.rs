@@ -183,7 +183,7 @@ async fn export_crosses_page_patches_inside_verified_checkpoint_blocks() -> Resu
     let file = tx.image.patch_file.as_ref().unwrap();
     for (start, end) in [(0, expected.len()), (317, expected.len() - 101)] {
         let chunk = file
-            .export_chunk(&tx.image, start as u64, end - start)
+            .export_chunk(&tx.image, start as u64, end - start, None)
             .await?;
         assert_eq!(&chunk[..], &expected[start..end]);
     }

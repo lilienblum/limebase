@@ -70,17 +70,14 @@ async fn only_authenticated_replica_sessions_resolve_to_peers() -> Result<()> {
 
     // An existing session may be continued via a follower after its route
     // moves to a new writer. Its signature still identifies the same archive.
-    let grant = WriterGrant {
-        archive_id: deployment,
+    let route = discovery::Location {
+        archive: deployment,
         generation: 1,
-        source: writer.clone(),
-        source_id: Uuid::new_v4(),
-        target: Url::parse("http://next-writer.test/")?,
-        target_id: Uuid::new_v4(),
-        receipt: None,
+        primary: Url::parse("http://next-writer.test/")?,
+        disk: Uuid::new_v4(),
     };
-    peer.0.state.authority.observe(&grant, &writer)?;
-    assert!(matches!(peer.route()?, Route::Remote(url) if url == grant.target));
+    peer.0.state.authority.learn(&route)?;
+    assert!(matches!(peer.route()?, Route::Remote(url) if url == route.primary));
     assert_eq!(
         peer.replica_session_url(replica_owner).as_ref(),
         Some(replica.node_url())
@@ -130,7 +127,7 @@ async fn only_authenticated_replica_sessions_resolve_to_peers() -> Result<()> {
 
 #[cfg(feature = "http")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn wrong_backup_preserves_reads_but_a_signed_writer_mismatch_quarantines_the_disk()
+async fn wrong_backup_preserves_reads_but_a_signed_writer_mismatch_withdraws_that_route()
 -> Result<()> {
     for status_only in [false, true] {
         check_quarantine(status_only).await?;
@@ -188,7 +185,7 @@ async fn check_quarantine(status_only: bool) -> Result<()> {
     let status_node = upstream.to_string();
     let status = axum::routing::get(move || {
         let json = serde_json::json!({
-            "node":status_node, "id":Uuid::nil(), "leader":status_node,
+            "node":status_node, "id":Uuid::nil(), "primary":status_node,
             "disk_id":Uuid::nil(), "writer_generation":0,
             "write_ready":true, "local_ready":true, "applied_revision":pos.revision,
             "seed_download_complete":true,
@@ -227,13 +224,9 @@ async fn check_quarantine(status_only: bool) -> Result<()> {
     }
     tokio::time::timeout(Duration::from_secs(15), position.wait_for(Option::is_none)).await??;
     assert!(member.begin_replica_read(0).await.is_err());
-    let path = member.0.state.local.prefix.child("fixed-replica-conflict");
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while member.0.state.local.store.head(&path).await.is_err() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await?;
+    assert!(member.0.state.authority.current().rejected_primary);
+    assert!(member.route().is_err());
+    assert!(!member.primary_ready().await);
     drop(member);
     let restarted = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
@@ -244,15 +237,25 @@ async fn check_quarantine(status_only: bool) -> Result<()> {
         }
     })
     .await??;
-    // Wait for startup to inspect the durable quarantine and exit the follower task.
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while !restarted.0.tasks.lock().unwrap()[0].is_finished() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await?;
+    assert!(restarted.0.state.authority.current().rejected_primary);
     assert!(restarted.local_position().is_none());
     assert!(restarted.begin_replica_read(0).await.is_err());
+    let state = &restarted.0.state;
+    let selected = discovery::Location {
+        archive: archive::fixed_archive_id(&state.local, None)
+            .await?
+            .unwrap(),
+        disk: Uuid::new_v4(),
+        primary: Url::parse("http://replacement.test/")?,
+        generation: 1,
+    };
+    assert!(state.authority.learn(&selected)?);
+    // A response from generation zero can arrive after the new role is ready.
+    // It must have no effect even if its selected URL receives traffic again.
+    state.prepared.send_replace(true);
+    reject_primary(state, 0);
+    assert!(*state.prepared.borrow());
+    assert!(!state.authority.current().rejected_primary);
     server.abort();
     Ok(())
 }

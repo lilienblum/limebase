@@ -36,7 +36,7 @@ struct Mount {
 }
 
 impl DatabaseConfig {
-    pub fn leader(name: impl Into<String>, database: Database) -> Self {
+    pub fn primary(name: impl Into<String>, database: Database) -> Self {
         Self {
             name: name.into(),
             mount: Mount {
@@ -47,12 +47,12 @@ impl DatabaseConfig {
         }
     }
 
-    pub fn replica(name: impl Into<String>, database: Database, leader: Url) -> Self {
+    pub fn replica(name: impl Into<String>, database: Database, primary: Url) -> Self {
         Self {
             name: name.into(),
             mount: Mount {
                 db: database,
-                role: DatabaseRole::Replica(leader),
+                role: DatabaseRole::Replica(primary),
                 peers: Vec::new(),
             },
         }

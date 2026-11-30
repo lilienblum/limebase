@@ -33,6 +33,8 @@ impl Database {
         if self.is_read_only() {
             return Err(Error::ReadOnly);
         }
+        #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
+        let _opening = self.pin_snapshot_open().await?;
         let (starting_checkpoint, mut history) = self.scan_history(&self.read_cache).await?;
         if let Some(index) = &self.publications.index.lock().unwrap().completed {
             history.adopt_recovery_index(index);

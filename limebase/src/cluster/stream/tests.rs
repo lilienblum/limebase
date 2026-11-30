@@ -126,3 +126,48 @@ async fn invalid_length_proofs_and_truncation_preserve_the_cursor() -> Result<()
     assert!(replica.verify_stream_length(length, &header[8..]).is_err());
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_heartbeat_discovers_an_independent_publication_and_drains_its_successors() -> Result<()>
+{
+    let root = tempfile::tempdir()?;
+    let cluster = Cluster::open_configured(
+        database(),
+        ClusterConfig::new(Url::parse("http://writer/")?, root.path(), "peers"),
+    )?;
+    let state = &cluster.0.state;
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        state.prepared.subscribe().wait_for(|ready| *ready),
+    )
+    .await??;
+    let writer = state.writer_db().context("expected writer")?;
+    let mut feed = Feed {
+        state: Arc::downgrade(state),
+        position: state.position.subscribe(),
+        publications: writer.subscribe_publications(),
+        after: None,
+    };
+    assert!(feed.pending(true).await?.is_none());
+
+    // Same authorized disk and publication gate, independent notification source.
+    let mut independent = writer.clone();
+    independent.publications = database().publications;
+    let first = independent
+        .execute("CREATE TABLE events(n INTEGER)", ())
+        .await?;
+    let second = independent
+        .execute("INSERT INTO events VALUES (42)", ())
+        .await?;
+    assert_eq!(writer.attempted_revision(), 0);
+    assert!(feed.pending(false).await?.is_none());
+    let discovered = feed
+        .pending(true)
+        .await?
+        .expect("heartbeat found the first slot");
+    assert_eq!(discovered.receipt(), first);
+    feed.encode(Some(discovered));
+    let next = tokio::time::timeout(Duration::from_secs(1), feed.next()).await??;
+    assert_eq!(next.unwrap().receipt(), second);
+    Ok(())
+}

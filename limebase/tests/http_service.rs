@@ -55,7 +55,7 @@ async fn embedded_services_send_background_warnings_to_their_own_loggers() -> an
             config = config.with_logger(logger);
             db
         };
-        config.set_databases([DatabaseConfig::leader("notes", db)])?;
+        config.set_databases([DatabaseConfig::primary("notes", db)])?;
         config.cluster = Some(ClusterConfig::single_node(dir.path().join(prefix))?);
         services.push((prefix, Limebase::open(config).await?, rx));
     }
@@ -86,14 +86,14 @@ async fn replacing_named_mounts_preserves_client_auth_logging_and_peer_settings(
     let mut config = LimebaseConfig::new()
         .with_client_token("mount-client")
         .with_logger(Arc::new(Capture(tx)));
-    config.set_databases([DatabaseConfig::leader("old", database(&store, "old"))])?;
+    config.set_databases([DatabaseConfig::primary("old", database(&store, "old"))])?;
     config.cluster = Some(ClusterConfig::new(base.parse()?, dir.path(), "mount-peers"));
     store
         .put(&Path::from("current/storage-owner"), "invalid".into())
         .await?;
     config.set_databases([
-        DatabaseConfig::leader("current", database(&store, "current")),
-        DatabaseConfig::leader("healthy", database(&store, "healthy")),
+        DatabaseConfig::primary("current", database(&store, "current")),
+        DatabaseConfig::primary("healthy", database(&store, "healthy")),
     ])?;
     let service = Limebase::open(config).await?;
     let server = tokio::spawn(axum::serve(listener, service.router()).into_future());
@@ -164,7 +164,7 @@ async fn query(addr: SocketAddr, mount: &str) -> anyhow::Result<Value> {
 async fn axum_mount_preserves_host_routes_and_database_names() -> anyhow::Result<()> {
     let store = Arc::new(InMemory::new());
     let mut config = LimebaseConfig::new().with_client_token("client");
-    config.set_databases([DatabaseConfig::leader(
+    config.set_databases([DatabaseConfig::primary(
         "notes",
         database(&store, "app/notes"),
     )])?;
@@ -241,8 +241,8 @@ async fn standalone_named_routes_require_separate_histories() -> anyhow::Result<
     let store = Arc::new(InMemory::new());
     let mut config = LimebaseConfig::new().with_client_token("client");
     config.set_databases([
-        DatabaseConfig::leader("one", database(&store, "app/notes")),
-        DatabaseConfig::leader("two", database(&store, "app/notes")),
+        DatabaseConfig::primary("one", database(&store, "app/notes")),
+        DatabaseConfig::primary("two", database(&store, "app/notes")),
     ])?;
     let result = Limebase::open(config).await;
     assert!(
@@ -259,8 +259,8 @@ async fn named_databases_can_use_the_root_of_separate_stores() -> anyhow::Result
     let second = Arc::new(InMemory::new());
     let mut config = LimebaseConfig::new().with_client_token("client");
     config.set_databases([
-        DatabaseConfig::leader("one", database(&first, "")),
-        DatabaseConfig::leader("two", database(&second, "")),
+        DatabaseConfig::primary("one", database(&first, "")),
+        DatabaseConfig::primary("two", database(&second, "")),
     ])?;
     Limebase::open(config).await?;
     Ok(())
@@ -280,8 +280,8 @@ async fn named_databases_reject_separate_clients_for_one_local_history() -> anyh
     };
     let mut config = LimebaseConfig::new().with_client_token("client");
     config.set_databases([
-        DatabaseConfig::leader("one", open()?),
-        DatabaseConfig::leader("two", open()?),
+        DatabaseConfig::primary("one", open()?),
+        DatabaseConfig::primary("two", open()?),
     ])?;
     assert!(
         Limebase::open(config)
@@ -298,8 +298,8 @@ async fn named_sql_uses_the_configured_authority() -> anyhow::Result<()> {
     let authority = database(&store, "notes");
     let mut config = LimebaseConfig::new().with_client_token("client");
     config.set_databases([
-        DatabaseConfig::leader("notes", database(&store, "notes")),
-        DatabaseConfig::leader(
+        DatabaseConfig::primary("notes", database(&store, "notes")),
+        DatabaseConfig::primary(
             "replica",
             limebase::ReadReplica::local_handle(&authority, Arc::new(InMemory::new())),
         ),
@@ -446,17 +446,17 @@ async fn invalid_database_lists_leave_the_previous_mounts_in_place() -> anyhow::
     let db = || database(&store, "notes");
     let mut config = LimebaseConfig::new().with_client_token("client");
     config.set_databases([])?;
-    config.set_databases([DatabaseConfig::leader("notes", db())])?;
+    config.set_databases([DatabaseConfig::primary("notes", db())])?;
     assert!(
         config
-            .set_databases([DatabaseConfig::leader("../notes", db())])
+            .set_databases([DatabaseConfig::primary("../notes", db())])
             .is_err()
     );
     assert!(
         config
             .set_databases([
-                DatabaseConfig::leader("duplicate", db()),
-                DatabaseConfig::leader("duplicate", db())
+                DatabaseConfig::primary("duplicate", db()),
+                DatabaseConfig::primary("duplicate", db())
             ])
             .is_err()
     );
@@ -492,8 +492,8 @@ async fn archive_cannot_share_a_journal_or_page_cache_in_another_mount() -> anyh
         );
         let mut config = LimebaseConfig::new().with_client_token("client");
         config.set_databases([
-            DatabaseConfig::leader("one", database(&Arc::new(InMemory::new()), "remote")),
-            DatabaseConfig::leader("two", local),
+            DatabaseConfig::primary("one", database(&Arc::new(InMemory::new()), "remote")),
+            DatabaseConfig::primary("two", local),
         ])?;
         config.cluster = Some(ClusterConfig::single_node(dir.path().into())?);
         assert!(

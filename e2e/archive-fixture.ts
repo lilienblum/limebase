@@ -7,10 +7,10 @@ import { storageConnection } from "./storage";
 
 const token = "cluster-integration-test";
 
-export async function waitForArchive(leader: string, revision: number) {
+export async function waitForArchive(primary: string, revision: number) {
   assert(Number.isSafeInteger(revision) && revision > 0);
   await eventually(async () => {
-    const reply = await fetch(leader + "/cluster/v1/status", {
+    const reply = await fetch(primary + "/cluster/v1/status", {
       headers: { authorization: "Bearer " + token },
       signal: AbortSignal.timeout(2000),
     });

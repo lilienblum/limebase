@@ -7,6 +7,7 @@ use sha2::Sha256;
 use std::fs::File;
 
 mod cold;
+mod retention;
 #[cfg(feature = "http")]
 pub(super) use cold::verified_read_peer;
 pub(super) use cold::{ColdReads, open_read};
@@ -62,6 +63,8 @@ fn open_disk_with_control(
     .with_read_cache_bytes(archive.read_cache_bytes)
     .with_paged_checkpoints();
     db.fixed_disk_lock = Some(Arc::new(lock.try_clone()?));
+    db.retention_checkpoint = Some(Arc::default());
+    db.set_journal_archive(archive)?;
     db.checkpoint_index.clone_from(&archive.checkpoint_index);
     db.logger.clone_from(&archive.logger);
     db.track_uploads = archive.track_uploads;
@@ -134,6 +137,10 @@ pub(super) fn fresh_primary(state: &Shared) -> Database {
     .with_read_cache_bytes(disk.read_cache_bytes)
     .with_paged_checkpoints();
     db.fixed_disk_lock.clone_from(&disk.fixed_disk_lock);
+    db.retention_checkpoint
+        .clone_from(&disk.retention_checkpoint);
+    db.set_journal_archive(&state.archive)
+        .expect("fresh activation uses the same fixed disk and archive");
     db.checkpoint_index.clone_from(&disk.checkpoint_index);
     db.logger.clone_from(&disk.logger);
     db.track_uploads = disk.track_uploads;
@@ -151,28 +158,33 @@ fn start_role(state: &Arc<Shared>) -> Vec<JoinHandle<()>> {
             shared.prepared.send_replace(false);
             shared.position.send_replace(None);
             *shared.archive_progress.lock().unwrap() = Default::default();
+            // The initial disk handle lives across role changes. The next role
+            // rebuilds its cursors; existing readers own their snapshots.
+            *shared.primary.head_cache.lock().unwrap() = Default::default();
+            *shared.primary.read_cache.lock().unwrap() = Default::default();
             let role = async {
                 let role = shared.authority.current();
-                if role.writer == shared.control.node && shared.is_writer() {
-                    let primary = if role.generation == 0 {
-                        shared.primary.clone()
-                    } else {
-                        fresh_primary(&shared)
-                    };
-                    let db = primary.with_publication_gate();
+                let writer = role.writer == shared.control.node && shared.is_writer();
+                let disk = if writer && role.generation != 0 {
+                    fresh_primary(&shared)
+                } else {
+                    shared.primary.clone()
+                };
+                // Handoff or shutdown drops the role and cancels its cleanup worker.
+                let mut workers = tokio::task::JoinSet::new();
+                workers.spawn(retention::run(shared.clone(), disk.clone()));
+                workers.spawn(monitor_local_storage(shared.clone(), !writer));
+                if writer {
+                    let db = disk.with_publication_gate();
                     serve_writer(shared.clone(), db, shared.archive.clone(), role).await;
                 } else {
-                    let url = shared.database_url(&shared.writer_url());
-                    tokio::select! {
-                        () = follow_writer(shared.clone(), shared.primary.clone(), shared.archive.clone(), url) => (),
-                        () = monitor_local_storage(shared.clone()) => (),
-                    }
+                    follow_writer(shared.clone(), disk, shared.archive.clone(), role).await;
                 }
             };
             tokio::select! {
                 biased;
                 _ = changed.changed() => (),
-                () = role => break,
+                () = role => if !changed.has_changed().unwrap_or(false) { break; },
             }
         }
     });
@@ -275,14 +287,27 @@ async fn serve_writer(
     };
     tokio::join!(
         track,
+        state.announce_primary(),
         archive::run_fixed(state.clone(), db.clone(), archive, verified_empty, requests)
     );
 }
 
-async fn follow_writer(state: Arc<Shared>, disk: Database, archive: Database, leader: Url) {
+async fn follow_writer(
+    state: Arc<Shared>,
+    disk: Database,
+    archive: Database,
+    role: authority::AuthorityState,
+) {
     let quarantine = disk.prefix.child("fixed-replica-conflict");
     let mut delay = TICK;
     let mut replica = loop {
+        if let Err(err) = state.authority.check_health() {
+            disk.warn(
+                module_path!(),
+                format_args!("Checking replica authority: {err}"),
+            );
+            return;
+        }
         match disk.store.head(&quarantine).await {
             Ok(_) => {
                 disk.warn(
@@ -300,6 +325,19 @@ async fn follow_writer(state: Arc<Shared>, disk: Database, archive: Database, le
                 delay = (delay * 2).min(IDLE_INTERVAL);
                 continue;
             }
+        }
+        if role.rejected_primary {
+            // Only a newer, authenticated selection for this disk's archive
+            // can reopen the replica. A successful selection restarts this role.
+            if let Err(e) = state.discover_primary().await {
+                disk.warn(
+                    module_path!(),
+                    format_args!("Looking up the replacement primary: {e:#}"),
+                );
+            }
+            tokio::time::sleep(delay).await;
+            delay = (delay * 2).min(IDLE_INTERVAL);
+            continue;
         }
         let open = async {
             let identity =
@@ -335,11 +373,12 @@ async fn follow_writer(state: Arc<Shared>, disk: Database, archive: Database, le
     };
     state.position.send_replace(replica.position());
     state.prepared.send_replace(true);
+    let primary = state.database_url(&role.writer);
     let mut active = state.prepared.subscribe();
     tokio::select! {
         biased;
         _ = active.wait_for(|prepared| !*prepared) => (),
-        () = replicate(&state, &disk, &archive, &leader, &mut replica) => (),
+        () = replicate(&state, &disk, &archive, &primary, role.generation, &mut replica) => (),
     }
 }
 
@@ -347,21 +386,24 @@ async fn replicate(
     state: &Shared,
     disk: &Database,
     archive: &Database,
-    leader: &Url,
+    primary: &Url,
+    generation: u64,
     replica: &mut ReadReplica,
 ) {
     let mut delay = TICK;
     let mut connection = None;
     loop {
         let before = replica.position();
-        if let Err(err) = stream::follow(state, leader, replica, connection.take()).await {
+        if let Err(err) = stream::follow(state, primary, replica, connection.take()).await {
             disk.warn(
                 module_path!(),
-                format_args!("Following fixed writer {leader}: {err:#}"),
+                format_args!("Following fixed writer {primary}: {err:#}"),
             );
-            if matches!(err.downcast_ref(), Some(crate::Error::Conflict(_)))
-                || err.is::<archive::WriterArchiveChanged>()
-            {
+            if err.is::<archive::WriterArchiveChanged>() {
+                reject_primary(state, generation);
+                return;
+            }
+            if matches!(err.downcast_ref(), Some(crate::Error::Conflict(_))) {
                 quarantine_replica(state, err.to_string()).await;
                 return;
             }
@@ -369,6 +411,17 @@ async fn replicate(
         // A backup may lag this replica. Apply only complete authenticated
         // successors and retain every slot for offline recovery.
         let catch_up = async {
+            // A failed connection is the discovery trigger. Healthy streams
+            // never poll the bucket or other peers for routing.
+            if let Err(e) = state.discover_primary().await {
+                disk.warn(
+                    module_path!(),
+                    format_args!("Looking up the primary: {e:#}"),
+                );
+            }
+            // A local checkpoint can advance while the primary is offline,
+            // even if the archive has no new commits or is unreachable.
+            replica.refresh_caught_up_history().await?;
             let Some((archive_id, through)) = archive::bind_backup(
                 disk,
                 archive,
@@ -383,21 +436,22 @@ async fn replicate(
             if let Some(local) = replica.position() {
                 verify_overlap(state, archive, local, through).await?;
             }
-            let mut next = replica
-                .position()
-                .map_or(1, |r| r.revision.saturating_add(1));
             let verifier = replica.replay_verifier();
-            while next <= through.revision {
-                let end = archive::confirmed_group_end(archive, next, through.revision).await?;
-                for _ in next..=end {
-                    let change = archive
-                        .stored_change_after(replica.position())
-                        .await?
-                        .context("confirmed archive group is missing a revision")?;
-                    let position = replica.apply_publication(change, Some(&verifier)).await?;
-                    state.position.send_replace(Some(position));
+            {
+                use futures_util::TryStreamExt;
+                let start = replica
+                    .position()
+                    .map_or(1, |r| r.revision.saturating_add(1));
+                if through.revision.saturating_sub(start) >= crate::commit_group::WINDOW {
+                    let windows = archive::prefetch::windows(archive, start, through.revision);
+                    futures_util::pin_mut!(windows);
+                    while let Some((_, group)) = windows.try_next().await? {
+                        apply_confirmed_group(state, archive, replica, &verifier, &group).await?;
+                    }
                 }
-                next = end.checked_add(1).context("archive revision overflow")?;
+            }
+            while replica.position().map_or(0, |r| r.revision) < through.revision {
+                apply_archive_group(state, archive, replica, &verifier, through.revision).await?;
             }
             anyhow::Ok(())
         };
@@ -407,7 +461,7 @@ async fn replicate(
                     disk.warn(module_path!(), format_args!("Archive catch-up paused: {err:#}"));
                 }
             }
-            link = stream::reconnect(state, leader) => {
+            link = stream::reconnect(state, primary) => {
                 connection = Some(link);
                 delay = TICK;
                 continue;
@@ -421,13 +475,43 @@ async fn replicate(
     }
 }
 
-// An authenticated writer can report a conflicting identity on either its
-// status route or its stream. Withdraw synchronously and finish recording the
-// conflict even if the HTTP client disconnects or its read races another source.
-async fn quarantine_replica(state: &Shared, reason: String) {
-    if !state.prepared.send_replace(false) {
-        return;
+async fn apply_archive_group(
+    state: &Shared,
+    archive: &Database,
+    replica: &mut ReadReplica,
+    verifier: &Database,
+    through: u64,
+) -> Result<()> {
+    let after = replica.position();
+    let start = after
+        .map_or(0, |r| r.revision)
+        .checked_add(1)
+        .context("archive revision overflow")?;
+    let group = archive::confirmed_group(archive, start, through).await?;
+    apply_confirmed_group(state, archive, replica, verifier, &group).await
+}
+
+async fn apply_confirmed_group(
+    state: &Shared,
+    archive: &Database,
+    replica: &mut ReadReplica,
+    verifier: &Database,
+    group: &crate::commit_group::Group,
+) -> Result<()> {
+    loop {
+        let position = replica
+            .apply_archive_batch(archive, group, verifier)
+            .await?;
+        state.position.send_replace(Some(position));
+        if position.revision == group.end() {
+            break;
+        }
     }
+    Ok(())
+}
+
+fn withdraw_replica(state: &Shared) {
+    state.prepared.send_replace(false);
     state.position.send_replace(None);
     state
         .local
@@ -436,6 +520,23 @@ async fn quarantine_replica(state: &Shared, reason: String) {
         .expect("fixed replica")
         .installed
         .store(false, std::sync::atomic::Ordering::Release);
+}
+
+pub(super) fn reject_primary(state: &Shared, generation: u64) {
+    if let Err(err) = state.authority.reject_primary(generation, || {
+        state.role_changed.send_replace(());
+        withdraw_replica(state);
+    }) {
+        state.local.warn(
+            module_path!(),
+            format_args!("Recording mismatched primary: {err:#}"),
+        );
+    }
+}
+
+// A proven history conflict survives every change of primary.
+async fn quarantine_replica(state: &Shared, reason: String) {
+    withdraw_replica(state);
     let disk = state.local.clone();
     let record = tokio::spawn(async move {
         let path = disk.prefix.child("fixed-replica-conflict");
@@ -471,8 +572,12 @@ async fn verify_overlap(
     let remote = if revision == through.revision {
         Some(through)
     } else {
-        archive::confirmed_group_end(archive, revision, through.revision).await?;
-        archive.stored_receipt_at(revision).await?
+        let group = archive::confirmed_group(archive, revision, through.revision).await?;
+        Some(
+            archive
+                .decode_record(group.member(revision)?, revision)?
+                .receipt,
+        )
     }
     .context("archive is missing the common revision")?;
     let local = if revision == local.revision {
@@ -528,7 +633,7 @@ impl Shared {
         Ok(())
     }
 
-    pub(super) async fn bind_stream(&self, proof: &str) -> Result<()> {
+    pub(super) async fn bind_stream(&self, proof: &str) -> Result<Uuid> {
         let id = archive::bind_stream(
             &self.local,
             self.name.as_ref().map(DatabaseName::as_str),
@@ -536,7 +641,8 @@ impl Shared {
             proof,
         )
         .await?;
-        self.bind_session_domain(id)
+        self.bind_session_domain(id)?;
+        Ok(id)
     }
 }
 

@@ -19,6 +19,7 @@ buildTestServer();
 function gatedPayloads(env: NodeJS.ProcessEnv) {
   const endpoint = env.LIMEBASE_STORAGE_ENDPOINT!;
   const counts = { blocked: 0, ranged: 0, confirmations: 0 };
+  let ownerGate: { wait: Promise<void>; calls: number } | undefined;
   let hold = false;
   let holdConfirmations = false;
   const gateway = Bun.serve({
@@ -26,6 +27,14 @@ function gatedPayloads(env: NodeJS.ProcessEnv) {
     port: 0,
     async fetch(req) {
       const url = new URL(req.url);
+      if (
+        ownerGate &&
+        req.method === "GET" &&
+        url.pathname.endsWith("/storage-owner")
+      ) {
+        ownerGate.calls++;
+        await ownerGate.wait;
+      }
       if (
         holdConfirmations &&
         req.method === "PUT" &&
@@ -63,6 +72,10 @@ function gatedPayloads(env: NodeJS.ProcessEnv) {
   return {
     env: { ...env, LIMEBASE_STORAGE_ENDPOINT: gateway.url.origin },
     counts,
+    holdOwner(wait: Promise<void>) {
+      ownerGate = { wait, calls: 0 };
+      return ownerGate;
+    },
     holdConfirmations() {
       holdConfirmations = true;
     },
@@ -75,8 +88,9 @@ function gatedPayloads(env: NodeJS.ProcessEnv) {
   };
 }
 
-const createCatalog =
-  "CREATE TABLE catalog AS WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<96) SELECT i,printf('item-%d',i) AS title,randomblob(16384) AS payload FROM seq";
+const catalogSql = (payloadBytes: number) =>
+  `CREATE TABLE catalog AS WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<96) SELECT i,printf('item-%d',i) AS title,randomblob(${payloadBytes}) AS payload FROM seq`;
+const createCatalog = catalogSql(16384);
 const lookup = "SELECT title FROM catalog WHERE rowid=42";
 async function checkItem(url: string, replica: boolean) {
   const reply = await execute(url, lookup, {
@@ -98,6 +112,47 @@ async function status(url: string): Promise<{
 }
 
 test(
+  "a timed-out cold read shares its unfinished archive verification with later clients",
+  () =>
+    withArchive(async (env) => {
+      const gate = gatedPayloads(env);
+      const pair = await fixedFixture(gate.env);
+      const writer = await pair.startWriter();
+      await eventually(() => execute(writer.url, "SELECT 1"));
+      const catalog = await execute(writer.url, createCatalog);
+      await waitForArchive(writer.url, Number(catalog.revision));
+      writer.signal("SIGSTOP");
+      const release = Promise.withResolvers<void>();
+      const owner = gate.holdOwner(release.promise);
+      try {
+        const replica = await pair.startReplica();
+        const read = () =>
+          execute(replica.url, lookup, {
+            read: "replica",
+            minimum: catalog.revision!,
+          });
+        // Wait for a real foreground deadline while the initial GET is pending.
+        await eventually(async () => {
+          const start = performance.now();
+          await assert.rejects(read(), /HTTP 503/);
+          assert(owner.calls > 0 && performance.now() - start >= 2900);
+        });
+        const clients = Array.from({ length: 4 }, () => eventually(read));
+        release.resolve();
+        for (const reply of await Promise.all(clients)) {
+          assert.equal(reply.result.rows[0][0].value, "item-42");
+        }
+        assert.equal((await status(replica.url)).applied_revision ?? 0, 0);
+        assert.equal(owner.calls, 1);
+      } finally {
+        release.resolve();
+        writer.signal("SIGCONT");
+      }
+    }),
+  120_000,
+);
+
+test(
   "cold replicas read verified pages while a fresh writer waits for explicit recovery",
   () =>
     withArchive(async (env) => {
@@ -110,7 +165,11 @@ test(
         execute(writer.url, "SELECT 1", { read: "replica", minimum: "1" }),
         /HTTP 503/,
       );
-      const catalog = await execute(writer.url, createCatalog);
+      // Exercise the streamed archive restore (more than one 8 MiB block).
+      const catalog = await execute(writer.url, catalogSql(131072));
+      const tail =
+        "SELECT hex(substr(payload,-32)),length(payload) FROM catalog WHERE i=96";
+      const expectedTail = (await execute(writer.url, tail)).result.rows;
       await waitForArchive(writer.url, Number(catalog.revision));
       await writer.stop("SIGKILL");
       await rm(pair.writerDisk, { recursive: true });
@@ -134,6 +193,10 @@ test(
       await pair.recoverArchive(replacementDisk);
       writer = await pair.startWriter(replacementDisk);
       await eventually(() => checkItem(writer.url, false));
+      assert.deepEqual(
+        (await execute(writer.url, tail)).result.rows,
+        expectedTail,
+      );
       const next = await execute(
         writer.url,
         "INSERT INTO catalog VALUES(97,'ready',null)",

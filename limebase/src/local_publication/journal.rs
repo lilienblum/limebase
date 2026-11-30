@@ -15,7 +15,11 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-const REVISIONS: u64 = 256;
+mod retired;
+#[cfg(feature = "cluster")]
+pub(crate) use retired::JournalPin;
+
+pub(crate) const REVISIONS: u64 = 256;
 // Magic, start revision, byte length, payload digest, digest of preceding fields.
 const HEADER: usize = 4 + 8 + 8 + 32 + 32;
 const MAGIC: &[u8; 4] = b"LBJ1";
@@ -188,9 +192,18 @@ pub(crate) struct JournalIndex {
     segments: VecDeque<(PathBuf, Arc<Mutex<Segment>>)>,
     last_attempted_start: u64,
     pub(super) preparing: bool,
+    retired_key: [u8; 32],
 }
 
 impl JournalIndex {
+    pub(crate) fn set_key(&mut self, db: &crate::Database) {
+        self.retired_key
+            .copy_from_slice(&crate::archive_reader::signature(
+                db,
+                b"retired-journal",
+                &[],
+            ));
+    }
     fn segment(progress: &PublicationProgress, path: &std::path::Path) -> Arc<Mutex<Segment>> {
         let mut index = progress.journal.lock().unwrap();
         if let Some((_, segment)) = index.segments.iter().find(|(p, _)| p == path) {
@@ -211,6 +224,7 @@ pub(super) struct Segment {
     pub(super) frames: Vec<Frame>,
     end: u64,
     durable: Option<u64>,
+    receipts: Vec<uuid::Uuid>,
 }
 
 impl Default for Segment {
@@ -219,6 +233,7 @@ impl Default for Segment {
             frames: Vec::new(),
             end: DATA,
             durable: None,
+            receipts: Vec::new(),
         }
     }
 }
@@ -228,12 +243,21 @@ pub(super) struct Frame {
     pub(super) revision: u64,
     pub(super) len: u64,
     pub(super) digest: [u8; 32],
-    offset: u64,
+    location: FrameLocation,
+}
+
+#[derive(Clone, Copy)]
+enum FrameLocation {
+    File(u64),
+    ArchiveThrough(u64),
 }
 
 impl Frame {
     fn read(&self, file: &mut File) -> io::Result<Bytes> {
-        file.seek(SeekFrom::Start(self.offset))?;
+        let FrameLocation::File(offset) = self.location else {
+            return Err(invalid("archived publication requires its source"));
+        };
+        file.seek(SeekFrom::Start(offset))?;
         let len = usize::try_from(self.len).map_err(|_| invalid("oversized local publication"))?;
         let mut data = Vec::new();
         data.try_reserve_exact(len).map_err(io::Error::other)?;
@@ -255,8 +279,12 @@ impl Segment {
 
     // Index only headers. Cold random lookups scan at most 256 headers; the
     // selected payload is checked against its digest on every read.
-    fn refresh(&mut self, file: &mut File, revision: u64) -> io::Result<Option<(Watermark, u64)>> {
-        let size = file.metadata()?.len();
+    fn refresh(
+        &mut self,
+        file: &mut File,
+        revision: u64,
+        size: u64,
+    ) -> io::Result<Option<(Watermark, u64)>> {
         if self.durable == Some(size) && self.end == size {
             return Ok(None);
         }
@@ -288,7 +316,7 @@ impl Segment {
             }
             self.frames.push(Frame {
                 revision: start,
-                offset,
+                location: FrameLocation::File(offset),
                 len,
                 digest: header[20..52].try_into().unwrap(),
             });
@@ -386,8 +414,32 @@ impl LocalObject {
             } else {
                 file.lock_shared()?;
             }
+            // A retired segment is atomically installed at the same name. A
+            // reader holding the old inode can still finish using its index.
+            let metadata = file.metadata()?;
+            // An appender may already have opened the old inode and be waiting
+            // for its lock while cleanup replaces it. Never acknowledge bytes
+            // written to that detached file.
+            #[cfg(unix)]
+            let detached = append && std::os::unix::fs::MetadataExt::nlink(&metadata) == 0;
+            #[cfg(not(unix))]
+            let detached = append
+                && same_file::Handle::from_file(file.try_clone()?)?
+                    != same_file::Handle::from_path(&self.path)?;
+            if detached {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "retired local publication",
+                ));
+            }
+            let size = metadata.len();
+            if size < DATA {
+                let key = self.publications.journal.lock().unwrap().retired_key;
+                let mut retired = retired::read(&mut file, segment_start(revision), size, &key)?;
+                return action(&mut retired, file);
+            }
             let mut segment = entry.lock().unwrap();
-            if let Some((mark, sector)) = segment.refresh(&mut file, revision)? {
+            if let Some((mark, sector)) = segment.refresh(&mut file, revision, size)? {
                 if !exclusive {
                     // The other copy may change while acquiring the write lock.
                     // Reopen and read both generations again before repairing.
@@ -408,10 +460,11 @@ impl LocalObject {
 
     pub(super) fn append(&self, revision: u64, bytes: &[u8]) -> io::Result<()> {
         self.with_segment(true, |segment, mut file| {
-            if segment
-                .frames
-                .last()
-                .is_some_and(|frame| revision <= frame.revision)
+            if !segment.receipts.is_empty()
+                || segment
+                    .frames
+                    .last()
+                    .is_some_and(|frame| revision <= frame.revision)
             {
                 return Err(io::Error::new(
                     io::ErrorKind::AlreadyExists,
@@ -450,7 +503,7 @@ impl LocalObject {
                 revision,
                 len,
                 digest,
-                offset,
+                location: FrameLocation::File(offset),
             });
             segment.end = end;
             segment.confirm(self, &file)
@@ -473,15 +526,23 @@ impl LocalObject {
         Ok((frame, file))
     }
 
-    pub(super) fn journal_read(&self, head: bool) -> io::Result<(u64, [u8; 32], Bytes)> {
+    pub(super) fn journal_read(&self, head: bool) -> io::Result<(u64, [u8; 32], FrameData)> {
         let (frame, mut file) = self.confirmed_frame()?;
-        let bytes = if head {
-            Bytes::new()
-        } else {
-            frame.read(&mut file)?
+        let bytes = match frame.location {
+            _ if head => FrameData::Local(Bytes::new()),
+            FrameLocation::File(_) => FrameData::Local(frame.read(&mut file)?),
+            FrameLocation::ArchiveThrough(end) => FrameData::Archived {
+                start: frame.revision,
+                end,
+            },
         };
         Ok((frame.len, frame.digest, bytes))
     }
+}
+
+pub(super) enum FrameData {
+    Local(Bytes),
+    Archived { start: u64, end: u64 },
 }
 
 #[cfg(all(test, unix))]

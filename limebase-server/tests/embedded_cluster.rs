@@ -134,7 +134,7 @@ fn baton(body: &Value) -> Result<&str> {
 
 async fn wait_ready(client: &Client, db: &Url) -> Result<()> {
     timeout(Duration::from_secs(20), async {
-        while client.get(db.join("ready/leader")?).send().await?.status() != 204 {
+        while client.get(db.join("ready/primary")?).send().await?.status() != 204 {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
         anyhow::Ok(())
@@ -177,7 +177,7 @@ async fn opposite_named_writers_proxy_transactions_and_keep_independent_failure_
     let a = a
         .start(
             vec![
-                DatabaseConfig::leader("orders", orders.clone()).with_peers([east.clone()]),
+                DatabaseConfig::primary("orders", orders.clone()).with_peers([east.clone()]),
                 DatabaseConfig::replica("users", users.clone(), east.clone())
                     .with_peers([east.clone(), guest.clone()]),
             ],
@@ -189,7 +189,7 @@ async fn opposite_named_writers_proxy_transactions_and_keep_independent_failure_
             vec![
                 DatabaseConfig::replica("orders", orders.clone(), west.clone())
                     .with_peers([west.clone()]),
-                DatabaseConfig::leader("users", users.clone())
+                DatabaseConfig::primary("users", users.clone())
                     .with_peers([west.clone(), guest.clone()]),
             ],
             &temp.path().join("east"),
@@ -247,6 +247,39 @@ async fn opposite_named_writers_proxy_transactions_and_keep_independent_failure_
     wait_applied(&client, &cu, user_revision).await?;
     wait_applied(&client, &bo, rev).await?;
     wait_applied(&client, &co, rev).await?;
+
+    // A fresh Turso Sync client posts an empty protobuf message. Connecting
+    // through either node must bootstrap the same named writer and revision.
+    let bootstrap = |base: &Url| {
+        client
+            .post(base.join("pull-updates").unwrap())
+            .bearer_auth("clients")
+            .header("content-type", "application/protobuf")
+            .send()
+    };
+    let direct = bootstrap(&ao).await?.error_for_status()?;
+    let proxied = bootstrap(&bo).await?.error_for_status()?;
+    assert_eq!(proxied.headers()["content-type"], "application/protobuf");
+    let expected = direct.bytes().await?;
+    assert!(expected.windows(6).any(|w| w == b"ledger"));
+    assert_eq!(proxied.bytes().await?, expected);
+    assert_ne!(
+        bootstrap(&bu).await?.error_for_status()?.bytes().await?,
+        expected
+    );
+    assert_eq!(
+        client.post(bo.join("pull-updates")?).send().await?.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        client
+            .post(bo.join("replica/pull-updates")?)
+            .bearer_auth("clients")
+            .send()
+            .await?
+            .status(),
+        StatusCode::NOT_FOUND
+    );
 
     // A signed replica baton can be continued through another *listed* peer.
     let begin = sql(&client, &bo, true, "BEGIN", None).await?;
@@ -336,8 +369,8 @@ async fn warm_database_stays_available_while_another_database_is_starting() -> R
     let node = node
         .start(
             vec![
-                DatabaseConfig::leader("orders", database()),
-                DatabaseConfig::leader("reports", slow),
+                DatabaseConfig::primary("orders", database()),
+                DatabaseConfig::primary("reports", slow),
             ],
             dir.path(),
         )
@@ -346,7 +379,7 @@ async fn warm_database_stays_available_while_another_database_is_starting() -> R
     wait_ready(&client, &mount(&base, "orders")).await?;
     assert_eq!(
         client
-            .get(mount(&base, "reports").join("ready/leader")?)
+            .get(mount(&base, "reports").join("ready/primary")?)
             .send()
             .await?
             .status(),
@@ -362,8 +395,8 @@ async fn named_roles_reject_overlapping_storage_and_invalid_peer_lists() -> Resu
     let repeated = database();
     let mut config = LimebaseConfig::new().with_client_token("clients");
     config.set_databases([
-        DatabaseConfig::leader("a", repeated.clone()),
-        DatabaseConfig::leader("b", repeated),
+        DatabaseConfig::primary("a", repeated.clone()),
+        DatabaseConfig::primary("b", repeated),
     ])?;
     config.cluster = Some(ClusterConfig::single_node(temp.path().join("overlap"))?);
     assert!(matches!(Limebase::open(config).await, Err(e) if e.to_string().contains("overlap")));
@@ -385,7 +418,7 @@ async fn named_roles_reject_overlapping_storage_and_invalid_peer_lists() -> Resu
         assert!(matches!(Limebase::open(config).await, Err(e) if e.to_string().contains(expected)));
     }
     let mut global = LimebaseConfig::new().with_client_token("clients");
-    global.set_databases([DatabaseConfig::leader("data", database())])?;
+    global.set_databases([DatabaseConfig::primary("data", database())])?;
     global.cluster = Some(ClusterConfig::new(node, temp.path(), "peers").with_peers([peer]));
     assert!(matches!(Limebase::open(global).await,Err(e) if e.to_string().contains("peer")));
     Ok(())

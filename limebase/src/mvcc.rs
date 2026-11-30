@@ -113,6 +113,8 @@ impl Database {
             drop(gate);
             cache = self.mvcc.lock().await;
         }
+        #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
+        let _opening = self.pin_snapshot_open().await?;
         let cursor = self.read_cache.lock().unwrap().clone();
         // A busy writer can publish for hours without a SQL snapshot read.
         // After eviction, recover it from the same verified index as a cold

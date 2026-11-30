@@ -16,6 +16,9 @@ use crate::{
     storage::RangeMap,
 };
 
+#[cfg(test)]
+mod tests;
+
 pub fn supported() -> bool {
     tokio::runtime::Handle::try_current()
         .is_ok_and(|rt| rt.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
@@ -33,16 +36,45 @@ pub fn open(
     let inner = memory.open_file(name, OpenFlags::Create, false)?;
     memory
         .wait_for_completion(inner.truncate(sources.overlay.len, Completion::new_trunc(|_| {}))?)?;
+    #[cfg(feature = "cluster")]
+    let mut loaded = HashSet::new();
+    #[cfg(feature = "cluster")]
+    if db.snapshot_ranges.is_none()
+        && let Some(pages) = &history.read_pages
+    {
+        // The ordinary paged file can subsequently take private writes or truncate.
+        // Install these bytes exactly like pages hydrated from the verified map.
+        for (&index, bytes) in pages.iter() {
+            memory.wait_for_completion(inner.pwrite(
+                index * RANGE,
+                Arc::new(Buffer::new(bytes.to_vec())),
+                Completion::new_write(|_| {}),
+            )?)?;
+            loaded.insert(index);
+        }
+    }
     let file = Arc::new(PagedFile {
         inner,
         db: db.clone(),
+        #[cfg(feature = "cluster")]
+        _retained: history.retained.clone(),
+        #[cfg(feature = "cluster")]
+        read_pages: db.snapshot_ranges.as_ref().and(history.read_pages.clone()),
         inline_tip: history.last().and_then(|tip| {
             tip.inline_payload()
                 .map(|payload| (tip.receipt, payload.clone()))
         }),
         state: Mutex::new(PageState {
+            #[cfg(feature = "cluster")]
+            loaded,
             preserved: sources.overlay.len,
             patch_preserved: sources.overlay.len,
+            #[cfg(feature = "cluster")]
+            journal_pin: crate::local_publication::JournalPin::new(
+                db,
+                record.receipt.revision,
+                history.revision(),
+            ),
             ..Default::default()
         }),
         sources,
@@ -92,6 +124,8 @@ impl IO for PagedIo {
 
 #[derive(Default)]
 struct PageState {
+    #[cfg(feature = "cluster")]
+    journal_pin: Option<crate::local_publication::JournalPin>,
     loaded: HashSet<u64>,
     dirty: BTreeSet<u64>,
     preserved: u64,
@@ -99,6 +133,10 @@ struct PageState {
 }
 
 pub(crate) struct PagedFile {
+    #[cfg(feature = "cluster")]
+    _retained: Option<Arc<Record>>,
+    #[cfg(feature = "cluster")]
+    read_pages: Option<Arc<std::collections::BTreeMap<u64, bytes::Bytes>>>,
     inner: Arc<dyn File>,
     db: Database,
     // A replica authenticates and opens its candidate snapshot before installing the tip slot.
@@ -108,6 +146,39 @@ pub(crate) struct PagedFile {
     // A checkpoint GET authenticates 16 logical pages. Reuse it for sequential
     // reads even if a subsequent write overlays one of its pages.
     checkpoint_block: Mutex<Option<(u64, bytes::Bytes)>>,
+}
+
+/// Private to one fixed-disk checkpoint export. Four inline publications hold
+/// at most 256 KiB, even when the image spans many thousands of receipts.
+#[derive(Default)]
+pub(crate) struct ExportInlineCache {
+    entries: std::collections::VecDeque<(crate::Receipt, bytes::Bytes)>,
+    #[cfg(test)]
+    pub(crate) record_reads: usize,
+}
+
+impl ExportInlineCache {
+    async fn page(&mut self, db: &Database, source: &SourceRange) -> Result<bytes::Bytes> {
+        if let Some((_, bytes)) = self.entries.iter().find(|(r, _)| *r == source.receipt) {
+            return source.inline_slice(bytes);
+        }
+        #[cfg(test)]
+        {
+            self.record_reads += 1;
+        }
+        let record = db.record(source.receipt.revision).await?;
+        let payload = record
+            .as_ref()
+            .filter(|r| r.receipt == source.receipt)
+            .and_then(Record::inline_payload)
+            .ok_or_else(|| Error::Invalid("missing inline checkpoint source".into()))?;
+        let page = source.inline_slice(payload)?;
+        if self.entries.len() == 4 {
+            self.entries.pop_front();
+        }
+        self.entries.push_back((source.receipt, payload.clone()));
+        Ok(page)
+    }
 }
 
 impl PagedFile {
@@ -138,13 +209,86 @@ impl PagedFile {
         if start >= preserved {
             return Ok(None);
         }
-        let Some(source) = self.sources.extent(&self.db, index).await? else {
+        #[cfg(feature = "cluster")]
+        if let Some(bytes) = self.read_pages.as_ref().and_then(|p| p.get(&index)) {
+            return Ok(Some(bytes.slice(..(preserved - start).min(RANGE) as usize)));
+        }
+        let extent = self.sources.extent(&self.db, index);
+        tokio::pin!(extent);
+        let (source, ahead) = match futures_util::poll!(extent.as_mut()) {
+            std::task::Poll::Ready(source) => (source?, None),
+            std::task::Poll::Pending => tokio::try_join!(extent, self.fetch_ahead(index))?,
+        };
+        let Some(source) = source else {
             return Ok(None);
         };
-        let bytes = self.verified_bytes(index, &source).await?;
+        let bytes = if let Some((key, candidate)) = ahead {
+            // Only the digest from the authenticated extent can admit these
+            // bytes to a client or either cache.
+            let bytes = source.verify_bytes(candidate)?;
+            if let Some(cache) = &self.db.writer_cache {
+                let _ = cache.disk.put(&key, bytes.clone().into()).await;
+            }
+            self.remember_range(&source, &bytes);
+            bytes
+        } else {
+            self.verified_bytes(index, &source).await?
+        };
         let first = source.page_offset(index);
         let visible = source.visible.min(preserved - start) as usize;
         Ok(Some(bytes.slice(first..first + visible)))
+    }
+
+    // The first cold bucket read can start fetching an immutable image range
+    // while its checksum block is in flight. A warm reader with content-hash
+    // cache entries must wait for the digest since another checkpoint can
+    // already have supplied identical ciphertext.
+    async fn fetch_ahead(
+        &self,
+        index: u64,
+    ) -> Result<Option<(object_store::path::Path, bytes::Bytes)>> {
+        let Some(cache) = &self.db.writer_cache else {
+            return Ok(None);
+        };
+        if !self.db.read_only
+            || self.db.replica_source.is_some()
+            || !self
+                .db
+                .snapshot_ranges
+                .as_ref()
+                .is_some_and(|r| r.lock().unwrap().is_empty())
+        {
+            return Ok(None);
+        }
+        let Some((receipt, range)) = self.sources.cold_checkpoint_range(index) else {
+            return Ok(None);
+        };
+        let path = self.db.prefix.child("images").child(receipt.id.to_string());
+        let key = crate::replica_seed::range_cache_path(&self.db.prefix, receipt, range.start);
+        let (image, cached) = tokio::join!(cache.disk.head(&path), cache.disk.head(&key));
+        if !matches!(image, Err(object_store::Error::NotFound { .. }))
+            || !matches!(cached, Err(object_store::Error::NotFound { .. }))
+        {
+            // Preserve normal verification and repair for retained disks.
+            return Ok(None);
+        }
+        Ok(Some((key, cache.bucket.get_range(&path, range).await?)))
+    }
+
+    fn remember_range(&self, source: &SourceRange, bytes: &bytes::Bytes) {
+        let budget = self.db.read_cache_bytes;
+        if let Some(cache) = &self.db.snapshot_ranges
+            && bytes.len() <= budget
+        {
+            // A slice of an inline patch can retain the whole journal group.
+            let owned = bytes::Bytes::copy_from_slice(bytes);
+            cache.lock().unwrap().remember(
+                source.hash,
+                owned,
+                budget,
+                (budget / RANGE as usize).max(1),
+            );
+        }
     }
 
     async fn verified_bytes(&self, index: u64, source: &SourceRange) -> Result<bytes::Bytes> {
@@ -157,17 +301,7 @@ impl PagedFile {
                 return Ok(bytes);
             }
             let bytes = self.fetch_range(index, source).await?;
-            let budget = self.db.read_cache_bytes;
-            if bytes.len() <= budget {
-                // A slice of an inline patch can retain the whole journal group.
-                let owned = bytes::Bytes::copy_from_slice(&bytes);
-                cache.lock().unwrap().remember(
-                    source.hash,
-                    owned,
-                    budget,
-                    (budget / RANGE as usize).max(1),
-                );
-            }
+            self.remember_range(source, &bytes);
             return Ok(bytes);
         }
         if !source.patch
@@ -216,6 +350,7 @@ impl PagedFile {
         image: &WorkingImage,
         pos: u64,
         limit: usize,
+        mut inline: Option<&mut ExportInlineCache>,
     ) -> Result<Vec<u8>> {
         let mut out = Vec::with_capacity(limit);
         while out.len() < limit {
@@ -244,7 +379,10 @@ impl PagedFile {
             {
                 let end = (pos + limit as u64).min(preserved) / RANGE;
                 let end = next_dirty.map_or(end, |dirty| end.min(dirty));
-                if let Some(bytes) = self.export_contiguous(index, end).await? {
+                if let Some(bytes) = self
+                    .export_contiguous(index, end, inline.as_deref_mut())
+                    .await?
+                {
                     out.extend_from_slice(&bytes);
                     continue;
                 }
@@ -265,14 +403,32 @@ impl PagedFile {
     // Coalesce adjacent pages from an immutable object. A checkpoint GET can
     // start before the first requested page and end after the last so that each
     // complete 64 KiB block is verifiable even beside a patched or truncated page.
-    async fn export_contiguous(&self, index: u64, end: u64) -> Result<Option<bytes::Bytes>> {
+    async fn export_contiguous(
+        &self,
+        index: u64,
+        end: u64,
+        inline: Option<&mut ExportInlineCache>,
+    ) -> Result<Option<bytes::Bytes>> {
         let mut ranges: Vec<SourceRange> = Vec::new();
         let mut length = 0usize;
         for i in index..end {
             let Some(source) = self.sources.extent(&self.db, i).await? else {
                 break;
             };
-            if source.inline || source.visible != RANGE {
+            if source.visible != RANGE {
+                break;
+            }
+            if source.inline {
+                if i == index
+                    && let Some(cache) = inline
+                {
+                    if let Some((tip, payload)) = &self.inline_tip
+                        && *tip == source.receipt
+                    {
+                        return Ok(Some(source.inline_slice(payload)?));
+                    }
+                    return Ok(Some(cache.page(&self.db, &source).await?));
+                }
                 break;
             }
             if let Some(last) = ranges.last() {
@@ -335,6 +491,8 @@ impl PagedFile {
             tokio::task::block_in_place(|| runtime.block_on(self.hydrate_page(state, index)))
                 .map_err(|err| core::LimboError::InternalError(err.to_string()))?;
         }
+        #[cfg(feature = "cluster")]
+        state.release_materialized_pin();
         Ok(())
     }
 
@@ -384,6 +542,9 @@ impl PagedFile {
     async fn read_immutable(&self, pos: u64, dst: &mut [u8]) -> Result<usize> {
         let len = self.sources.overlay.len;
         let n = (dst.len() as u64).min(len.saturating_sub(pos)) as usize;
+        if let Some(group) = &self.db.verification_group {
+            group.observe_read(pos, n);
+        }
         let mut copied = 0;
         while copied < n {
             let offset = pos + copied as u64;
@@ -562,7 +723,20 @@ impl File for PagedFile {
             state.patch_preserved = state.patch_preserved.min(len);
             state.loaded.retain(|i| *i < len.div_ceil(RANGE));
             state.dirty.split_off(&len.div_ceil(RANGE));
+            #[cfg(feature = "cluster")]
+            state.release_materialized_pin();
         }
         self.inner.truncate(len, c)
+    }
+}
+
+#[cfg(feature = "cluster")]
+impl PageState {
+    fn release_materialized_pin(&mut self) {
+        // hydrate_page only inserts inherited pages. truncate also clips this
+        // set, so the count covers the entire preserved prefix.
+        if self.loaded.len() as u64 == self.preserved.div_ceil(RANGE) {
+            self.journal_pin.take();
+        }
     }
 }

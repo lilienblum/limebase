@@ -9,7 +9,7 @@ import {
   clusterWorkspace,
   execute,
   expectNotes,
-  leaderOf,
+  primaryOf,
   nodeAddresses,
 } from "./cluster-scenarios";
 import { authToken, binary, buildTestServer, eventually } from "./fixtures";
@@ -99,7 +99,7 @@ test("100 members stream live SQL commits, resume after stream interruption and 
   const startWriter = () =>
     startNode(writer, { listen: new URL(backend).host });
   const incumbent = await startWriter();
-  expect(await leaderOf([writer])).toBe(writer);
+  expect(await primaryOf([writer])).toBe(writer);
   const unauthorized = await fetch(writer + "/cluster/v1/stream", {
     method: "POST",
     headers: {
@@ -147,7 +147,7 @@ test("100 members stream live SQL commits, resume after stream interruption and 
   };
 
   await inBatches(followers, (url) => startNode(url, { writerUrl: writer }));
-  expect(await leaderOf(urls)).toBe(writer);
+  expect(await primaryOf(urls)).toBe(writer);
   await eventually(
     () => expect(relay.streams.size).toBe(memberCount - 1),
     90_000,
@@ -210,7 +210,9 @@ test("100 members stream live SQL commits, resume after stream interruption and 
   );
   slowBody.pipe(slowPeer);
   await eventually(async () => {
-    const revisions = await Promise.all(lagging.map(appliedRevision));
+    const revisions = await Promise.all(
+      lagging.map((url) => appliedRevision(url)),
+    );
     expect(revisions.sort()).toEqual([baseline, latest].sort());
   });
 
@@ -245,7 +247,7 @@ test("100 members stream live SQL commits, resume after stream interruption and 
     expect(await blobHashes(url, true)).toEqual(hashes);
   });
   await startWriter();
-  await leaderOf([writer]);
+  await primaryOf([writer]);
   await eventually(() => {
     expect(relay.streams.size).toBe(followers.length);
     expect(relay.cursors.slice(beforeRestart)).toEqual(

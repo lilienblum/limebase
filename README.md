@@ -2,18 +2,20 @@
 
 # Limebase
 
-Limebase is a self-hosted SQL database built on Turso. Each database has one writer that commits to a persistent volume. Read replicas follow the writer, and Limebase continuously backs up committed history to your S3-compatible bucket. Run the CLI or embed the Rust service. Use `/` for current reads and writes, and `/replica/` for reads that can lag.
+Limebase is a self-hosted SQL database built on Turso. Each database has one primary that commits writes to a persistent volume. Read replicas follow the primary, and Limebase continuously backs up committed history to your S3-compatible bucket. Run the CLI or embed the Rust service. Use `/` for current reads and writes, and `/replica/` for read-only queries.
+
+Use `@libsql/client` for remote SQL. For an application that keeps a local database, Turso’s `@tursodatabase/sync` SDK can push offline edits to the same writer and pull changes made by other clients. [Local sync example](#sync-a-local-database)
 
 ## What happens when a server goes down?
 
-| Scenario                                   | Writes on `/`                                                                                                           | Reads on a surviving `/replica/`                                                                              |
-| ------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
-| Healthy                                    | Each transaction waits for the writer's local disk flush.                                                               | Latest locally applied snapshot.                                                                              |
-| Writer process or VM down, volume intact   | Pause. Restart the writer on its retained volume to recover local commits.                                              | Previously applied snapshot remains readable.                                                                 |
-| Replica down                               | Continue at the writer. The replica catches up after restart.                                                           | Other ready replicas keep serving.                                                                            |
-| R2 down, including while a replica is down | An initialized writer continues committing locally while disk space is available. Backup resumes when R2 returns.       | Ready replicas serve their snapshots and can follow a reachable writer.                                       |
-| Writer and R2 down                         | Pause. A writer with an intact initialized volume can restart during the outage.                                        | A ready replica can serve its last applied snapshot.                                                          |
-| Writer disk permanently lost               | Fence the old writer and explicitly restore a replacement. R2 guarantees recovery through its last verified checkpoint. | Surviving replicas retain their applied history. A stopped replica can contribute a newer prefix to recovery. |
+| Scenario                                   | Writes on `/`                                                                                                                                      | Reads on a surviving `/replica/`                                                                              |
+| ------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
+| Healthy                                    | Each transaction waits for the writer's local disk flush.                                                                                          | Latest locally applied snapshot.                                                                              |
+| Writer process or VM down, volume intact   | Pause. Restart the writer on its retained volume to recover local commits.                                                                         | Previously applied snapshot remains readable.                                                                 |
+| Replica down                               | Continue at the writer. The replica catches up after restart.                                                                                      | Other ready replicas keep serving.                                                                            |
+| R2 down, including while a replica is down | An initialized writer continues committing locally while disk space is available. Backup resumes when R2 returns.                                  | Ready replicas serve their snapshots and can follow a reachable writer.                                       |
+| Writer and R2 down                         | Pause. A writer with an intact initialized volume can restart during the outage.                                                                   | A ready replica can serve its last applied snapshot.                                                          |
+| Writer disk permanently lost               | Fence the old writer and restore a replacement. Replicas discover the chosen primary. R2 guarantees recovery through its last verified checkpoint. | Surviving replicas retain their applied history. A stopped replica can contribute a newer prefix to recovery. |
 
 Use a dedicated, persistent data volume and configure it to survive VM deletion. On AWS set EBS `DeleteOnTermination=false`. On Google Cloud set the data disk's `autoDelete=false`. A replacement VM can then reuse the disk after the previous writer is stopped. [AWS volume retention](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/preserving-volumes-on-termination.html) · [Google Cloud disk retention](https://docs.cloud.google.com/compute/docs/disks/modify-persistent-disk)
 
@@ -67,6 +69,33 @@ Use the database’s HTTP(S) base URL. The main URL supports reads, writes, atom
 
 Use `await db.migrate(statements)` on the main URL for schema changes. Pass schema and data statements and let the SDK manage `BEGIN`, `COMMIT` and `ROLLBACK`. A failed statement rolls back the migration’s schema and data changes. The SDK disables foreign-key checks for the migration session. Each new session starts with checks off.
 
+### Sync a local database
+
+Install `@tursodatabase/sync@0.8.4` in a Node.js application. For this example, first create `notes` with the remote SQL example above. Each installation keeps its own database file. Use the writer's base URL, including the database mount when using named databases.
+
+```js
+import { connect } from "@tursodatabase/sync";
+
+const db = await connect({
+  path: "./field-notes.db",
+  url: process.env.LIMEBASE_URL ?? "http://127.0.0.1:8080",
+  authToken: process.env.LIMEBASE_AUTH_TOKEN,
+});
+
+try {
+  await db.run("INSERT INTO notes (body) VALUES (?)", "Check the tide");
+  await db.push();
+  await db.pull();
+  console.log(await db.all("SELECT id, body FROM notes ORDER BY id"));
+} finally {
+  await db.close();
+}
+```
+
+The insert commits to the application's file. A successful push commits on the writer’s disk. The writer streams to server replicas and backs up asynchronously. Call `pull()` on each device when it needs remote changes. Give the database credential only to clients trusted with the whole database. The tested profile uses raw 4 KiB pages, including chunked bootstrap and incremental pulls. Imported SQLite databases with other page sizes support remote SQL and return HTTP 422 for device sync. [Official SDK interoperability tests](e2e/turso-sync.test.ts)
+
+Devices can independently add the same nullable column across push batches. For constrained additions or non-NULL defaults on `STRICT` tables, apply the migration on the writer and pull it, or keep the matching `CREATE` and `ALTER` together in one local transaction. A conflicting push batch rolls back its data and sync progress marker together. Earlier accepted batches stay committed.
+
 ### Query over HTTP
 
 The SDK uses `POST /v2/pipeline` (Hrana JSON). Direct HTTP clients can also use `POST /v1/pipeline` for requests and `POST /v1/cursor` for NDJSON batch results. Read-only autocommit cursors stream rows as the client consumes them. A batch that may write or continue an open transaction finishes before sending its baton and commit revision. Large results from those batches spill to an encrypted temporary file.
@@ -80,15 +109,56 @@ curl http://127.0.0.1:8080/v1/pipeline \
 
 ## Performance
 
-With 64 concurrent shoppers, three quarters of requests read products, browse the catalog, or retrieve a customer's order history. The rest place two-item orders. All clients used loopback HTTP. The writer, replica, and Docker RustFS shared one Mac and SSD.
+Each deployment ran a writer and a read-only replica on separate Docker Linux volumes on the same arm64 Mac. Shoppers sent product, catalog and order-history queries to the replica and four-statement, two-item orders to the writer. Both writers acknowledged locally. Object backup was paused during timing.
 
-| Server                                   | Reads/s | Committed orders/s | Read p95 | Order p95 |
-| ---------------------------------------- | ------: | -----------------: | -------: | --------: |
-| Limebase standalone                      |   2,485 |                828 |    21 ms |     76 ms |
-| Limebase with a replica and async backup |   1,286 |                429 |    35 ms |    176 ms |
-| Local libSQL server                      |   1,273 |                424 |    22 ms |    241 ms |
+| Shoppers | Server   | Replica reads/s | Orders/s | Read p95 | Write p95 | Replica visibility p95 |
+| -------: | -------- | --------------: | -------: | -------: | --------: | ---------------------: |
+|        1 | libSQL   |             454 |      151 |  1.93 ms |   6.32 ms |            2,776.48 ms |
+|        1 | Limebase |             388 |      129 |  1.57 ms |   7.54 ms |                8.24 ms |
+|       16 | libSQL   |             665 |      222 |  3.42 ms | 116.94 ms |                5.99 ms |
+|       16 | Limebase |           2,306 |      769 |  3.26 ms |  19.80 ms |               19.79 ms |
+|       64 | libSQL   |             643 |      214 | 20.49 ms | 554.59 ms |               21.56 ms |
+|       64 | Limebase |           3,140 |    1,047 |  3.42 ms |  65.73 ms |               20.48 ms |
 
-Each deployment verified 9,216 orders across 1, 16, and 64 clients. With one client, order p95 was 8.9 ms on standalone Limebase, 24 ms with the replica and backup, and 1.2 ms on libSQL. Limebase flushes the local device before acknowledging a group. The libSQL server used WAL and FULL synchronous with macOS full-device flush disabled. [Workload and recovery measurements](docs/rustfs-testing.md#mixed-shopping-performance) · [All timings](docs/benchmarks/mixed-shopping-2026-11-30.csv)
+Values are medians across three fresh deployments of each system. Each trial verified 9,216 timed orders and one setup order on both nodes. The last column measures the time from the writer’s response until a replica query returned that specific order. Limebase used encrypted journals. libSQL 0.24.32 used WAL and FULL synchronous. [Workload and reproduction](docs/rustfs-testing.md#mixed-shopping-performance) · [Per-trial results](docs/benchmarks/replica-shopping-freshness-2026-11-30.csv)
+
+### Read-only performance on a warm replica
+
+The same three shopping queries ran over loopback HTTP against `/replica/` with the writer idle. The replica served every query from its local snapshot. The benchmark verified every result and pooled three rounds at each reader count. [Replica measurements](docs/benchmarks/replica-reads-2026-11-30.csv)
+
+| Concurrent readers | Reads/s | Read p95 |
+| -----------------: | ------: | -------: |
+|                  1 |   5,356 |  0.27 ms |
+|                 16 |  22,233 |  1.27 ms |
+|                 64 |  22,953 |  7.05 ms |
+
+### Recovery and cold reads
+
+The same R2 archive held 9,217 new orders. Each recovery method ran once. After reaching the final revision, both nodes restarted with R2 disconnected and returned the exact shopping ledger. The recovered writer also accepted the next transaction. [R2 results](docs/benchmarks/r2-archive-prefetch-2026-11-30.json)
+
+| R2 recovery scenario                            | Sequential replay | Parallel replay (default) | Speedup |
+| ----------------------------------------------- | ----------------: | ------------------------: | ------: |
+| Restore a writer onto an empty disk             |          451.97 s |                   66.59 s |    6.8× |
+| Catch up a replica that missed all 9,217 orders |          449.23 s |                   58.40 s |    7.7× |
+
+A separate Docker RustFS test added 80 ms per bucket request. Fetching a journal group alongside its final confirmation reduced median recovery of 1,024 revisions from 3.38 s to 2.72 s. All twelve restores verified the exact ledger and accepted the next write with the bucket disconnected. [Restore measurements](docs/benchmarks/rustfs-primary-restore-2026-12-01.json)
+
+With 16 active shoppers and local RustFS backup running, the earlier build averaged 521 writes/s and 38.6 ms write p95. The parallel-replay build averaged 490 writes/s and 41.0 ms write p95. Each figure averages two trials. The earlier build alone ranged from 488 to 555 writes/s. [Per-trial shopping results](docs/benchmarks/archive-ltx-shopping-2026-11-30.csv)
+
+Limebase uses parallel archive replay for recovery. We dropped LTX after a trial saved 2.86 s on writer restore, added 6.00 s to replica catch-up and raised write p95 from 39.5 to 44.8 ms at 16 shoppers. [Recovery comparison](docs/rustfs-testing.md#why-limebase-uses-parallel-archive-replay)
+
+An empty replica can read a small lookup table from its signed archive snapshot. On a **6.13 MiB R2 catalog** with the primary suspended, it fetched the post and joined its author locally. Each result is the median from HTTP listening to the verified row over six empty-disk starts per build and query. [Matched R2 traces](docs/benchmarks/r2-cold-lookup-leaves-2026-11-30.json)
+
+| Cold query                | Upper B-tree pages | With small-table leaves | Database range GETs, before → after |
+| ------------------------- | -----------------: | ----------------------: | ----------------------------------: |
+| Post by ID                |             446 ms |                  400 ms |                               1 → 1 |
+| Post joined to its author |             576 ms |                  386 ms |                               2 → 1 |
+
+Both queries waited for four parallel metadata GETs followed by one database range GET. All 12 cold reads exceeded 200 ms on this route. Repeating either query took about 1 ms with zero bucket requests. An earlier reader on a 20.01 GiB R2 database measured 2.11 s for the post and 2.55 s for the join. The current reader's R2 results cover the small fixture. [Earlier large-database results](docs/benchmarks/r2-large-cold-2026-11-30.json)
+
+On a 12.85 MiB Docker RustFS fixture with 80 ms added per range request, fetching page data and its checksum concurrently cut median time to the first verified row from 212 to 128 ms for a point lookup and from 303 to 214 ms for a join. [Matched local cold-read measurements](docs/benchmarks/cold-read-layout-2026-12-01.csv)
+
+With the primary reachable over loopback, empty replicas returned the first indexed row in **55–62 ms** on smaller 1.07 and 12.76 MiB catalogs. With the primary suspended and R2 serving those catalogs, the same metric was **1.39–4.41 s**. [Small-catalog measurements](docs/benchmarks/r2-signed-snapshot-2026-11-30.json)
 
 ## Object storage
 
@@ -108,7 +178,7 @@ On AWS, omit explicit credentials to use an EC2 instance profile, ECS task role,
 
 Run the writer with `--s3 --cluster-local-dir /var/lib/limebase`. A fresh volume needs access to the archive to initialize or restore. An initialized writer flushes commits locally and retries backup in order. Keep the encryption key and the volume across restarts.
 
-Exclude the active database prefix from bucket expiration rules. A full restore verifies the archived history from its first revision, including earlier commit records and confirmation markers.
+Exclude the active database prefix from bucket expiration rules. A full restore fetches independent groups concurrently and verifies the history in revision order, including earlier commit records and confirmation markers. [Recovery benchmark](docs/rustfs-testing.md#why-limebase-uses-parallel-archive-replay)
 
 ## Serve a writer and replicas
 
@@ -126,14 +196,14 @@ limebase --listen 0.0.0.0:8080 --node-url https://replica.example.com \
   --s3 --storage-prefix shop --cluster-local-dir /var/lib/limebase
 ```
 
-| URL                             | Behavior                                                                                                                                                                                                      |
-| ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `/`                             | Read and write on the fixed writer. A request entering through a replica is forwarded.                                                                                                                        |
-| `/replica/`                     | Read an applied local snapshot. A cold replica can use a verified archive snapshot.                                                                                                                           |
-| `/ready/leader`, `/ready/local` | Check writer availability or whether this node has applied local history.                                                                                                                                     |
-| `/cluster/v1/status`            | Inspect `applied_revision`, `archived_revision` and `oldest_unarchived_observed_ms` on the writer. Authenticate with the replication token, or the client token on a single server without an advertised URL. |
+| URL                              | Behavior                                                                                                                                                                                                       |
+| -------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `/`                              | Read and write on the primary. A replica forwards requests to the primary.                                                                                                                                     |
+| `/replica/`                      | On a ready primary, new reads use its local committed snapshot. A replica can serve an older applied snapshot, read a verified archive snapshot, or forward to the primary when it needs a newer revision.     |
+| `/ready/primary`, `/ready/local` | Check primary availability or whether this node has applied local history.                                                                                                                                     |
+| `/cluster/v1/status`             | Inspect `applied_revision`, `archived_revision` and `oldest_unarchived_observed_ms` on the primary. Authenticate with the replication token, or the client token on a single server without an advertised URL. |
 
-The backlog age is a lower bound since the writer first observed unarchived work. An unknown archive position after a restart means the writer has yet to verify the backup. Watch available disk space during a long outage.
+The backlog age is a lower bound since the primary first observed unarchived work. An unknown archive position after a restart means the primary has yet to verify the backup. The primary and replicas reclaim old local journal segments in the background after verifying a local checkpoint and its archived history. A long-running read can hold an older segment open. Allow disk space for the database, checkpoints and any unarchived writes. [Journal retention](docs/storage-format.md#local-journal-retention) · [Measured disk growth](docs/rustfs-testing.md#local-journal-disk-growth)
 
 Use `--database NAME` on every participating node to serve named databases at `/databases/NAME/` and `/databases/NAME/replica/`. Append `v1/pipeline` or `v1/cursor` to the chosen base URL.
 
@@ -158,7 +228,7 @@ The SQL service uses row-level MVCC for autocommit `INSERT`, `UPDATE`, and `DELE
 
 A successful HTTP commit returns `x-limebase-commit-revision`. Send it as `x-limebase-min-revision` on a replica read to request a snapshot at or beyond that position. A new replica streams the committed history in order. A member returns HTTP 503 if it cannot open a verified snapshot at the requested revision. An open transaction stays on its original node and snapshot. Send its baton through the same connection URL. If the node holding an open transaction dies, start a new transaction when the writer is available. If the commit response was lost, use the request ID to check the outcome first. Requesting a newer revision inside an open replica transaction returns 409.
 
-A newly started replica can serve a lookup by fetching the required encrypted pages from a confirmed archive snapshot while replication builds its local journal. A lagging replica can refresh that snapshot in the background. `archive_read_revision` in its authenticated status identifies the snapshot available for these reads. `applied_revision` identifies its independently applied history. The main URL serves SQL once the local writer has been verified. Use `/replica/` for a read that may come from an older checkpoint.
+An empty replica can serve `/replica/` while its local journal catches up. It can forward the query to the configured primary after checking its identity and revision, or fetch the encrypted pages it needs from a confirmed bucket snapshot. A warm primary can answer much sooner than several round trips to a remote bucket. The replica reports the available archive snapshot in `archive_read_revision` and the history applied to its own disk in `applied_revision`. The primary admits writes only after verifying its local state. [Cold-read and restore measurements](docs/rustfs-testing.md#empty-disk-reads-with-a-signed-archive-snapshot)
 
 ### Retry an order after a lost response
 
@@ -192,7 +262,7 @@ curl --fail-with-body -X POST \
   https://replica.example.com/databases/orders/cluster/v1/handoff
 ```
 
-The replica first catches up over the peer connection. The writer then pauses publication while the replica verifies the final receipt on disk. The writer records that it has stepped down, and the replica records its grant before opening for writes. HTTP 200 means the destination is ready. Restart any write transaction that was still open on the former writer. R2 can be offline throughout. Both nodes continue to serve the same SQL URLs. Other replicas learn the new writer when they reconnect to a peer that has the handoff record. Keep that peer reachable until they have followed the move.
+The replica first catches up over the peer connection. The writer then pauses publication while the replica verifies the final receipt on disk. The writer records that it has stepped down, and the replica records its grant before opening for writes. HTTP 200 means the destination is ready. Restart any write transaction that was still open on the former writer. R2 can be offline throughout. Both nodes continue to serve the same SQL URLs. Replicas automatically find and follow the selected primary. A replica can learn the move from the previous primary, a configured peer that knows the selection, or the signed selection in the archive once the new primary has published it. If the archive is offline, a replica with a retained disk needs one such peer to be reachable. An explicit peer list must include the new primary.
 
 If the request times out or its response is lost, repeat it on the same destination. Before the old writer grants ownership, an abandoned final pause expires after 15 seconds. After the grant, the old writer stays stepped down across restarts. If it crashed before delivering the grant, restart it on its original disk and retry. Each database moves independently.
 
@@ -200,7 +270,7 @@ If the request times out or its response is lost, repeat it on the same destinat
 
 **Retained disk.** Stop or fence the original instance, attach its volume to the replacement, and start Limebase with the same key, prefix, directory and writer URL. Replicas reconnect to that URL.
 
-**Lost disk.** Disable the original writer and prevent it from restarting. If a handoff was interrupted, also fence its intended recipient before a forced replacement. Disaster recovery requires R2 even when a replica survives, because R2 can contain a newer checkpoint than that replica. Explicitly restore the latest verified backup into a new directory, then start the writer with that directory and the same node URL. A normal startup on a blank disk cannot claim an existing archive. Keep the original database key and storage prefix. For named databases, repeat with `--database NAME` for each name.
+**Lost disk.** Disable the original writer and prevent it from restarting. If a handoff was interrupted, also fence its intended recipient before a forced replacement. Disaster recovery requires R2 even when a replica survives, because R2 can contain a newer checkpoint than that replica. Explicitly restore the latest verified backup into a new directory, then start the writer with that directory and the URL you supplied to `recover --node-url`. This can be a new URL. A normal startup on a blank disk cannot claim an existing archive. Keep the original database key and storage prefix. For named databases, repeat with `--database NAME` for each name.
 
 ```sh
 limebase recover --s3 --storage-prefix shop \
@@ -215,7 +285,7 @@ limebase recover --s3 --storage-prefix shop \
   --cluster-local-dir /mnt/new-writer
 ```
 
-The recovery command verifies both histories, rejects conflicting revisions, and installs the recovered directory after verification. Keep the source volume until you have checked the ledger. Acknowledgments sent after the newest surviving copy can be lost. After forced replacement, reconfigure followers for the replacement and reseed replicas whose history or writer disk identity conflicts. If the former writer’s disk returns with additional commits, leave its directory offline and use a fresh replica directory. Keep any volume snapshot you want to inspect separately.
+The recovery command verifies both histories, rejects conflicting revisions, and installs the recovered directory after verification. Keep the source volume until you have checked the ledger. Acknowledgments sent after the newest surviving copy can be lost. Replicas can keep their original bootstrap URL. The recovery command publishes the selected primary’s URL and disk identity to the archive. A replica verifies and remembers that selection, reconnects, and resumes from its last matching commit. If its local history diverges from the restored primary, keep that directory offline and start the replica with a fresh data directory. The same rule applies to a former writer’s disk that returns with additional commits. Keep any volume snapshot you want to inspect separately.
 
 ## Query, dump, import, and clean up
 
@@ -283,7 +353,7 @@ let mut config = LimebaseConfig::new()
     .with_cluster(ClusterConfig::new(node_a, local_dir, replication_token));
 
 config.set_databases([
-    DatabaseConfig::leader("orders", orders_archive)
+    DatabaseConfig::primary("orders", orders_archive)
         .with_peers([node_b.clone(), node_c]),
     DatabaseConfig::replica("users", users_archive, node_b.clone())
         .with_peers([node_b]),

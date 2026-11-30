@@ -1,0 +1,11 @@
+engine,platform,trial,seconds,reads_s,orders_s,read_p95_ms,order_p95_ms,local_sql_probes,ack_to_local_sql_p95_ms,ack_to_observed_applied_p95_ms,replica_revisions_behind_at_last_ack,archive_revisions_behind_at_last_ack
+Limebase before,macOS,1,12,750.0,249.56,1.992,50.04,0,,13806.617,2060,1485
+Limebase before,macOS,2,12,750.04,249.51,2.077,50.442,0,,14590.817,2061,1237
+Limebase,macOS,1,12,749.96,249.28,2.005,246.082,120,44.919,58.024,6,1443
+Limebase,macOS,2,12,750.01,249.53,2.01,116.224,120,47.254,62.351,11,1115
+Limebase,Docker Linux,1,12,749.96,249.93,2.893,41.303,121,36.915,55.648,2,8
+Limebase,Docker Linux,2,12,749.96,249.94,2.934,18.741,121,22.187,38.904,2,11
+PostgreSQL 18.7,Docker Linux,1,12,750.01,250.02,1.686,3.554,121,3.726,,,
+PostgreSQL 18.7,Docker Linux,2,12,750.06,250.05,1.838,11.43,121,7.015,,,
+libSQL sqld 0.24.32,macOS,1,12,749.97,250.04,2.158,2.726,120,3.925,,,
+libSQL sqld 0.24.32,macOS,2,12,749.99,250.03,2.096,11.553,120,3.156,,,

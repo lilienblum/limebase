@@ -8,7 +8,7 @@ import { mkdtemp } from "node:fs/promises";
 import { arch, platform, release } from "node:os";
 import { join } from "node:path";
 import { decodeCommit, httpReceipt, repo, workspace } from "../fixtures";
-import { execute, leaderOf, nodeAddresses } from "../cluster-scenarios";
+import { execute, primaryOf, nodeAddresses } from "../cluster-scenarios";
 import { storageConnection, storageScope } from "../storage";
 import { waitForArchive } from "../archive-fixture";
 import { withRustFS } from "./rustfs";
@@ -66,7 +66,7 @@ test(
         seeds.push(
           await createNode(writer, await mkdtemp(join(root, "writer-"))),
         );
-        await leaderOf([writer]);
+        await primaryOf([writer]);
         const schema = await execute(
           writer,
           "CREATE TABLE catalog(id INTEGER PRIMARY KEY,body BLOB)",

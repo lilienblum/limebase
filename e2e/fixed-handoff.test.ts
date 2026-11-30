@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { onTestFinished, test } from "bun:test";
 import { waitForArchive, withArchive } from "./archive-fixture";
 import {
-  advertisedLeader,
+  advertisedPrimary,
   appliedRevision,
   clusterWorkspace,
   execute,
@@ -72,7 +72,7 @@ test(
         assert.equal(await appliedRevision(bOrders), Number(orders.revision)),
       );
       assert.equal((await handoff(bOrders, authToken)).status, 401);
-      assert.equal(await advertisedLeader(bOrders), aOrders);
+      assert.equal(await advertisedPrimary(bOrders), aOrders);
       archive.access.available = false;
 
       const firstOrder = await execute(
@@ -99,9 +99,9 @@ test(
       await assert.rejects(
         execute(aOrders, "COMMIT", { baton: pending.baton }),
       );
-      assert.equal(await advertisedLeader(aOrders), bOrders);
-      assert.equal(await advertisedLeader(bOrders), bOrders);
-      assert.equal(await advertisedLeader(bCatalog), aCatalog);
+      assert.equal(await advertisedPrimary(aOrders), bOrders);
+      assert.equal(await advertisedPrimary(bOrders), bOrders);
+      assert.equal(await advertisedPrimary(bCatalog), aCatalog);
       await execute(bCatalog, "INSERT INTO catalog VALUES (1)");
       await execute(aOrders, "INSERT INTO ledger VALUES (2)");
       await expectLedger(bOrders, [1, 2]);
@@ -126,7 +126,7 @@ test(
       // Both processes restart with their original command lines and the bucket still offline.
       await Promise.all([first.stop("SIGKILL"), second.stop("SIGKILL")]);
       first = await startA();
-      assert.equal(await advertisedLeader(aOrders), bOrders);
+      assert.equal(await advertisedPrimary(aOrders), bOrders);
       await assert.rejects(execute(aOrders, "INSERT INTO ledger VALUES (98)"));
       await eventually(() => execute(aCatalog, "SELECT id FROM catalog"));
       await execute(aCatalog, "INSERT INTO catalog VALUES (2)");
@@ -268,7 +268,7 @@ test(
       await eventually(async () =>
         assert.equal(await appliedRevision(c), Number(seed.revision)),
       );
-      assert.equal(await advertisedLeader(c), b);
+      assert.equal(await advertisedPrimary(c), b);
       await third.stop("SIGKILL");
       await eventually(async () =>
         assert.equal(await appliedRevision(a), Number(seed.revision)),
@@ -360,9 +360,196 @@ test(
       await source.stop("SIGKILL");
 
       candidate = await startB();
-      assert.equal(await advertisedLeader(b), a);
+      assert.equal(await advertisedPrimary(b), a);
       await assert.rejects(execute(b, "INSERT INTO ledger VALUES (2)"));
       await candidate.stop("SIGKILL");
     }),
   60_000,
+);
+
+test(
+  "a fresh replica follows a retired primary's learned location without bucket access or peers",
+  () =>
+    withArchive(async (env, archive) => {
+      const [a, b, c, fresh] = nodeAddresses(4);
+      const room = await clusterWorkspace("retired-bootstrap", [], env);
+      const original = await room.startNode(a);
+      const successor = await room.startNode(b, { writerUrl: a });
+      const initial = await eventually(() =>
+        execute(a, "CREATE TABLE ledger(id INTEGER PRIMARY KEY)"),
+      );
+      await eventually(async () =>
+        assert.equal(await appliedRevision(b), Number(initial.revision)),
+      );
+      await takeOver(b);
+      const one = await execute(b, "INSERT INTO ledger VALUES (1)");
+      await waitForArchive(b, Number(one.revision));
+      await successor.stop("SIGKILL");
+
+      // A relinquished to B. It learns the fenced replacement C from the
+      // bucket and has no B-to-C handoff grant to give a new subscriber.
+      await room.recover(c, room.nodeDir(c));
+      const replacement = await room.startNode(c);
+      await eventually(async () => assert.equal(await advertisedPrimary(a), c));
+      await eventually(() => expectLedger(a, [1], true));
+      archive.access.available = false;
+      const subscriber = await room.startNode(fresh, { writerUrl: a });
+      await eventually(async () =>
+        assert.equal(await advertisedPrimary(fresh), c),
+      );
+      await eventually(() => expectLedger(fresh, [1], true));
+      await execute(fresh, "INSERT INTO ledger VALUES (2)");
+      await expectLedger(c, [1, 2]);
+      await eventually(() => expectLedger(fresh, [1, 2], true));
+      await Promise.all(
+        [original, replacement, subscriber].map((node) => node.stop("SIGKILL")),
+      );
+    }),
+  120_000,
+);
+
+test(
+  "replicas rediscover a fenced replacement at a new URL and remember it offline",
+  () =>
+    withArchive(async (env, archive) => {
+      const [a, b, c, fresh] = nodeAddresses(4) as [
+        string,
+        string,
+        string,
+        string,
+      ];
+      const room = await clusterWorkspace(
+        "discover-replacement",
+        ["orders"],
+        env,
+      );
+      const db = (node: string) => node + "/databases/orders";
+      const original = await room.startNode(a);
+      const following = () => room.startNode(c, { writerUrl: a });
+      let replica = await following();
+      await eventually(() =>
+        execute(db(a), "CREATE TABLE ledger(id INTEGER PRIMARY KEY)"),
+      );
+      const one = await execute(db(a), "INSERT INTO ledger VALUES (1)");
+      await waitForArchive(db(a), Number(one.revision));
+      await eventually(() => expectLedger(db(c), [1], true));
+      await original.stop("SIGKILL");
+      await room.recover(b, room.nodeDir(b));
+      const replacement = await room.startNode(b);
+      await eventually(() => expectLedger(db(b), [1]));
+      await eventually(async () =>
+        assert.equal(await advertisedPrimary(db(c)), db(b)),
+      );
+      const two = await execute(db(c), "INSERT INTO ledger VALUES (2)");
+      await waitForArchive(db(b), Number(two.revision));
+      await eventually(() => expectLedger(db(c), [1, 2], true));
+      // A blank replica still configured with the fenced primary finds the
+      // selected URL from the bucket even while both primaries are unreachable.
+      await replacement.stop("SIGKILL");
+      const cold = await room.startNode(fresh, { writerUrl: a });
+      await eventually(async () =>
+        assert.equal(await advertisedPrimary(db(fresh)), db(b)),
+      );
+      await eventually(() => expectLedger(db(fresh), [1, 2], true));
+      await cold.stop("SIGKILL");
+      await replica.stop("SIGKILL");
+      archive.access.available = false;
+      const restarted = await room.startNode(b);
+      replica = await following();
+      await eventually(() => expectLedger(db(b), [1, 2]));
+      await eventually(async () =>
+        assert.equal(await advertisedPrimary(db(c)), db(b)),
+      );
+      await execute(db(c), "INSERT INTO ledger VALUES (3)");
+      await eventually(() => expectLedger(db(c), [1, 2, 3], true));
+      await Promise.all([restarted.stop("SIGKILL"), replica.stop("SIGKILL")]);
+    }),
+  120_000,
+);
+
+test(
+  "an offline replica learns a handoff from a configured peer when the old primary and bucket are down",
+  () =>
+    withArchive(async (env, archive) => {
+      const [a, b, c] = nodeAddresses(3) as [string, string, string];
+      const room = await clusterWorkspace("discover-peer", [], env);
+      const first = await room.startNode(a);
+      const second = await room.startNode(b, { writerUrl: a });
+      const follow = () => room.startNode(c, { writerUrl: a, peers: [a, b] });
+      let third = await follow();
+      const init = await eventually(() =>
+        execute(a, "CREATE TABLE ledger(id INTEGER PRIMARY KEY)"),
+      );
+      await eventually(async () =>
+        assert.equal(await appliedRevision(c), Number(init.revision)),
+      );
+      await eventually(async () =>
+        assert.equal(await appliedRevision(b), Number(init.revision)),
+      );
+      await third.stop("SIGKILL");
+      archive.access.available = false;
+      await takeOver(b);
+      await first.stop("SIGKILL");
+      third = await follow();
+      await eventually(async () => assert.equal(await advertisedPrimary(c), b));
+      await execute(c, "INSERT INTO ledger VALUES (1)");
+      await eventually(() => expectLedger(c, [1], true));
+      await Promise.all([second.stop("SIGKILL"), third.stop("SIGKILL")]);
+    }),
+  120_000,
+);
+
+test(
+  "a replica that followed a replacement rejects forwarded writes if the former disk returns at the same URL",
+  () =>
+    withArchive(async (env, archive) => {
+      const [a, c] = nodeAddresses(2) as [string, string];
+      const room = await clusterWorkspace("restored-disk-pin", [], env);
+      const first = await room.startNode(a);
+      const following = await room.startNode(c, { writerUrl: a });
+      const setup = await eventually(() =>
+        execute(a, "CREATE TABLE ledger(id INTEGER PRIMARY KEY)"),
+      );
+      await waitForArchive(a, Number(setup.revision));
+      await eventually(async () =>
+        assert.equal(await appliedRevision(c), Number(setup.revision)),
+      );
+      await first.stop("SIGKILL");
+
+      const restoredDir = room.nodeDir(a) + "-restored";
+      await room.recover(a, restoredDir);
+      const startRestored = () => room.startNode(a, { cwd: restoredDir });
+      const replacement = await startRestored();
+      await eventually(() => expectLedger(a, []));
+      await eventually(async () => {
+        const status = await fetch(c + "/cluster/v1/status", {
+          headers: { authorization: "Bearer " + peerToken },
+        });
+        assert(Number((await status.json()).writer_generation) > 0);
+      });
+      const one = await execute(c, "INSERT INTO ledger VALUES (1)");
+      await eventually(async () =>
+        assert.equal(await appliedRevision(c), Number(one.revision)),
+      );
+      await replacement.stop("SIGKILL");
+
+      // Simulate an old disk inadvertently exposed on the selected primary URL.
+      // Isolate its backup access too, so neither the canonical archive nor the
+      // test outcome depends on competing background uploads.
+      archive.access.available = false;
+      const stale = await room.startNode(a);
+      await eventually(() => expectLedger(a, []));
+      await assert.rejects(
+        execute(c, "INSERT INTO ledger VALUES (99)"),
+        /selected primary disk differs/,
+      );
+      await expectLedger(a, []);
+      await stale.stop("SIGKILL");
+      const back = await startRestored();
+      await eventually(() => expectLedger(a, [1]));
+      await execute(c, "INSERT INTO ledger VALUES (2)");
+      await eventually(() => expectLedger(c, [1, 2], true));
+      await Promise.all([back.stop("SIGKILL"), following.stop("SIGKILL")]);
+    }),
+  120_000,
 );

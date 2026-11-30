@@ -39,6 +39,16 @@ pub(crate) fn database_routes(db: Cluster, standalone_token: Option<Arc<String>>
         routes = routes
             .route("/cluster/v1/stream", post(subscribe))
             .route(
+                "/cluster/v1/primary-location",
+                get(|State(db): State<Cluster>| async move {
+                    match db.primary_location() {
+                        Ok(Some(bytes)) => bytes.into_response(),
+                        Ok(None) => StatusCode::NOT_FOUND.into_response(),
+                        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                    }
+                }),
+            )
+            .route(
                 "/cluster/v1/handoff",
                 post(|State(db): State<Cluster>| async move {
                     db.handoff()
@@ -75,8 +85,8 @@ pub(crate) fn database_routes(db: Cluster, standalone_token: Option<Arc<String>>
             get(|State(db): State<Cluster>| async move { readiness(db.can_serve_sql().await) }),
         )
         .route(
-            "/ready/leader",
-            get(|State(db): State<Cluster>| async move { readiness(db.leader_ready().await) }),
+            "/ready/primary",
+            get(|State(db): State<Cluster>| async move { readiness(db.primary_ready().await) }),
         )
         .route(
             "/ready/local",
@@ -95,6 +105,7 @@ async fn backup(
     // A forwarded request carries the replica's bound identity. One hop prevents
     // forwarding loops during a handoff and a reused URL cannot back up another DB.
     let expected = headers.get(ARCHIVE_PROOF);
+    super::cluster::check_primary_disk(&db, &headers)?;
     match db.route().map_err(unavailable)? {
         Route::Local { .. } => {
             if let Some(expected) = expected
@@ -115,7 +126,7 @@ async fn backup(
         Route::Remote(url) if expected.is_none() => {
             let proof = db.bound_archive_proof().await.map_err(unavailable)?;
             let secret = db.peer_credentials().borrow().clone();
-            let mut response = db
+            let request = db
                 .sql_client()
                 .post(
                     url.join("cluster/v1/backup")
@@ -123,7 +134,8 @@ async fn backup(
                 )
                 .header(ARCHIVE_PROOF, proof)
                 .bearer_auth(secret.as_ref())
-                .timeout(std::time::Duration::from_secs(125))
+                .timeout(std::time::Duration::from_secs(125));
+            let mut response = super::cluster::pin_primary(&db, &url, request)?
                 .send()
                 .await
                 .map_err(|err| unavailable(err.into()))?;
@@ -183,11 +195,13 @@ async fn subscribe(
     Extension(mut generation): Extension<watch::Receiver<Arc<str>>>,
     Json(after): Json<Option<Receipt>>,
 ) -> Result<Response, (StatusCode, String)> {
-    if let Some((grant, proof)) = db.stream_redirect().await.map_err(handoff_error)? {
+    if let Some((location, proof)) = db.stream_redirect().await.map_err(handoff_error)? {
         return Ok((
             StatusCode::MISDIRECTED_REQUEST,
-            [(ARCHIVE_PROOF, proof)],
-            Json(grant),
+            [
+                (ARCHIVE_PROOF, proof),
+                (crate::cluster::PRIMARY_LOCATION, hex::encode(location)),
+            ],
         )
             .into_response());
     }
@@ -209,6 +223,12 @@ async fn subscribe(
             .into_response(),
         Err(err) => err.into_response(),
     };
+    if let Some(location) = db.primary_location().map_err(handoff_error)? {
+        response.headers_mut().insert(
+            crate::cluster::PRIMARY_LOCATION,
+            hex::encode(location).parse().expect("hex primary location"),
+        );
+    }
     response.headers_mut().insert(
         crate::cluster::ARCHIVE_PROOF,
         proof.parse().expect("hex proof header"),

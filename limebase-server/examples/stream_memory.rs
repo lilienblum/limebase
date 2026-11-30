@@ -171,7 +171,7 @@ async fn main() -> Result<()> {
         let name = format!("t{i}");
         let db = Database::new(archive.clone(), name.clone().into(), [42; 32]);
         if role == "writer" {
-            DatabaseConfig::leader(name, db)
+            DatabaseConfig::primary(name, db)
         } else {
             DatabaseConfig::replica(name, db, writer.clone())
         }

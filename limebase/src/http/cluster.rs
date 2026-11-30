@@ -22,24 +22,54 @@ use crate::{
 
 const FORWARDED: &str = "x-limebase-forwarded";
 pub(super) const EXPECTED_ARCHIVE: &str = "x-limebase-expected-archive";
+const EXPECTED_DISK: &str = "x-limebase-expected-primary-disk";
 
-/// Hrana routes for one cluster peer. A new stream defaults to the leader.
+pub(super) fn pin_primary(
+    cluster: &Cluster,
+    peer: &Url,
+    request: reqwest::RequestBuilder,
+) -> Result<reqwest::RequestBuilder, Failure> {
+    Ok(
+        match cluster.primary_disk_at(peer).map_err(|_| unavailable())? {
+            Some(id) => request.header(EXPECTED_DISK, id.to_string()),
+            None => request,
+        },
+    )
+}
+
+pub(super) fn check_primary_disk(cluster: &Cluster, headers: &HeaderMap) -> Result<(), Failure> {
+    if let Some(expected) = headers.get(EXPECTED_DISK)
+        && Uuid::try_parse_ascii(expected.as_bytes()).ok() != Some(cluster.disk_id())
+    {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "selected primary disk differs from this member".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Hrana routes for one cluster peer. A new stream defaults to the primary.
 /// A replica connection opens a read-only stream on a ready copy.
 /// Batons retain the stream's node and read mode.
 pub(super) fn cluster_router(cluster: Cluster) -> Router {
     let sql = Arc::new(ClusterSql {
         local: Server::new(cluster.local_database(), String::new()),
         bind_session: Default::default(),
-        leader: Mutex::new(None),
+        primary: Mutex::new(None),
         cluster,
     });
     let routes = |mode: SqlEndpoint| {
-        http::sql_routes().route_layer(middleware::from_fn_with_state(
+        let routes = match mode {
+            SqlEndpoint::Primary => http::writer_routes(),
+            SqlEndpoint::Replica => http::sql_routes(),
+        };
+        routes.route_layer(middleware::from_fn_with_state(
             (sql.clone(), mode),
             route_query,
         ))
     };
-    routes(SqlEndpoint::Leader).nest("/replica", routes(SqlEndpoint::Replica))
+    routes(SqlEndpoint::Primary).nest("/replica", routes(SqlEndpoint::Replica))
 }
 
 impl Cluster {
@@ -58,7 +88,7 @@ struct ClusterSql {
     cluster: Cluster,
     local: App,
     bind_session: tokio::sync::Mutex<()>,
-    leader: Mutex<Option<App>>,
+    primary: Mutex<Option<App>>,
 }
 
 enum Destination {
@@ -70,7 +100,7 @@ impl SqlEndpoint {
     fn baton_owner(self) -> &'static str {
         match self {
             Self::Replica => "replica",
-            Self::Leader => "leader",
+            Self::Primary => "primary",
         }
     }
 }
@@ -82,7 +112,7 @@ fn invalid_baton() -> Failure {
 fn unavailable() -> Failure {
     (
         StatusCode::SERVICE_UNAVAILABLE,
-        "cluster leader unavailable".into(),
+        "cluster primary unavailable".into(),
     )
 }
 
@@ -92,7 +122,7 @@ impl ClusterSql {
             return Ok(proof);
         }
         if let Ok(_bind) = self.bind_session.try_lock() {
-            self.cluster.leader_ready().await;
+            self.cluster.primary_ready().await;
         } else {
             // Concurrent requests share the outcome of the current cold probe,
             // including failure while the writer is offline.
@@ -180,7 +210,7 @@ impl ClusterSql {
             .map_err(|_| invalid_baton())?;
         // Resolve under the cache lock. A delayed request carrying an old route
         // must never evict a newer incarnation and drop its live sessions.
-        let mut cached = self.leader.lock().unwrap();
+        let mut cached = self.primary.lock().unwrap();
         match self.cluster.route() {
             Ok(Route::Local { db }) => {
                 if owner.is_some_and(|id| id != self.cluster.node_id()) {
@@ -193,7 +223,7 @@ impl ClusterSql {
                 {
                     return Ok(Destination::Here(server.clone()));
                 }
-                let server = Server::new(db, format!("{}.leader.", self.cluster.node_id()));
+                let server = Server::new(db, format!("{}.primary.", self.cluster.node_id()));
                 *cached = Some(server.clone());
                 Ok(Destination::Here(server))
             }
@@ -276,6 +306,9 @@ impl ClusterSql {
             .header(FORWARDED, "1")
             .header(EXPECTED_ARCHIVE, self.forwarding_proof().await?)
             .body(body);
+        if mode == SqlEndpoint::Primary {
+            request = pin_primary(&self.cluster, &peer, request)?;
+        }
         for name in [
             header::AUTHORIZATION.as_str(),
             header::CONTENT_TYPE.as_str(),
@@ -321,6 +354,7 @@ async fn route_query(
     // Preserve the original body when proxying (including int64s and blobs).
     // Use Axum's size-limited extractor on both local and forwarded requests.
     let (mut parts, body) = request.into_parts();
+    check_primary_disk(&sql.cluster, &parts.headers)?;
     let body = match Bytes::from_request(Request::from_parts(parts.clone(), body), &()).await {
         Ok(body) => body,
         Err(err) => return Ok(err.into_response()),
@@ -329,8 +363,13 @@ async fn route_query(
     struct Envelope {
         baton: Option<String>,
     }
-    let envelope: Envelope = serde_json::from_slice(&body)
-        .map_err(|_| (StatusCode::BAD_REQUEST, "invalid Hrana request".into()))?;
+    let baton = if parts.uri.path() == "/pull-updates" {
+        None
+    } else {
+        let envelope: Envelope = serde_json::from_slice(&body)
+            .map_err(|_| (StatusCode::BAD_REQUEST, "invalid Hrana request".into()))?;
+        envelope.baton
+    };
     if let Some(expected) = parts.headers.get(EXPECTED_ARCHIVE)
         && sql.cluster.cached_archive_proof().map(str::as_bytes) != Some(expected.as_bytes())
     {
@@ -343,7 +382,7 @@ async fn route_query(
     match sql
         .destination(
             mode,
-            envelope.baton.as_deref(),
+            baton.as_deref(),
             minimum,
             parts.headers.contains_key(FORWARDED),
         )

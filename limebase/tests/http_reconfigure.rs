@@ -79,7 +79,7 @@ async fn one_mounted_router_rotates_tokens_preserves_transactions_and_reopens_un
         config.set_databases(
             mounts
                 .into_iter()
-                .map(|(name, db)| DatabaseConfig::leader(name, db.clone())),
+                .map(|(name, db)| DatabaseConfig::primary(name, db.clone())),
         )?;
         Ok(config)
     };

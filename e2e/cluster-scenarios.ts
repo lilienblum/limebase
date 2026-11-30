@@ -87,26 +87,29 @@ async function peerGet(url: string, route: string) {
   return response.json();
 }
 
-export async function advertisedLeader(url: string): Promise<string | null> {
+export async function advertisedPrimary(url: string): Promise<string | null> {
   const status = await peerGet(url, "status");
   expect(status.node).toBe(url + "/");
-  return status.leader && status.leader.replace(/\/$/, "");
+  return status.primary && status.primary.replace(/\/$/, "");
 }
 
-export async function appliedRevision(url: string): Promise<number | null> {
+export async function appliedRevision(
+  url: string,
+  advertisedUrl = url,
+): Promise<number | null> {
   const status = await peerGet(url, "status");
-  expect(status.node).toBe(url + "/");
+  expect(status.node).toBe(advertisedUrl + "/");
   return status.applied_revision;
 }
 
-export async function leaderOf(urls: string[]) {
+export async function primaryOf(urls: string[]) {
   return eventually(async () => {
-    const leaders = await Promise.all(urls.map(advertisedLeader));
-    const first = leaders[0];
-    if (first === null) throw new Error("no cluster leader");
+    const primaries = await Promise.all(urls.map(advertisedPrimary));
+    const first = primaries[0];
+    if (first === null) throw new Error("no cluster primary");
     expect(urls).toContain(first);
-    expect((await fetch(first + "/ready/leader")).status).toBe(204);
-    expect(new Set(leaders).size).toBe(1);
+    expect((await fetch(first + "/ready/primary")).status).toBe(204);
+    expect(new Set(primaries).size).toBe(1);
     return first;
   }, 60_000);
 }

@@ -20,12 +20,15 @@ pub use authority::WriterGrant;
 mod databases;
 pub(crate) use databases::check_storage_paths;
 mod diagnostics;
+mod discovery;
 pub use diagnostics::{ArchiveCheckpoint, ClusterDiagnostics, MemberDiagnostics};
+pub use discovery::PRIMARY_LOCATION;
 mod feed_cache;
 mod fixed;
 mod handoff;
 pub use handoff::{GrantReply, GrantRequest, SignedGrant};
 mod recover;
+pub(crate) use recover::RecoveryImages;
 mod replication;
 mod stream;
 mod transport;
@@ -254,7 +257,7 @@ impl Shared {
     }
 
     fn writer_url(&self) -> Url {
-        self.authority.current().writer
+        self.authority.writer_url()
     }
 
     fn local_position(&self) -> Option<Receipt> {
@@ -299,7 +302,7 @@ impl Shared {
 pub struct PeerStatus {
     pub node: String,
     pub id: Uuid,
-    pub leader: String,
+    pub primary: String,
     pub disk_id: Uuid,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archive_id: Option<Uuid>,
@@ -390,7 +393,12 @@ impl Cluster {
                 db: state.writer_db().context("writer is recovering")?,
             })
         } else {
-            Ok(Route::Remote(state.database_url(&state.writer_url())))
+            let role = state.authority.current();
+            ensure!(
+                !role.rejected_primary,
+                "selected primary belongs to a different archive"
+            );
+            Ok(Route::Remote(state.database_url(&role.writer)))
         }
     }
 
@@ -494,16 +502,20 @@ impl Cluster {
     pub async fn can_serve_sql(&self) -> bool {
         self.local_position().is_some()
             || self.0.state.readable_archive_revision().is_some()
-            || self.leader_ready().await
+            || self.primary_ready().await
     }
 
     /// True when the configured writer is ready to acknowledge writes.
-    pub async fn leader_ready(&self) -> bool {
+    pub async fn primary_ready(&self) -> bool {
         let state = &self.0.state;
         if state.is_writer() {
             return state.writer_ready();
         }
-        let writer = state.database_url(&state.writer_url());
+        let role = state.authority.current();
+        if role.rejected_primary {
+            return false;
+        }
+        let writer = state.database_url(&role.writer);
         let probe = async {
             let mut response = state
                 .control
@@ -517,7 +529,13 @@ impl Cluster {
             let status: PeerStatus =
                 serde_json::from_slice(&read_control_body(&mut response).await?)?;
             ensure!(
-                status.node == writer.as_str() && status.write_ready,
+                status.node == writer.as_str()
+                    && status.write_ready
+                    && state
+                        .authority
+                        .location()
+                        .is_none_or(|r| r.disk == status.disk_id
+                            && r.generation == status.writer_generation),
                 "writer unavailable"
             );
             let proof = response
@@ -526,20 +544,37 @@ impl Cluster {
                 .context("missing writer archive proof")?
                 .to_str()?;
             #[cfg(feature = "http")]
-            if let Some(expected) = self.cached_archive_proof() {
-                return Ok(expected == proof);
+            if self.cached_archive_proof() == Some(proof) {
+                return Ok(true);
             }
             // First use can race the replication stream. Verify the peer against
             // this disk's binding before advertising or forwarding to the writer.
-            state.bind_stream(proof).await?;
+            if let Err(err) = state.bind_stream(proof).await {
+                if err.is::<archive::WriterArchiveChanged>() {
+                    fixed::reject_primary(state, role.generation);
+                }
+                return Err(err);
+            }
             anyhow::Ok(true)
         };
-        probe.await.unwrap_or(false)
+        if !probe.await.unwrap_or(false) {
+            return false;
+        }
+        let current = state.authority.current();
+        current.generation == role.generation && !current.rejected_primary
     }
 
     pub fn status(&self) -> PeerStatus {
+        self.status_with_selection(self.0.state.authority.location().as_ref())
+    }
+
+    fn status_with_selection(&self, selection: Option<&discovery::Location>) -> PeerStatus {
         let state = &self.0.state;
-        let owner = state.authority.current();
+        let primary = selection.map_or(&state.control.writer, |route| &route.primary);
+        let archive_id = selection.map(|route| route.archive);
+        #[cfg(feature = "http")]
+        let archive_id =
+            archive_id.or_else(|| state.replica_session.get().map(|domain| domain.archive));
         let position = state.local_position();
         let (archived_revision, oldest_unarchived_observed_ms) = state
             .archive_progress
@@ -549,13 +584,10 @@ impl Cluster {
         PeerStatus {
             node: state.node.to_string(),
             id: self.node_id(),
-            leader: state.database_url(&owner.writer).into(),
+            primary: state.database_url(primary).into(),
             disk_id: state.authority.disk_id(),
-            #[cfg(feature = "http")]
-            archive_id: state.replica_session.get().map(|domain| domain.archive),
-            #[cfg(not(feature = "http"))]
-            archive_id: owner.grant.as_ref().map(|grant| grant.archive_id),
-            writer_generation: owner.generation,
+            archive_id,
+            writer_generation: selection.map_or(0, |route| route.generation),
             write_ready: state.writer_ready(),
             local_ready: position.is_some(),
             applied_revision: position.map(|p| p.revision),

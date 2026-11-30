@@ -1,0 +1,1041 @@
+{
+  "date": "2026-11-30",
+  "host": "macOS 27.2.1 arm64",
+  "storage": "Cloudflare R2 test bucket, accessed through a metered loopback gateway",
+  "workspace_base_commit": "90a406059959127b16a3dd99ffdf66fbc30b857e",
+  "release_binary_sha256": "ff0f9f8feeed63486859f7d5ef7e6162b628afe9df23c03ab5301bfca7e31fe9",
+  "fixture": {
+    "products": 128,
+    "bytes_per_product": 1024,
+    "orders": 96,
+    "confirmed_revision": 100,
+    "primary_available_to_replica": false
+  },
+  "order": ["baseline1", "pack1", "pack2", "baseline2"],
+  "method": "Use a new local disk for each role and trial. The R2 gateway can reuse network connections. The packed reader adds a cold local proxy with an empty cache each time. Phase times, bytes and request counts are cumulative from the start of a role trial. Traffic totals include background work. Status sampling interval is 50 ms. Offline verification restarts with R2 blocked and reads all order rows, stock quantities and product payload bytes.",
+  "workload_and_cleanup_requests": {
+    "requests": 477,
+    "denied": 12,
+    "remote": 465,
+    "cleanup": 4
+  },
+  "temporary_prefix_verified_empty": true,
+  "observations": [
+    {
+      "variant": "baseline1",
+      "role": "replica",
+      "phase": "firstLookup",
+      "tip": 100,
+      "ms": 35306.91,
+      "requests": 84,
+      "pending": 1,
+      "receivedBytes": 4916313,
+      "sentBytes": 0,
+      "smallGets": 26,
+      "smallGetOnlyMs": 5393.04,
+      "historyGetOnlyMs": 25066.91,
+      "remoteActiveMs": 35109.83,
+      "serialRounds": 49,
+      "byKind": {
+        "GET storage-owner 200": {
+          "requests": 4,
+          "bytes": 192,
+          "distinct": 1
+        },
+        "GET archive 200": {
+          "requests": 10,
+          "bytes": 352,
+          "distinct": 3
+        },
+        "GET commits 404": {
+          "requests": 3,
+          "bytes": 381,
+          "distinct": 2
+        },
+        "GET commits 200": {
+          "requests": 45,
+          "bytes": 4638399,
+          "distinct": 17
+        },
+        "GET confirmations 200": {
+          "requests": 15,
+          "bytes": 480,
+          "distinct": 11
+        },
+        "LIST confirmations 200": {
+          "requests": 2,
+          "bytes": 10142,
+          "distinct": 1
+        },
+        "GET images 200": {
+          "requests": 2,
+          "bytes": 200704,
+          "distinct": 2
+        },
+        "GET recovery-index-v1 404": {
+          "requests": 1,
+          "bytes": 127,
+          "distinct": 1
+        },
+        "GET images 206": {
+          "requests": 1,
+          "bytes": 65536,
+          "distinct": 1
+        }
+      }
+    },
+    {
+      "variant": "baseline1",
+      "role": "replica",
+      "phase": "applied",
+      "tip": 100,
+      "ms": 49609.32,
+      "requests": 114,
+      "pending": 0,
+      "receivedBytes": 6533924,
+      "sentBytes": 0,
+      "smallGets": 41,
+      "smallGetOnlyMs": 11356.32,
+      "historyGetOnlyMs": 37065.65,
+      "remoteActiveMs": 49291.78,
+      "serialRounds": 70,
+      "byKind": {
+        "GET storage-owner 200": {
+          "requests": 5,
+          "bytes": 240,
+          "distinct": 1
+        },
+        "GET archive 200": {
+          "requests": 12,
+          "bytes": 424,
+          "distinct": 3
+        },
+        "GET commits 404": {
+          "requests": 3,
+          "bytes": 381,
+          "distinct": 2
+        },
+        "GET commits 200": {
+          "requests": 62,
+          "bytes": 6250499,
+          "distinct": 17
+        },
+        "GET confirmations 200": {
+          "requests": 25,
+          "bytes": 800,
+          "distinct": 17
+        },
+        "LIST confirmations 200": {
+          "requests": 3,
+          "bytes": 15213,
+          "distinct": 1
+        },
+        "GET images 200": {
+          "requests": 2,
+          "bytes": 200704,
+          "distinct": 2
+        },
+        "GET recovery-index-v1 404": {
+          "requests": 1,
+          "bytes": 127,
+          "distinct": 1
+        },
+        "GET images 206": {
+          "requests": 1,
+          "bytes": 65536,
+          "distinct": 1
+        }
+      }
+    },
+    {
+      "variant": "baseline1",
+      "role": "replica",
+      "phase": "offlineVerified",
+      "fromStartMs": 49898.67,
+      "offlineVerifyMs": 281.34
+    },
+    {
+      "variant": "baseline1",
+      "role": "primary",
+      "phase": "recoverCLI",
+      "tip": 100,
+      "ms": 28464.14,
+      "requests": 48,
+      "pending": 0,
+      "receivedBytes": 2098924,
+      "sentBytes": 0,
+      "smallGets": 24,
+      "smallGetOnlyMs": 13417.27,
+      "historyGetOnlyMs": 23956.94,
+      "remoteActiveMs": 27897.43,
+      "serialRounds": 48,
+      "byKind": {
+        "GET storage-owner 200": {
+          "requests": 1,
+          "bytes": 48,
+          "distinct": 1
+        },
+        "GET archive 200": {
+          "requests": 2,
+          "bytes": 72,
+          "distinct": 2
+        },
+        "GET commits 404": {
+          "requests": 3,
+          "bytes": 381,
+          "distinct": 3
+        },
+        "GET commits 200": {
+          "requests": 19,
+          "bytes": 1891610,
+          "distinct": 17
+        },
+        "GET confirmations 200": {
+          "requests": 19,
+          "bytes": 608,
+          "distinct": 17
+        },
+        "LIST confirmations 200": {
+          "requests": 1,
+          "bytes": 5071,
+          "distinct": 1
+        },
+        "LIST commits 200": {
+          "requests": 1,
+          "bytes": 430,
+          "distinct": 1
+        },
+        "GET images 200": {
+          "requests": 2,
+          "bytes": 200704,
+          "distinct": 2
+        }
+      }
+    },
+    {
+      "variant": "baseline1",
+      "role": "primary",
+      "phase": "firstLookup",
+      "tip": 100,
+      "ms": 28663.19,
+      "requests": 49,
+      "pending": 1,
+      "receivedBytes": 2098924,
+      "sentBytes": 0,
+      "smallGets": 24,
+      "smallGetOnlyMs": 13417.27,
+      "historyGetOnlyMs": 23956.94,
+      "remoteActiveMs": 27951.91,
+      "serialRounds": 48,
+      "byKind": {
+        "GET storage-owner 200": {
+          "requests": 1,
+          "bytes": 48,
+          "distinct": 1
+        },
+        "GET archive 200": {
+          "requests": 2,
+          "bytes": 72,
+          "distinct": 2
+        },
+        "GET commits 404": {
+          "requests": 3,
+          "bytes": 381,
+          "distinct": 3
+        },
+        "GET commits 200": {
+          "requests": 19,
+          "bytes": 1891610,
+          "distinct": 17
+        },
+        "GET confirmations 200": {
+          "requests": 19,
+          "bytes": 608,
+          "distinct": 17
+        },
+        "LIST confirmations 200": {
+          "requests": 1,
+          "bytes": 5071,
+          "distinct": 1
+        },
+        "LIST commits 200": {
+          "requests": 1,
+          "bytes": 430,
+          "distinct": 1
+        },
+        "GET images 200": {
+          "requests": 2,
+          "bytes": 200704,
+          "distinct": 2
+        }
+      }
+    },
+    {
+      "variant": "baseline1",
+      "role": "primary",
+      "phase": "offlineVerified",
+      "fromStartMs": 28924.93,
+      "offlineVerifyMs": 260.18
+    },
+    {
+      "variant": "baseline1",
+      "offlineRestartVerified": true,
+      "products": 128,
+      "orders": 96
+    },
+    {
+      "variant": "pack",
+      "role": "preparation",
+      "phase": "build",
+      "tip": 100,
+      "ms": 24324.07,
+      "requests": 38,
+      "pending": 0,
+      "receivedBytes": 1623081,
+      "sentBytes": 1617532,
+      "smallGets": 22,
+      "smallGetOnlyMs": 12068.37,
+      "historyGetOnlyMs": 19567.15,
+      "remoteActiveMs": 24187,
+      "serialRounds": 38,
+      "byKind": {
+        "LIST confirmations 200": {
+          "requests": 1,
+          "bytes": 5238,
+          "distinct": 1
+        },
+        "GET confirmations 200": {
+          "requests": 17,
+          "bytes": 544,
+          "distinct": 17
+        },
+        "LIST commits 200": {
+          "requests": 1,
+          "bytes": 5151,
+          "distinct": 1
+        },
+        "GET commits 200": {
+          "requests": 17,
+          "bytes": 1612100,
+          "distinct": 17
+        },
+        "GET storage-owner 200": {
+          "requests": 1,
+          "bytes": 48,
+          "distinct": 1
+        },
+        "PUT pack 200": {
+          "requests": 1,
+          "bytes": 0,
+          "distinct": 1
+        }
+      }
+    },
+    {
+      "variant": "pack1",
+      "role": "replica",
+      "phase": "applied",
+      "tip": 100,
+      "ms": 7763.32,
+      "requests": 15,
+      "pending": 0,
+      "receivedBytes": 1823913,
+      "sentBytes": 0,
+      "smallGets": 0,
+      "smallGetOnlyMs": 0,
+      "historyGetOnlyMs": 1066.64,
+      "remoteActiveMs": 7253.36,
+      "serialRounds": 11,
+      "byKind": {
+        "GET storage-owner 200": {
+          "requests": 3,
+          "bytes": 144,
+          "distinct": 1
+        },
+        "GET archive 200": {
+          "requests": 6,
+          "bytes": 208,
+          "distinct": 3
+        },
+        "GET pack 200": {
+          "requests": 1,
+          "bytes": 1617532,
+          "distinct": 1
+        },
+        "GET commits 404": {
+          "requests": 2,
+          "bytes": 254,
+          "distinct": 2
+        },
+        "LIST confirmations 200": {
+          "requests": 1,
+          "bytes": 5071,
+          "distinct": 1
+        },
+        "GET images 200": {
+          "requests": 2,
+          "bytes": 200704,
+          "distinct": 2
+        }
+      }
+    },
+    {
+      "variant": "pack1",
+      "role": "replica",
+      "phase": "firstLookup",
+      "tip": 100,
+      "ms": 7766.87,
+      "requests": 15,
+      "pending": 0,
+      "receivedBytes": 1823913,
+      "sentBytes": 0,
+      "smallGets": 0,
+      "smallGetOnlyMs": 0,
+      "historyGetOnlyMs": 1066.64,
+      "remoteActiveMs": 7253.36,
+      "serialRounds": 11,
+      "byKind": {
+        "GET storage-owner 200": {
+          "requests": 3,
+          "bytes": 144,
+          "distinct": 1
+        },
+        "GET archive 200": {
+          "requests": 6,
+          "bytes": 208,
+          "distinct": 3
+        },
+        "GET pack 200": {
+          "requests": 1,
+          "bytes": 1617532,
+          "distinct": 1
+        },
+        "GET commits 404": {
+          "requests": 2,
+          "bytes": 254,
+          "distinct": 2
+        },
+        "LIST confirmations 200": {
+          "requests": 1,
+          "bytes": 5071,
+          "distinct": 1
+        },
+        "GET images 200": {
+          "requests": 2,
+          "bytes": 200704,
+          "distinct": 2
+        }
+      }
+    },
+    {
+      "variant": "pack1",
+      "role": "replica",
+      "phase": "offlineVerified",
+      "fromStartMs": 8027.46,
+      "offlineVerifyMs": 258.63
+    },
+    {
+      "variant": "pack1",
+      "role": "primary",
+      "phase": "recoverCLI",
+      "tip": 100,
+      "ms": 9290.25,
+      "requests": 12,
+      "pending": 0,
+      "receivedBytes": 1824286,
+      "sentBytes": 0,
+      "smallGets": 0,
+      "smallGetOnlyMs": 0,
+      "historyGetOnlyMs": 1669.01,
+      "remoteActiveMs": 8815.28,
+      "serialRounds": 12,
+      "byKind": {
+        "GET storage-owner 200": {
+          "requests": 2,
+          "bytes": 96,
+          "distinct": 1
+        },
+        "GET archive 200": {
+          "requests": 2,
+          "bytes": 72,
+          "distinct": 2
+        },
+        "GET pack 200": {
+          "requests": 1,
+          "bytes": 1617532,
+          "distinct": 1
+        },
+        "GET commits 404": {
+          "requests": 3,
+          "bytes": 381,
+          "distinct": 3
+        },
+        "LIST confirmations 200": {
+          "requests": 1,
+          "bytes": 5071,
+          "distinct": 1
+        },
+        "LIST commits 200": {
+          "requests": 1,
+          "bytes": 430,
+          "distinct": 1
+        },
+        "GET images 200": {
+          "requests": 2,
+          "bytes": 200704,
+          "distinct": 2
+        }
+      }
+    },
+    {
+      "variant": "pack1",
+      "role": "primary",
+      "phase": "firstLookup",
+      "tip": 100,
+      "ms": 9508.01,
+      "requests": 13,
+      "pending": 1,
+      "receivedBytes": 1824286,
+      "sentBytes": 0,
+      "smallGets": 0,
+      "smallGetOnlyMs": 0,
+      "historyGetOnlyMs": 1669.01,
+      "remoteActiveMs": 8869.26,
+      "serialRounds": 12,
+      "byKind": {
+        "GET storage-owner 200": {
+          "requests": 2,
+          "bytes": 96,
+          "distinct": 1
+        },
+        "GET archive 200": {
+          "requests": 2,
+          "bytes": 72,
+          "distinct": 2
+        },
+        "GET pack 200": {
+          "requests": 1,
+          "bytes": 1617532,
+          "distinct": 1
+        },
+        "GET commits 404": {
+          "requests": 3,
+          "bytes": 381,
+          "distinct": 3
+        },
+        "LIST confirmations 200": {
+          "requests": 1,
+          "bytes": 5071,
+          "distinct": 1
+        },
+        "LIST commits 200": {
+          "requests": 1,
+          "bytes": 430,
+          "distinct": 1
+        },
+        "GET images 200": {
+          "requests": 2,
+          "bytes": 200704,
+          "distinct": 2
+        }
+      }
+    },
+    {
+      "variant": "pack1",
+      "role": "primary",
+      "phase": "offlineVerified",
+      "fromStartMs": 9764.43,
+      "offlineVerifyMs": 254.91
+    },
+    {
+      "variant": "pack1",
+      "offlineRestartVerified": true,
+      "products": 128,
+      "orders": 96
+    },
+    {
+      "variant": "pack2",
+      "role": "replica",
+      "phase": "applied",
+      "tip": 100,
+      "ms": 7921.67,
+      "requests": 15,
+      "pending": 0,
+      "receivedBytes": 1823913,
+      "sentBytes": 0,
+      "smallGets": 0,
+      "smallGetOnlyMs": 0,
+      "historyGetOnlyMs": 1379.61,
+      "remoteActiveMs": 7474.76,
+      "serialRounds": 11,
+      "byKind": {
+        "GET storage-owner 200": {
+          "requests": 3,
+          "bytes": 144,
+          "distinct": 1
+        },
+        "GET archive 200": {
+          "requests": 6,
+          "bytes": 208,
+          "distinct": 3
+        },
+        "GET pack 200": {
+          "requests": 1,
+          "bytes": 1617532,
+          "distinct": 1
+        },
+        "GET commits 404": {
+          "requests": 2,
+          "bytes": 254,
+          "distinct": 2
+        },
+        "LIST confirmations 200": {
+          "requests": 1,
+          "bytes": 5071,
+          "distinct": 1
+        },
+        "GET images 200": {
+          "requests": 2,
+          "bytes": 200704,
+          "distinct": 2
+        }
+      }
+    },
+    {
+      "variant": "pack2",
+      "role": "replica",
+      "phase": "firstLookup",
+      "tip": 100,
+      "ms": 7922.54,
+      "requests": 15,
+      "pending": 0,
+      "receivedBytes": 1823913,
+      "sentBytes": 0,
+      "smallGets": 0,
+      "smallGetOnlyMs": 0,
+      "historyGetOnlyMs": 1379.61,
+      "remoteActiveMs": 7474.76,
+      "serialRounds": 11,
+      "byKind": {
+        "GET storage-owner 200": {
+          "requests": 3,
+          "bytes": 144,
+          "distinct": 1
+        },
+        "GET archive 200": {
+          "requests": 6,
+          "bytes": 208,
+          "distinct": 3
+        },
+        "GET pack 200": {
+          "requests": 1,
+          "bytes": 1617532,
+          "distinct": 1
+        },
+        "GET commits 404": {
+          "requests": 2,
+          "bytes": 254,
+          "distinct": 2
+        },
+        "LIST confirmations 200": {
+          "requests": 1,
+          "bytes": 5071,
+          "distinct": 1
+        },
+        "GET images 200": {
+          "requests": 2,
+          "bytes": 200704,
+          "distinct": 2
+        }
+      }
+    },
+    {
+      "variant": "pack2",
+      "role": "replica",
+      "phase": "offlineVerified",
+      "fromStartMs": 8180.61,
+      "offlineVerifyMs": 256.41
+    },
+    {
+      "variant": "pack2",
+      "role": "primary",
+      "phase": "recoverCLI",
+      "tip": 100,
+      "ms": 8113.84,
+      "requests": 12,
+      "pending": 0,
+      "receivedBytes": 1824286,
+      "sentBytes": 0,
+      "smallGets": 0,
+      "smallGetOnlyMs": 0,
+      "historyGetOnlyMs": 1686.29,
+      "remoteActiveMs": 7638,
+      "serialRounds": 12,
+      "byKind": {
+        "GET storage-owner 200": {
+          "requests": 2,
+          "bytes": 96,
+          "distinct": 1
+        },
+        "GET archive 200": {
+          "requests": 2,
+          "bytes": 72,
+          "distinct": 2
+        },
+        "GET pack 200": {
+          "requests": 1,
+          "bytes": 1617532,
+          "distinct": 1
+        },
+        "GET commits 404": {
+          "requests": 3,
+          "bytes": 381,
+          "distinct": 3
+        },
+        "LIST confirmations 200": {
+          "requests": 1,
+          "bytes": 5071,
+          "distinct": 1
+        },
+        "LIST commits 200": {
+          "requests": 1,
+          "bytes": 430,
+          "distinct": 1
+        },
+        "GET images 200": {
+          "requests": 2,
+          "bytes": 200704,
+          "distinct": 2
+        }
+      }
+    },
+    {
+      "variant": "pack2",
+      "role": "primary",
+      "phase": "firstLookup",
+      "tip": 100,
+      "ms": 8317.23,
+      "requests": 13,
+      "pending": 1,
+      "receivedBytes": 1824286,
+      "sentBytes": 0,
+      "smallGets": 0,
+      "smallGetOnlyMs": 0,
+      "historyGetOnlyMs": 1686.29,
+      "remoteActiveMs": 7691.89,
+      "serialRounds": 12,
+      "byKind": {
+        "GET storage-owner 200": {
+          "requests": 2,
+          "bytes": 96,
+          "distinct": 1
+        },
+        "GET archive 200": {
+          "requests": 2,
+          "bytes": 72,
+          "distinct": 2
+        },
+        "GET pack 200": {
+          "requests": 1,
+          "bytes": 1617532,
+          "distinct": 1
+        },
+        "GET commits 404": {
+          "requests": 3,
+          "bytes": 381,
+          "distinct": 3
+        },
+        "LIST confirmations 200": {
+          "requests": 1,
+          "bytes": 5071,
+          "distinct": 1
+        },
+        "LIST commits 200": {
+          "requests": 1,
+          "bytes": 430,
+          "distinct": 1
+        },
+        "GET images 200": {
+          "requests": 2,
+          "bytes": 200704,
+          "distinct": 2
+        }
+      }
+    },
+    {
+      "variant": "pack2",
+      "role": "primary",
+      "phase": "offlineVerified",
+      "fromStartMs": 8578.48,
+      "offlineVerifyMs": 259.72
+    },
+    {
+      "variant": "pack2",
+      "offlineRestartVerified": true,
+      "products": 128,
+      "orders": 96
+    },
+    {
+      "variant": "baseline2",
+      "role": "replica",
+      "phase": "firstLookup",
+      "tip": 100,
+      "ms": 29077.87,
+      "requests": 87,
+      "pending": 1,
+      "receivedBytes": 4707173,
+      "sentBytes": 0,
+      "smallGets": 30,
+      "smallGetOnlyMs": 4640.13,
+      "historyGetOnlyMs": 19711.25,
+      "remoteActiveMs": 28800.34,
+      "serialRounds": 50,
+      "byKind": {
+        "GET storage-owner 200": {
+          "requests": 4,
+          "bytes": 192,
+          "distinct": 1
+        },
+        "GET archive 200": {
+          "requests": 10,
+          "bytes": 352,
+          "distinct": 3
+        },
+        "GET commits 404": {
+          "requests": 3,
+          "bytes": 381,
+          "distinct": 2
+        },
+        "GET commits 200": {
+          "requests": 46,
+          "bytes": 4429195,
+          "distinct": 17
+        },
+        "GET confirmations 200": {
+          "requests": 17,
+          "bytes": 544,
+          "distinct": 13
+        },
+        "LIST confirmations 200": {
+          "requests": 2,
+          "bytes": 10142,
+          "distinct": 1
+        },
+        "GET images 200": {
+          "requests": 2,
+          "bytes": 200704,
+          "distinct": 2
+        },
+        "GET recovery-index-v1 404": {
+          "requests": 1,
+          "bytes": 127,
+          "distinct": 1
+        },
+        "GET images 206": {
+          "requests": 1,
+          "bytes": 65536,
+          "distinct": 1
+        }
+      }
+    },
+    {
+      "variant": "baseline2",
+      "role": "replica",
+      "phase": "applied",
+      "tip": 100,
+      "ms": 37797.83,
+      "requests": 104,
+      "pending": 1,
+      "receivedBytes": 5756804,
+      "sentBytes": 0,
+      "smallGets": 38,
+      "smallGetOnlyMs": 8621.22,
+      "historyGetOnlyMs": 27353.36,
+      "remoteActiveMs": 37410.26,
+      "serialRounds": 65,
+      "byKind": {
+        "GET storage-owner 200": {
+          "requests": 5,
+          "bytes": 240,
+          "distinct": 1
+        },
+        "GET archive 200": {
+          "requests": 10,
+          "bytes": 352,
+          "distinct": 3
+        },
+        "GET commits 404": {
+          "requests": 3,
+          "bytes": 381,
+          "distinct": 2
+        },
+        "GET commits 200": {
+          "requests": 57,
+          "bytes": 5478618,
+          "distinct": 17
+        },
+        "GET confirmations 200": {
+          "requests": 22,
+          "bytes": 704,
+          "distinct": 17
+        },
+        "LIST confirmations 200": {
+          "requests": 2,
+          "bytes": 10142,
+          "distinct": 1
+        },
+        "GET images 200": {
+          "requests": 2,
+          "bytes": 200704,
+          "distinct": 2
+        },
+        "GET recovery-index-v1 404": {
+          "requests": 1,
+          "bytes": 127,
+          "distinct": 1
+        },
+        "GET images 206": {
+          "requests": 1,
+          "bytes": 65536,
+          "distinct": 1
+        }
+      }
+    },
+    {
+      "variant": "baseline2",
+      "role": "replica",
+      "phase": "offlineVerified",
+      "fromStartMs": 38083.91,
+      "offlineVerifyMs": 278.77
+    },
+    {
+      "variant": "baseline2",
+      "role": "primary",
+      "phase": "recoverCLI",
+      "tip": 100,
+      "ms": 38546.66,
+      "requests": 48,
+      "pending": 0,
+      "receivedBytes": 2098924,
+      "sentBytes": 0,
+      "smallGets": 24,
+      "smallGetOnlyMs": 13913.63,
+      "historyGetOnlyMs": 33787.29,
+      "remoteActiveMs": 37953.86,
+      "serialRounds": 48,
+      "byKind": {
+        "GET storage-owner 200": {
+          "requests": 1,
+          "bytes": 48,
+          "distinct": 1
+        },
+        "GET archive 200": {
+          "requests": 2,
+          "bytes": 72,
+          "distinct": 2
+        },
+        "GET commits 404": {
+          "requests": 3,
+          "bytes": 381,
+          "distinct": 3
+        },
+        "GET commits 200": {
+          "requests": 19,
+          "bytes": 1891610,
+          "distinct": 17
+        },
+        "GET confirmations 200": {
+          "requests": 19,
+          "bytes": 608,
+          "distinct": 17
+        },
+        "LIST confirmations 200": {
+          "requests": 1,
+          "bytes": 5071,
+          "distinct": 1
+        },
+        "LIST commits 200": {
+          "requests": 1,
+          "bytes": 430,
+          "distinct": 1
+        },
+        "GET images 200": {
+          "requests": 2,
+          "bytes": 200704,
+          "distinct": 2
+        }
+      }
+    },
+    {
+      "variant": "baseline2",
+      "role": "primary",
+      "phase": "firstLookup",
+      "tip": 100,
+      "ms": 38761.19,
+      "requests": 49,
+      "pending": 1,
+      "receivedBytes": 2098924,
+      "sentBytes": 0,
+      "smallGets": 24,
+      "smallGetOnlyMs": 13913.63,
+      "historyGetOnlyMs": 33787.29,
+      "remoteActiveMs": 38008,
+      "serialRounds": 48,
+      "byKind": {
+        "GET storage-owner 200": {
+          "requests": 1,
+          "bytes": 48,
+          "distinct": 1
+        },
+        "GET archive 200": {
+          "requests": 2,
+          "bytes": 72,
+          "distinct": 2
+        },
+        "GET commits 404": {
+          "requests": 3,
+          "bytes": 381,
+          "distinct": 3
+        },
+        "GET commits 200": {
+          "requests": 19,
+          "bytes": 1891610,
+          "distinct": 17
+        },
+        "GET confirmations 200": {
+          "requests": 19,
+          "bytes": 608,
+          "distinct": 17
+        },
+        "LIST confirmations 200": {
+          "requests": 1,
+          "bytes": 5071,
+          "distinct": 1
+        },
+        "LIST commits 200": {
+          "requests": 1,
+          "bytes": 430,
+          "distinct": 1
+        },
+        "GET images 200": {
+          "requests": 2,
+          "bytes": 200704,
+          "distinct": 2
+        }
+      }
+    },
+    {
+      "variant": "baseline2",
+      "role": "primary",
+      "phase": "offlineVerified",
+      "fromStartMs": 39020.81,
+      "offlineVerifyMs": 258.42
+    },
+    {
+      "variant": "baseline2",
+      "offlineRestartVerified": true,
+      "products": 128,
+      "orders": 96
+    }
+  ]
+}

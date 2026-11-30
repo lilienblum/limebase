@@ -3,7 +3,7 @@
 //! big-endian u64, then its 32-byte HMAC-SHA256 length proof.
 //! A zero length is an idle heartbeat and carries no revision.
 use super::*;
-use crate::{Error, PublishedChange};
+use crate::{Error, PublishedChange, replica::VerifiedChange};
 use bytes::Bytes;
 use futures_util::{StreamExt, TryStreamExt, stream};
 use std::sync::Weak;
@@ -11,28 +11,40 @@ use std::sync::Weak;
 struct Feed {
     state: Weak<Shared>,
     position: watch::Receiver<Option<Receipt>>,
+    publications: watch::Receiver<()>,
     after: Option<Receipt>,
 }
 
 impl Feed {
-    async fn pending(&mut self) -> crate::Result<Option<PublishedChange>> {
-        self.position.borrow_and_update();
+    async fn pending(&mut self, probe_disk: bool) -> crate::Result<Option<PublishedChange>> {
+        let head = *self.position.borrow_and_update();
+        self.publications.borrow_and_update();
         let state = self.state.upgrade().ok_or(Error::ReplicaWarming)?;
-        let feed = state
-            .with_writer(|writer| writer.feed.clone())
+        let (feed, attempted) = state
+            .with_writer(|writer| (writer.feed.clone(), writer.db.attempted_revision()))
             .ok_or(Error::ReplicaWarming)?;
+        let after = self.after.map_or(0, |r| r.revision);
+        if !probe_disk && after == attempted.max(head.map_or(0, |r| r.revision)) {
+            // The preceding frame is confirmed. Searching for a future slot here
+            // can wait behind the writer's next journal flush on the same segment.
+            return Ok(None);
+        }
         feed.change_after(self.after).await
     }
 
     async fn next(&mut self) -> crate::Result<Option<PublishedChange>> {
         loop {
-            if let Some(change) = self.pending().await? {
+            if let Some(change) = self.pending(false).await? {
                 return Ok(Some(change));
             }
-            match tokio::time::timeout(IDLE_INTERVAL, self.position.changed()).await {
-                Ok(Ok(())) => (),
-                Ok(Err(_)) => return Err(Error::ReplicaWarming),
-                Err(_) => return Ok(None),
+            // Publication wakes the feed immediately. The position watcher also
+            // covers role changes and reconciliation of an interrupted publication.
+            tokio::select! {
+                result = self.publications.changed() => result.map_err(|_| Error::ReplicaWarming)?,
+                result = self.position.changed() => result.map_err(|_| Error::ReplicaWarming)?,
+                // Independently published or previously uncertain slots can become
+                // durable without a notification from this handle.
+                _ = tokio::time::sleep(IDLE_INTERVAL) => return self.pending(true).await,
             }
         }
     }
@@ -69,20 +81,23 @@ impl Cluster {
         (StatusCode, String),
     > {
         let state = &self.0.state;
-        if !state.writer_ready() {
-            return Err((
-                StatusCode::SERVICE_UNAVAILABLE,
-                "member is not the writer".into(),
-            ));
-        }
+        let publications = state
+            .with_writer(|writer| writer.db.subscribe_publications())
+            .ok_or_else(|| {
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "member is not the writer".to_owned(),
+                )
+            })?;
         let mut feed = Feed {
             state: Arc::downgrade(state),
             position: state.position.subscribe(),
+            publications,
             after,
         };
         // Validate the predecessor while an HTTP error can still direct the peer
         // to the durable log. Caught-up peers get an immediate heartbeat.
-        let first = feed.pending().await.map_err(|err| {
+        let first = feed.pending(true).await.map_err(|err| {
             // An older frame can be unreadable on this mirror while its tip
             // is still healthy. Let the peer recover that frame from storage.
             let status = if matches!(err, Error::Conflict(_)) {
@@ -129,9 +144,21 @@ async fn connect(state: &Shared, url: &Url, after: Option<Receipt>) -> Result<Co
         .post(url.join("cluster/v1/stream")?)
         .bearer_auth(token)
         .json(&after);
-    let reply = tokio::select! {
-        _ = credentials.changed() => anyhow::bail!("replication token changed"),
-        result = tokio::time::timeout(Duration::from_secs(60), request.send()) => result??,
+    let reply = {
+        let send = async {
+            tokio::select! {
+                _ = credentials.changed() => anyhow::bail!("replication token changed"),
+                result = tokio::time::timeout(Duration::from_secs(60), request.send()) => Ok(result??),
+            }
+        };
+        tokio::pin!(send);
+        tokio::select! {
+            result = &mut send => result,
+            () = tokio::time::sleep(IDLE_INTERVAL) => tokio::select! {
+                result = &mut send => result,
+                _ = state.discover_primary() => send.await,
+            },
+        }?
     };
     Ok(Connection {
         after,
@@ -212,6 +239,7 @@ async fn follow_authenticated(
     mut reader: FrameReader,
 ) -> Result<()> {
     let reply = &mut reader.reply;
+    let redirect = reply.status() == StatusCode::MISDIRECTED_REQUEST;
     if matches!(
         reply.status(),
         StatusCode::OK | StatusCode::CONFLICT | StatusCode::MISDIRECTED_REQUEST
@@ -221,13 +249,11 @@ async fn follow_authenticated(
             .get(ARCHIVE_PROOF)
             .context("fixed writer omitted archive identity")?
             .to_str()?;
-        state.bind_stream(proof).await?;
-    }
-    if reply.status() == StatusCode::MISDIRECTED_REQUEST {
-        let signed = tokio::time::timeout(IDLE_INTERVAL, super::read_control_body(reply)).await??;
-        return state
-            .observe_grant(serde_json::from_slice(&signed)?, url)
-            .await;
+        let id = state.bind_stream(proof).await?;
+        state.check_primary_stream(url, id, redirect, reply.headers().get(PRIMARY_LOCATION))?;
+        if redirect {
+            return Ok(());
+        }
     }
     if reply.status() == StatusCode::CONFLICT {
         return Err(Error::Conflict(replica.position().map_or(0, |r| r.revision)).into());
@@ -237,17 +263,79 @@ async fn follow_authenticated(
         "replication peer returned {}",
         reply.status()
     );
+    // Drive transport while the consumer is flushing its journal. Bound both
+    // the number of frames and their bytes. A larger frame holds the entire
+    // byte budget until it publishes, so it never overlaps another payload.
+    let database = replica.database().clone();
+    let mut after = replica.position();
+    let memory = Arc::new(tokio::sync::Semaphore::new(VerifiedChange::MAX_GROUP_BYTES));
+    let (send, mut receive) = tokio::sync::mpsc::channel(crate::commit_group::WINDOW as usize);
+    // SQL verification runs synchronously during parts of replica apply. Poll the
+    // socket independently so the next batch can arrive during those checks.
+    // Dropping the JoinSet cancels the reader on role or credential changes.
+    let mut pump = tokio::task::JoinSet::new();
+    pump.spawn(async move {
+        loop {
+            let item = async {
+                let Some(length) = reader.length(&database, after).await? else {
+                    return anyhow::Ok(None);
+                };
+                let held = memory
+                    .clone()
+                    .acquire_many_owned(length.min(VerifiedChange::MAX_GROUP_BYTES) as u32)
+                    .await?;
+                let change =
+                    VerifiedChange::from_frame(&database, after, reader.read(length).await?)?;
+                after = Some(change.receipt());
+                Ok(Some((change, held)))
+            }
+            .await;
+            // Preserve the authenticated prefix when EOF or a broken frame
+            // follows it. The consumer flushes queued changes before this error.
+            let ended = item.is_err();
+            if send.send(item).await.is_err() || ended {
+                return anyhow::Ok(());
+            }
+        }
+    });
+    let mut pending = None;
     let mut verifier = None;
     loop {
-        if let Some(frame) = reader.next(replica).await? {
-            let verifier = verifier.get_or_insert_with(|| replica.replay_verifier());
-            let position = replica.apply_frame(frame, Some(verifier)).await?;
-            state.position.send_replace(Some(position));
-        } else {
+        let item = match pending.take() {
+            Some(item) => item,
+            None => match receive.recv().await {
+                Some(item) => item,
+                None => break,
+            },
+        };
+        let Some((first, mut held)) = item? else {
             verifier = None;
+            replica.refresh_caught_up_history().await?;
             state.cold_reads.caught_up();
+            continue;
+        };
+        let capacity = crate::commit_group::capacity(first.receipt().revision);
+        let mut group = vec![first];
+        while group.len() < capacity {
+            match receive.try_recv() {
+                Ok(Ok(Some((change, permit)))) => {
+                    held.merge(permit);
+                    group.push(change);
+                }
+                Ok(other) => {
+                    pending = Some(other);
+                    break;
+                }
+                Err(_) => break,
+            }
         }
+        let verifier = verifier.get_or_insert_with(|| replica.replay_verifier());
+        let position = replica.apply_verified(group, Some(verifier)).await?;
+        state.position.send_replace(Some(position));
+        drop(held);
     }
+    pump.join_next().await.expect("replication reader")??;
+    Ok(())
 }
 
 struct FrameReader {
@@ -256,7 +344,15 @@ struct FrameReader {
 }
 
 impl FrameReader {
+    #[cfg(test)]
     async fn next(&mut self, replica: &ReadReplica) -> Result<Option<Bytes>> {
+        match self.length(replica.database(), replica.position()).await? {
+            Some(length) => Ok(Some(self.read(length).await?)),
+            None => Ok(None),
+        }
+    }
+
+    async fn length(&mut self, db: &Database, after: Option<Receipt>) -> Result<Option<usize>> {
         let prefix = self.read(8).await?;
         let length = u64::from_be_bytes(prefix[..].try_into().unwrap());
         if length == 0 {
@@ -267,8 +363,8 @@ impl FrameReader {
             "replication frame exceeds addressable memory"
         );
         let tag = self.read(32).await?;
-        replica.verify_stream_length(length, &tag)?;
-        Ok(Some(self.read(length as usize).await?))
+        db.verify_frame_length(after, length, &tag)?;
+        Ok(Some(length as usize))
     }
 
     // HTTP chunk boundaries are independent of replication frame boundaries.

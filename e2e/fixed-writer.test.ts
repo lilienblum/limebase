@@ -132,7 +132,7 @@ test("a retained replica refuses main SQL when its writer URL is reused for anot
   const other = await launch(writer, "writer-b", "archive-b");
   await eventually(() => execute(writer, schema));
   const check = async () => {
-    assert.equal((await fetch(replica + "/ready/leader")).status, 503);
+    assert.equal((await fetch(replica + "/ready/primary")).status, 503);
     await assert.rejects(
       execute(replica, "INSERT INTO payments VALUES(2)"),
       /HTTP 503/,

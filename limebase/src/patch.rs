@@ -101,6 +101,26 @@ impl Sources {
         })
     }
 
+    fn checkpoint_range(&self, start: u64) -> std::ops::Range<u64> {
+        let offset = (start / CHECKPOINT_RANGE) * CHECKPOINT_RANGE;
+        offset..self.map.len.min(offset.saturating_add(CHECKPOINT_RANGE))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn cold_checkpoint_range(
+        &self,
+        index: u64,
+    ) -> Option<(Receipt, std::ops::Range<u64>)> {
+        let start = index.checked_mul(RANGE)?;
+        if self.map.blocks.is_empty()
+            || start >= self.overlay.preserved
+            || self.overlay.cached_owner(index) != Some(None)
+        {
+            return None;
+        }
+        Some((self.base, self.checkpoint_range(start)))
+    }
+
     pub async fn extent(&self, db: &Database, index: u64) -> Result<Option<SourceRange>> {
         if let Some(entry) = self.overlay.extent(db, index).await? {
             return Ok(Some(entry.source()));
@@ -111,15 +131,17 @@ impl Sources {
         if start >= self.overlay.preserved {
             return Ok(None);
         }
-        let block = start / CHECKPOINT_RANGE;
-        let offset = block * CHECKPOINT_RANGE;
+        let range = self.checkpoint_range(start);
         Ok(Some(SourceRange {
             receipt: self.base,
             patch: false,
             inline: false,
-            offset,
-            end: self.map.len.min(offset.saturating_add(CHECKPOINT_RANGE)),
-            hash: self.map.range_hash(db, self.base, block).await?,
+            offset: range.start,
+            end: range.end,
+            hash: self
+                .map
+                .range_hash(db, self.base, start / CHECKPOINT_RANGE)
+                .await?,
             visible: RANGE.min(self.overlay.preserved - start),
         }))
     }

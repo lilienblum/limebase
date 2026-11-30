@@ -17,6 +17,7 @@ export async function streamRelay(
   hooks: {
     beforeForward?: (path: string) => Promise<void>;
     dropResponse?: (path: string, status: number) => boolean;
+    holdStream?: () => boolean;
   } = {},
 ) {
   const agent = new Agent({ keepAlive: true, maxSockets: 512 });
@@ -58,7 +59,7 @@ export async function streamRelay(
         outgoing.on("close", () => streams.delete(body));
       }
       body.on("error", () => outgoing.destroy());
-      body.pipe(outgoing);
+      if (!stream || !hooks.holdStream?.()) body.pipe(outgoing);
     });
     if (incoming.url?.endsWith("/cluster/v1/stream")) {
       const chunks: Buffer[] = [];

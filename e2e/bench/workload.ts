@@ -7,7 +7,7 @@ import {
   PutObjectCommand,
 } from "@aws-sdk/client-s3";
 import {
-  advertisedLeader,
+  advertisedPrimary,
   appliedRevision,
   nodeAddresses,
 } from "../cluster-scenarios";
@@ -152,7 +152,7 @@ export async function query(
 }
 
 // Each iteration uses a different existing user, including the untimed warm-up.
-async function measureUserRequests(leader: string, samples: Samples) {
+async function measureUserRequests(primary: string, samples: Samples) {
   const profiles: [number, string][] = [];
   const orders: [number, number, string][] = [];
   const count = scenario.warmupRequests + scenario.requestsPerOperation;
@@ -167,7 +167,7 @@ async function measureUserRequests(leader: string, samples: Samples) {
       args: (number | string)[],
     ) {
       const start = performance.now();
-      const result = await query(leader, sql, { args });
+      const result = await query(primary, sql, { args });
       if (i >= scenario.warmupRequests) sample(samples, label, start);
       return result;
     }
@@ -216,7 +216,7 @@ async function runRound(
     Bun.env.LIMEBASE_BENCH_BINARY ?? join(repo, "target/release/limebase");
   const { start, root } = await workspace("perf", prefix, env, executable);
   const nodes: Awaited<ReturnType<typeof start>>[] = [];
-  const [leader, replica] = nodeAddresses(2);
+  const [primary, replica] = nodeAddresses(2);
   async function member(
     url: string,
     directory = join(root, new URL(url).port),
@@ -226,7 +226,7 @@ async function runRound(
         "--s3",
         "--node-url",
         url,
-        ...(url === leader ? [] : ["--writer-url", leader]),
+        ...(url === primary ? [] : ["--writer-url", primary]),
         "--cluster-local-dir",
         directory,
       ],
@@ -243,18 +243,18 @@ async function runRound(
   }
 
   try {
-    await member(leader);
+    await member(primary);
     await member(replica);
     await eventually(async () => {
-      assert.equal(await advertisedLeader(leader), leader);
-      assert.equal(await advertisedLeader(replica), leader);
+      assert.equal(await advertisedPrimary(primary), primary);
+      assert.equal(await advertisedPrimary(replica), primary);
     }, 120_000);
-    for (const sql of setup) await query(leader, sql);
+    for (const sql of setup) await query(primary, sql);
     const seedOrders = userCount * ordersPerUser;
-    assert.deepEqual((await query(leader, checkTotals)).rows, [
+    assert.deepEqual((await query(primary, checkTotals)).rows, [
       [userCount, 0, seedOrders],
     ]);
-    const appWrites = await measureUserRequests(leader, samples);
+    const appWrites = await measureUserRequests(primary, samples);
     let hotValue = 0;
     const write = async (url: string) => {
       const result = await query(url, addPoints, { args: [1] });
@@ -271,15 +271,15 @@ async function runRound(
       });
       assert.deepEqual(result.rows, [[hotValue]]);
     }
-    for (let i = 0; i < scenario.warmupRequests; i++) await write(leader);
+    for (let i = 0; i < scenario.warmupRequests; i++) await write(primary);
     await eventually(() => read(replica, true), 120_000);
 
     // Alternate ingress order so checkpoints and time trends do not always hit the same route.
     for (let i = 0; i < scenario.writesPerRoute; i++) {
       for (const direct of i % 2 ? [true, false] : [false, true]) {
         const startTime = performance.now();
-        const revision = await write(direct ? leader : replica);
-        sample(samples, direct ? "leaderWrite" : "forwardedWrite", startTime);
+        const revision = await write(direct ? primary : replica);
+        sample(samples, direct ? "primaryWrite" : "forwardedWrite", startTime);
         if (!direct && i % 2 === 0) {
           const ack = performance.now();
           // A minimum-revision read can open the bucket snapshot. Wait for local application.
@@ -311,8 +311,8 @@ async function runRound(
     for (let i = 0; i < scenario.readsPerRoute; i++) {
       for (const direct of i % 2 ? [true, false] : [false, true]) {
         const time = performance.now();
-        await read(direct ? leader : replica, !direct);
-        sample(samples, direct ? "leaderRead" : "localReplicaRead", time);
+        await read(direct ? primary : replica, !direct);
+        sample(samples, direct ? "primaryRead" : "localReplicaRead", time);
       }
     }
     let readOps = 0;
@@ -377,7 +377,7 @@ async function runRound(
     const first = await measureWrites(order[0]);
     const second = await measureWrites(order[1]);
     const [independent, hot] = order[0] ? [first, second] : [second, first];
-    assert.equal(await advertisedLeader(replica), leader);
+    assert.equal(await advertisedPrimary(replica), primary);
     const expected = [
       [
         userCount,
@@ -385,8 +385,8 @@ async function runRound(
         seedOrders + appWrites.orders.length,
       ],
     ];
-    assert.deepEqual((await query(leader, checkTotals)).rows, expected);
-    await nodes.find((node) => node.url === leader)!.stop("SIGKILL");
+    assert.deepEqual((await query(primary, checkTotals)).rows, expected);
+    await nodes.find((node) => node.url === primary)!.stop("SIGKILL");
     // A replica remains read-only while its configured writer is offline.
     const nextValue = hotValue + 1;
     await assert.rejects(
@@ -396,7 +396,7 @@ async function runRound(
       /HTTP 50[234]/,
     );
     const restart = performance.now();
-    await member(leader);
+    await member(primary);
     const result = await eventually(
       () =>
         query(replica, "UPDATE users SET loyalty_points = ? WHERE id = 1", {
@@ -409,26 +409,26 @@ async function runRound(
     assert(result.revision);
     expected[0][1]++;
     assert.deepEqual((await query(replica, checkTotals)).rows, expected);
-    await waitForArchive(leader, Number(result.revision));
+    await waitForArchive(primary, Number(result.revision));
     await stop();
     const boot = performance.now();
     const replacement = join(root, "replacement");
     await recoverWriter(
-      leader,
+      primary,
       replacement,
       ["--s3", "--storage-prefix", prefix],
       env,
       executable,
     );
-    await member(leader, replacement);
+    await member(primary, replacement);
     const recovered = await eventually(async () => {
-      assert.equal(await advertisedLeader(leader), leader);
-      return (await query(leader, checkTotals)).rows;
+      assert.equal(await advertisedPrimary(primary), primary);
+      return (await query(primary, checkTotals)).rows;
     }, 180_000);
     assert.deepEqual(recovered, expected);
     const coldRecoveryMs = performance.now() - boot;
     const counters = await query(
-      leader,
+      primary,
       "SELECT loyalty_points FROM users WHERE id BETWEEN 34 AND ? ORDER BY id",
       { args: [33 + workers] },
     );
@@ -439,7 +439,7 @@ async function runRound(
     assert.deepEqual(
       (
         await query(
-          leader,
+          primary,
           "SELECT id, display_name FROM users WHERE display_name LIKE 'Updated user %' ORDER BY id",
         )
       ).rows,
@@ -448,7 +448,7 @@ async function runRound(
     assert.deepEqual(
       (
         await query(
-          leader,
+          primary,
           "SELECT user_id, total_cents, status FROM orders WHERE id > ? ORDER BY id",
           { args: [seedOrders] },
         )

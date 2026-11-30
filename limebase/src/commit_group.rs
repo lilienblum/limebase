@@ -83,7 +83,7 @@ pub(super) fn encode(db: &Database, start: u64, slots: &[Bytes]) -> Result<Bytes
     Ok(bytes.freeze())
 }
 
-fn decode(db: &Database, start: u64, mut bytes: Bytes) -> Result<Group> {
+pub(super) fn decode(db: &Database, start: u64, mut bytes: Bytes) -> Result<Group> {
     if !bytes.starts_with(MAGIC) {
         return Ok(Group::single(start, bytes));
     }
@@ -182,7 +182,21 @@ impl Database {
             return Ok(exact);
         }
 
-        let floor = revision - ((revision - 1) % WINDOW);
+        // Seed slots live in a separate namespace. The first physical group
+        // on that disk can therefore start in the middle of a window. The
+        // authority's group boundaries are independent of its replica cache.
+        let seed = if shared {
+            self.replica_base.get()
+        } else {
+            self.writer_cache
+                .as_ref()
+                .filter(|cache| std::ptr::eq(store, cache.disk.as_ref()))
+                .and_then(|cache| cache.seed.get())
+        };
+        let window = revision - ((revision - 1) % WINDOW);
+        let floor = seed
+            .filter(|base| base.tip.revision < revision)
+            .map_or(window, |base| window.max(base.tip.revision + 1));
         let found = if exact.is_some() || successor || revision == floor {
             exact
         } else {
@@ -208,7 +222,7 @@ impl Database {
         Ok(found)
     }
 
-    fn known_group(&self, revision: u64) -> (Option<(u64, u64)>, bool) {
+    pub(super) fn known_group(&self, revision: u64) -> (Option<(u64, u64)>, bool) {
         self.publications.groups.lock().unwrap().location(revision)
     }
 

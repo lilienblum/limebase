@@ -171,7 +171,7 @@ async fn rotating_a_peer_token_revokes_open_streams_and_the_same_router_requires
     )?;
     let server = tokio::spawn(axum::serve(listener, db.router("clients".into())?).into_future());
     tokio::time::timeout(Duration::from_secs(5), async {
-        while !db.leader_ready().await {
+        while !db.primary_ready().await {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })

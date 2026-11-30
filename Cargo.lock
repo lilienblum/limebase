@@ -1504,6 +1504,7 @@ dependencies = [
  "prost 0.14.6",
  "reqwest",
  "ring",
+ "roaring",
  "same-file",
  "serde",
  "serde_json",
@@ -1515,9 +1516,11 @@ dependencies = [
  "tower-service",
  "turso",
  "turso_parser",
+ "turso_sync_engine",
  "url",
  "uuid",
  "webpki-root-certs",
+ "winapi-util",
 ]
 
 [[package]]

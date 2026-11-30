@@ -1,6 +1,10 @@
 import { expect, onTestFinished, test } from "bun:test";
 import { authToken, workspace, buildTestServer } from "./fixtures";
-import { clusterWorkspace, leaderOf, nodeAddresses } from "./cluster-scenarios";
+import {
+  clusterWorkspace,
+  primaryOf,
+  nodeAddresses,
+} from "./cluster-scenarios";
 
 buildTestServer();
 
@@ -443,9 +447,9 @@ test("a forwarded cursor commits a named transaction and streams its results", a
   const writer = primary + "/databases/orders";
   const follower = secondary + "/databases/orders";
   await startNode(primary);
-  await leaderOf([writer]);
+  await primaryOf([writer]);
   await startNode(secondary, { writerUrl: primary });
-  expect(await leaderOf([writer, follower])).toBe(writer);
+  expect(await primaryOf([writer, follower])).toBe(writer);
 
   const connection = hrana(follower);
   const begin = await connection.pipeline([execute("BEGIN IMMEDIATE")]);

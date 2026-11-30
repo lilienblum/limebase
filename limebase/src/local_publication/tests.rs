@@ -4,6 +4,8 @@ use std::sync::{Arc, Mutex};
 
 #[cfg(feature = "cluster")]
 mod handoff;
+#[cfg(feature = "cluster")]
+mod retention;
 
 #[cfg(unix)]
 mod power_cut;

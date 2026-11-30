@@ -1,0 +1,2308 @@
+{
+  "date": "2026-11-30",
+  "storage": "Cloudflare R2 via scoped loopback gateway; arm64 macOS",
+  "sha256": {
+    "baseline": "482fc7cc84f22850a8bd3c01739304eeac636b57cf8b75e4854768429a4c486c",
+    "signed_snapshot": "60e726b6ba46b7e62e0ba50fdeb02a64bb4c3a9800ccd3c3f2177802f92e395a"
+  },
+  "requests": {
+    "requests": 325,
+    "denied": 0,
+    "remote": 325,
+    "cleanup": 4
+  },
+  "fixture": "Fresh process and disk for every trial. Same row and archive in ABBA order, primary paused after the signed index covered the required revision. Peer cases use a reachable primary on loopback. Each catalog row carries 8192 zero bytes before encryption.",
+  "indexPublication": [
+    {
+      "rows": 128,
+      "tail": 0,
+      "tip": 2,
+      "delayMs": 1994
+    },
+    {
+      "rows": 128,
+      "tail": 8,
+      "tip": 10,
+      "delayMs": 3511
+    },
+    {
+      "rows": 1536,
+      "tail": 0,
+      "tip": 2,
+      "delayMs": 1900
+    },
+    {
+      "rows": 1536,
+      "tail": 8,
+      "tip": 10,
+      "delayMs": 4067
+    }
+  ],
+  "reachablePrimary": [
+    {
+      "rows": 128,
+      "tail": 0,
+      "tip": 2,
+      "launchToRowMs": 244,
+      "listenToRowMs": 56,
+      "applied": 2
+    },
+    {
+      "rows": 128,
+      "tail": 8,
+      "tip": 10,
+      "launchToRowMs": 218,
+      "listenToRowMs": 62,
+      "applied": 1
+    },
+    {
+      "rows": 1536,
+      "tail": 0,
+      "tip": 2,
+      "launchToRowMs": 235,
+      "listenToRowMs": 56,
+      "applied": 1
+    },
+    {
+      "rows": 1536,
+      "tail": 8,
+      "tip": 10,
+      "launchToRowMs": 251,
+      "listenToRowMs": 55,
+      "applied": 1
+    }
+  ],
+  "primaryPaused": [
+    {
+      "rows": 128,
+      "imageBytes": 1126400,
+      "tail": 0,
+      "tip": 2,
+      "build": "baseline",
+      "trial": 1,
+      "attempts": 4,
+      "launchToRowMs": 10784,
+      "listenToRowMs": 10608,
+      "calls": 13,
+      "bytes": 145836,
+      "payloadGets": 3,
+      "payloadBytes": 143360,
+      "appliedRevision": 0,
+      "trace": [
+        {
+          "key": "storage-owner",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 48,
+          "startMs": 233,
+          "endMs": 1391
+        },
+        {
+          "key": "archive/identity",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 32,
+          "startMs": 1396,
+          "endMs": 1959
+        },
+        {
+          "key": "archive/writer-address",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 32,
+          "startMs": 1962,
+          "endMs": 2827
+        },
+        {
+          "key": "archive/tip",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 40,
+          "startMs": 2828,
+          "endMs": 3631
+        },
+        {
+          "key": "commits/00000000000000000001",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 131,
+          "startMs": 3634,
+          "endMs": 4472
+        },
+        {
+          "key": "archive/through/00000000000000000001",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 32,
+          "startMs": 4478,
+          "endMs": 5073
+        },
+        {
+          "key": "archive/through/",
+          "method": "LIST",
+          "query": false,
+          "status": 200,
+          "bytes": 771,
+          "startMs": 5077,
+          "endMs": 5603
+        },
+        {
+          "key": "commits/00000000000000000002",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 679,
+          "startMs": 5607,
+          "endMs": 6544
+        },
+        {
+          "key": "archive/through/00000000000000000002",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 32,
+          "startMs": 6546,
+          "endMs": 7093
+        },
+        {
+          "key": "commits/00000000000000000002",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 679,
+          "startMs": 7094,
+          "endMs": 7632
+        },
+        {
+          "key": "images/<id>",
+          "method": "GET",
+          "query": true,
+          "range": "bytes=0-65535",
+          "status": 206,
+          "bytes": 65536,
+          "startMs": 7663,
+          "endMs": 9131
+        },
+        {
+          "key": "images/<id>",
+          "method": "GET",
+          "query": true,
+          "range": "bytes=1048576-1114111",
+          "status": 206,
+          "bytes": 65536,
+          "startMs": 9158,
+          "endMs": 10212
+        },
+        {
+          "key": "images/<id>",
+          "method": "GET",
+          "query": true,
+          "range": "bytes=1114112-1126399",
+          "status": 206,
+          "bytes": 12288,
+          "startMs": 10219,
+          "endMs": 10778
+        }
+      ]
+    },
+    {
+      "rows": 128,
+      "imageBytes": 1126400,
+      "tail": 0,
+      "tip": 2,
+      "build": "current",
+      "trial": 2,
+      "attempts": 2,
+      "launchToRowMs": 2791,
+      "listenToRowMs": 2618,
+      "calls": 7,
+      "bytes": 144208,
+      "payloadGets": 3,
+      "payloadBytes": 143360,
+      "appliedRevision": 0,
+      "trace": [
+        {
+          "key": "archive/read-snapshot",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 736,
+          "startMs": 226,
+          "endMs": 753
+        },
+        {
+          "key": "storage-owner",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 48,
+          "startMs": 227,
+          "endMs": 774
+        },
+        {
+          "key": "archive/identity",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 32,
+          "startMs": 227,
+          "endMs": 792
+        },
+        {
+          "key": "archive/writer-address",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 32,
+          "startMs": 227,
+          "endMs": 757
+        },
+        {
+          "key": "images/<id>",
+          "method": "GET",
+          "query": true,
+          "range": "bytes=0-65535",
+          "status": 206,
+          "bytes": 65536,
+          "startMs": 814,
+          "endMs": 1497
+        },
+        {
+          "key": "images/<id>",
+          "method": "GET",
+          "query": true,
+          "range": "bytes=1048576-1114111",
+          "status": 206,
+          "bytes": 65536,
+          "startMs": 1507,
+          "endMs": 2171
+        },
+        {
+          "key": "images/<id>",
+          "method": "GET",
+          "query": true,
+          "range": "bytes=1114112-1126399",
+          "status": 206,
+          "bytes": 12288,
+          "startMs": 2176,
+          "endMs": 2785
+        }
+      ]
+    },
+    {
+      "rows": 128,
+      "imageBytes": 1126400,
+      "tail": 0,
+      "tip": 2,
+      "build": "current",
+      "trial": 3,
+      "attempts": 2,
+      "launchToRowMs": 3321,
+      "listenToRowMs": 3137,
+      "calls": 7,
+      "bytes": 144208,
+      "payloadGets": 3,
+      "payloadBytes": 143360,
+      "appliedRevision": 0,
+      "trace": [
+        {
+          "key": "archive/read-snapshot",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 736,
+          "startMs": 238,
+          "endMs": 833
+        },
+        {
+          "key": "storage-owner",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 48,
+          "startMs": 239,
+          "endMs": 833
+        },
+        {
+          "key": "archive/identity",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 32,
+          "startMs": 239,
+          "endMs": 830
+        },
+        {
+          "key": "archive/writer-address",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 32,
+          "startMs": 239,
+          "endMs": 833
+        },
+        {
+          "key": "images/<id>",
+          "method": "GET",
+          "query": true,
+          "range": "bytes=0-65535",
+          "status": 206,
+          "bytes": 65536,
+          "startMs": 857,
+          "endMs": 2071
+        },
+        {
+          "key": "images/<id>",
+          "method": "GET",
+          "query": true,
+          "range": "bytes=1048576-1114111",
+          "status": 206,
+          "bytes": 65536,
+          "startMs": 2082,
+          "endMs": 2773
+        },
+        {
+          "key": "images/<id>",
+          "method": "GET",
+          "query": true,
+          "range": "bytes=1114112-1126399",
+          "status": 206,
+          "bytes": 12288,
+          "startMs": 2779,
+          "endMs": 3320
+        }
+      ]
+    },
+    {
+      "rows": 128,
+      "imageBytes": 1126400,
+      "tail": 0,
+      "tip": 2,
+      "build": "baseline",
+      "trial": 4,
+      "attempts": 3,
+      "launchToRowMs": 7869,
+      "listenToRowMs": 7716,
+      "calls": 13,
+      "bytes": 145836,
+      "payloadGets": 3,
+      "payloadBytes": 143360,
+      "appliedRevision": 0,
+      "trace": [
+        {
+          "key": "storage-owner",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 48,
+          "startMs": 206,
+          "endMs": 751
+        },
+        {
+          "key": "archive/identity",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 32,
+          "startMs": 752,
+          "endMs": 1277
+        },
+        {
+          "key": "archive/writer-address",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 32,
+          "startMs": 1279,
+          "endMs": 1905
+        },
+        {
+          "key": "archive/tip",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 40,
+          "startMs": 1906,
+          "endMs": 2434
+        },
+        {
+          "key": "commits/00000000000000000001",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 131,
+          "startMs": 2435,
+          "endMs": 3002
+        },
+        {
+          "key": "archive/through/00000000000000000001",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 32,
+          "startMs": 3004,
+          "endMs": 3636
+        },
+        {
+          "key": "archive/through/",
+          "method": "LIST",
+          "query": false,
+          "status": 200,
+          "bytes": 771,
+          "startMs": 3638,
+          "endMs": 4196
+        },
+        {
+          "key": "commits/00000000000000000002",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 679,
+          "startMs": 4198,
+          "endMs": 4738
+        },
+        {
+          "key": "archive/through/00000000000000000002",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 32,
+          "startMs": 4740,
+          "endMs": 5269
+        },
+        {
+          "key": "commits/00000000000000000002",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 679,
+          "startMs": 5270,
+          "endMs": 5892
+        },
+        {
+          "key": "images/<id>",
+          "method": "GET",
+          "query": true,
+          "range": "bytes=0-65535",
+          "status": 206,
+          "bytes": 65536,
+          "startMs": 5908,
+          "endMs": 6613
+        },
+        {
+          "key": "images/<id>",
+          "method": "GET",
+          "query": true,
+          "range": "bytes=1048576-1114111",
+          "status": 206,
+          "bytes": 65536,
+          "startMs": 6622,
+          "endMs": 7314
+        },
+        {
+          "key": "images/<id>",
+          "method": "GET",
+          "query": true,
+          "range": "bytes=1114112-1126399",
+          "status": 206,
+          "bytes": 12288,
+          "startMs": 7320,
+          "endMs": 7864
+        }
+      ]
+    },
+    {
+      "rows": 128,
+      "imageBytes": 1126400,
+      "tail": 8,
+      "tip": 10,
+      "build": "baseline",
+      "trial": 1,
+      "attempts": 7,
+      "launchToRowMs": 16502,
+      "listenToRowMs": 16352,
+      "calls": 24,
+      "bytes": 543220,
+      "payloadGets": 1,
+      "payloadBytes": 65536,
+      "appliedRevision": 0,
+      "trace": [
+        {
+          "key": "storage-owner",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 48,
+          "startMs": 203,
+          "endMs": 748
+        },
+        {
+          "key": "archive/identity",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 32,
+          "startMs": 750,
+          "endMs": 1279
+        },
+        {
+          "key": "archive/writer-address",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 32,
+          "startMs": 1281,
+          "endMs": 2104
+        },
+        {
+          "key": "archive/tip",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 40,
+          "startMs": 2105,
+          "endMs": 2632
+        },
+        {
+          "key": "commits/00000000000000000001",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 131,
+          "startMs": 2634,
+          "endMs": 3294
+        },
+        {
+          "key": "archive/through/00000000000000000001",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 32,
+          "startMs": 3296,
+          "endMs": 3821
+        },
+        {
+          "key": "archive/through/",
+          "method": "LIST",
+          "query": false,
+          "status": 200,
+          "bytes": 1975,
+          "startMs": 3822,
+          "endMs": 4365
+        },
+        {
+          "key": "commits/00000000000000000010",
+          "method": "GET",
+          "query": false,
+          "status": 404,
+          "bytes": 127,
+          "startMs": 4366,
+          "endMs": 4883
+        },
+        {
+          "key": "commits/00000000000000000001",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 131,
+          "startMs": 4885,
+          "endMs": 5415
+        },
+        {
+          "key": "commits/00000000000000000002",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 679,
+          "startMs": 5418,
+          "endMs": 5997
+        },
+        {
+          "key": "commits/00000000000000000003",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 24909,
+          "startMs": 6000,
+          "endMs": 6929
+        },
+        {
+          "key": "commits/00000000000000000004",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 74770,
+          "startMs": 6933,
+          "endMs": 8127
+        },
+        {
+          "key": "commits/00000000000000000007",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 24907,
+          "startMs": 8129,
+          "endMs": 9304
+        },
+        {
+          "key": "commits/00000000000000000008",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 74772,
+          "startMs": 9306,
+          "endMs": 10330
+        },
+        {
+          "key": "archive/through/00000000000000000010",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 32,
+          "startMs": 10332,
+          "endMs": 10893
+        },
+        {
+          "key": "commits/00000000000000000008",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 74772,
+          "startMs": 10897,
+          "endMs": 11568
+        },
+        {
+          "key": "recovery-index-v1",
+          "method": "GET",
+          "query": false,
+          "status": 404,
+          "bytes": 127,
+          "startMs": 11585,
+          "endMs": 12102
+        },
+        {
+          "key": "commits/00000000000000000001",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 131,
+          "startMs": 12104,
+          "endMs": 12641
+        },
+        {
+          "key": "commits/00000000000000000002",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 679,
+          "startMs": 12644,
+          "endMs": 13201
+        },
+        {
+          "key": "commits/00000000000000000003",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 24909,
+          "startMs": 13202,
+          "endMs": 13847
+        },
+        {
+          "key": "commits/00000000000000000004",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 74770,
+          "startMs": 13849,
+          "endMs": 14501
+        },
+        {
+          "key": "commits/00000000000000000007",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 24907,
+          "startMs": 14504,
+          "endMs": 15131
+        },
+        {
+          "key": "commits/00000000000000000008",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 74772,
+          "startMs": 15135,
+          "endMs": 15805
+        },
+        {
+          "key": "images/<id>",
+          "method": "GET",
+          "query": true,
+          "range": "bytes=0-65535",
+          "status": 206,
+          "bytes": 65536,
+          "startMs": 15813,
+          "endMs": 16492
+        }
+      ]
+    },
+    {
+      "rows": 128,
+      "imageBytes": 1126400,
+      "tail": 8,
+      "tip": 10,
+      "build": "current",
+      "trial": 2,
+      "attempts": 2,
+      "launchToRowMs": 1586,
+      "listenToRowMs": 1390,
+      "calls": 5,
+      "bytes": 92573,
+      "payloadGets": 1,
+      "payloadBytes": 65536,
+      "appliedRevision": 0,
+      "trace": [
+        {
+          "key": "archive/read-snapshot",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 26925,
+          "startMs": 250,
+          "endMs": 858
+        },
+        {
+          "key": "storage-owner",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 48,
+          "startMs": 251,
+          "endMs": 789
+        },
+        {
+          "key": "archive/identity",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 32,
+          "startMs": 251,
+          "endMs": 777
+        },
+        {
+          "key": "archive/writer-address",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 32,
+          "startMs": 251,
+          "endMs": 783
+        },
+        {
+          "key": "images/<id>",
+          "method": "GET",
+          "query": true,
+          "range": "bytes=0-65535",
+          "status": 206,
+          "bytes": 65536,
+          "startMs": 880,
+          "endMs": 1580
+        }
+      ]
+    },
+    {
+      "rows": 128,
+      "imageBytes": 1126400,
+      "tail": 8,
+      "tip": 10,
+      "build": "current",
+      "trial": 3,
+      "attempts": 2,
+      "launchToRowMs": 2001,
+      "listenToRowMs": 1827,
+      "calls": 5,
+      "bytes": 92573,
+      "payloadGets": 1,
+      "payloadBytes": 65536,
+      "appliedRevision": 0,
+      "trace": [
+        {
+          "key": "archive/read-snapshot",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 26925,
+          "startMs": 228,
+          "endMs": 868
+        },
+        {
+          "key": "storage-owner",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 48,
+          "startMs": 228,
+          "endMs": 762
+        },
+        {
+          "key": "archive/identity",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 32,
+          "startMs": 228,
+          "endMs": 800
+        },
+        {
+          "key": "archive/writer-address",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 32,
+          "startMs": 228,
+          "endMs": 767
+        },
+        {
+          "key": "images/<id>",
+          "method": "GET",
+          "query": true,
+          "range": "bytes=0-65535",
+          "status": 206,
+          "bytes": 65536,
+          "startMs": 889,
+          "endMs": 1994
+        }
+      ]
+    },
+    {
+      "rows": 128,
+      "imageBytes": 1126400,
+      "tail": 8,
+      "tip": 10,
+      "build": "baseline",
+      "trial": 4,
+      "attempts": 6,
+      "launchToRowMs": 14487,
+      "listenToRowMs": 14317,
+      "calls": 24,
+      "bytes": 543220,
+      "payloadGets": 1,
+      "payloadBytes": 65536,
+      "appliedRevision": 0,
+      "trace": [
+        {
+          "key": "storage-owner",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 48,
+          "startMs": 223,
+          "endMs": 752
+        },
+        {
+          "key": "archive/identity",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 32,
+          "startMs": 753,
+          "endMs": 1338
+        },
+        {
+          "key": "archive/writer-address",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 32,
+          "startMs": 1340,
+          "endMs": 1869
+        },
+        {
+          "key": "archive/tip",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 40,
+          "startMs": 1871,
+          "endMs": 2399
+        },
+        {
+          "key": "commits/00000000000000000001",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 131,
+          "startMs": 2401,
+          "endMs": 2937
+        },
+        {
+          "key": "archive/through/00000000000000000001",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 32,
+          "startMs": 2938,
+          "endMs": 3474
+        },
+        {
+          "key": "archive/through/",
+          "method": "LIST",
+          "query": false,
+          "status": 200,
+          "bytes": 1975,
+          "startMs": 3476,
+          "endMs": 4049
+        },
+        {
+          "key": "commits/00000000000000000010",
+          "method": "GET",
+          "query": false,
+          "status": 404,
+          "bytes": 127,
+          "startMs": 4053,
+          "endMs": 4595
+        },
+        {
+          "key": "commits/00000000000000000001",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 131,
+          "startMs": 4603,
+          "endMs": 5135
+        },
+        {
+          "key": "commits/00000000000000000002",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 679,
+          "startMs": 5138,
+          "endMs": 5705
+        },
+        {
+          "key": "commits/00000000000000000003",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 24909,
+          "startMs": 5707,
+          "endMs": 6312
+        },
+        {
+          "key": "commits/00000000000000000004",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 74770,
+          "startMs": 6315,
+          "endMs": 7085
+        },
+        {
+          "key": "commits/00000000000000000007",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 24907,
+          "startMs": 7090,
+          "endMs": 7733
+        },
+        {
+          "key": "commits/00000000000000000008",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 74772,
+          "startMs": 7736,
+          "endMs": 8415
+        },
+        {
+          "key": "archive/through/00000000000000000010",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 32,
+          "startMs": 8417,
+          "endMs": 8954
+        },
+        {
+          "key": "commits/00000000000000000008",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 74772,
+          "startMs": 8956,
+          "endMs": 9676
+        },
+        {
+          "key": "recovery-index-v1",
+          "method": "GET",
+          "query": false,
+          "status": 404,
+          "bytes": 127,
+          "startMs": 9698,
+          "endMs": 10236
+        },
+        {
+          "key": "commits/00000000000000000001",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 131,
+          "startMs": 10239,
+          "endMs": 10771
+        },
+        {
+          "key": "commits/00000000000000000002",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 679,
+          "startMs": 10773,
+          "endMs": 11306
+        },
+        {
+          "key": "commits/00000000000000000003",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 24909,
+          "startMs": 11307,
+          "endMs": 11889
+        },
+        {
+          "key": "commits/00000000000000000004",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 74770,
+          "startMs": 11890,
+          "endMs": 12568
+        },
+        {
+          "key": "commits/00000000000000000007",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 24907,
+          "startMs": 12571,
+          "endMs": 13142
+        },
+        {
+          "key": "commits/00000000000000000008",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 74772,
+          "startMs": 13146,
+          "endMs": 13822
+        },
+        {
+          "key": "images/<id>",
+          "method": "GET",
+          "query": true,
+          "range": "bytes=0-65535",
+          "status": 206,
+          "bytes": 65536,
+          "startMs": 13827,
+          "endMs": 14480
+        }
+      ]
+    },
+    {
+      "rows": 1536,
+      "imageBytes": 13381632,
+      "tail": 0,
+      "tip": 2,
+      "build": "baseline",
+      "trial": 1,
+      "attempts": 4,
+      "launchToRowMs": 10439,
+      "listenToRowMs": 10267,
+      "calls": 15,
+      "bytes": 151377,
+      "payloadGets": 3,
+      "payloadBytes": 143360,
+      "appliedRevision": 0,
+      "trace": [
+        {
+          "key": "storage-owner",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 48,
+          "startMs": 229,
+          "endMs": 1428
+        },
+        {
+          "key": "archive/identity",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 32,
+          "startMs": 1435,
+          "endMs": 2077
+        },
+        {
+          "key": "archive/writer-address",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 32,
+          "startMs": 2080,
+          "endMs": 2949
+        },
+        {
+          "key": "archive/tip",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 40,
+          "startMs": 2950,
+          "endMs": 3488
+        },
+        {
+          "key": "commits/00000000000000000001",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 131,
+          "startMs": 3490,
+          "endMs": 4018
+        },
+        {
+          "key": "archive/through/00000000000000000001",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 32,
+          "startMs": 4022,
+          "endMs": 4558
+        },
+        {
+          "key": "archive/through/",
+          "method": "LIST",
+          "query": false,
+          "status": 200,
+          "bytes": 774,
+          "startMs": 4561,
+          "endMs": 5190
+        },
+        {
+          "key": "commits/00000000000000000002",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 165,
+          "startMs": 5192,
+          "endMs": 6250
+        },
+        {
+          "key": "archive/through/00000000000000000002",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 32,
+          "startMs": 6251,
+          "endMs": 6823
+        },
+        {
+          "key": "commits/00000000000000000002",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 165,
+          "startMs": 6825,
+          "endMs": 7371
+        },
+        {
+          "key": "index-blocks/<id>",
+          "method": "GET",
+          "query": true,
+          "range": "bytes=0-4098",
+          "status": 206,
+          "bytes": 4099,
+          "startMs": 7401,
+          "endMs": 7928
+        },
+        {
+          "key": "images/<id>",
+          "method": "GET",
+          "query": true,
+          "range": "bytes=0-65535",
+          "status": 206,
+          "bytes": 65536,
+          "startMs": 7934,
+          "endMs": 8572
+        },
+        {
+          "key": "index-blocks/<id>",
+          "method": "GET",
+          "query": true,
+          "range": "bytes=4099-6565",
+          "status": 206,
+          "bytes": 2467,
+          "startMs": 8605,
+          "endMs": 9214
+        },
+        {
+          "key": "images/<id>",
+          "method": "GET",
+          "query": true,
+          "range": "bytes=13303808-13369343",
+          "status": 206,
+          "bytes": 65536,
+          "startMs": 9221,
+          "endMs": 9855
+        },
+        {
+          "key": "images/<id>",
+          "method": "GET",
+          "query": true,
+          "range": "bytes=13369344-13381631",
+          "status": 206,
+          "bytes": 12288,
+          "startMs": 9861,
+          "endMs": 10430
+        }
+      ]
+    },
+    {
+      "rows": 1536,
+      "imageBytes": 13381632,
+      "tail": 0,
+      "tip": 2,
+      "build": "current",
+      "trial": 2,
+      "attempts": 2,
+      "launchToRowMs": 4578,
+      "listenToRowMs": 4411,
+      "calls": 9,
+      "bytes": 150260,
+      "payloadGets": 3,
+      "payloadBytes": 143360,
+      "appliedRevision": 0,
+      "trace": [
+        {
+          "key": "archive/read-snapshot",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 222,
+          "startMs": 221,
+          "endMs": 850
+        },
+        {
+          "key": "storage-owner",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 48,
+          "startMs": 221,
+          "endMs": 850
+        },
+        {
+          "key": "archive/identity",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 32,
+          "startMs": 221,
+          "endMs": 762
+        },
+        {
+          "key": "archive/writer-address",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 32,
+          "startMs": 221,
+          "endMs": 762
+        },
+        {
+          "key": "index-blocks/<id>",
+          "method": "GET",
+          "query": true,
+          "range": "bytes=0-4098",
+          "status": 206,
+          "bytes": 4099,
+          "startMs": 870,
+          "endMs": 1446
+        },
+        {
+          "key": "images/<id>",
+          "method": "GET",
+          "query": true,
+          "range": "bytes=0-65535",
+          "status": 206,
+          "bytes": 65536,
+          "startMs": 1449,
+          "endMs": 2563
+        },
+        {
+          "key": "index-blocks/<id>",
+          "method": "GET",
+          "query": true,
+          "range": "bytes=4099-6565",
+          "status": 206,
+          "bytes": 2467,
+          "startMs": 2574,
+          "endMs": 3146
+        },
+        {
+          "key": "images/<id>",
+          "method": "GET",
+          "query": true,
+          "range": "bytes=13303808-13369343",
+          "status": 206,
+          "bytes": 65536,
+          "startMs": 3152,
+          "endMs": 3998
+        },
+        {
+          "key": "images/<id>",
+          "method": "GET",
+          "query": true,
+          "range": "bytes=13369344-13381631",
+          "status": 206,
+          "bytes": 12288,
+          "startMs": 4003,
+          "endMs": 4569
+        }
+      ]
+    },
+    {
+      "rows": 1536,
+      "imageBytes": 13381632,
+      "tail": 0,
+      "tip": 2,
+      "build": "current",
+      "trial": 3,
+      "attempts": 2,
+      "launchToRowMs": 3609,
+      "listenToRowMs": 3431,
+      "calls": 9,
+      "bytes": 150260,
+      "payloadGets": 3,
+      "payloadBytes": 143360,
+      "appliedRevision": 0,
+      "trace": [
+        {
+          "key": "archive/read-snapshot",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 222,
+          "startMs": 231,
+          "endMs": 775
+        },
+        {
+          "key": "storage-owner",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 48,
+          "startMs": 232,
+          "endMs": 811
+        },
+        {
+          "key": "archive/identity",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 32,
+          "startMs": 232,
+          "endMs": 773
+        },
+        {
+          "key": "archive/writer-address",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 32,
+          "startMs": 232,
+          "endMs": 763
+        },
+        {
+          "key": "index-blocks/<id>",
+          "method": "GET",
+          "query": true,
+          "range": "bytes=0-4098",
+          "status": 206,
+          "bytes": 4099,
+          "startMs": 830,
+          "endMs": 1372
+        },
+        {
+          "key": "images/<id>",
+          "method": "GET",
+          "query": true,
+          "range": "bytes=0-65535",
+          "status": 206,
+          "bytes": 65536,
+          "startMs": 1378,
+          "endMs": 1926
+        },
+        {
+          "key": "index-blocks/<id>",
+          "method": "GET",
+          "query": true,
+          "range": "bytes=4099-6565",
+          "status": 206,
+          "bytes": 2467,
+          "startMs": 1929,
+          "endMs": 2451
+        },
+        {
+          "key": "images/<id>",
+          "method": "GET",
+          "query": true,
+          "range": "bytes=13303808-13369343",
+          "status": 206,
+          "bytes": 65536,
+          "startMs": 2452,
+          "endMs": 2981
+        },
+        {
+          "key": "images/<id>",
+          "method": "GET",
+          "query": true,
+          "range": "bytes=13369344-13381631",
+          "status": 206,
+          "bytes": 12288,
+          "startMs": 2983,
+          "endMs": 3608
+        }
+      ]
+    },
+    {
+      "rows": 1536,
+      "imageBytes": 13381632,
+      "tail": 0,
+      "tip": 2,
+      "build": "baseline",
+      "trial": 4,
+      "attempts": 3,
+      "launchToRowMs": 8559,
+      "listenToRowMs": 8365,
+      "calls": 15,
+      "bytes": 151377,
+      "payloadGets": 3,
+      "payloadBytes": 143360,
+      "appliedRevision": 0,
+      "trace": [
+        {
+          "key": "storage-owner",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 48,
+          "startMs": 247,
+          "endMs": 842
+        },
+        {
+          "key": "archive/identity",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 32,
+          "startMs": 842,
+          "endMs": 1371
+        },
+        {
+          "key": "archive/writer-address",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 32,
+          "startMs": 1371,
+          "endMs": 1914
+        },
+        {
+          "key": "archive/tip",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 40,
+          "startMs": 1915,
+          "endMs": 2447
+        },
+        {
+          "key": "commits/00000000000000000001",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 131,
+          "startMs": 2447,
+          "endMs": 3026
+        },
+        {
+          "key": "archive/through/00000000000000000001",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 32,
+          "startMs": 3026,
+          "endMs": 3559
+        },
+        {
+          "key": "archive/through/",
+          "method": "LIST",
+          "query": false,
+          "status": 200,
+          "bytes": 774,
+          "startMs": 3560,
+          "endMs": 4097
+        },
+        {
+          "key": "commits/00000000000000000002",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 165,
+          "startMs": 4097,
+          "endMs": 4743
+        },
+        {
+          "key": "archive/through/00000000000000000002",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 32,
+          "startMs": 4743,
+          "endMs": 5287
+        },
+        {
+          "key": "commits/00000000000000000002",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 165,
+          "startMs": 5287,
+          "endMs": 5852
+        },
+        {
+          "key": "index-blocks/<id>",
+          "method": "GET",
+          "query": true,
+          "range": "bytes=0-4098",
+          "status": 206,
+          "bytes": 4099,
+          "startMs": 5862,
+          "endMs": 6402
+        },
+        {
+          "key": "images/<id>",
+          "method": "GET",
+          "query": true,
+          "range": "bytes=0-65535",
+          "status": 206,
+          "bytes": 65536,
+          "startMs": 6403,
+          "endMs": 6949
+        },
+        {
+          "key": "index-blocks/<id>",
+          "method": "GET",
+          "query": true,
+          "range": "bytes=4099-6565",
+          "status": 206,
+          "bytes": 2467,
+          "startMs": 6951,
+          "endMs": 7483
+        },
+        {
+          "key": "images/<id>",
+          "method": "GET",
+          "query": true,
+          "range": "bytes=13303808-13369343",
+          "status": 206,
+          "bytes": 65536,
+          "startMs": 7484,
+          "endMs": 8029
+        },
+        {
+          "key": "images/<id>",
+          "method": "GET",
+          "query": true,
+          "range": "bytes=13369344-13381631",
+          "status": 206,
+          "bytes": 12288,
+          "startMs": 8030,
+          "endMs": 8559
+        }
+      ]
+    },
+    {
+      "rows": 1536,
+      "imageBytes": 13381632,
+      "tail": 8,
+      "tip": 10,
+      "build": "baseline",
+      "trial": 1,
+      "attempts": 6,
+      "launchToRowMs": 16556,
+      "listenToRowMs": 16405,
+      "calls": 25,
+      "bytes": 546336,
+      "payloadGets": 1,
+      "payloadBytes": 65536,
+      "appliedRevision": 0,
+      "trace": [
+        {
+          "key": "storage-owner",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 48,
+          "startMs": 204,
+          "endMs": 741
+        },
+        {
+          "key": "archive/identity",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 32,
+          "startMs": 743,
+          "endMs": 1280
+        },
+        {
+          "key": "archive/writer-address",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 32,
+          "startMs": 1282,
+          "endMs": 1863
+        },
+        {
+          "key": "archive/tip",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 40,
+          "startMs": 1865,
+          "endMs": 2388
+        },
+        {
+          "key": "commits/00000000000000000001",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 131,
+          "startMs": 2389,
+          "endMs": 2936
+        },
+        {
+          "key": "archive/through/00000000000000000001",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 32,
+          "startMs": 2937,
+          "endMs": 3467
+        },
+        {
+          "key": "archive/through/",
+          "method": "LIST",
+          "query": false,
+          "status": 200,
+          "bytes": 1982,
+          "startMs": 3470,
+          "endMs": 4009
+        },
+        {
+          "key": "commits/00000000000000000010",
+          "method": "GET",
+          "query": false,
+          "status": 404,
+          "bytes": 127,
+          "startMs": 4014,
+          "endMs": 4537
+        },
+        {
+          "key": "commits/00000000000000000001",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 131,
+          "startMs": 4538,
+          "endMs": 5065
+        },
+        {
+          "key": "commits/00000000000000000002",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 165,
+          "startMs": 5066,
+          "endMs": 5643
+        },
+        {
+          "key": "commits/00000000000000000003",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 24911,
+          "startMs": 5645,
+          "endMs": 6805
+        },
+        {
+          "key": "commits/00000000000000000004",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 74776,
+          "startMs": 6807,
+          "endMs": 7678
+        },
+        {
+          "key": "commits/00000000000000000007",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 24909,
+          "startMs": 7681,
+          "endMs": 8546
+        },
+        {
+          "key": "commits/00000000000000000008",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 74778,
+          "startMs": 8548,
+          "endMs": 9964
+        },
+        {
+          "key": "archive/through/00000000000000000010",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 32,
+          "startMs": 9970,
+          "endMs": 10506
+        },
+        {
+          "key": "commits/00000000000000000008",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 74778,
+          "startMs": 10508,
+          "endMs": 11161
+        },
+        {
+          "key": "recovery-index-v1",
+          "method": "GET",
+          "query": false,
+          "status": 404,
+          "bytes": 127,
+          "startMs": 11175,
+          "endMs": 11705
+        },
+        {
+          "key": "commits/00000000000000000001",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 131,
+          "startMs": 11706,
+          "endMs": 12294
+        },
+        {
+          "key": "commits/00000000000000000002",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 165,
+          "startMs": 12295,
+          "endMs": 12825
+        },
+        {
+          "key": "commits/00000000000000000003",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 24911,
+          "startMs": 12830,
+          "endMs": 13414
+        },
+        {
+          "key": "commits/00000000000000000004",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 74776,
+          "startMs": 13420,
+          "endMs": 14101
+        },
+        {
+          "key": "commits/00000000000000000007",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 24909,
+          "startMs": 14104,
+          "endMs": 14722
+        },
+        {
+          "key": "commits/00000000000000000008",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 74778,
+          "startMs": 14725,
+          "endMs": 15372
+        },
+        {
+          "key": "index-blocks/<id>",
+          "method": "GET",
+          "query": true,
+          "range": "bytes=0-4098",
+          "status": 206,
+          "bytes": 4099,
+          "startMs": 15379,
+          "endMs": 15916
+        },
+        {
+          "key": "images/<id>",
+          "method": "GET",
+          "query": true,
+          "range": "bytes=0-65535",
+          "status": 206,
+          "bytes": 65536,
+          "startMs": 15917,
+          "endMs": 16548
+        }
+      ]
+    },
+    {
+      "rows": 1536,
+      "imageBytes": 13381632,
+      "tail": 8,
+      "tip": 10,
+      "build": "current",
+      "trial": 2,
+      "attempts": 2,
+      "launchToRowMs": 1948,
+      "listenToRowMs": 1759,
+      "calls": 6,
+      "bytes": 96162,
+      "payloadGets": 1,
+      "payloadBytes": 65536,
+      "appliedRevision": 0,
+      "trace": [
+        {
+          "key": "archive/read-snapshot",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 26415,
+          "startMs": 243,
+          "endMs": 813
+        },
+        {
+          "key": "storage-owner",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 48,
+          "startMs": 243,
+          "endMs": 781
+        },
+        {
+          "key": "archive/identity",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 32,
+          "startMs": 243,
+          "endMs": 784
+        },
+        {
+          "key": "archive/writer-address",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 32,
+          "startMs": 244,
+          "endMs": 787
+        },
+        {
+          "key": "index-blocks/<id>",
+          "method": "GET",
+          "query": true,
+          "range": "bytes=0-4098",
+          "status": 206,
+          "bytes": 4099,
+          "startMs": 838,
+          "endMs": 1394
+        },
+        {
+          "key": "images/<id>",
+          "method": "GET",
+          "query": true,
+          "range": "bytes=0-65535",
+          "status": 206,
+          "bytes": 65536,
+          "startMs": 1397,
+          "endMs": 1944
+        }
+      ]
+    },
+    {
+      "rows": 1536,
+      "imageBytes": 13381632,
+      "tail": 8,
+      "tip": 10,
+      "build": "current",
+      "trial": 3,
+      "attempts": 2,
+      "launchToRowMs": 2025,
+      "listenToRowMs": 1852,
+      "calls": 6,
+      "bytes": 96162,
+      "payloadGets": 1,
+      "payloadBytes": 65536,
+      "appliedRevision": 0,
+      "trace": [
+        {
+          "key": "archive/read-snapshot",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 26415,
+          "startMs": 227,
+          "endMs": 774
+        },
+        {
+          "key": "storage-owner",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 48,
+          "startMs": 227,
+          "endMs": 760
+        },
+        {
+          "key": "archive/identity",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 32,
+          "startMs": 227,
+          "endMs": 749
+        },
+        {
+          "key": "archive/writer-address",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 32,
+          "startMs": 227,
+          "endMs": 769
+        },
+        {
+          "key": "index-blocks/<id>",
+          "method": "GET",
+          "query": true,
+          "range": "bytes=0-4098",
+          "status": 206,
+          "bytes": 4099,
+          "startMs": 788,
+          "endMs": 1314
+        },
+        {
+          "key": "images/<id>",
+          "method": "GET",
+          "query": true,
+          "range": "bytes=0-65535",
+          "status": 206,
+          "bytes": 65536,
+          "startMs": 1318,
+          "endMs": 2019
+        }
+      ]
+    },
+    {
+      "rows": 1536,
+      "imageBytes": 13381632,
+      "tail": 8,
+      "tip": 10,
+      "build": "baseline",
+      "trial": 4,
+      "attempts": 6,
+      "launchToRowMs": 15193,
+      "listenToRowMs": 15020,
+      "calls": 25,
+      "bytes": 546336,
+      "payloadGets": 1,
+      "payloadBytes": 65536,
+      "appliedRevision": 0,
+      "trace": [
+        {
+          "key": "storage-owner",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 48,
+          "startMs": 226,
+          "endMs": 775
+        },
+        {
+          "key": "archive/identity",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 32,
+          "startMs": 777,
+          "endMs": 1325
+        },
+        {
+          "key": "archive/writer-address",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 32,
+          "startMs": 1326,
+          "endMs": 1926
+        },
+        {
+          "key": "archive/tip",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 40,
+          "startMs": 1928,
+          "endMs": 2475
+        },
+        {
+          "key": "commits/00000000000000000001",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 131,
+          "startMs": 2475,
+          "endMs": 3049
+        },
+        {
+          "key": "archive/through/00000000000000000001",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 32,
+          "startMs": 3050,
+          "endMs": 3582
+        },
+        {
+          "key": "archive/through/",
+          "method": "LIST",
+          "query": false,
+          "status": 200,
+          "bytes": 1982,
+          "startMs": 3583,
+          "endMs": 4112
+        },
+        {
+          "key": "commits/00000000000000000010",
+          "method": "GET",
+          "query": false,
+          "status": 404,
+          "bytes": 127,
+          "startMs": 4118,
+          "endMs": 4664
+        },
+        {
+          "key": "commits/00000000000000000001",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 131,
+          "startMs": 4667,
+          "endMs": 5215
+        },
+        {
+          "key": "commits/00000000000000000002",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 165,
+          "startMs": 5220,
+          "endMs": 5768
+        },
+        {
+          "key": "commits/00000000000000000003",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 24911,
+          "startMs": 5768,
+          "endMs": 6384
+        },
+        {
+          "key": "commits/00000000000000000004",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 74776,
+          "startMs": 6384,
+          "endMs": 7202
+        },
+        {
+          "key": "commits/00000000000000000007",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 24909,
+          "startMs": 7202,
+          "endMs": 7787
+        },
+        {
+          "key": "commits/00000000000000000008",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 74778,
+          "startMs": 7788,
+          "endMs": 8464
+        },
+        {
+          "key": "archive/through/00000000000000000010",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 32,
+          "startMs": 8465,
+          "endMs": 8992
+        },
+        {
+          "key": "commits/00000000000000000008",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 74778,
+          "startMs": 8992,
+          "endMs": 9747
+        },
+        {
+          "key": "recovery-index-v1",
+          "method": "GET",
+          "query": false,
+          "status": 404,
+          "bytes": 127,
+          "startMs": 9758,
+          "endMs": 10289
+        },
+        {
+          "key": "commits/00000000000000000001",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 131,
+          "startMs": 10290,
+          "endMs": 10819
+        },
+        {
+          "key": "commits/00000000000000000002",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 165,
+          "startMs": 10820,
+          "endMs": 11360
+        },
+        {
+          "key": "commits/00000000000000000003",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 24911,
+          "startMs": 11360,
+          "endMs": 11970
+        },
+        {
+          "key": "commits/00000000000000000004",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 74776,
+          "startMs": 11970,
+          "endMs": 12641
+        },
+        {
+          "key": "commits/00000000000000000007",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 24909,
+          "startMs": 12642,
+          "endMs": 13268
+        },
+        {
+          "key": "commits/00000000000000000008",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 74778,
+          "startMs": 13269,
+          "endMs": 13937
+        },
+        {
+          "key": "index-blocks/<id>",
+          "method": "GET",
+          "query": true,
+          "range": "bytes=0-4098",
+          "status": 206,
+          "bytes": 4099,
+          "startMs": 13939,
+          "endMs": 14529
+        },
+        {
+          "key": "images/<id>",
+          "method": "GET",
+          "query": true,
+          "range": "bytes=0-65535",
+          "status": 206,
+          "bytes": 65536,
+          "startMs": 14530,
+          "endMs": 15192
+        }
+      ]
+    }
+  ],
+  "medianNonrangeGetMs": 542.5,
+  "fullRestoreRustFS": [
+    {
+      "catalogMiB": 32,
+      "build": "before",
+      "elapsedMs": 346,
+      "peakRssBytes": 62324736
+    },
+    {
+      "catalogMiB": 32,
+      "build": "after",
+      "elapsedMs": 349,
+      "peakRssBytes": 39288832
+    },
+    {
+      "catalogMiB": 128,
+      "build": "before",
+      "elapsedMs": 575,
+      "peakRssBytes": 164921344
+    },
+    {
+      "catalogMiB": 128,
+      "build": "after",
+      "elapsedMs": 601,
+      "peakRssBytes": 39796736
+    }
+  ]
+}

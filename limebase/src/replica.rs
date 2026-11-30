@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 use crate::{Database, Error, History, Receipt, Record, Result};
 
 mod readiness;
-pub(crate) use readiness::ReplicaReadiness;
+pub(crate) use readiness::{ReplicaReadiness, VerificationGroup};
 #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
 mod repair;
 
@@ -169,6 +169,31 @@ impl Database {
         self.read_only
     }
 
+    /// A checkpoint has no patch parent. Bind it to the already applied branch
+    /// just before installation, even if a speculative fetch read a different
+    /// valid archive while an earlier window was still being applied.
+    #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
+    pub(crate) async fn verify_checkpoint_predecessor(
+        &self,
+        group: &crate::commit_group::Group,
+        parent: Receipt,
+    ) -> Result<()> {
+        let expected = if parent.revision >= group.start {
+            Some(
+                self.decode_record(group.member(parent.revision)?, parent.revision)?
+                    .receipt,
+            )
+        } else {
+            self.stored_receipt_at(parent.revision).await?
+        };
+        if expected != Some(parent) {
+            return Err(Error::Invalid(
+                "archive predecessor differs from local history".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Fetch the next complete publication after the replica's last receipt.
     /// A mismatched receipt indicates divergent histories and fails closed.
     pub async fn change_after(&self, after: Option<Receipt>) -> Result<Option<PublishedChange>> {
@@ -311,6 +336,114 @@ impl Database {
     }
 }
 
+/// The transport proof binds the raw slot to one exact predecessor. Retain
+/// that predecessor until the change is installed, including across read-ahead.
+pub(crate) struct VerifiedChange {
+    after: Option<Receipt>,
+    record: Record,
+    slot: Bytes,
+    payload: Bytes,
+}
+
+impl VerifiedChange {
+    /// A confirmed physical group may contain large external payloads. Install
+    /// the inline prefix before fetching one, and install that payload alone.
+    #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
+    fn archive_batch(
+        archive: &Database,
+        mut after: Option<Receipt>,
+        group: &crate::commit_group::Group,
+    ) -> Result<Vec<Self>> {
+        let mut batch = Vec::new();
+        let mut remaining = Self::MAX_GROUP_BYTES;
+        for revision in next(after)?..=group.end() {
+            let slot = group.member(revision)?;
+            let record = archive.decode_record(slot, revision)?;
+            let external = record.inline_payload().is_none();
+            let size = slot.len().saturating_add(HEADER);
+            if !batch.is_empty() && (external || size > remaining) {
+                break;
+            }
+            // The confirmed archive supplies external bytes during installation.
+            let receipt = record.receipt;
+            batch.push(Self {
+                after,
+                record,
+                slot: slot.clone(),
+                payload: Bytes::new(),
+            });
+            after = Some(receipt);
+            remaining = remaining.saturating_sub(size);
+            if external || remaining == 0 {
+                break;
+            }
+        }
+        Ok(batch)
+    }
+
+    #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
+    pub(crate) const MAX_GROUP_BYTES: usize = 2 * 1024 * 1024;
+
+    pub(crate) fn from_publication(
+        db: &Database,
+        after: Option<Receipt>,
+        change: PublishedChange,
+    ) -> Result<Self> {
+        Self::from_parts(db, after, change.header_and_record, change.payload)
+    }
+
+    #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
+    pub(crate) fn receipt(&self) -> Receipt {
+        self.record.receipt
+    }
+
+    pub(crate) fn from_frame(db: &Database, after: Option<Receipt>, frame: Bytes) -> Result<Self> {
+        let invalid = || Error::Invalid("invalid replication frame".into());
+        let header = frame.get(..HEADER).ok_or_else(invalid)?;
+        let len = usize::try_from(u64::from_be_bytes(header[..8].try_into().unwrap()))
+            .map_err(|_| invalid())?;
+        let end = HEADER
+            .checked_add(len)
+            .filter(|end| *end <= frame.len())
+            .ok_or_else(invalid)?;
+        Self::from_parts(db, after, frame.slice(..end), frame.slice(end..))
+    }
+
+    fn from_parts(
+        db: &Database,
+        after: Option<Receipt>,
+        header_and_record: Bytes,
+        payload: Bytes,
+    ) -> Result<Self> {
+        let slot = header_and_record.slice(HEADER..);
+        authenticator(db, after, RECORD_DOMAIN, &slot)
+            .verify_slice(&header_and_record[8..HEADER])
+            .map_err(|_| {
+                Error::Invalid("replication key, prefix, predecessor or record mismatch".into())
+            })?;
+        let record = Record::decode(&slot, next(after)?)?;
+        Ok(Self {
+            after,
+            record,
+            slot,
+            payload,
+        })
+    }
+}
+
+impl Database {
+    pub(crate) fn verify_frame_length(
+        &self,
+        after: Option<Receipt>,
+        length: u64,
+        tag: &[u8],
+    ) -> Result<()> {
+        authenticator(self, after, LENGTH_DOMAIN, &length.to_be_bytes())
+            .verify_slice(tag)
+            .map_err(|_| Error::Invalid("unauthenticated replication frame length".into()))
+    }
+}
+
 /// A local database that serves pinned SQL snapshots as it follows a primary.
 /// Use a dedicated store/prefix for the replica and the primary's database key.
 pub struct ReadReplica {
@@ -397,6 +530,8 @@ impl ReadReplica {
         if let Some(base) = crate::ReplicaBase::load(&db).await? {
             db.replica_base = std::sync::Arc::new(std::sync::OnceLock::from(base));
         }
+        #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
+        let _opening = db.pin_snapshot_open().await?;
         let (_, mut history) = db.scan_history(&db.read_cache).await?;
         if history.last().is_some() {
             db.verify_replica_snapshot(&mut history).await?;
@@ -413,17 +548,19 @@ impl ReadReplica {
         self.history.last().map(|record| record.receipt)
     }
 
+    #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
+    pub(crate) async fn refresh_caught_up_history(&mut self) -> Result<()> {
+        let _opening = self.db.pin_snapshot_open().await?;
+        if self.db.rebase_retained_history(&mut self.history).await? {
+            self.expose_position();
+        }
+        Ok(())
+    }
+
     /// Verify the stream's frame length before buffering its payload. The
     /// database key, prefix and current durable predecessor bind the proof.
     pub fn verify_stream_length(&self, length: u64, tag: &[u8]) -> Result<()> {
-        authenticator(
-            &self.db,
-            self.position(),
-            LENGTH_DOMAIN,
-            &length.to_be_bytes(),
-        )
-        .verify_slice(tag)
-        .map_err(|_| Error::Invalid("unauthenticated replication frame length".into()))
+        self.db.verify_frame_length(self.position(), length, tag)
     }
 
     pub(crate) async fn verified_position(&self, authority: &Database) -> Result<Option<Receipt>> {
@@ -452,7 +589,7 @@ impl ReadReplica {
     }
 
     // One private SQL verifier per burst on this replica. An unchanged range
-    // can reuse its authenticated bytes. Each candidate still opens a new engine.
+    // can reuse its authenticated bytes across successive snapshots.
     #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
     pub(crate) fn replay_verifier(&self) -> Database {
         let mut reader = self.db.clone();
@@ -473,16 +610,8 @@ impl ReadReplica {
         frame: Bytes,
         verifier: Option<&Database>,
     ) -> Result<Receipt> {
-        let invalid = || Error::Invalid("invalid replication frame".into());
-        let header = frame.get(..HEADER).ok_or_else(invalid)?;
-        let len = usize::try_from(u64::from_be_bytes(header[..8].try_into().unwrap()))
-            .map_err(|_| invalid())?;
-        let end = HEADER
-            .checked_add(len)
-            .filter(|end| *end <= frame.len())
-            .ok_or_else(invalid)?;
-        self.apply_parts(frame.slice(..end), frame.slice(end..), verifier)
-            .await
+        let change = VerifiedChange::from_frame(&self.db, self.position(), frame)?;
+        self.apply_verified(vec![change], verifier).await
     }
 
     /// Apply a complete local publication without copying its encrypted payload.
@@ -495,55 +624,211 @@ impl ReadReplica {
         change: PublishedChange,
         verifier: Option<&Database>,
     ) -> Result<Receipt> {
-        self.apply_parts(change.header_and_record, change.payload, verifier)
+        let change = VerifiedChange::from_publication(&self.db, self.position(), change)?;
+        self.apply_verified(vec![change], verifier).await
+    }
+
+    pub(crate) async fn apply_verified(
+        &mut self,
+        changes: Vec<VerifiedChange>,
+        verifier: Option<&Database>,
+    ) -> Result<Receipt> {
+        self.apply_batch(changes, verifier, None).await
+    }
+
+    #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
+    pub(crate) async fn apply_archive_batch(
+        &mut self,
+        archive: &Database,
+        group: &crate::commit_group::Group,
+        verifier: &Database,
+    ) -> Result<Receipt> {
+        let after = self.position();
+        let changes = VerifiedChange::archive_batch(archive, after, group)?;
+        if let Some(parent) = after
+            && changes
+                .first()
+                .is_some_and(|change| change.record.is_checkpoint())
+        {
+            archive.verify_checkpoint_predecessor(group, parent).await?;
+        }
+        self.apply_batch(changes, Some(verifier), Some(archive))
             .await
     }
 
-    async fn apply_parts(
+    async fn apply_batch(
         &mut self,
-        header_and_record: Bytes,
-        payload: Bytes,
+        changes: Vec<VerifiedChange>,
         verifier: Option<&Database>,
+        archive: Option<&Database>,
     ) -> Result<Receipt> {
-        let slot = header_and_record.slice(HEADER..);
-        authenticator(&self.db, self.position(), RECORD_DOMAIN, &slot)
-            .verify_slice(&header_and_record[8..HEADER])
-            .map_err(|_| {
-                Error::Invalid("replication key, prefix, predecessor or record mismatch".into())
-            })?;
-        let revision = next(self.position())?;
-        let record = Record::decode(&slot, revision)?;
-        let receipt = record.receipt;
+        let start = next(self.position())?;
+        let verifier = verifier.unwrap_or(&self.db);
+        let staged = (changes.len() > 1).then(|| {
+            let mut private = verifier.clone();
+            private.verification_group = Some(std::sync::Arc::new(VerificationGroup::new(
+                changes
+                    .iter()
+                    .filter_map(|change| {
+                        change
+                            .record
+                            .inline_payload()
+                            .map(|bytes| (change.record.receipt, bytes.clone()))
+                    })
+                    .collect(),
+            )));
+            private
+        });
+        let verifier = staged.as_ref().unwrap_or(verifier);
+        #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
+        let _opening = self.db.pin_snapshot_open().await?;
         let mut candidate = self.history.clone();
-        candidate.push(record)?;
-        let record = candidate.last().expect("appended a revision");
-        if record.inline_payload().is_some() {
-            if !payload.is_empty() {
+        #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
+        self.db.rebase_retained_history(&mut candidate).await?;
+        let mut slots = Vec::new();
+        let mut verified_len = None;
+        for change in changes {
+            if slots.len() >= crate::commit_group::capacity(start)
+                || change.after != candidate.last().map(|r| r.receipt)
+            {
+                return Err(Error::Invalid("noncontiguous replica group".into()));
+            }
+            candidate.push(change.record)?;
+            let record = candidate.last().expect("appended a revision");
+            if record.inline_payload().is_some() {
+                if !change.payload.is_empty() {
+                    return Err(Error::Invalid(
+                        "unexpected trailing replication payload".into(),
+                    ));
+                }
+            } else {
+                let payload = match archive {
+                    #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
+                    Some(src) if self.db.restore_archive_image(src, record).await? => None,
+                    Some(src) => Some(record.read_verified(src).await?),
+                    None => Some(change.payload),
+                };
+                if let Some(bytes) = payload {
+                    if Sha256::digest(&bytes)[..] != record.sha256 {
+                        return Err(Error::Invalid(format!(
+                            "replication checksum at revision {}",
+                            record.receipt.revision
+                        )));
+                    }
+                    self.db.install_replica_index(record, &bytes).await?;
+                    self.put_immutable(&record.path(&self.db.prefix), bytes)
+                        .await?;
+                }
+            }
+            if let Some(group) = &verifier.verification_group {
+                verified_len = group
+                    .verify_snapshot(verifier, &mut candidate, verified_len)
+                    .await?;
+            } else {
+                verifier.verify_replica_snapshot(&mut candidate).await?;
+            }
+            candidate.compact(&self.db)?;
+            slots.push(change.slot);
+        }
+        if slots.is_empty() {
+            return Err(Error::Invalid("empty replica group".into()));
+        }
+        #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
+        self.publish_slots(start, &slots).await?;
+        #[cfg(not(all(feature = "cluster", not(target_arch = "wasm32"))))]
+        match slots.as_slice() {
+            [only] => {
+                self.put_immutable(&self.db.record_path(start), only.clone())
+                    .await?
+            }
+            _ => {
                 return Err(Error::Invalid(
-                    "unexpected trailing replication payload".into(),
+                    "grouped replica publication requires cluster support".into(),
                 ));
             }
-        } else {
-            if Sha256::digest(&payload)[..] != record.sha256 {
-                return Err(Error::Invalid(format!(
-                    "replication checksum at revision {revision}"
-                )));
-            }
-            self.db.install_replica_index(record, &payload).await?;
-            self.put_immutable(&record.path(&self.db.prefix), payload)
-                .await?;
         }
-        // Verify that the publication restores a usable snapshot before exposing its slot.
-        verifier
-            .unwrap_or(&self.db)
-            .verify_replica_snapshot(&mut candidate)
-            .await?;
-        candidate.compact(&self.db)?;
-        self.put_immutable(&self.db.record_path(revision), slot)
-            .await?;
+
+        let receipt = candidate.last().expect("verified group").receipt;
         self.history = candidate;
         self.expose_position();
         Ok(receipt)
+    }
+
+    #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
+    async fn publish_slots(&self, mut start: u64, mut slots: &[Bytes]) -> Result<()> {
+        // Seed records have their own immutable namespace and are never grouped.
+        if self
+            .db
+            .replica_base
+            .get()
+            .is_some_and(|base| base.contains(start))
+        {
+            if slots.len() != 1 {
+                return Err(Error::Invalid("cannot group a replica seed".into()));
+            }
+            return self
+                .put_immutable(&self.db.record_path(start), slots[0].clone())
+                .await;
+        }
+        while !slots.is_empty() {
+            // A successor of a known complete group, or the first revision in
+            // a window, cannot be an interior slot. On the ordinary append
+            // path the create itself detects an earlier cancelled publication.
+            let boundary =
+                crate::commit_group::capacity(start) == crate::commit_group::WINDOW as usize;
+            let existing = if boundary || self.db.known_group(start).1 {
+                None
+            } else {
+                self.db
+                    .canonical_group(self.db.store.as_ref(), start)
+                    .await?
+            };
+            let group = match existing {
+                Some(group) => group,
+                None => {
+                    let bytes = match slots {
+                        [only] => only.clone(),
+                        _ => crate::commit_group::encode(&self.db, start, slots)?,
+                    };
+                    match self
+                        .db
+                        .create_immutable(&self.db.record_path(start), bytes)
+                        .await
+                    {
+                        Ok(()) => {
+                            self.db
+                                .remember_publication(start, start + (slots.len() - 1) as u64);
+                            return Ok(());
+                        }
+                        Err(err) => self
+                            .db
+                            .canonical_group(self.db.store.as_ref(), start)
+                            .await?
+                            .ok_or(err)?,
+                    }
+                }
+            };
+            // A cancelled append can finish after we reconnect. The live
+            // stream and archive may retry the same revisions in other batches.
+            // Compare exact logical slots and reestablish the original barrier.
+            let n = slots.len().min((group.end() - start + 1) as usize);
+            for (i, expected) in slots[..n].iter().enumerate() {
+                if group.member(start + i as u64)? != expected {
+                    return Err(Error::Invalid(format!(
+                        "replica slot differs at revision {}",
+                        start + i as u64
+                    )));
+                }
+            }
+            self.db
+                .confirm_local_object(&self.db.record_path(group.start))
+                .await?;
+            slots = &slots[n..];
+            if !slots.is_empty() {
+                start += n as u64;
+            }
+        }
+        Ok(())
     }
 
     pub(crate) async fn put_immutable(&self, path: &Path, bytes: Bytes) -> Result<()> {

@@ -1,0 +1,116 @@
+{
+  "provider": "Cloudflare R2",
+  "date": "2026-11-30",
+  "trial_count_per_arm": 1,
+  "method": "Same frozen canonical objects and seed disk for all builds. Arms ran sequentially. Writer and replica ran concurrently within each arm. Time covers the recover command or reaching the confirmed replica revision, followed by an untimed offline restart and full SQL ledger check. New writer accepted revision 9797 locally.",
+  "seed": {
+    "tip": 9796,
+    "seed": 579,
+    "expected": {
+      "counts": {
+        "customers": 4096,
+        "lines": 51202,
+        "orders": 25601,
+        "products": 2048
+      },
+      "sha256": "72afda887b0c427c14ae1352acb52f6c76bb0b7c590a2677485ce2c6b250dad5"
+    }
+  },
+  "canonical_objects": {
+    "objects": 1354,
+    "bytes": 297302664
+  },
+  "optional_pack": {
+    "bytes": 3341617,
+    "tip": 9796,
+    "ltxBytes": 2763757,
+    "slotBytes": 548576,
+    "envelopeBytes": 29284
+  },
+  "binary_sha256": {
+    "sequential": "60e726b6ba46b7e62e0ba50fdeb02a64bb4c3a9800ccd3c3f2177802f92e395a",
+    "prefetch_with_ltx": "590e7f0bb52fa111a4ecabbeca3ee4d5e8231789191882402415b69ef0ff63d6",
+    "canonical_prefetch": "a4728471a62fbafce297c19f8259cc78336c509b1803ad87518fc29049d3c03a"
+  },
+  "results": [
+    {
+      "build": "sequential",
+      "role": "replica",
+      "tip": 9796,
+      "seed": 579,
+      "recoveredMs": 449226,
+      "requests": 2493,
+      "bytes": 850115346,
+      "ltxGets": 0,
+      "blocked": 0,
+      "offlineLedger": "72afda887b0c427c14ae1352acb52f6c76bb0b7c590a2677485ce2c6b250dad5"
+    },
+    {
+      "build": "sequential",
+      "role": "writer",
+      "tip": 9796,
+      "seed": 0,
+      "recoveredMs": 451966,
+      "requests": 1362,
+      "bytes": 297835406,
+      "ltxGets": 0,
+      "blocked": 0,
+      "offlineLedger": "72afda887b0c427c14ae1352acb52f6c76bb0b7c590a2677485ce2c6b250dad5"
+    },
+    {
+      "build": "prefetch_with_ltx",
+      "role": "writer",
+      "tip": 9796,
+      "seed": 0,
+      "recoveredMs": 63734,
+      "requests": 1368,
+      "bytes": 301322086,
+      "ltxGets": 1,
+      "blocked": 0,
+      "offlineLedger": "72afda887b0c427c14ae1352acb52f6c76bb0b7c590a2677485ce2c6b250dad5"
+    },
+    {
+      "build": "prefetch_with_ltx",
+      "role": "replica",
+      "tip": 9796,
+      "seed": 579,
+      "recoveredMs": 64399,
+      "requests": 1367,
+      "bytes": 301500371,
+      "ltxGets": 1,
+      "blocked": 0,
+      "offlineLedger": "72afda887b0c427c14ae1352acb52f6c76bb0b7c590a2677485ce2c6b250dad5"
+    },
+    {
+      "build": "canonical_prefetch",
+      "role": "replica",
+      "tip": 9796,
+      "seed": 579,
+      "recoveredMs": 58404,
+      "requests": 1483,
+      "bytes": 391511255,
+      "ltxGets": 0,
+      "blocked": 0,
+      "offlineLedger": "72afda887b0c427c14ae1352acb52f6c76bb0b7c590a2677485ce2c6b250dad5"
+    },
+    {
+      "build": "canonical_prefetch",
+      "role": "writer",
+      "tip": 9796,
+      "seed": 0,
+      "recoveredMs": 66591,
+      "requests": 1362,
+      "bytes": 297835406,
+      "ltxGets": 0,
+      "blocked": 0,
+      "offlineLedger": "72afda887b0c427c14ae1352acb52f6c76bb0b7c590a2677485ce2c6b250dad5"
+    }
+  ],
+  "meter": {
+    "requests": 10790,
+    "denied": 0,
+    "remote": 10790,
+    "cleanup": 6
+  },
+  "temporary_prefix_verified_empty": true
+}

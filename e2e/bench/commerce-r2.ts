@@ -3,7 +3,7 @@ import { cloudSettings, storageConnection, storageScope } from "../storage";
 import { measureBucket, timeout } from "./commerce-node";
 
 test(
-  "commerce on an R2-backed SQL leader",
+  "commerce on an R2-backed SQL primary",
   async () => {
     const settings = cloudSettings("Cloudflare R2");
     const { client, env } = storageConnection(settings);

@@ -97,7 +97,7 @@ impl Block {
                 {
                     return Err(invalid());
                 }
-                columns.into_extents(bounds)
+                columns.into_extents(bounds, GROUP as usize)
             })
             .await
     }
@@ -198,9 +198,9 @@ impl Columns {
         }
         c
     }
-    fn into_extents(self, bounds: Bounds) -> Result<Extents> {
+    fn into_extents(self, bounds: Bounds, limit: usize) -> Result<Extents> {
         let count = self.index.len();
-        if count > GROUP as usize
+        if count > limit
             || self.revision.len() != count
             || self.offset.len() != count
             || self.visible.len() != count
@@ -316,6 +316,8 @@ pub(crate) struct RecoveryIndex {
     overlay: Overlay,
 }
 impl RecoveryIndex {
+    pub(crate) const ARCHIVE_INLINE_EXTENTS: usize = 3072;
+
     #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(crate) fn pack_digests(&self) -> impl Iterator<Item = &[u8]> {
         self.overlay.inherited.iter().flat_map(|base| {
@@ -328,6 +330,13 @@ impl RecoveryIndex {
         (self.bounds.checkpoint, self.bounds.tip)
     }
     pub(crate) fn decode(bytes: Bytes, db: &Database) -> Result<Self> {
+        Self::decode_with_limit(bytes, db, INLINE)
+    }
+    #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
+    pub(crate) fn decode_archive(bytes: Bytes, db: &Database) -> Result<Self> {
+        Self::decode_with_limit(bytes, db, Self::ARCHIVE_INLINE_EXTENTS)
+    }
+    fn decode_with_limit(bytes: Bytes, db: &Database, inline_limit: usize) -> Result<Self> {
         if bytes.len() > MAX_RECOVERY_INDEX_BYTES {
             return Err(invalid());
         }
@@ -347,10 +356,10 @@ impl RecoveryIndex {
         let mut overlay = Overlay::new(root.len);
         overlay.preserved = root.preserved;
         if let Some(columns) = root.inline_extents {
-            if !root.blocks.is_empty() || columns.index.len() > INLINE {
+            if !root.blocks.is_empty() {
                 return Err(invalid());
             }
-            overlay.patched = columns.into_extents(bounds)?;
+            overlay.patched = columns.into_extents(bounds, inline_limit)?;
         } else {
             if root.blocks.is_empty() {
                 return Err(invalid());
@@ -436,6 +445,20 @@ impl History {
         source: &Database,
         destination: &Database,
     ) -> Result<Option<Bytes>> {
+        self.encode_index(source, destination, false).await
+    }
+
+    #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
+    pub(crate) async fn inline_recovery_index(&self, db: &Database) -> Result<Option<Bytes>> {
+        self.encode_index(db, db, true).await
+    }
+
+    async fn encode_index(
+        &self,
+        source: &Database,
+        destination: &Database,
+        inline_only: bool,
+    ) -> Result<Option<Bytes>> {
         let Some(checkpoint) = self.checkpoint_record() else {
             return Ok(None);
         };
@@ -444,9 +467,18 @@ impl History {
         };
         let base_len = checkpoint.ranges.as_ref().ok_or_else(invalid)?.len;
         let overlay = self.overlay(source, base_len)?;
-        let Some((inline_extents, blocks)) = overlay.encode_groups(source, destination).await?
-        else {
-            return Ok(None);
+        let (inline_extents, blocks) = if inline_only {
+            if overlay.inherited.is_some()
+                || overlay.patched.len() > RecoveryIndex::ARCHIVE_INLINE_EXTENTS
+            {
+                return Ok(None);
+            }
+            (Some(Columns::from_extents(&overlay.patched)), Vec::new())
+        } else {
+            let Some(groups) = overlay.encode_groups(source, destination).await? else {
+                return Ok(None);
+            };
+            groups
         };
         let body = Bytes::from(
             Root {

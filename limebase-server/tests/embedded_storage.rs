@@ -93,7 +93,7 @@ async fn embedded_configuration() -> Result<()> {
         members.push(node);
     }
     timeout(Duration::from_secs(30), async {
-        while !members[0].leader_ready().await {
+        while !members[0].primary_ready().await {
             sleep(Duration::from_millis(25)).await;
         }
     })

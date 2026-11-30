@@ -14,12 +14,30 @@ type PhaseEvent = {
   samples: number;
   lastCommit: number;
 };
+// The replica benchmarks share the seed, transaction, expected rows, and final ledger.
+export type ReplicaShop = {
+  seedRevision: number;
+  checkout: (sequence: number) => Promise<number>;
+  visible: (sequence: number) => Promise<boolean>;
+  read: (sequence: number) => Promise<void>;
+  prepareIdle: () => Promise<number>;
+  idleInsert: (sequence: number) => Promise<number>;
+  idleVisible: (sequence: number) => Promise<boolean>;
+  finishIdle: () => Promise<number>;
+};
 type Options = {
   url: string;
   token?: string;
   rounds?: 1 | 2 | 3;
   checkoutWriters?: number[];
-  mixedLocal?: { requireWriteReceipts: boolean; replicaUrl?: string };
+  mixedLocal?: {
+    requireWriteReceipts: boolean;
+    replicaUrl?: string;
+    replicaWorkload?: {
+      minimumRevision?: () => number;
+      run: (shop: ReplicaShop) => Promise<void>;
+    };
+  };
   ordersPerWriterRound?: number;
   freshConnections?: boolean;
   restartBeforeRequest?: (
@@ -46,6 +64,7 @@ type Result = {
   affected_row_count: number;
   rows_read?: number;
   rows_written?: number;
+  replication_index?: string | number;
   query_duration_ms?: number;
 };
 type SqlFailure = { code: string; message: string };
@@ -188,6 +207,21 @@ class SqlError extends Error {
 }
 class Unconfirmed extends Error {}
 
+function retryableBusy(error: unknown) {
+  return (
+    error instanceof SqlError &&
+    error.safeToRetry &&
+    /^SQLITE_BUSY(?:_.*)?$/.test(error.code)
+  );
+}
+
+function busyBackoff(attempt: number, salt: number) {
+  return Bun.sleep(
+    Math.min(1500, 10 * 2 ** attempt) *
+      (0.65 + ((salt + attempt * 19) % 45) / 100),
+  );
+}
+
 // A failed step skips its successors, including COMMIT. On HTTP stream close
 // the server also releases any transaction left open by a failed ROLLBACK.
 function transaction(statements: Statement[]) {
@@ -220,6 +254,8 @@ function connection(
   target: () => URL,
   limits: typeof defaultLimits,
   token?: string,
+  minimumRevision?: () => number,
+  nativeFrameIndex = false,
 ) {
   // Limebase's v1 results serialize protocol defaults for these optional metrics.
   const reportsSqlMetrics = target().pathname.endsWith("/v2/pipeline");
@@ -286,7 +322,14 @@ function connection(
     try {
       const response = await fetch(location, {
         method: "POST",
-        headers,
+        headers:
+          minimumRevision && location.pathname.startsWith("/replica/")
+            ? {
+                ...headers,
+                "x-limebase-forwarded": "1",
+                "x-limebase-min-revision": String(minimumRevision()),
+              }
+            : headers,
         body,
         keepalive: !freshConnection,
         redirect: "error",
@@ -297,8 +340,8 @@ function connection(
       if (!response.ok) {
         const detail = response.headers.has("x-limebase-commit-revision")
           ? ", local commit receipt returned"
-          : data === "cluster leader unavailable"
-            ? ", cluster leader unavailable"
+          : data === "cluster primary unavailable"
+            ? ", cluster primary unavailable"
             : "";
         throw unconfirmed(` (HTTP ${response.status}${detail})`);
       }
@@ -329,6 +372,19 @@ function connection(
     assert(result, "missing statement result");
     const results = atomic ? result.step_results : [result];
     const completed = results.filter((r): r is Result => r !== null);
+    if (nativeFrameIndex) {
+      // sqld returns its own WAL frame index in the Hrana result.
+      for (const entry of [result, ...completed]) {
+        if (entry.replication_index == null) continue;
+        const frame = Number(entry.replication_index);
+        assert(
+          Number.isSafeInteger(frame) && frame >= 0,
+          "invalid replication index",
+        );
+        commitRevision = Math.max(commitRevision ?? 0, frame);
+        lastCommit = Math.max(lastCommit, frame);
+      }
+    }
     let sqlMs: number | null = reportsSqlMetrics ? 0 : null;
     for (const r of reportsSqlMetrics ? completed : []) {
       if (typeof r.rows_read === "number") {
@@ -520,7 +576,14 @@ export async function runCommerce({
       target.protocol === "http:",
       "recovery requires a local HTTP fixture",
     );
-  const db = connection(() => target, limits, token);
+  const replicated = mixedLocal?.replicaWorkload;
+  const db = connection(
+    () => target,
+    limits,
+    token,
+    replicated?.minimumRevision,
+    !!replicated && !mixedLocal?.requireWriteReceipts,
+  );
   const prefix = "shop_" + randomUUID().replaceAll("-", "");
   assert(/^shop_[a-f0-9]{32}$/.test(prefix));
   const c = prefix + "_customers",
@@ -648,6 +711,15 @@ export async function runCommerce({
       price(v.b),
     ),
   ];
+  function recordOrder(sale: Order) {
+    stock[sale.a - 1] -= sale.qty;
+    stock[sale.b - 1]--;
+    points[sale.customer - 1] += Math.floor(sale.total / 100);
+    orders.push(sale);
+    const recent = customerOrders[sale.customer - 1];
+    recent.push(sale);
+    recent.sort((x, y) => y.id - x.id);
+  }
   const resultSet = new Map<
     string,
     {
@@ -667,6 +739,7 @@ export async function runCommerce({
   let verified = false;
   let phaseName = "create";
   let runError: Error | undefined;
+  let cleanupRevision: number | undefined;
   const browsePlan: string[] = [],
     historyPlan: string[] = [];
   try {
@@ -762,6 +835,116 @@ export async function runCommerce({
     } else {
       await query(stmt("SELECT 1"));
     }
+    if (replicated) {
+      phaseName = "replica shopping";
+      assert(mixedLocal?.replicaUrl);
+      const replica = endpoint(mixedLocal.replicaUrl);
+      assert(isLoopback(replica));
+      if (replicated.minimumRevision)
+        assert(replica.pathname.startsWith("/replica/"));
+      const local = connection(
+        () => replica,
+        limits,
+        token,
+        replicated.minimumRevision,
+      );
+      const localRows = async (s: Statement) =>
+        rows((await local.request([s])).results[0]);
+      async function visible(s: Statement, expected: number[]) {
+        const actual = await localRows(s);
+        if (actual.length === 0) return false;
+        assert.deepEqual(actual, [expected]);
+        return true;
+      }
+      function saleAt(sequence: number) {
+        const { a, b, customer } = mixedShopper(3, sequence, 0, 1);
+        return order(
+          seedOrders + 1 + sequence,
+          1 + ((customer - 1) % (customers / 2)),
+          a,
+          b,
+          1 + (sequence % 3),
+        );
+      }
+      // Keep histories stable under concurrent writes by reading the other half of customers.
+      const reads = series(8192).map((i) => {
+        const {
+          productId,
+          cat,
+          floor,
+          customer: raw,
+        } = mixedShopper(2, i, 0, 1);
+        if (i % 3 === 0)
+          return {
+            sql: stmt(productSql, productId),
+            expected: [[productId, `Product ${productId}`, price(productId)]],
+          };
+        if (i % 3 === 1)
+          return {
+            sql: stmt(browseSql, cat, floor),
+            expected: categoryProducts[cat]
+              .filter((id) => price(id) >= floor)
+              .slice(0, 5)
+              .map((id) => [id, `Product ${id}`, price(id)]),
+          };
+        const customer = 1 + customers / 2 + ((raw - 1) % (customers / 2));
+        return {
+          sql: stmt(historySql, customer),
+          expected: customerOrders[customer - 1]
+            .slice(0, 4)
+            .map((o) => [o.id, `Customer ${customer}`, o.total]),
+        };
+      });
+      const idle = prefix + "_idle";
+      async function idleWrite(statement: Statement) {
+        const { commitRevision } = await db.request([statement]);
+        assert(commitRevision, "missing idle write receipt");
+        return commitRevision;
+      }
+      await replicated.run({
+        seedRevision: db.lastCommit(),
+        async checkout(i) {
+          const sale = saleAt(i);
+          const statements = checkout(sale);
+          for (let attempt = 0; ; attempt++) {
+            try {
+              const { results, commitRevision } = await db.request(
+                statements,
+                true,
+              );
+              assert.deepEqual(
+                results.map((r) => r.affected_row_count),
+                [2, 1, 1, 2],
+              );
+              assert(commitRevision, "missing checkout receipt");
+              recordOrder(sale);
+              return commitRevision;
+            } catch (err) {
+              if (!retryableBusy(err) || attempt >= 24) throw err;
+              db.usage.busyRetries++;
+              await busyBackoff(attempt, i * 3);
+            }
+          }
+        },
+        visible(i) {
+          const sale = saleAt(i);
+          return visible(
+            stmt(`SELECT customer_id,total FROM ${o} WHERE id=?`, sale.id),
+            [sale.customer, sale.total],
+          );
+        },
+        async read(i) {
+          const { sql, expected } = reads[i % reads.length];
+          assert.deepEqual(await localRows(sql), expected);
+        },
+        prepareIdle: () =>
+          idleWrite(stmt(`CREATE TABLE ${idle}(id INTEGER PRIMARY KEY)`)),
+        idleInsert: (i) => idleWrite(stmt(`INSERT INTO ${idle} VALUES (?)`, i)),
+        idleVisible: (i) =>
+          visible(stmt(`SELECT id FROM ${idle} WHERE id=?`, i), [i]),
+        finishIdle: () => idleWrite(stmt(`DROP TABLE ${idle}`)),
+      });
+    }
     const mixedOperations: Operation[] = [
       mixedLocal ? "product" : "browse",
       "browse",
@@ -780,7 +963,7 @@ export async function runCommerce({
       state: CacheState;
       clients: number[];
       phases: Phase[];
-    }[] = series(rounds).map((i) => ({
+    }[] = series(replicated ? 0 : rounds).map((i) => ({
       round: i + 1,
       state: "hot",
       clients: i % 2 ? [...writers].reverse() : writers,
@@ -902,12 +1085,7 @@ export async function runCommerce({
                         sqlMs = r.sqlMs;
                         break;
                       } catch (e) {
-                        if (
-                          !(e instanceof SqlError) ||
-                          !e.safeToRetry ||
-                          !/^SQLITE_BUSY(?:_.*)?$/.test(e.code)
-                        )
-                          throw e;
+                        if (!retryableBusy(e)) throw e;
                         if (attempt >= 24) {
                           if (!checkoutWriters && !mixedLocal) throw e;
                           // The server has confirmed that the transaction never
@@ -918,12 +1096,7 @@ export async function runCommerce({
                           continue requests;
                         }
                         db.usage.busyRetries++;
-                        await Bun.sleep(
-                          Math.min(1500, 10 * 2 ** attempt) *
-                            (0.65 +
-                              ((worker * 13 + i * 3 + attempt * 19) % 45) /
-                                100),
-                        );
+                        await busyBackoff(attempt, worker * 13 + i * 3);
                       }
                     }
                     result.samples.push({
@@ -931,13 +1104,7 @@ export async function runCommerce({
                       ms: performance.now() - since,
                       sqlMs,
                     });
-                    stock[a - 1] -= sale.qty;
-                    stock[b - 1]--;
-                    points[customer - 1] += Math.floor(sale.total / 100);
-                    orders.push(sale);
-                    const recent = customerOrders[customer - 1];
-                    recent.push(sale);
-                    recent.sort((x, y) => y.id - x.id);
+                    recordOrder(sale);
                   } else {
                     const s =
                       op === "product"
@@ -1053,10 +1220,11 @@ export async function runCommerce({
     db.startCleanup();
     if (schemaUnconfirmed) owned = await ownsSchema();
     if (owned) {
-      await db.request(
+      const cleanup = await db.request(
         [l, o, p, c].map((table) => stmt(`DROP TABLE ${table}`)),
         true,
       );
+      cleanupRevision = cleanup.commitRevision;
       assert.deepEqual(
         rows(
           await query(
@@ -1154,6 +1322,7 @@ export async function runCommerce({
       committedCheckouts: orders.length - seedOrders,
     },
     cleanup: "verified",
+    cleanupRevision,
   };
 }
 if (import.meta.main) {

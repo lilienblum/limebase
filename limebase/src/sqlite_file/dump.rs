@@ -67,7 +67,7 @@ impl Pin {
         Ok(())
     }
 
-    async fn history(&self, db: &Database) -> Result<History> {
+    async fn history(&self, db: &Database, captured: History) -> Result<History> {
         let missing = || Error::Invalid("pinned dump revision is missing or has changed".into());
         if db
             .pinned_history
@@ -76,13 +76,25 @@ impl Pin {
         {
             return Err(missing());
         }
-        let base = db
-            .record(self.checkpoint.revision)
-            .await?
-            .filter(|record| record.is_checkpoint() && record.receipt == self.checkpoint)
-            .ok_or_else(missing)?;
         let mut history = History::default();
-        history.push(base)?;
+        if captured.last().is_some()
+            && captured.revision() <= self.tip.revision
+            && db.stored_receipt_at(self.checkpoint.revision).await? == Some(self.checkpoint)
+        {
+            history = captured;
+        }
+        if history.last().is_none() {
+            let base = db
+                .record(self.checkpoint.revision)
+                .await?
+                .filter(|r| r.receipt == self.checkpoint)
+                .ok_or_else(missing)?;
+            // A resumed dump can name an auxiliary image that has since retired.
+            // Replay the canonical history to its pinned tip in that case.
+            if base.is_checkpoint() {
+                history.push(base)?;
+            }
+        }
         db.scan_through(&mut history, self.tip.revision).await?;
         if history.last().map(|record| record.receipt) != Some(self.tip) {
             return Err(missing());
@@ -93,7 +105,6 @@ impl Pin {
 
 struct Dump {
     tx: Transaction,
-    receipt: Receipt,
     crypto: EncryptionContext,
     page_size: usize,
     len: u64,
@@ -101,11 +112,11 @@ struct Dump {
 
 impl Dump {
     async fn open(tx: Transaction) -> Result<Self> {
-        let receipt = tx
-            .parent
-            .ok_or_else(|| Error::Invalid("database has no committed revision".into()))?;
-        // Close the private SQL transaction before reading its checkpointed image.
         tx.connection.execute("ROLLBACK", ()).await?;
+        Self::from_private_image(tx).await
+    }
+
+    async fn from_private_image(tx: Transaction) -> Result<Self> {
         tx.checkpoint_wal().await?;
         let image = &tx.image;
         let len = image.file.size()?;
@@ -117,7 +128,6 @@ impl Dump {
         let crypto = EncryptionContext::new(CIPHER, &EncryptionKey::new_256(tx.db.key), page_size)?;
         Ok(Self {
             tx,
-            receipt,
             crypto,
             page_size,
             len,
@@ -129,7 +139,7 @@ impl Dump {
         while offset < end {
             let n = (end - offset) as usize;
             let block = if let Some(file) = &image.patch_file {
-                file.export_chunk(image, offset, n).await?
+                file.export_chunk(image, offset, n, None).await?
             } else {
                 image
                     .read_chunk(&image.file, offset, n)?
@@ -169,16 +179,36 @@ fn open_stage(path: &Path) -> Result<File> {
 }
 
 impl Database {
+    #[cfg(feature = "cluster")]
+    async fn pin_dump_history(
+        &self,
+    ) -> Result<(Option<crate::local_publication::JournalPin>, History)> {
+        use crate::local_publication::JournalPin;
+        // An explicit receipt cannot advance if a newer checkpoint is installed
+        // during lookup. Capture its image and protect the tail in one open.
+        let opening = JournalPin::new(self, 0, u64::MAX);
+        let Some(base) = self.retention_base().await? else {
+            return Ok((opening, History::default()));
+        };
+        let tail = JournalPin::new(self, base.receipt.revision, u64::MAX);
+        drop(opening);
+        Ok((tail, History::from_retention(base)?))
+    }
+
     /// Write a standalone, plaintext SQLite file from a single committed revision.
     /// No changes are published. Discard the output if any read or verification fails.
     pub async fn dump_sqlite(&self, output: &mut impl Write) -> Result<Receipt> {
-        let dump = Dump::open(self.begin().await?).await?;
+        let tx = self.begin().await?;
+        let receipt = tx
+            .parent
+            .ok_or_else(|| Error::Invalid("database has no committed revision".into()))?;
+        let dump = Dump::open(tx).await?;
         for offset in (0..dump.len).step_by(CHUNK as usize) {
             dump.write_chunk(offset, (offset + CHUNK).min(dump.len), output)
                 .await?;
         }
         output.flush()?;
-        Ok(dump.receipt)
+        Ok(receipt)
     }
 
     /// Write `dump.sqlite` into an existing, private, exclusively owned state
@@ -186,8 +216,12 @@ impl Database {
     /// after newer commits. Each retry verifies the saved plaintext on disk.
     pub async fn dump_sqlite_resumable(&self, state_dir: &Path) -> Result<Receipt> {
         let source = self.offline_snapshot().await?;
+        #[cfg(feature = "cluster")]
+        let (opening, captured) = source.pin_dump_history().await?;
+        #[cfg(not(feature = "cluster"))]
+        let captured = History::default();
         let (mut history, new_pin) = match Pin::read(self, &state_dir.join("dump.pin"))? {
-            Some(pin) => (pin.history(&source).await?, None),
+            Some(pin) => (pin.history(&source, captured).await?, None),
             None => {
                 if stage_exists(&state_dir.join("dump.sqlite"))?
                     || stage_exists(&state_dir.join("dump.tags"))?
@@ -209,6 +243,11 @@ impl Database {
             }
         };
         let tx = self.restore_transaction(&mut history).await?;
+        #[cfg(feature = "cluster")]
+        drop(opening);
+        let receipt = tx
+            .parent
+            .ok_or_else(|| Error::Invalid("database has no committed revision".into()))?;
         let dump = Dump::open(tx).await?;
         if let Some(pin) = new_pin {
             // Verify the key before binding later attempts to this revision.
@@ -221,8 +260,8 @@ impl Database {
         let data_len = data.metadata()?.len();
         let tags_len = tags.metadata()?.len();
         let mut seed = signer(self, b"limebase/dump-chunk/v1\0");
-        seed.update(dump.receipt.id.as_bytes());
-        seed.update(&dump.receipt.revision.to_be_bytes());
+        seed.update(receipt.id.as_bytes());
+        seed.update(&receipt.revision.to_be_bytes());
         let mut block = Vec::with_capacity(CHUNK.min(dump.len) as usize);
         for offset in (0..dump.len).step_by(CHUNK as usize) {
             let end = (offset + CHUNK).min(dump.len);
@@ -254,14 +293,65 @@ impl Database {
         }
         data.set_len(dump.len)?;
         data.sync_all()?;
-        Ok(dump.receipt)
+        Ok(receipt)
     }
 }
+
+#[cfg(feature = "http")]
+mod sync_snapshot;
+#[cfg(feature = "http")]
+pub(crate) use sync_snapshot::SyncSnapshot;
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[cfg(feature = "cluster")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn exact_dump_open_keeps_its_image_when_cleanup_overtakes_the_requested_tip() -> Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let disk = Arc::new(crate::open_local_store(dir.path())?);
+        let mut db =
+            Database::new_local(disk.clone(), "shop".into(), [7; 32]).with_paged_checkpoints();
+        db.retention_checkpoint = Some(Arc::default());
+        let first = db
+            .execute(
+                "CREATE TABLE cart AS SELECT 1 AS n, randomblob(98304) AS body UNION ALL SELECT 1, NULL",
+                (),
+            )
+            .await?;
+        let checkpoint = db
+            .execute("UPDATE cart SET n=2 WHERE body IS NULL", ())
+            .await?;
+        assert!(db.record(checkpoint.revision).await?.unwrap().is_patch());
+        db.install_retention_checkpoint(checkpoint).await?;
+        let tip = db
+            .execute("UPDATE cart SET n=3 WHERE body IS NULL", ())
+            .await?;
+        let (opening, captured) = db.pin_dump_history().await?;
+
+        let later = db
+            .execute("UPDATE cart SET n=4 WHERE body IS NULL", ())
+            .await?;
+        db.install_retention_checkpoint(later).await?;
+        let original_image = db.record(first.revision).await?.unwrap().path(&db.prefix);
+        fs::rename(
+            disk.path_to_filesystem(&original_image)?,
+            dir.path().join("unavailable"),
+        )?;
+        let mut history = Pin { checkpoint, tip }.history(&db, captured).await?;
+        assert_eq!(history.checkpoint_receipt(), Some(checkpoint));
+        let tx = db.restore_transaction(&mut history).await?;
+        drop(opening);
+        let mut rows = tx
+            .query("SELECT (SELECT n FROM cart WHERE body IS NULL), length(hex(body)) FROM cart WHERE body IS NOT NULL", ())
+            .await?;
+        let row = rows.next().await?.unwrap();
+        assert_eq!((row.get::<i64>(0)?, row.get::<i64>(1)?), (3, 196608));
+        Ok(())
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn repair_damaged_plaintext_from_the_pinned_revision() -> Result<()> {

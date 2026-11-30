@@ -4,6 +4,7 @@ import { mkdir, readdir, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { execute } from "./cluster-scenarios";
 import {
+  authToken,
   binary,
   buildTestServer,
   encryptionKey,
@@ -12,6 +13,33 @@ import {
 } from "./fixtures";
 
 buildTestServer();
+
+test("device sync reports an incompatible page size for a readable SQLite import", async () => {
+  const { root, start } = await workspace("sync-page-size", null);
+  const path = join(root, "large-pages.sqlite");
+  const dir = join(root, "data");
+  const source = new SQLite(path, { create: true });
+  try {
+    source.exec(
+      "PRAGMA page_size=8192; CREATE TABLE notes AS SELECT 'readable' AS body",
+    );
+  } finally {
+    source.close();
+  }
+  await Bun.$`${binary} import --data-dir ${dir} ${path}`
+    .env({ ...Bun.env, LIMEBASE_ENCRYPTION_KEY: encryptionKey })
+    .quiet();
+  const { url } = await start(["--data-dir", dir]);
+  expect((await execute(url, "SELECT body FROM notes")).result.rows).toEqual([
+    [{ type: "text", value: "readable" }],
+  ]);
+  const pull = await fetch(url + "/pull-updates", {
+    method: "POST",
+    headers: { authorization: "Bearer " + authToken },
+  });
+  expect(pull.status).toBe(422);
+  expect(await pull.text()).toContain("4096-byte SQLite pages");
+});
 
 test("dump restores a checkpoint and its patches into a standalone SQLite file", async () => {
   const { root, start } = await workspace("patch-dump", null);

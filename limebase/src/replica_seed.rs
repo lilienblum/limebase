@@ -13,10 +13,14 @@ use crate::{
 };
 
 pub(crate) fn range_cache_key(prefix: &Path, source: &SourceRange) -> Path {
+    range_cache_path(prefix, source.receipt, source.offset)
+}
+
+pub(crate) fn range_cache_path(prefix: &Path, receipt: Receipt, offset: u64) -> Path {
     prefix
         .child("replica-ranges-v1")
-        .child(source.receipt.id.to_string())
-        .child(source.offset.to_string())
+        .child(receipt.id.to_string())
+        .child(offset.to_string())
 }
 
 /// Recovery can repair a damaged local entry from its immutable source.
@@ -187,6 +191,12 @@ impl Database {
         index: u64,
         source: &crate::patch::SourceRange,
     ) -> Result<Bytes> {
+        if source.inline
+            && let Some(group) = &self.verification_group
+            && let Some(bytes) = group.inline_payload(source.receipt)
+        {
+            return source.inline_slice(bytes);
+        }
         if self.writer_cache.is_some() {
             return self.read_payload_range(source).await;
         }
@@ -268,6 +278,30 @@ impl ReadReplica {
         let history = match authority.pinned_history.as_deref() {
             Some(pinned) => pinned.clone(),
             None => authority.scan_history(&authority.head_cache).await?.1,
+        };
+        #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
+        let history = if history.retained.is_some() {
+            // Seeds leave this machine. A receiver needs canonical publications
+            // and cannot resolve the sender's private materialized checkpoint.
+            let mut canonical = History::default();
+            if let Some(base) = crate::CheckpointIndex::shared(authority)
+                .checkpoint(authority)
+                .await
+                && base.receipt.revision <= history.revision()
+            {
+                canonical.push(base)?;
+            }
+            authority
+                .scan_through(&mut canonical, history.revision())
+                .await?;
+            if canonical.last().map(|r| r.receipt) != history.last().map(|r| r.receipt) {
+                return Err(Error::Invalid(
+                    "replica seed has an incomplete publication history".into(),
+                ));
+            }
+            canonical
+        } else {
+            history
         };
         let Some(checkpoint) = history.checkpoint_receipt() else {
             return Ok(None);

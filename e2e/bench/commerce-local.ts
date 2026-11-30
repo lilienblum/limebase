@@ -34,7 +34,7 @@ test(
           ).endpoint;
         }
         await measureBucket(
-          settings.backend + " leader",
+          settings.backend + " primary",
           env,
           "",
           addedStorageRttMs,

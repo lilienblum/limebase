@@ -1,6 +1,11 @@
 import { createClient, type Client, type Transaction } from "@libsql/client";
 import { expect, onTestFinished, test } from "bun:test";
-import { clusterWorkspace, leaderOf, nodeAddresses } from "./cluster-scenarios";
+import {
+  clusterWorkspace,
+  execute,
+  nodeAddresses,
+  primaryOf,
+} from "./cluster-scenarios";
 import { authToken, buildTestServer, eventually, workspace } from "./fixtures";
 
 buildTestServer();
@@ -291,13 +296,61 @@ test("libSQL client cannot write through an automatically rolled back transactio
   ]);
 });
 
+test("the primary serves /replica/ locally while its peer is offline", async () => {
+  const { startNode } = await clusterWorkspace("primary-replica-reads");
+  const requests: string[] = [];
+  // Catch a proxy back to the advertised primary, even if the SQL would succeed there.
+  const advertised = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch(req) {
+      requests.push(new URL(req.url).pathname);
+      return new Response(null, { status: 503 });
+    },
+  });
+  onTestFinished(() => advertised.stop(true));
+  const [direct, offlinePeer] = nodeAddresses(2);
+  await startNode(advertised.url.origin, {
+    listen: new URL(direct).host,
+    peers: [offlinePeer],
+  });
+  await eventually(async () =>
+    expect((await fetch(direct + "/ready/primary")).status).toBe(204),
+  );
+
+  const primary = connect(direct);
+  const reader = connect(direct + "/replica/");
+  await primary.batch([createNotes, insert(1, "first")]);
+  const tx = await reader.transaction("read");
+  expect(await bodies(tx)).toEqual(["first"]);
+  const { revision } = await execute(
+    direct,
+    "INSERT INTO notes VALUES (2, 'second')",
+  );
+  expect(await bodies(tx)).toEqual(["first"]);
+  await tx.commit();
+  expect(await bodies(reader)).toEqual(["first", "second"]);
+  expect(revision).toBeTruthy();
+  const read = (minimum: string) =>
+    execute(direct, "SELECT count(*) FROM notes", { read: "replica", minimum });
+  expect((await read(revision!)).result.rows).toEqual([
+    [{ type: "integer", value: "2" }],
+  ]);
+  await expect(read(String(Number(revision) + 1))).rejects.toThrow(/HTTP 503/);
+  await expect(reader.execute(insert(3, "forbidden"))).rejects.toMatchObject({
+    code: "SQLITE_READONLY",
+  });
+  expect(await bodies(primary)).toEqual(["first", "second"]);
+  expect(requests).toEqual([]);
+}, 30_000);
+
 test("libSQL client forwards transactions and reads committed data on the replica", async () => {
   const { startNode } = await clusterWorkspace("libsql-replica");
   const [writerUrl, followerUrl] = nodeAddresses(2);
   const primary = await startNode(writerUrl);
-  await leaderOf([writerUrl]);
+  await primaryOf([writerUrl]);
   await startNode(followerUrl, { writerUrl });
-  expect(await leaderOf([writerUrl, followerUrl])).toBe(writerUrl);
+  expect(await primaryOf([writerUrl, followerUrl])).toBe(writerUrl);
 
   const writer = connect(writerUrl);
   const follower = connect(followerUrl);

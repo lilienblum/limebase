@@ -130,6 +130,8 @@ struct PublicationProgress {
     observed_owner: OnceLock<Uuid>,
     #[cfg(not(target_arch = "wasm32"))]
     journal: Mutex<local_publication::JournalIndex>,
+    #[cfg(not(target_arch = "wasm32"))]
+    journal_archive: OnceLock<Database>,
     groups: Mutex<commit_group::Directory>,
     #[cfg(all(unix, not(target_arch = "wasm32")))]
     synced_directories: Mutex<local_publication::SyncedDirectories>,
@@ -152,6 +154,10 @@ pub struct Database {
     #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
     fixed_disk_lock: Option<Arc<std::fs::File>>,
     #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
+    recovery_image_dir: Option<Arc<cluster::RecoveryImages>>,
+    #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
+    retention_checkpoint: Option<Arc<local_publication::RetentionCheckpoint>>,
+    #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
     publication_gate: Option<Arc<tokio::sync::RwLock<bool>>>,
     prefix: Path,
     key: [u8; 32],
@@ -172,6 +178,8 @@ pub struct Database {
     read_cache: Arc<Mutex<History>>,
     head_cache: Arc<Mutex<History>>,
     read_cache_bytes: usize,
+    // Speculative data and SQL verification state private to one incoming replica batch.
+    verification_group: Option<Arc<replica::VerificationGroup>>,
     // Set only on the immutable SQL engine's private database handle.
     snapshot_ranges: Option<Arc<Mutex<checkpoint_blocks::BlockCache>>>,
     index_blocks: Arc<Mutex<checkpoint_blocks::BlockCache>>,
@@ -241,6 +249,10 @@ impl Database {
             #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
             fixed_disk_lock: None,
             #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
+            recovery_image_dir: None,
+            #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
+            retention_checkpoint: None,
+            #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
             publication_gate: None,
             prefix,
             key,
@@ -253,6 +265,8 @@ impl Database {
                 observed_owner: OnceLock::new(),
                 #[cfg(not(target_arch = "wasm32"))]
                 journal: Mutex::default(),
+                #[cfg(not(target_arch = "wasm32"))]
+                journal_archive: OnceLock::new(),
                 groups: Mutex::default(),
                 #[cfg(all(unix, not(target_arch = "wasm32")))]
                 synced_directories: Mutex::default(),
@@ -277,6 +291,7 @@ impl Database {
             read_cache: Arc::default(),
             head_cache: Arc::default(),
             read_cache_bytes: 16 * 1024 * 1024,
+            verification_group: None,
             snapshot_ranges: None,
             index_blocks: Arc::default(),
             checkpoint_index: None,
@@ -294,6 +309,7 @@ impl Database {
         key: [u8; 32],
     ) -> Self {
         let mut db = Self::new(store.clone(), prefix, key);
+        db.publications.journal.lock().unwrap().set_key(&db);
         db.store = Arc::new(local_publication::JournalStore::new(
             store.clone(),
             db.prefix.clone(),

@@ -10,6 +10,8 @@ use crate::{Error, Result};
 const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
 const CIPHER: CipherMode = CipherMode::Aes256Gcm;
 mod dump;
+#[cfg(feature = "http")]
+pub(crate) use dump::SyncSnapshot;
 mod import;
 mod transfer;
 

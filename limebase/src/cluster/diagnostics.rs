@@ -68,16 +68,15 @@ impl Cluster {
 
         // A handoff may finish while we await the probes. Compare every observation
         // with the latest local generation. Never follow a peer-supplied writer URL.
-        let owner = state.authority.current();
-        let writer = state.database_url(&owner.writer);
-        let mut local = self.status();
+        let selection = state.authority.location();
+        let selection = selection.as_ref();
+        let selected_url = selection.map_or(&state.control.writer, |r| &r.primary);
+        let writer = state.database_url(selected_url);
+        let mut local = self.status_with_selection(selection);
         let name = state.name.as_ref().map(DatabaseName::as_str);
         // A quarantined or freshly restarted replica may never open its SQL replica
         // session. Its authenticated on-disk binding still identifies its history.
-        let local_archive = match local
-            .archive_id
-            .or_else(|| owner.grant.as_ref().map(|g| g.archive_id))
-        {
+        let local_archive = match local.archive_id {
             Some(id) => Some(id),
             None => tokio::time::timeout(TICK, archive::fixed_archive_id(&state.local, name))
                 .await
@@ -102,7 +101,7 @@ impl Cluster {
             .into_iter()
             .map(|(node, result)| {
                 let result = result.and_then(|status| {
-                    validate(&status, &node, &writer, &owner, local_archive)?;
+                    validate(&status, &node, &writer, selection, local_archive)?;
                     Ok(status)
                 });
                 MemberDiagnostics::new(&node, result)
@@ -121,7 +120,7 @@ impl Cluster {
                 let identity = if state.control.single_node {
                     "standalone"
                 } else {
-                    owner.writer.as_str()
+                    selected_url.as_str()
                 };
                 let read =
                     archive::verified_read_tip(&state.local, &state.archive, name, identity, false);
@@ -149,7 +148,7 @@ impl Cluster {
                 member.node = "local".into();
                 if let Some(status) = &mut member.status {
                     status.node = "local".into();
-                    status.leader = "local".into();
+                    status.primary = "local".into();
                 }
             }
             ("local".into(), "local".into())
@@ -159,7 +158,7 @@ impl Cluster {
         ClusterDiagnostics {
             node,
             writer,
-            writer_generation: owner.generation,
+            writer_generation: selection.map_or(0, |r| r.generation),
             members,
             archive,
         }
@@ -170,7 +169,7 @@ fn validate(
     status: &PeerStatus,
     node: &Url,
     writer: &Url,
-    owner: &authority::AuthorityState,
+    selection: Option<&discovery::Location>,
     local_archive: Option<Uuid>,
 ) -> Result<()> {
     ensure!(
@@ -178,7 +177,8 @@ fn validate(
         "peer reported a different node URL"
     );
     ensure!(
-        status.leader == writer.as_str() && status.writer_generation == owner.generation,
+        status.primary == writer.as_str()
+            && status.writer_generation == selection.map_or(0, |r| r.generation),
         "peer reports a different writer or handoff generation"
     );
     ensure!(
@@ -203,11 +203,11 @@ fn validate(
         ensure!(expected == reported, "peer is bound to a different archive");
     }
     if node == writer
-        && let Some(grant) = &owner.grant
+        && let Some(route) = selection
     {
         ensure!(
-            status.disk_id == grant.target_id,
-            "writer disk differs from the handoff grant"
+            status.disk_id == route.disk,
+            "writer disk differs from the selected primary"
         );
     }
     Ok(())
@@ -311,29 +311,23 @@ mod tests {
     }
 
     #[test]
-    fn a_peer_must_match_the_database_writer_generation_and_granted_disk() -> Result<()> {
+    fn a_peer_must_match_the_database_writer_generation_and_selected_disk() -> Result<()> {
         let node = Url::parse("http://new-writer.test/databases/orders/")?;
         let disk = Uuid::new_v4();
         let archive = Uuid::new_v4();
-        let owner = authority::AuthorityState {
-            writer: node.clone(),
+        let selection = discovery::Location {
+            primary: node.clone(),
             generation: 1,
-            grant: Some(WriterGrant {
-                source: Url::parse("http://old-writer.test/")?,
-                source_id: Uuid::new_v4(),
-                target: node.clone(),
-                target_id: disk,
-                generation: 1,
-                archive_id: archive,
-                receipt: None,
-            }),
+            disk,
+            archive,
         };
         let mut reply: PeerStatus = serde_json::from_value(serde_json::json!({
-            "node": node, "leader": node, "writer_generation": 1, "disk_id": disk,
+            "node": node, "primary": node, "writer_generation": 1, "disk_id": disk,
             "archive_id": archive, "id": Uuid::new_v4(), "write_ready": true,
             "local_ready": true, "applied_revision": 3, "seed_download_complete": true
         }))?;
-        let check = |reply: &PeerStatus| validate(reply, &node, &node, &owner, Some(archive));
+        let check =
+            |reply: &PeerStatus| validate(reply, &node, &node, Some(&selection), Some(archive));
         check(&reply)?;
         reply.disk_id = Uuid::new_v4();
         assert!(check(&reply).is_err());
@@ -344,7 +338,7 @@ mod tests {
         reply.writer_generation = 0;
         assert!(check(&reply).is_err());
         reply.writer_generation = 1;
-        reply.leader = "http://other.test/".into();
+        reply.primary = "http://other.test/".into();
         assert!(check(&reply).is_err());
         Ok(())
     }
@@ -360,7 +354,7 @@ mod tests {
         archive::prepare_fixed_writer(&other_disk, &memory_db(3), None, writer.as_str()).await?;
         let proof = archive::writer_proof(&other_disk, None).await?;
         let body = serde_json::json!({
-            "node": writer, "leader": writer, "id": Uuid::new_v4(), "write_ready": true,
+            "node": writer, "primary": writer, "id": Uuid::new_v4(), "write_ready": true,
             "disk_id": Uuid::new_v4(), "writer_generation": 0,
             "local_ready": true, "applied_revision": 71, "archived_revision": 71, "seed_download_complete": true
         });
@@ -463,7 +457,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_persisted_grant_rejects_a_different_empty_archive_after_marker_loss() -> Result<()> {
+    async fn a_persisted_location_rejects_a_different_empty_archive_after_marker_loss() -> Result<()>
+    {
         let (writer, server) = unrelated_writer().await?;
         let archive = memory_db(3);
         archive::prepare_fixed_writer(&memory_db(3), &archive, None, writer.as_str()).await?;
@@ -472,26 +467,20 @@ mod tests {
         let node = Cluster::open_configured(
             archive,
             ClusterConfig::new(Url::parse("http://replica.test/")?, dir.path(), "token")
-                .follow(origin.clone()),
+                .follow(origin),
         )?;
         node.stop_workers().await;
-        node.0.state.authority.observe(
-            &WriterGrant {
-                source: origin.clone(),
-                source_id: Uuid::new_v4(),
-                target: writer,
-                target_id: Uuid::new_v4(),
-                archive_id: Uuid::new_v4(),
-                generation: 1,
-                receipt: None,
-            },
-            &origin,
-        )?;
+        node.0.state.authority.learn(&discovery::Location {
+            primary: writer,
+            disk: Uuid::new_v4(),
+            archive: Uuid::new_v4(),
+            generation: 1,
+        })?;
         let report = node.diagnostics().await;
         assert!(
             matches!(report.archive, ArchiveCheckpoint::Unknown { reason } if reason.contains("differs"))
         );
-        assert!(!node.leader_ready().await);
+        assert!(!node.primary_ready().await);
         assert!(
             archive::fixed_archive_id(&node.local_database(), None)
                 .await?

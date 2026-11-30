@@ -1,0 +1,161 @@
+{
+  "date": "2026-12-01",
+  "provider": "Local Docker RustFS via an HTTP gateway that adds 80 ms to every object operation",
+  "method": "Each of two benchmark sessions froze its own 1,024-revision archive. Both builds restored that session’s immutable commits into fresh directories. Elapsed time covers the recover CLI command. After timing, with the bucket disconnected, every replacement reopened the archive-derived journal, returned the expected ordered ledger, and committed revision 1,025.",
+  "fixture": {
+    "confirmations": 65,
+    "canonical_groups": 65,
+    "rows": 1023,
+    "columns": ["id", "account", "cents"],
+    "ledger_sha256": "e3b77e790bef7e095c151d5402340c8b1825b9671d81d4e21eb5168080035fd5"
+  },
+  "arms": {
+    "before": {
+      "description": "Eight parallel archive windows, each reads its group before fetching its confirmation.",
+      "binary_sha256": "d6b3d636242e1a8b077b8d04ddb519e913421e81f5cc7f9d461d2081afcd6d21"
+    },
+    "after": {
+      "description": "Eight parallel windows, each fetches its first group and the final confirmation in parallel. This build also discovers and registers primary locations.",
+      "binary_sha256": "8a33ce8abea8f3cf168406c8845133cfe44bf2f3c49170bc1c88492aec9b6abe"
+    }
+  },
+  "statistics": {
+    "trials_per_arm": 6,
+    "before_median_ms": 3383,
+    "after_median_ms": 2717
+  },
+  "trials": [
+    {
+      "seed": 1,
+      "order": 1,
+      "arm": "before",
+      "elapsed_ms": 3302,
+      "requests": 141,
+      "received_bytes": 13049208,
+      "max_concurrent_requests": 8
+    },
+    {
+      "seed": 1,
+      "order": 2,
+      "arm": "after",
+      "elapsed_ms": 3085,
+      "requests": 143,
+      "received_bytes": 13049498,
+      "max_concurrent_requests": 16
+    },
+    {
+      "seed": 1,
+      "order": 3,
+      "arm": "after",
+      "elapsed_ms": 2605,
+      "requests": 144,
+      "received_bytes": 13049940,
+      "max_concurrent_requests": 16
+    },
+    {
+      "seed": 1,
+      "order": 4,
+      "arm": "before",
+      "elapsed_ms": 3291,
+      "requests": 141,
+      "received_bytes": 13049208,
+      "max_concurrent_requests": 8
+    },
+    {
+      "seed": 2,
+      "order": 1,
+      "arm": "after",
+      "elapsed_ms": 2534,
+      "requests": 143,
+      "received_bytes": 13094932,
+      "max_concurrent_requests": 16,
+      "commit_gets": 68,
+      "confirmation_gets": 66,
+      "primary_location_requests": 2
+    },
+    {
+      "seed": 2,
+      "order": 2,
+      "arm": "before",
+      "elapsed_ms": 3324,
+      "requests": 141,
+      "received_bytes": 13094642,
+      "max_concurrent_requests": 8,
+      "commit_gets": 68,
+      "confirmation_gets": 66,
+      "primary_location_requests": 0
+    },
+    {
+      "seed": 2,
+      "order": 3,
+      "arm": "before",
+      "elapsed_ms": 3442,
+      "requests": 141,
+      "received_bytes": 13094642,
+      "max_concurrent_requests": 8,
+      "commit_gets": 68,
+      "confirmation_gets": 66,
+      "primary_location_requests": 0
+    },
+    {
+      "seed": 2,
+      "order": 4,
+      "arm": "after",
+      "elapsed_ms": 3372,
+      "requests": 144,
+      "received_bytes": 13095374,
+      "max_concurrent_requests": 16,
+      "commit_gets": 68,
+      "confirmation_gets": 66,
+      "primary_location_requests": 3
+    },
+    {
+      "seed": 2,
+      "order": 5,
+      "arm": "before",
+      "elapsed_ms": 4116,
+      "requests": 141,
+      "received_bytes": 13094642,
+      "max_concurrent_requests": 8,
+      "commit_gets": 68,
+      "confirmation_gets": 66,
+      "primary_location_requests": 0
+    },
+    {
+      "seed": 2,
+      "order": 6,
+      "arm": "after",
+      "elapsed_ms": 2743,
+      "requests": 144,
+      "received_bytes": 13095621,
+      "max_concurrent_requests": 16,
+      "commit_gets": 68,
+      "confirmation_gets": 66,
+      "primary_location_requests": 3
+    },
+    {
+      "seed": 2,
+      "order": 7,
+      "arm": "after",
+      "elapsed_ms": 2691,
+      "requests": 144,
+      "received_bytes": 13095869,
+      "max_concurrent_requests": 16,
+      "commit_gets": 68,
+      "confirmation_gets": 66,
+      "primary_location_requests": 3
+    },
+    {
+      "seed": 2,
+      "order": 8,
+      "arm": "before",
+      "elapsed_ms": 3943,
+      "requests": 141,
+      "received_bytes": 13094642,
+      "max_concurrent_requests": 8,
+      "commit_gets": 68,
+      "confirmation_gets": 66,
+      "primary_location_requests": 0
+    }
+  ]
+}

@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{Database, Error, Receipt, Record, Result, patch::CHECKPOINT_RANGE, storage::RangeMap};
 
-const RANGES_PER_BLOCK: usize = 128;
+pub(crate) const RANGES_PER_BLOCK: usize = 128;
 const HASH_BYTES: usize = 32;
 const FULL_HASHES: usize = RANGES_PER_BLOCK * HASH_BYTES;
 const CACHE_BYTES: usize = 1024 * 1024;
@@ -28,6 +28,10 @@ pub(crate) struct BlockCache {
 }
 
 impl BlockCache {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
     pub(super) fn get(&self, digest: &[u8; 32]) -> Option<Bytes> {
         self.entries.get(digest).cloned()
     }
@@ -64,11 +68,11 @@ pub(crate) fn pack_path(db: &Database, checkpoint: Receipt) -> Path {
         .child(checkpoint.id.to_string())
 }
 
-fn encoded_len(hashes: usize) -> usize {
+pub(crate) fn encoded_len(hashes: usize) -> usize {
     1 + prost::length_delimiter_len(hashes) + hashes
 }
 
-fn build_pack(hashes: &Bytes) -> (Bytes, Bytes) {
+pub(crate) fn build_pack(hashes: &Bytes) -> (Bytes, Bytes) {
     let mut pack = Vec::with_capacity(hashes.len() + 3 * hashes.len().div_ceil(FULL_HASHES));
     let mut digests = Vec::with_capacity(HASH_BYTES * hashes.len().div_ceil(FULL_HASHES));
     for start in (0..hashes.len()).step_by(FULL_HASHES) {
@@ -83,6 +87,22 @@ fn build_pack(hashes: &Bytes) -> (Bytes, Bytes) {
 }
 
 impl RangeMap {
+    pub(crate) fn from_blocks(
+        db: &Database,
+        record: &Record,
+        len: u64,
+        blocks: Bytes,
+    ) -> Result<Self> {
+        let mut root = Self {
+            len,
+            hashes: Bytes::new(),
+            blocks,
+            mac: Bytes::new(),
+        };
+        root.mac = Bytes::copy_from_slice(&root.root_mac(db, record).finalize().into_bytes());
+        root.verify_root(db, record)?;
+        Ok(root)
+    }
     fn root_mac(&self, db: &Database, record: &Record) -> Hmac<Sha256> {
         let mut mac = Hmac::new_from_slice(&db.key).expect("32-byte key");
         mac.update(b"limebase/checkpoint-blocks/v1\0");
@@ -252,14 +272,7 @@ impl Database {
             return Ok(None);
         };
         let (pack, blocks) = build_pack(&map.hashes);
-        let mut root = RangeMap {
-            len: map.len,
-            hashes: Bytes::new(),
-            blocks,
-            mac: Bytes::new(),
-        };
-        root.mac = Bytes::copy_from_slice(&root.root_mac(self, record).finalize().into_bytes());
-        root.verify_root(self, record)?;
+        let root = RangeMap::from_blocks(self, record, map.len, blocks)?;
         self.put_index_pack(&pack_path(self, record.receipt), pack)
             .await?;
         Ok(Some(Record {
@@ -293,17 +306,27 @@ impl Database {
     /// Eager seeding has no backing authority once detached. Copy the complete
     /// pack in one request, checking every block against the signed root.
     pub(crate) async fn copy_seed_index(&self, source: &Database, record: &Record) -> Result<()> {
+        if let Some((path, bytes)) = source.verified_index_pack(record).await? {
+            self.put_index_pack(&path, bytes).await?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn verified_index_pack(
+        &self,
+        record: &Record,
+    ) -> Result<Option<(Path, Bytes)>> {
         let Some(map) = record.ranges.as_ref().filter(|m| !m.blocks.is_empty()) else {
-            return Ok(());
+            return Ok(None);
         };
         map.verify_root(self, record)?;
-        let path = pack_path(source, record.receipt);
+        let path = pack_path(self, record.receipt);
         let ranges = map.len.div_ceil(CHECKPOINT_RANGE);
         let full = encoded_len(FULL_HASHES);
         let last = ((ranges - 1) % RANGES_PER_BLOCK as u64 + 1) as usize;
         let expected_len = ((ranges - 1) / RANGES_PER_BLOCK as u64) * full as u64
             + encoded_len(last * HASH_BYTES) as u64;
-        let object = source.store.get(&path).await?;
+        let object = self.store.get(&path).await?;
         if object.meta.size != expected_len {
             return Err(invalid());
         }
@@ -316,7 +339,7 @@ impl Database {
         {
             return Err(invalid());
         }
-        self.put_index_pack(&path, bytes).await
+        Ok(Some((path, bytes)))
     }
 }
 

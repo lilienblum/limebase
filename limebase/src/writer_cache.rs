@@ -16,7 +16,7 @@ use crate::{
 pub(crate) struct WriterCache {
     pub(super) bucket: Arc<dyn ObjectStore>,
     pub(super) disk: Arc<dyn ObjectStore>,
-    seed: Arc<OnceLock<ReplicaBase>>,
+    pub(super) seed: Arc<OnceLock<ReplicaBase>>,
 }
 
 impl SourceRange {
@@ -28,7 +28,7 @@ impl SourceRange {
         self.verify_bytes(bytes)
     }
 
-    fn verify_bytes(&self, bytes: Bytes) -> Result<Bytes> {
+    pub(crate) fn verify_bytes(&self, bytes: Bytes) -> Result<Bytes> {
         if !self.verifies(&bytes) {
             return Err(Error::Invalid(format!(
                 "checkpoint range checksum mismatch at byte {}",
@@ -309,7 +309,7 @@ mod tests {
         assert!(patch.is_patch());
         let path = patch.path(&db.prefix);
         let expected = patch.read_verified(&db).await?;
-        // A leader can read through the bucket while replication catches up.
+        // A primary can read through the bucket while replication catches up.
         assert_eq!(tail(&writer).await?, "0000000000000000");
         let change = db.change_after(replica.position()).await?.unwrap();
         replica.apply_change(change).await?;

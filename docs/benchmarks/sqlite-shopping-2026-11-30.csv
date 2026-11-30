@@ -1,0 +1,13 @@
+engine,transport,fullfsync,clients,verified_reads,verified_orders,reads_s,orders_s,read_p95_ms,order_p95_ms
+SQLite 3.54.1,HTTP,true,1,9216,3072,511.75,170.58,0.66,6.623
+SQLite 3.54.1,HTTP,true,16,9216,3072,678.82,226.27,0.926,89.535
+SQLite 3.54.1,HTTP,true,64,9216,3072,668.82,222.94,1.429,342.734
+SQLite 3.54.1,HTTP,false,1,9216,3072,4962.46,1654.15,0.178,0.381
+SQLite 3.54.1,HTTP,false,16,9216,3072,14032.08,4677.36,0.396,3.714
+SQLite 3.54.1,HTTP,false,64,9216,3072,13967.06,4655.69,0.722,15.598
+SQLite 3.54.1,in-process,true,1,9216,3072,624.44,208.15,0.401,5.99
+SQLite 3.54.1,in-process,true,16,9216,3072,691.32,230.44,0.618,84.753
+SQLite 3.54.1,in-process,true,64,9216,3072,710.73,236.91,0.984,324.545
+SQLite 3.54.1,in-process,false,1,9216,3072,9401.63,3133.88,0.067,0.195
+SQLite 3.54.1,in-process,false,16,9216,3072,19046.4,6348.8,0.142,3.61
+SQLite 3.54.1,in-process,false,64,9216,3072,19666.92,6555.64,0.43,10.893

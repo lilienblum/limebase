@@ -11,9 +11,23 @@ use object_store::{local::LocalFileSystem, path::Path as ObjectPath};
 use tempfile::NamedTempFile;
 
 use crate::Database;
+#[cfg(feature = "cluster")]
+mod archive_image;
+#[cfg(feature = "cluster")]
+mod checkpoint;
+#[cfg(feature = "cluster")]
+mod checkpoint_cleanup;
+#[cfg(feature = "cluster")]
+mod checkpoint_image;
 mod journal;
 mod journal_store;
+#[cfg(feature = "cluster")]
+pub(crate) use checkpoint::{RETENTION_CHECKPOINT_INTERVAL, RetentionCheckpoint};
 pub(crate) use journal::JournalIndex;
+#[cfg(feature = "cluster")]
+pub(crate) use journal::JournalPin;
+#[cfg(feature = "cluster")]
+pub(crate) use journal::REVISIONS as JOURNAL_SEGMENT_REVISIONS;
 pub(crate) use journal_store::JournalStore;
 
 /// Create or open a durable store root for [`Database::new_local`].
@@ -118,6 +132,29 @@ impl LocalObject {
         self.sync(&self.path, staging.as_file())?;
         staging.persist_noclobber(&self.path).map_err(|e| e.error)?;
         self.sync_directories()
+    }
+
+    #[cfg(feature = "cluster")]
+    fn install_matching(&self, temp: NamedTempFile, expected: [u8; 32]) -> io::Result<()> {
+        use sha2::{Digest, Sha256};
+        match self.install(temp) {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                let mut file = File::options()
+                    .read(true)
+                    .write(cfg!(windows))
+                    .open(&self.path)?;
+                let mut digest = Sha256::new();
+                io::copy(&mut file, &mut digest)?;
+                if digest.finalize()[..] != expected {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "existing local checkpoint differs",
+                    ));
+                }
+                self.sync_installed(&file)
+            }
+            result => result,
+        }
     }
 
     pub(super) async fn create_holding(

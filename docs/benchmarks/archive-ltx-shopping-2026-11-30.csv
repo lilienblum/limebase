@@ -1,0 +1,10 @@
+build,trial_order,clients,verified_orders,timed_orders,reads_s,writes_s,read_p95_ms,write_p95_ms,visibility_p95_ms,busy_retries,canonical_confirm_after_last_ack_ms,final_ltx_after_last_ack_ms,ltx_puts_during_timed_writes,ltx_puts_after_seed,ltx_uploaded_bytes_after_seed,last_ltx_tip,last_ltx_bytes,last_ltx_page_bytes,last_ltx_slot_bytes,last_ltx_envelope_bytes,gateway_request_body_bytes_after_seed,recovered_after_interrupted_tip,surviving_ltx_revision,recovery_ms,recovery_canonical_gets
+before,1,16,9217,9216,1623.75,541.25,1.949,37.043,41.796,0,9739.51,,0,0,0,,0,0,0,0,280972774,,,,
+after,2,16,9217,9216,1616.48,538.83,2.045,40.997,41.657,0,10831.31,18685.66,2,4,10681638,9796,3337486,2759625,548576,29285,291042936,,,,
+after,3,16,9217,9216,1492.77,497.59,2.063,48.637,49.115,0,16447.7,22480.39,1,4,10584705,9796,3345743,2755493,548576,41674,291557326,,,,
+before,4,16,9217,9216,1636.4,545.47,1.809,41.946,37.395,0,9459.04,,0,0,0,,0,0,0,0,280121861,,,,
+interrupted,5,16,9217,9216,1404.09,468.03,1.58,43.419,42.679,0,9931.99,,2,3,7269473,7248,2955142,2519969,405888,29285,291142643,9796,7248,7711.58,703
+prefetch-control,6,16,9217,9216,1462.55,487.52,2.183,38.796,245.277,0,10235.41,,0,0,0,,0,0,0,0,280306357,,,,
+prefetch,7,16,9217,9216,1482.95,494.32,1.63,40.099,46.855,0,8622.6,,0,0,0,,0,0,0,0,280717302,,,,
+prefetch,8,16,9217,9216,1457.93,485.98,1.73,41.831,42.753,0,8418.0,,0,0,0,,0,0,0,0,279965943,,,,
+prefetch-control,9,16,9217,9216,1663.83,554.61,1.728,38.335,43.753,0,10696.37,,0,0,0,,0,0,0,0,280172130,,,,

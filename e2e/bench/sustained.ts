@@ -6,7 +6,7 @@ import { CreateBucketCommand } from "@aws-sdk/client-s3";
 import {
   appliedRevision,
   clusterWorkspace,
-  leaderOf,
+  primaryOf,
   nodeAddresses,
 } from "../cluster-scenarios";
 import { eventually, repo } from "../fixtures";
@@ -96,13 +96,13 @@ test(
         "",
         binary,
       );
-      const [leader, replica] = nodeAddresses(2);
+      const [primary, replica] = nodeAddresses(2);
       const nodes = [
-        await startNode(leader),
-        await startNode(replica, { writerUrl: leader }),
+        await startNode(primary),
+        await startNode(replica, { writerUrl: primary }),
       ];
-      await leaderOf([leader]);
-      for (const sql of setup) await query(leader, sql);
+      await primaryOf([primary]);
+      for (const sql of setup) await query(primary, sql);
       await eventually(async () => {
         const read = await query(replica, latestOrder, {
           local: true,
@@ -214,18 +214,18 @@ test(
       });
       assert.deepEqual(latest.rows, [[orderId(0, acknowledgedOrders[0])]]);
       const replicaCatchUpMs = performance.now() - lastAck;
-      await waitForArchive(leader, Number(tip));
+      await waitForArchive(primary, Number(tip));
       await Promise.all(nodes.map((node) => node.stop("SIGKILL")));
       const boot = performance.now();
-      const cwd = nodeDir(leader) + "-replacement";
-      await recover(leader, cwd);
-      const replacement = await startNode(leader, { cwd });
+      const cwd = nodeDir(primary) + "-replacement";
+      await recover(primary, cwd);
+      const replacement = await startNode(primary, { cwd });
       try {
-        await leaderOf([leader]);
-        const recoveredOrders = await verifyOrders(leader, acknowledgedOrders);
+        await primaryOf([primary]);
+        const recoveredOrders = await verifyOrders(primary, acknowledgedOrders);
         assert.equal(recoveredOrders, receipts.size * ordersPerTransaction);
         const startupToVerifiedOrdersMs = performance.now() - boot;
-        const integrity = await query(leader, "PRAGMA integrity_check");
+        const integrity = await query(primary, "PRAGMA integrity_check");
         assert.deepEqual(integrity.rows, [["ok"]]);
         console.log(
           JSON.stringify(

@@ -17,10 +17,10 @@ run = [
 
 [tasks.bench]
 description = "Benchmark application queries, hot/cold throughput, sustained writes, or cold recovery"
-usage = 'arg "[backend]" default="s3" { choices "s3" "aws" "r2" "cold" "sustained" "rates" "commerce-local" "commerce-r2" "commerce-fixed" "commerce-mixed" }'
+usage = 'arg "[backend]" default="s3" { choices "s3" "aws" "r2" "cold" "cold-lookup-r2" "cold-catalog-r2" "sustained" "rates" "commerce-local" "commerce-r2" "commerce-fixed" "commerce-mixed" "replica-freshness" "commerce-replicated" "archive-recovery" "restore-memory" }'
 run = '''
 set -eu
-if [ "${usage_backend?}" = cold ]; then
+if [ "${usage_backend?}" = cold ] || [ "$usage_backend" = cold-lookup-r2 ] || [ "$usage_backend" = cold-catalog-r2 ]; then
   cargo build --release --locked -p limebase-server --features bench-s3-trace --target-dir target
 else
   cargo build --release --locked -p limebase-server --target-dir target

@@ -59,6 +59,65 @@ async fn inline_boundary_and_failed_sidecar_do_not_publish_a_dangling_root() -> 
     Ok(())
 }
 
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a filesystem supporting a 20 GiB sparse file"]
+async fn cold_page_at_end_of_twenty_gib_checkpoint() -> anyhow::Result<()> {
+    use std::io::{Seek, SeekFrom, Write};
+
+    let len = 20u64 << 30;
+    let dir = tempfile::tempdir()?;
+    let store = object_store::local::LocalFileSystem::new_with_prefix(dir.path())?;
+    let db = Database::new(Arc::new(store), "large".into(), [3; 32]).with_paged_checkpoints();
+    // SHA-256 of (20 GiB - 64 KiB) of zeros followed by 64 KiB of 0x5a.
+    let mut record = Record {
+        receipt: Receipt {
+            revision: 1,
+            id: uuid::Uuid::new_v4(),
+        },
+        payload: Payload::Checkpoint,
+        sha256: hex::decode("725292b1bb53a53856e2a94ad7efc04fd01cc63468ad444bc59e23e01ff9ee2f")?
+            .try_into()
+            .unwrap(),
+        ranges: None,
+    };
+    let path = dir.path().join(record.path(&db.prefix).as_ref());
+    std::fs::create_dir_all(path.parent().unwrap())?;
+    let mut file = std::fs::File::create(path)?;
+    let tail = vec![0x5a; CHECKPOINT_RANGE as usize];
+    file.seek(SeekFrom::Start(len - CHECKPOINT_RANGE))?;
+    file.write_all(&tail)?;
+    let zero = Sha256::digest(vec![0; CHECKPOINT_RANGE as usize]);
+    let mut hashes = zero.repeat((len / CHECKPOINT_RANGE - 1) as usize);
+    hashes.extend_from_slice(&Sha256::digest(&tail));
+    record.ranges = Some(crate::patch::manifest_from_hashes(
+        &db, &record, len, &hashes,
+    ));
+    let record = db.external_checkpoint(&record).await?.unwrap();
+    assert_eq!(record.ranges.as_ref().unwrap().blocks.len(), 80 * 1024);
+    let mut history = crate::History::default();
+    history.push(record)?;
+    let image = db.working_image("last-page", &history)?;
+    assert_eq!(image.file.size()?, len);
+    assert_eq!(image.resident_bytes()?, 0);
+    let page = crate::patch::RANGE;
+    assert_eq!(
+        image.read_range(&image.file, len - page, page)?,
+        tail[..page as usize]
+    );
+    assert!(image.resident_bytes()? <= CHECKPOINT_RANGE);
+    assert_eq!(
+        db.index_blocks.lock().unwrap().bytes,
+        encoded_len(FULL_HASHES)
+    );
+    // A new read of the same page must still reject a modified range.
+    file.seek(SeekFrom::End(-1))?;
+    file.write_all(&[0])?;
+    let cold = db.working_image("damaged-last-page", &history)?;
+    assert!(cold.read_range(&cold.file, len - page, page).is_err());
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn streamed_and_eager_seeded_mirrors_rebuild_and_reopen_large_indexes_offline() -> Result<()>
 {

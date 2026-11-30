@@ -82,7 +82,7 @@ pub(super) struct Transfer {
 }
 
 impl Shared {
-    fn check_handoff_peer(&self, url: &Url) -> Result<()> {
+    pub(super) fn check_handoff_peer(&self, url: &Url) -> Result<()> {
         let peers = self.control.peers.read().unwrap();
         ensure!(
             peers.is_empty() || peers.contains(url),
@@ -96,47 +96,9 @@ impl Shared {
             .await?
             .context("replica has not verified its archive identity")
     }
-
-    fn redirect_grant(&self) -> Result<Option<SignedGrant>> {
-        self.authority
-            .current()
-            .grant
-            .filter(|g| g.target != self.control.node)
-            .map(|grant| SignedGrant::sign(self, grant))
-            .transpose()
-    }
-
-    pub(super) async fn observe_grant(&self, signed: SignedGrant, from: &Url) -> Result<()> {
-        let grant = signed.verify(self)?;
-        let reporter = self.writer_url();
-        ensure!(
-            self.database_url(&reporter) == *from,
-            "handoff announcement came from a former writer"
-        );
-        self.check_handoff_peer(&grant.target)?;
-        ensure!(
-            self.bound_archive().await? == grant.archive_id,
-            "handoff archive differs"
-        );
-        self.authority.observe(&grant, &reporter)?;
-        self.role_changed.send_replace(());
-        Ok(())
-    }
 }
 
 impl Cluster {
-    /// The signed redirect and archive proof to return to an authenticated subscriber.
-    pub async fn stream_redirect(&self) -> Result<Option<(SignedGrant, String)>> {
-        let state = &self.0.state;
-        let Some(grant) = state.redirect_grant()? else {
-            return Ok(None);
-        };
-        let proof =
-            archive::writer_proof(&state.local, state.name.as_ref().map(DatabaseName::as_str))
-                .await?;
-        Ok(Some((grant, proof)))
-    }
-
     /// Request a planned writer handoff onto this replica. Both disks and the
     /// current writer must be reachable. Normal writes never consult R2 or peers.
     pub async fn handoff(&self) -> Result<()> {
@@ -308,10 +270,7 @@ impl Cluster {
             );
             return Ok(GrantReply::Granted(SignedGrant::sign(state, prior)?));
         }
-        let next = current
-            .generation
-            .checked_add(1)
-            .context("writer generation exhausted")?;
+        let next = discovery::next_handoff(current.generation)?;
         let mut target = request.target.clone();
         transport::normalize(&mut target)?;
         ensure!(

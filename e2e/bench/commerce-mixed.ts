@@ -1,13 +1,12 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import { test } from "bun:test";
 import { withArchive } from "../archive-fixture";
-import { appliedRevision, nodeAddresses } from "../cluster-scenarios";
+import { appliedRevision } from "../cluster-scenarios";
 import { authToken, eventually, workspace } from "../fixtures";
 import { fixedFixture } from "../fixed-fixture";
 import { runCommerce } from "./commerce";
+import { withLibsqlWriter } from "./libsql-replica";
 import { binary, timeout } from "./commerce-node";
 
 const pipeline = (origin: string) => origin + "/v2/pipeline";
@@ -15,92 +14,16 @@ const sqld = Bun.env.LIBSQL_BENCH_BINARY;
 
 test.skipIf(!sqld)(
   "mixed shopping on local libSQL",
-  async () => {
-    const directory = await mkdtemp(join(tmpdir(), "limebase-libsql-shop-"));
-    const [origin, admin] = nodeAddresses(2);
-    const child = Bun.spawn(
-      [
-        resolve(sqld!),
-        "--db-path",
-        join(directory, "shop.sqld"),
-        "--http-listen-addr",
-        new URL(origin).host,
-        "--admin-listen-addr",
-        new URL(admin).host,
-        "--no-welcome",
-      ],
-      {
-        cwd: directory,
-        stdout: "ignore",
-        stderr: "inherit",
-        env: {
-          PATH: Bun.env.PATH,
-          HOME: directory,
-          SQLD_DISABLE_NAMESPACES: "true",
-          RUST_LOG: "warn",
-        },
-      },
-    );
-    try {
-      const config = admin + "/v1/namespaces/default/config";
-      const readPragmas = async () => {
-        const names = ["journal_mode", "synchronous", "fullfsync"];
-        const response = await fetch(pipeline(origin), {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({
-            requests: [
-              ...names.map((name) => ({
-                type: "execute",
-                stmt: { sql: "PRAGMA " + name },
-              })),
-              { type: "close" },
-            ],
-          }),
-          signal: AbortSignal.timeout(2000),
-        });
-        assert(response.ok);
-        const { results } = await response.json();
-        return names.map((_, i) => {
-          assert.equal(results[i].type, "ok");
-          return String(results[i].response.result.rows[0][0].value);
-        });
-      };
-      await eventually(readPragmas, 30_000);
-      const current = await fetch(config, {
-        signal: AbortSignal.timeout(2000),
-      });
-      assert(current.ok);
-      const settings = await current.json();
-      const updated = await fetch(config, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ ...settings, durability_mode: "strong" }),
-        signal: AbortSignal.timeout(5000),
-      });
-      assert(updated.ok, "durability config returned HTTP " + updated.status);
-      const [journalMode, synchronous, fullfsync] = await readPragmas();
-      assert.equal(journalMode, "wal");
-      assert.equal(synchronous, "2", "libSQL must use FULL synchronous");
+  () =>
+    withLibsqlWriter(sqld!, async ({ writerUrl, settings }) => {
       const result = await runCommerce({
-        url: pipeline(origin),
+        url: pipeline(writerUrl),
         mixedLocal: { requireWriteReceipts: false },
       });
       console.log(
-        JSON.stringify({
-          backend: "libSQL",
-          journalMode,
-          synchronous,
-          fullfsync,
-          ...result,
-        }),
+        JSON.stringify({ backend: "libSQL", ...settings, ...result }),
       );
-    } finally {
-      child.kill("SIGTERM");
-      await child.exited;
-      await rm(directory, { recursive: true, force: true });
-    }
-  },
+    }),
   timeout,
 );
 
@@ -128,7 +51,7 @@ test(
       const replica = await pair.startReplica();
       try {
         await eventually(
-          async () => assert((await fetch(writer.url + "/ready/leader")).ok),
+          async () => assert((await fetch(writer.url + "/ready/primary")).ok),
           60_000,
         );
         const archiveRevision = async () =>

@@ -74,6 +74,12 @@ impl Database {
     /// publication can continue throughout a slow or failed hint upload.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn schedule_recovery_index(&self, history: &History) {
+        #[cfg(feature = "cluster")]
+        if history.retained.is_some() {
+            // Shared indexes name canonical checkpoint records. The fixed
+            // disk has its own durable image and bounded replay tail.
+            return;
+        }
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return;
         };

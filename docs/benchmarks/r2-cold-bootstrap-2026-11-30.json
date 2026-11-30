@@ -1,0 +1,2066 @@
+{
+  "date": "2026-11-30",
+  "releaseBinarySha256": {
+    "baseline": "2e0d0b48c5ab6ce543a472ff9ee96cfec0dd28cac4d97b26d6c89a3dc981ef6a",
+    "current": "0dfc00abc7a7e682b6ee0f0145198bec5c547e4be3f66cbcc4cc9a52812a3b6a"
+  },
+  "protocol": "Same checkpoint, revision and post IDs. Each build downloads the signed snapshot payload its format uses from the real bucket. Alternating order, new process and empty replica disk per cold read. The primary is suspended. All twelve pairs verify SQL before local replay. Repeat measures the same row on the same process. GET timings include the metered gateway and actual R2 connection from this machine. Small fixture bounds the test; it does not repeat the historical 20 GiB case. The hashes identify the measured reader builds. A subsequent fix drains staged file writes during full archive restore. The cloud first-row benchmark pauses full replay.",
+  "fixture": {
+    "posts": 6144,
+    "authors": 1024,
+    "tip": "1",
+    "imageBytes": 6430720,
+    "rowsChecked": 24,
+    "requests": 187,
+    "uploadedBytes": 6710284,
+    "snapshotBytes": {
+      "current": 36115,
+      "baseline": 3329
+    }
+  },
+  "requestBudget": {
+    "requests": 187,
+    "denied": 0,
+    "remote": 187,
+    "cleanup": 4,
+    "requestLimit": 700,
+    "uploadLimitBytes": 16777216,
+    "emptyPrefixVerified": true,
+    "finalBucketInventory": {
+      "objects": 0,
+      "bytes": 0,
+      "unfinishedMultipartUploads": 0
+    }
+  },
+  "medians": {
+    "post": {
+      "baseline": {
+        "listenToRowMs": 743.0,
+        "successfulRequestMs": 715.0,
+        "launchToRowMs": 921.5,
+        "calls": 7.0,
+        "ranges": 3.0,
+        "bytes": 200049.0,
+        "snapshotBytes": 3329.0,
+        "repeatMs": 1.09,
+        "repeatBucketCalls": 0.0,
+        "minMs": 662,
+        "maxMs": 1400,
+        "within200ms": 0
+      },
+      "current": {
+        "listenToRowMs": 381.0,
+        "successfulRequestMs": 354.0,
+        "launchToRowMs": 544.0,
+        "calls": 5.0,
+        "ranges": 1.0,
+        "bytes": 101763.0,
+        "snapshotBytes": 36115.0,
+        "repeatMs": 1.075,
+        "repeatBucketCalls": 0.0,
+        "minMs": 334,
+        "maxMs": 452,
+        "within200ms": 0
+      },
+      "pairedFasterCount": 6
+    },
+    "post+author": {
+      "baseline": {
+        "listenToRowMs": 703.5,
+        "successfulRequestMs": 676.0,
+        "launchToRowMs": 880.0,
+        "calls": 7.0,
+        "ranges": 3.0,
+        "bytes": 200049.0,
+        "snapshotBytes": 3329.0,
+        "repeatMs": 1.2,
+        "repeatBucketCalls": 0.0,
+        "minMs": 637,
+        "maxMs": 886,
+        "within200ms": 0
+      },
+      "current": {
+        "listenToRowMs": 566.5,
+        "successfulRequestMs": 540.5,
+        "launchToRowMs": 741.5,
+        "calls": 6.0,
+        "ranges": 2.0,
+        "bytes": 167299.0,
+        "snapshotBytes": 36115.0,
+        "repeatMs": 1.03,
+        "repeatBucketCalls": 0.0,
+        "minMs": 495,
+        "maxMs": 647,
+        "within200ms": 0
+      },
+      "pairedFasterCount": 5
+    }
+  },
+  "hotShopping": {
+    "method": "Local RustFS. 16 concurrent shoppers, primary, replica and async backup. Nine rounds per run. Each row represents a deployment that verified 9,217 orders. Before, after, after, before.",
+    "runs": [
+      {
+        "arm": "before1",
+        "readsPerSecond": 1694.4476075059222,
+        "writesPerSecond": 564.8158691686407,
+        "readP95Ms": 2.144,
+        "writeP95Ms": 37.792,
+        "archiveMsAfterLastAck": 10354.870708999999,
+        "archiveSentBytes": 279817556,
+        "readSnapshotPutBytes": 1617835,
+        "freshDisk": {
+          "stage": "shopping-fresh-disk",
+          "revision": 9796,
+          "root": {
+            "tip": 9796,
+            "checkpoint": 1,
+            "bytes": 67758
+          },
+          "applied": null,
+          "launchToRowMs": 412.2404170000009,
+          "listenToRowMs": 130.7945830000026,
+          "requests": 8,
+          "receivedBytes": 1039028,
+          "commitGets": 4,
+          "readSnapshotGets": 1
+        },
+        "ledger": {
+          "passed": true,
+          "replicaStateVerified": true,
+          "committedCheckouts": 9217
+        }
+      },
+      {
+        "arm": "after1",
+        "readsPerSecond": 1720.5122366555618,
+        "writesPerSecond": 573.5040788851873,
+        "readP95Ms": 1.645,
+        "writeP95Ms": 37.255,
+        "archiveMsAfterLastAck": 9539.708292,
+        "archiveSentBytes": 281063819,
+        "readSnapshotPutBytes": 2475745,
+        "freshDisk": {
+          "stage": "shopping-fresh-disk",
+          "revision": 9796,
+          "root": {
+            "tip": 9796,
+            "checkpoint": 1,
+            "bytes": 112936
+          },
+          "applied": null,
+          "launchToRowMs": 215.6920420000024,
+          "listenToRowMs": 66.52491700000246,
+          "requests": 4,
+          "receivedBytes": 113048,
+          "commitGets": 0,
+          "readSnapshotGets": 1
+        },
+        "ledger": {
+          "passed": true,
+          "replicaStateVerified": true,
+          "committedCheckouts": 9217
+        }
+      },
+      {
+        "arm": "after2",
+        "readsPerSecond": 1699.9686328487403,
+        "writesPerSecond": 566.6562109495801,
+        "readP95Ms": 1.605,
+        "writeP95Ms": 37.846,
+        "archiveMsAfterLastAck": 9861.646542000002,
+        "archiveSentBytes": 280679133,
+        "readSnapshotPutBytes": 2470863,
+        "freshDisk": {
+          "stage": "shopping-fresh-disk",
+          "revision": 9796,
+          "root": {
+            "tip": 9796,
+            "checkpoint": 1,
+            "bytes": 100542
+          },
+          "applied": null,
+          "launchToRowMs": 222.50345799999923,
+          "listenToRowMs": 66.47095799999806,
+          "requests": 4,
+          "receivedBytes": 100654,
+          "commitGets": 0,
+          "readSnapshotGets": 1
+        },
+        "ledger": {
+          "passed": true,
+          "replicaStateVerified": true,
+          "committedCheckouts": 9217
+        }
+      },
+      {
+        "arm": "before2",
+        "readsPerSecond": 1718.1539888462903,
+        "writesPerSecond": 572.7179962820968,
+        "readP95Ms": 1.683,
+        "writeP95Ms": 36.205,
+        "archiveMsAfterLastAck": 9950.027707999998,
+        "archiveSentBytes": 280850965,
+        "readSnapshotPutBytes": 1614497,
+        "freshDisk": {
+          "stage": "shopping-fresh-disk",
+          "revision": 9796,
+          "root": {
+            "tip": 9796,
+            "checkpoint": 1,
+            "bytes": 67589
+          },
+          "applied": null,
+          "launchToRowMs": 233.27516699999978,
+          "listenToRowMs": 77.60995900000125,
+          "requests": 8,
+          "receivedBytes": 1076022,
+          "commitGets": 4,
+          "readSnapshotGets": 1
+        },
+        "ledger": {
+          "passed": true,
+          "replicaStateVerified": true,
+          "committedCheckouts": 9217
+        }
+      }
+    ]
+  },
+  "trials": [
+    {
+      "build": "baseline",
+      "snapshotBytes": 3329,
+      "kind": "post",
+      "id": 3511,
+      "round": 0,
+      "attempts": 2,
+      "launchToRowMs": 1589,
+      "listenToRowMs": 1400,
+      "successfulRequestMs": 1371,
+      "calls": 7,
+      "bytes": 200049,
+      "ranges": 3,
+      "repeatMs": 1.04,
+      "repeatBucketCalls": 0,
+      "trace": [
+        {
+          "key": "archive/read-snapshot",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 3329,
+          "startMs": 221,
+          "endMs": 624
+        },
+        {
+          "key": "storage-owner",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 48,
+          "startMs": 221,
+          "endMs": 374
+        },
+        {
+          "key": "archive/identity",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 32,
+          "startMs": 221,
+          "endMs": 380
+        },
+        {
+          "key": "archive/writer-address",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 32,
+          "startMs": 221,
+          "endMs": 477
+        },
+        {
+          "key": "images/<id>",
+          "range": "bytes=0-65535",
+          "method": "GET",
+          "query": true,
+          "status": 206,
+          "bytes": 65536,
+          "startMs": 644,
+          "endMs": 983
+        },
+        {
+          "key": "images/<id>",
+          "range": "bytes=2162688-2228223",
+          "method": "GET",
+          "query": true,
+          "status": 206,
+          "bytes": 65536,
+          "startMs": 1000,
+          "endMs": 1288
+        },
+        {
+          "key": "images/<id>",
+          "range": "bytes=3670016-3735551",
+          "method": "GET",
+          "query": true,
+          "status": 206,
+          "bytes": 65536,
+          "startMs": 1290,
+          "endMs": 1583
+        }
+      ]
+    },
+    {
+      "build": "current",
+      "snapshotBytes": 36115,
+      "kind": "post",
+      "id": 3511,
+      "round": 0,
+      "attempts": 2,
+      "launchToRowMs": 632,
+      "listenToRowMs": 452,
+      "successfulRequestMs": 425,
+      "calls": 5,
+      "bytes": 101763,
+      "ranges": 1,
+      "repeatMs": 1.17,
+      "repeatBucketCalls": 0,
+      "trace": [
+        {
+          "key": "archive/read-snapshot",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 36115,
+          "startMs": 208,
+          "endMs": 441
+        },
+        {
+          "key": "storage-owner",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 48,
+          "startMs": 209,
+          "endMs": 359
+        },
+        {
+          "key": "archive/identity",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 32,
+          "startMs": 209,
+          "endMs": 404
+        },
+        {
+          "key": "archive/writer-address",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 32,
+          "startMs": 209,
+          "endMs": 374
+        },
+        {
+          "key": "images/<id>",
+          "range": "bytes=3670016-3735551",
+          "method": "GET",
+          "query": true,
+          "status": 206,
+          "bytes": 65536,
+          "startMs": 458,
+          "endMs": 626
+        }
+      ]
+    },
+    {
+      "build": "current",
+      "snapshotBytes": 36115,
+      "kind": "post+author",
+      "id": 3511,
+      "round": 0,
+      "attempts": 2,
+      "launchToRowMs": 743,
+      "listenToRowMs": 566,
+      "successfulRequestMs": 540,
+      "calls": 6,
+      "bytes": 167299,
+      "ranges": 2,
+      "repeatMs": 1.01,
+      "repeatBucketCalls": 0,
+      "trace": [
+        {
+          "key": "archive/read-snapshot",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 36115,
+          "startMs": 204,
+          "endMs": 380
+        },
+        {
+          "key": "storage-owner",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 48,
+          "startMs": 204,
+          "endMs": 355
+        },
+        {
+          "key": "archive/identity",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 32,
+          "startMs": 204,
+          "endMs": 350
+        },
+        {
+          "key": "archive/writer-address",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 32,
+          "startMs": 204,
+          "endMs": 336
+        },
+        {
+          "key": "images/<id>",
+          "range": "bytes=3670016-3735551",
+          "method": "GET",
+          "query": true,
+          "status": 206,
+          "bytes": 65536,
+          "startMs": 390,
+          "endMs": 556
+        },
+        {
+          "key": "images/<id>",
+          "range": "bytes=0-65535",
+          "method": "GET",
+          "query": true,
+          "status": 206,
+          "bytes": 65536,
+          "startMs": 563,
+          "endMs": 738
+        }
+      ]
+    },
+    {
+      "build": "baseline",
+      "snapshotBytes": 3329,
+      "kind": "post+author",
+      "id": 3511,
+      "round": 0,
+      "attempts": 2,
+      "launchToRowMs": 849,
+      "listenToRowMs": 676,
+      "successfulRequestMs": 650,
+      "calls": 7,
+      "bytes": 200049,
+      "ranges": 3,
+      "repeatMs": 2.29,
+      "repeatBucketCalls": 0,
+      "trace": [
+        {
+          "key": "archive/read-snapshot",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 3329,
+          "startMs": 199,
+          "endMs": 392
+        },
+        {
+          "key": "storage-owner",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 48,
+          "startMs": 199,
+          "endMs": 363
+        },
+        {
+          "key": "archive/identity",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 32,
+          "startMs": 199,
+          "endMs": 335
+        },
+        {
+          "key": "archive/writer-address",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 32,
+          "startMs": 199,
+          "endMs": 351
+        },
+        {
+          "key": "images/<id>",
+          "range": "bytes=0-65535",
+          "method": "GET",
+          "query": true,
+          "status": 206,
+          "bytes": 65536,
+          "startMs": 408,
+          "endMs": 547
+        },
+        {
+          "key": "images/<id>",
+          "range": "bytes=2162688-2228223",
+          "method": "GET",
+          "query": true,
+          "status": 206,
+          "bytes": 65536,
+          "startMs": 555,
+          "endMs": 689
+        },
+        {
+          "key": "images/<id>",
+          "range": "bytes=3670016-3735551",
+          "method": "GET",
+          "query": true,
+          "status": 206,
+          "bytes": 65536,
+          "startMs": 693,
+          "endMs": 844
+        }
+      ]
+    },
+    {
+      "build": "baseline",
+      "snapshotBytes": 3329,
+      "kind": "post+author",
+      "id": 2634,
+      "round": 1,
+      "attempts": 2,
+      "launchToRowMs": 896,
+      "listenToRowMs": 724,
+      "successfulRequestMs": 697,
+      "calls": 7,
+      "bytes": 200049,
+      "ranges": 3,
+      "repeatMs": 1.19,
+      "repeatBucketCalls": 0,
+      "trace": [
+        {
+          "key": "archive/read-snapshot",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 3329,
+          "startMs": 200,
+          "endMs": 364
+        },
+        {
+          "key": "storage-owner",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 48,
+          "startMs": 201,
+          "endMs": 349
+        },
+        {
+          "key": "archive/identity",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 32,
+          "startMs": 201,
+          "endMs": 344
+        },
+        {
+          "key": "archive/writer-address",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 32,
+          "startMs": 201,
+          "endMs": 345
+        },
+        {
+          "key": "images/<id>",
+          "range": "bytes=0-65535",
+          "method": "GET",
+          "query": true,
+          "status": 206,
+          "bytes": 65536,
+          "startMs": 376,
+          "endMs": 534
+        },
+        {
+          "key": "images/<id>",
+          "range": "bytes=2162688-2228223",
+          "method": "GET",
+          "query": true,
+          "status": 206,
+          "bytes": 65536,
+          "startMs": 544,
+          "endMs": 728
+        },
+        {
+          "key": "images/<id>",
+          "range": "bytes=2752512-2818047",
+          "method": "GET",
+          "query": true,
+          "status": 206,
+          "bytes": 65536,
+          "startMs": 731,
+          "endMs": 890
+        }
+      ]
+    },
+    {
+      "build": "current",
+      "snapshotBytes": 36115,
+      "kind": "post+author",
+      "id": 2634,
+      "round": 1,
+      "attempts": 2,
+      "launchToRowMs": 672,
+      "listenToRowMs": 516,
+      "successfulRequestMs": 490,
+      "calls": 6,
+      "bytes": 167299,
+      "ranges": 2,
+      "repeatMs": 1.19,
+      "repeatBucketCalls": 0,
+      "trace": [
+        {
+          "key": "archive/read-snapshot",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 36115,
+          "startMs": 183,
+          "endMs": 345
+        },
+        {
+          "key": "storage-owner",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 48,
+          "startMs": 183,
+          "endMs": 314
+        },
+        {
+          "key": "archive/identity",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 32,
+          "startMs": 183,
+          "endMs": 339
+        },
+        {
+          "key": "archive/writer-address",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 32,
+          "startMs": 183,
+          "endMs": 349
+        },
+        {
+          "key": "images/<id>",
+          "range": "bytes=2752512-2818047",
+          "method": "GET",
+          "query": true,
+          "status": 206,
+          "bytes": 65536,
+          "startMs": 363,
+          "endMs": 492
+        },
+        {
+          "key": "images/<id>",
+          "range": "bytes=0-65535",
+          "method": "GET",
+          "query": true,
+          "status": 206,
+          "bytes": 65536,
+          "startMs": 496,
+          "endMs": 669
+        }
+      ]
+    },
+    {
+      "build": "current",
+      "snapshotBytes": 36115,
+      "kind": "post",
+      "id": 2634,
+      "round": 1,
+      "attempts": 2,
+      "launchToRowMs": 508,
+      "listenToRowMs": 334,
+      "successfulRequestMs": 306,
+      "calls": 5,
+      "bytes": 101763,
+      "ranges": 1,
+      "repeatMs": 1.28,
+      "repeatBucketCalls": 0,
+      "trace": [
+        {
+          "key": "archive/read-snapshot",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 36115,
+          "startMs": 203,
+          "endMs": 352
+        },
+        {
+          "key": "storage-owner",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 48,
+          "startMs": 203,
+          "endMs": 345
+        },
+        {
+          "key": "archive/identity",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 32,
+          "startMs": 203,
+          "endMs": 344
+        },
+        {
+          "key": "archive/writer-address",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 32,
+          "startMs": 203,
+          "endMs": 359
+        },
+        {
+          "key": "images/<id>",
+          "range": "bytes=2752512-2818047",
+          "method": "GET",
+          "query": true,
+          "status": 206,
+          "bytes": 65536,
+          "startMs": 369,
+          "endMs": 504
+        }
+      ]
+    },
+    {
+      "build": "baseline",
+      "snapshotBytes": 3329,
+      "kind": "post",
+      "id": 2634,
+      "round": 1,
+      "attempts": 2,
+      "launchToRowMs": 894,
+      "listenToRowMs": 713,
+      "successfulRequestMs": 687,
+      "calls": 7,
+      "bytes": 200049,
+      "ranges": 3,
+      "repeatMs": 1.04,
+      "repeatBucketCalls": 0,
+      "trace": [
+        {
+          "key": "archive/read-snapshot",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 3329,
+          "startMs": 208,
+          "endMs": 387
+        },
+        {
+          "key": "storage-owner",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 48,
+          "startMs": 209,
+          "endMs": 369
+        },
+        {
+          "key": "archive/identity",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 32,
+          "startMs": 209,
+          "endMs": 341
+        },
+        {
+          "key": "archive/writer-address",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 32,
+          "startMs": 209,
+          "endMs": 350
+        },
+        {
+          "key": "images/<id>",
+          "range": "bytes=0-65535",
+          "method": "GET",
+          "query": true,
+          "status": 206,
+          "bytes": 65536,
+          "startMs": 402,
+          "endMs": 552
+        },
+        {
+          "key": "images/<id>",
+          "range": "bytes=2162688-2228223",
+          "method": "GET",
+          "query": true,
+          "status": 206,
+          "bytes": 65536,
+          "startMs": 560,
+          "endMs": 741
+        },
+        {
+          "key": "images/<id>",
+          "range": "bytes=2752512-2818047",
+          "method": "GET",
+          "query": true,
+          "status": 206,
+          "bytes": 65536,
+          "startMs": 745,
+          "endMs": 891
+        }
+      ]
+    },
+    {
+      "build": "baseline",
+      "snapshotBytes": 3329,
+      "kind": "post",
+      "id": 1756,
+      "round": 2,
+      "attempts": 2,
+      "launchToRowMs": 938,
+      "listenToRowMs": 767,
+      "successfulRequestMs": 739,
+      "calls": 7,
+      "bytes": 200049,
+      "ranges": 3,
+      "repeatMs": 1.14,
+      "repeatBucketCalls": 0,
+      "trace": [
+        {
+          "key": "archive/read-snapshot",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 3329,
+          "startMs": 199,
+          "endMs": 341
+        },
+        {
+          "key": "storage-owner",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 48,
+          "startMs": 200,
+          "endMs": 416
+        },
+        {
+          "key": "archive/identity",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 32,
+          "startMs": 200,
+          "endMs": 354
+        },
+        {
+          "key": "archive/writer-address",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 32,
+          "startMs": 200,
+          "endMs": 358
+        },
+        {
+          "key": "images/<id>",
+          "range": "bytes=0-65535",
+          "method": "GET",
+          "query": true,
+          "status": 206,
+          "bytes": 65536,
+          "startMs": 430,
+          "endMs": 564
+        },
+        {
+          "key": "images/<id>",
+          "range": "bytes=2162688-2228223",
+          "method": "GET",
+          "query": true,
+          "status": 206,
+          "bytes": 65536,
+          "startMs": 567,
+          "endMs": 712
+        },
+        {
+          "key": "images/<id>",
+          "range": "bytes=1835008-1900543",
+          "method": "GET",
+          "query": true,
+          "status": 206,
+          "bytes": 65536,
+          "startMs": 715,
+          "endMs": 930
+        }
+      ]
+    },
+    {
+      "build": "current",
+      "snapshotBytes": 36115,
+      "kind": "post",
+      "id": 1756,
+      "round": 2,
+      "attempts": 2,
+      "launchToRowMs": 584,
+      "listenToRowMs": 401,
+      "successfulRequestMs": 374,
+      "calls": 5,
+      "bytes": 101763,
+      "ranges": 1,
+      "repeatMs": 0.73,
+      "repeatBucketCalls": 0,
+      "trace": [
+        {
+          "key": "archive/read-snapshot",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 36115,
+          "startMs": 212,
+          "endMs": 423
+        },
+        {
+          "key": "storage-owner",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 48,
+          "startMs": 212,
+          "endMs": 369
+        },
+        {
+          "key": "archive/identity",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 32,
+          "startMs": 212,
+          "endMs": 376
+        },
+        {
+          "key": "archive/writer-address",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 32,
+          "startMs": 212,
+          "endMs": 341
+        },
+        {
+          "key": "images/<id>",
+          "range": "bytes=1835008-1900543",
+          "method": "GET",
+          "query": true,
+          "status": 206,
+          "bytes": 65536,
+          "startMs": 437,
+          "endMs": 577
+        }
+      ]
+    },
+    {
+      "build": "current",
+      "snapshotBytes": 36115,
+      "kind": "post+author",
+      "id": 1756,
+      "round": 2,
+      "attempts": 2,
+      "launchToRowMs": 740,
+      "listenToRowMs": 567,
+      "successfulRequestMs": 541,
+      "calls": 6,
+      "bytes": 167299,
+      "ranges": 2,
+      "repeatMs": 0.92,
+      "repeatBucketCalls": 0,
+      "trace": [
+        {
+          "key": "archive/read-snapshot",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 36115,
+          "startMs": 201,
+          "endMs": 343
+        },
+        {
+          "key": "storage-owner",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 48,
+          "startMs": 201,
+          "endMs": 359
+        },
+        {
+          "key": "archive/identity",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 32,
+          "startMs": 201,
+          "endMs": 345
+        },
+        {
+          "key": "archive/writer-address",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 32,
+          "startMs": 201,
+          "endMs": 350
+        },
+        {
+          "key": "images/<id>",
+          "range": "bytes=1835008-1900543",
+          "method": "GET",
+          "query": true,
+          "status": 206,
+          "bytes": 65536,
+          "startMs": 372,
+          "endMs": 570
+        },
+        {
+          "key": "images/<id>",
+          "range": "bytes=0-65535",
+          "method": "GET",
+          "query": true,
+          "status": 206,
+          "bytes": 65536,
+          "startMs": 577,
+          "endMs": 738
+        }
+      ]
+    },
+    {
+      "build": "baseline",
+      "snapshotBytes": 3329,
+      "kind": "post+author",
+      "id": 1756,
+      "round": 2,
+      "attempts": 2,
+      "launchToRowMs": 864,
+      "listenToRowMs": 685,
+      "successfulRequestMs": 657,
+      "calls": 7,
+      "bytes": 200049,
+      "ranges": 3,
+      "repeatMs": 1.1,
+      "repeatBucketCalls": 0,
+      "trace": [
+        {
+          "key": "archive/read-snapshot",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 3329,
+          "startMs": 208,
+          "endMs": 402
+        },
+        {
+          "key": "storage-owner",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 48,
+          "startMs": 208,
+          "endMs": 335
+        },
+        {
+          "key": "archive/identity",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 32,
+          "startMs": 208,
+          "endMs": 345
+        },
+        {
+          "key": "archive/writer-address",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 32,
+          "startMs": 208,
+          "endMs": 357
+        },
+        {
+          "key": "images/<id>",
+          "range": "bytes=0-65535",
+          "method": "GET",
+          "query": true,
+          "status": 206,
+          "bytes": 65536,
+          "startMs": 414,
+          "endMs": 557
+        },
+        {
+          "key": "images/<id>",
+          "range": "bytes=2162688-2228223",
+          "method": "GET",
+          "query": true,
+          "status": 206,
+          "bytes": 65536,
+          "startMs": 560,
+          "endMs": 706
+        },
+        {
+          "key": "images/<id>",
+          "range": "bytes=1835008-1900543",
+          "method": "GET",
+          "query": true,
+          "status": 206,
+          "bytes": 65536,
+          "startMs": 710,
+          "endMs": 859
+        }
+      ]
+    },
+    {
+      "build": "baseline",
+      "snapshotBytes": 3329,
+      "kind": "post+author",
+      "id": 879,
+      "round": 3,
+      "attempts": 2,
+      "launchToRowMs": 805,
+      "listenToRowMs": 637,
+      "successfulRequestMs": 609,
+      "calls": 7,
+      "bytes": 200049,
+      "ranges": 3,
+      "repeatMs": 1.21,
+      "repeatBucketCalls": 0,
+      "trace": [
+        {
+          "key": "archive/read-snapshot",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 3329,
+          "startMs": 197,
+          "endMs": 338
+        },
+        {
+          "key": "storage-owner",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 48,
+          "startMs": 197,
+          "endMs": 342
+        },
+        {
+          "key": "archive/identity",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 32,
+          "startMs": 197,
+          "endMs": 366
+        },
+        {
+          "key": "archive/writer-address",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 32,
+          "startMs": 197,
+          "endMs": 357
+        },
+        {
+          "key": "images/<id>",
+          "range": "bytes=0-65535",
+          "method": "GET",
+          "query": true,
+          "status": 206,
+          "bytes": 65536,
+          "startMs": 383,
+          "endMs": 507
+        },
+        {
+          "key": "images/<id>",
+          "range": "bytes=2162688-2228223",
+          "method": "GET",
+          "query": true,
+          "status": 206,
+          "bytes": 65536,
+          "startMs": 514,
+          "endMs": 656
+        },
+        {
+          "key": "images/<id>",
+          "range": "bytes=917504-983039",
+          "method": "GET",
+          "query": true,
+          "status": 206,
+          "bytes": 65536,
+          "startMs": 662,
+          "endMs": 794
+        }
+      ]
+    },
+    {
+      "build": "current",
+      "snapshotBytes": 36115,
+      "kind": "post+author",
+      "id": 879,
+      "round": 3,
+      "attempts": 2,
+      "launchToRowMs": 830,
+      "listenToRowMs": 647,
+      "successfulRequestMs": 620,
+      "calls": 6,
+      "bytes": 167299,
+      "ranges": 2,
+      "repeatMs": 1.05,
+      "repeatBucketCalls": 0,
+      "trace": [
+        {
+          "key": "archive/read-snapshot",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 36115,
+          "startMs": 211,
+          "endMs": 468
+        },
+        {
+          "key": "storage-owner",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 48,
+          "startMs": 211,
+          "endMs": 363
+        },
+        {
+          "key": "archive/identity",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 32,
+          "startMs": 211,
+          "endMs": 382
+        },
+        {
+          "key": "archive/writer-address",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 32,
+          "startMs": 211,
+          "endMs": 370
+        },
+        {
+          "key": "images/<id>",
+          "range": "bytes=917504-983039",
+          "method": "GET",
+          "query": true,
+          "status": 206,
+          "bytes": 65536,
+          "startMs": 483,
+          "endMs": 655
+        },
+        {
+          "key": "images/<id>",
+          "range": "bytes=0-65535",
+          "method": "GET",
+          "query": true,
+          "status": 206,
+          "bytes": 65536,
+          "startMs": 663,
+          "endMs": 826
+        }
+      ]
+    },
+    {
+      "build": "current",
+      "snapshotBytes": 36115,
+      "kind": "post",
+      "id": 879,
+      "round": 3,
+      "attempts": 2,
+      "launchToRowMs": 517,
+      "listenToRowMs": 336,
+      "successfulRequestMs": 308,
+      "calls": 5,
+      "bytes": 101763,
+      "ranges": 1,
+      "repeatMs": 1.24,
+      "repeatBucketCalls": 0,
+      "trace": [
+        {
+          "key": "archive/read-snapshot",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 36115,
+          "startMs": 210,
+          "endMs": 364
+        },
+        {
+          "key": "storage-owner",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 48,
+          "startMs": 210,
+          "endMs": 358
+        },
+        {
+          "key": "archive/identity",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 32,
+          "startMs": 210,
+          "endMs": 340
+        },
+        {
+          "key": "archive/writer-address",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 32,
+          "startMs": 210,
+          "endMs": 355
+        },
+        {
+          "key": "images/<id>",
+          "range": "bytes=917504-983039",
+          "method": "GET",
+          "query": true,
+          "status": 206,
+          "bytes": 65536,
+          "startMs": 379,
+          "endMs": 513
+        }
+      ]
+    },
+    {
+      "build": "baseline",
+      "snapshotBytes": 3329,
+      "kind": "post",
+      "id": 879,
+      "round": 3,
+      "attempts": 2,
+      "launchToRowMs": 905,
+      "listenToRowMs": 719,
+      "successfulRequestMs": 691,
+      "calls": 7,
+      "bytes": 200049,
+      "ranges": 3,
+      "repeatMs": 0.92,
+      "repeatBucketCalls": 0,
+      "trace": [
+        {
+          "key": "archive/read-snapshot",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 3329,
+          "startMs": 214,
+          "endMs": 377
+        },
+        {
+          "key": "storage-owner",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 48,
+          "startMs": 215,
+          "endMs": 346
+        },
+        {
+          "key": "archive/identity",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 32,
+          "startMs": 215,
+          "endMs": 379
+        },
+        {
+          "key": "archive/writer-address",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 32,
+          "startMs": 215,
+          "endMs": 344
+        },
+        {
+          "key": "images/<id>",
+          "range": "bytes=0-65535",
+          "method": "GET",
+          "query": true,
+          "status": 206,
+          "bytes": 65536,
+          "startMs": 394,
+          "endMs": 549
+        },
+        {
+          "key": "images/<id>",
+          "range": "bytes=2162688-2228223",
+          "method": "GET",
+          "query": true,
+          "status": 206,
+          "bytes": 65536,
+          "startMs": 558,
+          "endMs": 719
+        },
+        {
+          "key": "images/<id>",
+          "range": "bytes=917504-983039",
+          "method": "GET",
+          "query": true,
+          "status": 206,
+          "bytes": 65536,
+          "startMs": 726,
+          "endMs": 902
+        }
+      ]
+    },
+    {
+      "build": "baseline",
+      "snapshotBytes": 3329,
+      "kind": "post",
+      "id": 5266,
+      "round": 4,
+      "attempts": 2,
+      "launchToRowMs": 952,
+      "listenToRowMs": 788,
+      "successfulRequestMs": 760,
+      "calls": 7,
+      "bytes": 200049,
+      "ranges": 3,
+      "repeatMs": 1.31,
+      "repeatBucketCalls": 0,
+      "trace": [
+        {
+          "key": "archive/read-snapshot",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 3329,
+          "startMs": 193,
+          "endMs": 342
+        },
+        {
+          "key": "storage-owner",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 48,
+          "startMs": 193,
+          "endMs": 328
+        },
+        {
+          "key": "archive/identity",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 32,
+          "startMs": 193,
+          "endMs": 331
+        },
+        {
+          "key": "archive/writer-address",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 32,
+          "startMs": 193,
+          "endMs": 326
+        },
+        {
+          "key": "images/<id>",
+          "range": "bytes=0-65535",
+          "method": "GET",
+          "query": true,
+          "status": 206,
+          "bytes": 65536,
+          "startMs": 355,
+          "endMs": 496
+        },
+        {
+          "key": "images/<id>",
+          "range": "bytes=6356992-6422527",
+          "method": "GET",
+          "query": true,
+          "status": 206,
+          "bytes": 65536,
+          "startMs": 506,
+          "endMs": 756
+        },
+        {
+          "key": "images/<id>",
+          "range": "bytes=5505024-5570559",
+          "method": "GET",
+          "query": true,
+          "status": 206,
+          "bytes": 65536,
+          "startMs": 760,
+          "endMs": 946
+        }
+      ]
+    },
+    {
+      "build": "current",
+      "snapshotBytes": 36115,
+      "kind": "post",
+      "id": 5266,
+      "round": 4,
+      "attempts": 2,
+      "launchToRowMs": 523,
+      "listenToRowMs": 361,
+      "successfulRequestMs": 334,
+      "calls": 5,
+      "bytes": 101763,
+      "ranges": 1,
+      "repeatMs": 0.64,
+      "repeatBucketCalls": 0,
+      "trace": [
+        {
+          "key": "archive/read-snapshot",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 36115,
+          "startMs": 190,
+          "endMs": 370
+        },
+        {
+          "key": "storage-owner",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 48,
+          "startMs": 190,
+          "endMs": 325
+        },
+        {
+          "key": "archive/identity",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 32,
+          "startMs": 191,
+          "endMs": 322
+        },
+        {
+          "key": "archive/writer-address",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 32,
+          "startMs": 191,
+          "endMs": 321
+        },
+        {
+          "key": "images/<id>",
+          "range": "bytes=5505024-5570559",
+          "method": "GET",
+          "query": true,
+          "status": 206,
+          "bytes": 65536,
+          "startMs": 385,
+          "endMs": 520
+        }
+      ]
+    },
+    {
+      "build": "current",
+      "snapshotBytes": 36115,
+      "kind": "post+author",
+      "id": 5266,
+      "round": 4,
+      "attempts": 2,
+      "launchToRowMs": 658,
+      "listenToRowMs": 495,
+      "successfulRequestMs": 468,
+      "calls": 6,
+      "bytes": 167299,
+      "ranges": 2,
+      "repeatMs": 1.19,
+      "repeatBucketCalls": 0,
+      "trace": [
+        {
+          "key": "archive/read-snapshot",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 36115,
+          "startMs": 191,
+          "endMs": 321
+        },
+        {
+          "key": "storage-owner",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 48,
+          "startMs": 191,
+          "endMs": 327
+        },
+        {
+          "key": "archive/identity",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 32,
+          "startMs": 191,
+          "endMs": 342
+        },
+        {
+          "key": "archive/writer-address",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 32,
+          "startMs": 191,
+          "endMs": 333
+        },
+        {
+          "key": "images/<id>",
+          "range": "bytes=5505024-5570559",
+          "method": "GET",
+          "query": true,
+          "status": 206,
+          "bytes": 65536,
+          "startMs": 357,
+          "endMs": 520
+        },
+        {
+          "key": "images/<id>",
+          "range": "bytes=0-65535",
+          "method": "GET",
+          "query": true,
+          "status": 206,
+          "bytes": 65536,
+          "startMs": 524,
+          "endMs": 655
+        }
+      ]
+    },
+    {
+      "build": "baseline",
+      "snapshotBytes": 3329,
+      "kind": "post+author",
+      "id": 5266,
+      "round": 4,
+      "attempts": 2,
+      "launchToRowMs": 897,
+      "listenToRowMs": 722,
+      "successfulRequestMs": 695,
+      "calls": 7,
+      "bytes": 200049,
+      "ranges": 3,
+      "repeatMs": 1.11,
+      "repeatBucketCalls": 0,
+      "trace": [
+        {
+          "key": "archive/read-snapshot",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 3329,
+          "startMs": 202,
+          "endMs": 444
+        },
+        {
+          "key": "storage-owner",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 48,
+          "startMs": 202,
+          "endMs": 346
+        },
+        {
+          "key": "archive/identity",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 32,
+          "startMs": 202,
+          "endMs": 346
+        },
+        {
+          "key": "archive/writer-address",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 32,
+          "startMs": 203,
+          "endMs": 336
+        },
+        {
+          "key": "images/<id>",
+          "range": "bytes=0-65535",
+          "method": "GET",
+          "query": true,
+          "status": 206,
+          "bytes": 65536,
+          "startMs": 457,
+          "endMs": 607
+        },
+        {
+          "key": "images/<id>",
+          "range": "bytes=6356992-6422527",
+          "method": "GET",
+          "query": true,
+          "status": 206,
+          "bytes": 65536,
+          "startMs": 612,
+          "endMs": 758
+        },
+        {
+          "key": "images/<id>",
+          "range": "bytes=5505024-5570559",
+          "method": "GET",
+          "query": true,
+          "status": 206,
+          "bytes": 65536,
+          "startMs": 763,
+          "endMs": 891
+        }
+      ]
+    },
+    {
+      "build": "baseline",
+      "snapshotBytes": 3329,
+      "kind": "post+author",
+      "id": 4389,
+      "round": 5,
+      "attempts": 2,
+      "launchToRowMs": 1064,
+      "listenToRowMs": 886,
+      "successfulRequestMs": 858,
+      "calls": 7,
+      "bytes": 200049,
+      "ranges": 3,
+      "repeatMs": 1.29,
+      "repeatBucketCalls": 0,
+      "trace": [
+        {
+          "key": "archive/read-snapshot",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 3329,
+          "startMs": 207,
+          "endMs": 342
+        },
+        {
+          "key": "storage-owner",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 48,
+          "startMs": 207,
+          "endMs": 355
+        },
+        {
+          "key": "archive/identity",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 32,
+          "startMs": 207,
+          "endMs": 360
+        },
+        {
+          "key": "archive/writer-address",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 32,
+          "startMs": 207,
+          "endMs": 348
+        },
+        {
+          "key": "images/<id>",
+          "range": "bytes=0-65535",
+          "method": "GET",
+          "query": true,
+          "status": 206,
+          "bytes": 65536,
+          "startMs": 373,
+          "endMs": 500
+        },
+        {
+          "key": "images/<id>",
+          "range": "bytes=4259840-4325375",
+          "method": "GET",
+          "query": true,
+          "status": 206,
+          "bytes": 65536,
+          "startMs": 507,
+          "endMs": 894
+        },
+        {
+          "key": "images/<id>",
+          "range": "bytes=4587520-4653055",
+          "method": "GET",
+          "query": true,
+          "status": 206,
+          "bytes": 65536,
+          "startMs": 903,
+          "endMs": 1059
+        }
+      ]
+    },
+    {
+      "build": "current",
+      "snapshotBytes": 36115,
+      "kind": "post+author",
+      "id": 4389,
+      "round": 5,
+      "attempts": 2,
+      "launchToRowMs": 831,
+      "listenToRowMs": 643,
+      "successfulRequestMs": 615,
+      "calls": 6,
+      "bytes": 167299,
+      "ranges": 2,
+      "repeatMs": 0.68,
+      "repeatBucketCalls": 0,
+      "trace": [
+        {
+          "key": "archive/read-snapshot",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 36115,
+          "startMs": 217,
+          "endMs": 380
+        },
+        {
+          "key": "storage-owner",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 48,
+          "startMs": 217,
+          "endMs": 366
+        },
+        {
+          "key": "archive/identity",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 32,
+          "startMs": 217,
+          "endMs": 353
+        },
+        {
+          "key": "archive/writer-address",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 32,
+          "startMs": 217,
+          "endMs": 500
+        },
+        {
+          "key": "images/<id>",
+          "range": "bytes=4587520-4653055",
+          "method": "GET",
+          "query": true,
+          "status": 206,
+          "bytes": 65536,
+          "startMs": 516,
+          "endMs": 655
+        },
+        {
+          "key": "images/<id>",
+          "range": "bytes=0-65535",
+          "method": "GET",
+          "query": true,
+          "status": 206,
+          "bytes": 65536,
+          "startMs": 660,
+          "endMs": 828
+        }
+      ]
+    },
+    {
+      "build": "current",
+      "snapshotBytes": 36115,
+      "kind": "post",
+      "id": 4389,
+      "round": 5,
+      "attempts": 2,
+      "launchToRowMs": 565,
+      "listenToRowMs": 402,
+      "successfulRequestMs": 376,
+      "calls": 5,
+      "bytes": 101763,
+      "ranges": 1,
+      "repeatMs": 0.98,
+      "repeatBucketCalls": 0,
+      "trace": [
+        {
+          "key": "archive/read-snapshot",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 36115,
+          "startMs": 191,
+          "endMs": 382
+        },
+        {
+          "key": "storage-owner",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 48,
+          "startMs": 191,
+          "endMs": 312
+        },
+        {
+          "key": "archive/identity",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 32,
+          "startMs": 191,
+          "endMs": 351
+        },
+        {
+          "key": "archive/writer-address",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 32,
+          "startMs": 191,
+          "endMs": 343
+        },
+        {
+          "key": "images/<id>",
+          "range": "bytes=4587520-4653055",
+          "method": "GET",
+          "query": true,
+          "status": 206,
+          "bytes": 65536,
+          "startMs": 405,
+          "endMs": 562
+        }
+      ]
+    },
+    {
+      "build": "baseline",
+      "snapshotBytes": 3329,
+      "kind": "post",
+      "id": 4389,
+      "round": 5,
+      "attempts": 2,
+      "launchToRowMs": 835,
+      "listenToRowMs": 662,
+      "successfulRequestMs": 634,
+      "calls": 7,
+      "bytes": 200049,
+      "ranges": 3,
+      "repeatMs": 1.25,
+      "repeatBucketCalls": 0,
+      "trace": [
+        {
+          "key": "archive/read-snapshot",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 3329,
+          "startMs": 201,
+          "endMs": 387
+        },
+        {
+          "key": "storage-owner",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 48,
+          "startMs": 202,
+          "endMs": 351
+        },
+        {
+          "key": "archive/identity",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 32,
+          "startMs": 202,
+          "endMs": 326
+        },
+        {
+          "key": "archive/writer-address",
+          "method": "GET",
+          "query": false,
+          "status": 200,
+          "bytes": 32,
+          "startMs": 202,
+          "endMs": 351
+        },
+        {
+          "key": "images/<id>",
+          "range": "bytes=0-65535",
+          "method": "GET",
+          "query": true,
+          "status": 206,
+          "bytes": 65536,
+          "startMs": 402,
+          "endMs": 537
+        },
+        {
+          "key": "images/<id>",
+          "range": "bytes=4259840-4325375",
+          "method": "GET",
+          "query": true,
+          "status": 206,
+          "bytes": 65536,
+          "startMs": 542,
+          "endMs": 695
+        },
+        {
+          "key": "images/<id>",
+          "range": "bytes=4587520-4653055",
+          "method": "GET",
+          "query": true,
+          "status": 206,
+          "bytes": 65536,
+          "startMs": 697,
+          "endMs": 829
+        }
+      ]
+    }
+  ]
+}

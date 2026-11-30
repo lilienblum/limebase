@@ -9,6 +9,212 @@ fn database(store: Arc<dyn ObjectStore>) -> Database {
     Database::new(store, "shop".into(), [19; 32]).with_paged_checkpoints()
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stalled_read_snapshot_body_falls_back_to_healthy_canonical_objects() -> Result<()> {
+    use std::time::Duration;
+    let store = Arc::new(ThrottledStore::new(
+        InMemory::new(),
+        ThrottleConfig::default(),
+    ));
+    let archive = database(store.clone());
+    let writer = database(Arc::new(InMemory::new()));
+    let replica = database(Arc::new(InMemory::new()));
+    prepare_fixed_writer(&writer, &archive, None, "standalone").await?;
+    let receipt = writer
+        .execute("CREATE TABLE orders(id INTEGER)", ())
+        .await?;
+    let checkpoint = copy_next(&writer, &archive, None, 0).await?.unwrap();
+    confirm_receipt(&archive, &checkpoint).await?;
+    let path = archive_path(&archive).child("read-snapshot");
+    store.put(&path, vec![0; 128 * 1024].into()).await?;
+    // The optional GET returns its headers immediately, then takes 13s to
+    // deliver its body. The small identity, slot and receipt objects stay fast.
+    store.config_mut(|cfg| cfg.wait_get_per_byte = Duration::from_micros(100));
+    let (_, tip, index) = tokio::time::timeout(
+        Duration::from_secs(5),
+        verified_read_snapshot(
+            &replica,
+            &archive,
+            None,
+            "standalone",
+            true,
+            receipt.revision,
+        ),
+    )
+    .await??;
+    assert!(index.is_none());
+    assert_eq!(tip.receipt, receipt);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn read_snapshot_observes_read_fences_and_binds_only_a_confirmed_replica() -> Result<()> {
+    let make = || database(Arc::new(InMemory::new()));
+    let (primary, archive, replica) = (make(), make(), make());
+    let name = Some("shop");
+    let url = "https://writer/";
+    prepare_fixed_writer(&primary, &archive, name, url).await?;
+    let owner = archive.read_owner().await?.unwrap();
+    primary
+        .execute("CREATE TABLE ledger AS SELECT 1 AS n", ())
+        .await?;
+    let first = copy_next(&primary, &archive, None, 0).await?.unwrap();
+    assert!(
+        verified_read_snapshot(&replica, &archive, name, url, true, 0)
+            .await
+            .is_err()
+    );
+    assert_eq!(fixed_archive_id(&replica, name).await?, None);
+    confirm_receipt(&archive, &first).await?;
+    let mut history = History::default();
+    history.push(first.clone())?;
+    assert!(super::super::read_snapshot::publish(&archive, owner, name, &history).await?);
+
+    for (wrong_name, wrong_url) in [(name, "https://other/"), (Some("other"), url)] {
+        assert!(
+            verified_read_snapshot(&replica, &archive, wrong_name, wrong_url, true, 0)
+                .await
+                .is_err()
+        );
+        assert_eq!(fixed_archive_id(&replica, name).await?, None);
+    }
+    primary.execute("UPDATE ledger SET n = 2", ()).await?;
+    let second = copy_next(&primary, &archive, Some(&first), 0)
+        .await?
+        .unwrap();
+    let (_, staged, index) =
+        verified_read_snapshot(&replica, &archive, name, url, true, second.receipt.revision)
+            .await?;
+    assert_eq!(staged.receipt, first.receipt);
+    assert!(index.is_none());
+    assert_eq!(fixed_archive_id(&replica, name).await?, Some(owner));
+
+    confirm_receipt(&archive, &second).await?;
+    let (_, indexed_tip, index) =
+        verified_read_snapshot(&replica, &archive, name, url, true, 0).await?;
+    assert_eq!(indexed_tip.receipt, first.receipt);
+    let indexed = archive
+        .at_confirmed_tip(&indexed_tip, index.unwrap())
+        .await?;
+    let tx = indexed.begin().await?;
+    let mut rows = tx.query("SELECT n FROM ledger", ()).await?;
+    assert_eq!(rows.next().await?.unwrap().get::<i64>(0)?, 1);
+
+    let (_, canonical_tip, index) =
+        verified_read_snapshot(&replica, &archive, name, url, true, second.receipt.revision)
+            .await?;
+    assert_eq!(index.unwrap().last().unwrap().receipt, first.receipt);
+    assert_eq!(canonical_tip.receipt, second.receipt);
+    archive.store.delete(&archive.storage_owner_path()).await?;
+    assert!(
+        verified_read_snapshot(&replica, &archive, name, url, true, 0)
+            .await
+            .is_err()
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stale_read_snapshot_only_walks_the_suffix_to_the_requested_revision() -> Result<()> {
+    let make = || database(Arc::new(InMemory::new()));
+    let (primary, archive, replica) = (make(), make(), make());
+    let url = "https://writer/";
+    prepare_fixed_writer(&primary, &archive, None, url).await?;
+    let owner = archive.read_owner().await?.unwrap();
+    let seed = primary.begin().await?;
+    seed.execute("CREATE TABLE ledger AS SELECT 0 AS balance", ())
+        .await?;
+    seed.execute(
+        "CREATE TABLE padding AS SELECT zeroblob(262144) AS body",
+        (),
+    )
+    .await?;
+    seed.commit().await?;
+    let base = copy_next(&primary, &archive, None, 0).await?.unwrap();
+    confirm_receipt(&archive, &base).await?;
+    let mut history = History::default();
+    history.push(base)?;
+    for n in 1..=65 {
+        primary.execute("UPDATE ledger SET balance=?1", [n]).await?;
+        let record = copy_next(&primary, &archive, history.last(), 0)
+            .await?
+            .unwrap();
+        confirm_receipt(&archive, &record).await?;
+        history.push(record)?;
+        if n == 63 {
+            assert!(super::super::read_snapshot::publish(&archive, owner, None, &history).await?);
+        }
+    }
+    let floor = history.revision();
+    // Remove an early, superseded slot which a scan from genesis would need.
+    // Reading two later confirmed revisions must never revisit that slot.
+    archive
+        .store
+        .delete(&archive.canonical_record_path(2))
+        .await?;
+    let (_, tip, anchor) =
+        verified_read_snapshot(&replica, &archive, None, url, true, floor).await?;
+    assert_eq!(tip.receipt, history.last().unwrap().receipt);
+    let anchor = anchor.unwrap();
+    assert_eq!(anchor.revision(), floor - 2);
+    assert!(
+        archive
+            .at_confirmed_tip(&tip, History::default())
+            .await
+            .is_err()
+    );
+    let snapshot = archive.at_confirmed_tip(&tip, anchor).await?;
+    let tx = snapshot.begin().await?;
+    let mut rows = tx.query("SELECT balance FROM ledger", ()).await?;
+    assert_eq!(rows.next().await?.unwrap().get::<i64>(0)?, 65);
+
+    // A damaged anchor also falls back. Its exact canonical record is
+    // required before the archived projection can supply a prefix.
+    archive
+        .store
+        .delete(&archive.canonical_record_path(floor - 2))
+        .await?;
+    let (_, _, anchor) =
+        verified_read_snapshot(&replica, &archive, None, url, false, floor).await?;
+    assert!(anchor.is_none());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn read_snapshot_copied_from_another_archive_cannot_bind_a_replica() -> Result<()> {
+    let make = || database(Arc::new(InMemory::new()));
+    let (from, to, primary, other, replica) = (make(), make(), make(), make(), make());
+    let url = "https://writer/";
+    prepare_fixed_writer(&primary, &from, None, url).await?;
+    prepare_fixed_writer(&other, &to, None, url).await?;
+    let owner = from.read_owner().await?.unwrap();
+    primary.execute("CREATE TABLE orders(n)", ()).await?;
+    let first = copy_next(&primary, &from, None, 0).await?.unwrap();
+    confirm_receipt(&from, &first).await?;
+    let mut history = History::default();
+    history.push(first)?;
+    assert!(super::super::read_snapshot::publish(&from, owner, None, &history).await?);
+    let path = archive_path(&from).child("read-snapshot");
+    let root = from.store.get(&path).await?.bytes().await?;
+    to.store.put(&path, root.into()).await?;
+    assert!(
+        verified_read_snapshot(&replica, &to, None, url, true, 0)
+            .await
+            .is_err()
+    );
+    assert_eq!(fixed_archive_id(&replica, None).await?, None);
+
+    other.execute("CREATE TABLE customers(n)", ()).await?;
+    let other_tip = copy_next(&other, &to, None, 0).await?.unwrap();
+    confirm_receipt(&to, &other_tip).await?;
+    let (id, tip, index) = verified_read_snapshot(&replica, &to, None, url, true, 0).await?;
+    assert_ne!(id, owner);
+    assert_eq!(tip.receipt, other_tip.receipt);
+    assert!(index.is_none());
+    assert_eq!(fixed_archive_id(&replica, None).await?, Some(id));
+    Ok(())
+}
+
 #[cfg(feature = "http")]
 #[tokio::test]
 async fn standalone_diagnostics_reports_only_confirmed_archive_revisions() -> Result<()> {
@@ -425,11 +631,10 @@ async fn fixed_restore_reconciles_differently_grouped_copies_and_rejects_forks()
     .await?;
     let archive = database(archive.store.clone());
     // An interrupted upload left this complete group without a confirmation.
-    let pending = pending_archive_group(&source, &archive, None)
+    let pending = confirm_pending_group(&source, &archive, None)
         .await?
         .unwrap();
     assert!(Some(&pending) == tip.as_ref());
-    confirm_receipt(&archive, &pending).await?;
 
     for replica_tip in [1, 4] {
         let directory = tempfile::tempdir()?;
@@ -522,11 +727,10 @@ async fn fixed_backup_packs_existing_slots_and_resumes_after_a_lost_confirmation
         .await?
         .context("expected first group")?;
     assert_eq!(first.receipt.revision, commit_group::WINDOW);
-    let last = pending_archive_group(&primary, &archive, None)
+    let last = confirm_pending_group(&primary, &archive, None)
         .await?
         .unwrap();
     assert_eq!(first.receipt, last.receipt);
-    confirm_receipt(&archive, &last).await?;
     let second = copy_group(&primary, &archive, Some(&last), 0, CopyMode::PackBackup)
         .await?
         .context("expected final group")?;

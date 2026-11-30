@@ -130,12 +130,26 @@ impl CachedCheckpoint {
 #[derive(Clone, Default)]
 pub(crate) struct History {
     checkpoint: Option<CachedCheckpoint>,
+    // Verified ciphertext from the signed archive read snapshot at this exact tip.
+    #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
+    pub(crate) read_pages: Option<std::sync::Arc<std::collections::BTreeMap<u64, Bytes>>>,
+    // A materialized local image may outlive the checkpoint marker that named it.
+    #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
+    pub(crate) retained: Option<std::sync::Arc<Record>>,
     tail: Vec<Record>,
     indexed: Option<(Record, std::sync::Arc<crate::patch::Overlay>)>,
 }
 
 impl History {
     const COMPACT_AFTER: usize = 32;
+
+    #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
+    pub(crate) fn from_retention(record: std::sync::Arc<Record>) -> Result<Self> {
+        let mut history = Self::default();
+        history.push((*record).clone())?;
+        history.retained = Some(record);
+        Ok(history)
+    }
 
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn follow_publication(&mut self, record: &Record) {
@@ -337,7 +351,11 @@ impl History {
     /// Concurrent opens may finish in any order. Keep only the latest verified
     /// history.
     pub fn remember(&mut self, newer: Self) {
-        if newer.revision() > self.revision() {
+        if newer.revision() > self.revision()
+            || (newer.revision() == self.revision()
+                && newer.checkpoint_receipt().map(|r| r.revision)
+                    > self.checkpoint_receipt().map(|r| r.revision))
+        {
             *self = newer;
         }
     }
@@ -356,7 +374,15 @@ impl History {
 
     pub fn push(&mut self, record: Record) -> Result<()> {
         Self::check_successor(self.last(), &record)?;
+        #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
+        {
+            self.read_pages = None;
+        }
         if record.is_checkpoint() {
+            #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
+            {
+                self.retained = None;
+            }
             self.checkpoint = Some(CachedCheckpoint {
                 record,
                 payload: None,
