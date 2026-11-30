@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
-import { once } from "node:events";
-import type { IncomingMessage } from "node:http";
+import { Readable } from "node:stream";
 import { join } from "node:path";
 import { onTestFinished, test } from "bun:test";
 import { waitForArchive, withArchive } from "./archive-fixture";
@@ -15,18 +14,41 @@ import { streamRelay } from "./stream-relay";
 
 buildTestServer();
 
-// Break the peer stream inside a real frame independently of TCP chunking.
-async function readExactly(body: IncomingMessage, size: number) {
-  while (true) {
-    const bytes = body.read(size) as Buffer | null;
-    if (bytes) {
-      assert.equal(bytes.length, size);
-      return bytes;
+// Consume available chunks as they arrive. Asking for the full frame with
+// read(size) can keep emitting "readable" for the same partial buffer.
+function frameReader(body: Readable) {
+  const input = body[Symbol.asyncIterator]();
+  let remaining: Buffer = Buffer.alloc(0);
+  return async (size: number) => {
+    const result = Buffer.allocUnsafe(size);
+    let offset = 0;
+    while (offset < size) {
+      if (remaining.length === 0) {
+        const chunk = await input.next();
+        assert(!chunk.done, "replication stream closed inside a frame");
+        remaining = chunk.value;
+      }
+      const count = remaining.copy(result, offset);
+      remaining = remaining.subarray(count);
+      offset += count;
     }
-    assert(!body.destroyed && !body.readableEnded, "replication stream closed");
-    await once(body, "readable", { signal: AbortSignal.timeout(10_000) });
-  }
+    return result;
+  };
 }
+
+test("the relay reads across fragmented frame headers and retains the next frame", async () => {
+  const input = Readable.from(
+    (async function* () {
+      yield Buffer.from("1234567");
+      await Bun.sleep(1);
+      yield Buffer.from("8abc");
+    })(),
+  );
+  const read = frameReader(input);
+  assert.equal((await read(8)).toString(), "12345678");
+  assert.equal((await read(3)).toString(), "abc");
+  await assert.rejects(read(1), /closed inside a frame/);
+});
 
 test(
   "a replica killed during grouped replay resumes at its durable receipt",
@@ -84,16 +106,14 @@ test(
         assert(entry);
         return entry;
       });
+      const read = frameReader(body);
       const complete = 32;
       const chunks = [];
       for (let i = 0; i <= complete; i++) {
-        const header = await readExactly(body, 8);
+        const header = await read(8);
         const length = Number(header.readBigUInt64BE());
         assert(length > 0 && length <= 512 * 1024);
-        chunks.push(
-          header,
-          await readExactly(body, 32 + (i < complete ? length : 1)),
-        );
+        chunks.push(header, await read(32 + (i < complete ? length : 1)));
       }
       outgoing.write(Buffer.concat(chunks));
       const prefix = receipts[complete - 1];
