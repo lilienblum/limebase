@@ -548,17 +548,25 @@ async fn warm_cache_budgets_materialized_pages_and_skips_large_full_images() -> 
 
 #[cfg(feature = "http")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn commit_immediately_releases_a_writer_that_grew_beyond_its_cache_budget() -> Result<()> {
+async fn commit_evicts_an_oversized_writer_while_another_transaction_uses_it() -> Result<()> {
     let db = engine().db.with_paged_checkpoints();
     db.execute("CREATE TABLE padding(data BLOB)", ()).await?;
     let server = Engine::for_server(db.clone());
     let cache = server.warm_writer.as_ref().unwrap();
-    cache.lock().unwrap().file_budget = 512 * 1024;
+    let budget = 512 * 1024;
+    cache.lock().unwrap().file_budget = budget;
     let mut client = Session::default();
     client
         .execute(&server, p::Stmt::new("BEGIN CONCURRENT", false))
         .await?;
-    assert!(cache.lock().unwrap().writer.is_some());
+    let reader = db.begin_concurrent().await?;
+    let writer = reader.concurrent.as_ref().unwrap();
+    assert!(Arc::ptr_eq(
+        cache.lock().unwrap().writer.as_ref().unwrap(),
+        writer
+    ));
+    let count = "SELECT count(*) FROM padding";
+    assert_eq!(reader.run(count, ()).await?.rows()[0].get::<i64>(0)?, 0);
     client
         .execute(
             &server,
@@ -568,7 +576,10 @@ async fn commit_immediately_releases_a_writer_that_grew_beyond_its_cache_budget(
     client
         .execute(&server, p::Stmt::new("COMMIT", false))
         .await?;
-    assert!(db.mvcc.lock().await.upgrade().is_none());
+    assert!(writer.private_file_bytes()? > budget);
+    assert!(cache.lock().unwrap().writer.is_none());
+    assert_eq!(reader.run(count, ()).await?.rows()[0].get::<i64>(0)?, 0);
+    reader.rollback().await?;
     let result = client
         .execute(
             &server,

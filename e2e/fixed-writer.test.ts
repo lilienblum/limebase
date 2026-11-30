@@ -275,12 +275,15 @@ test(
       // and only the writer has the final acknowledged transaction.
       archive.access.available = false;
       const replicaTail = await write(36);
-      await eventually(async () =>
+      await eventually(async () => {
+        // A minimum-revision query can proxy to the primary. Its success
+        // alone does not establish which receipt will survive on this disk.
+        assert.equal(await appliedRevision(replicaUrl), Number(replicaTail));
         assert.deepEqual(
           await ledger(replicaUrl, true, replicaTail),
           writerRows(36),
-        ),
-      );
+        );
+      });
       await replica.stop("SIGKILL");
       const lost = await write(37);
       await writer.stop("SIGKILL");
@@ -309,11 +312,29 @@ test(
         [39, 39 * 109],
       ];
 
+      // Neither server is running. The replica has never seen the replacement,
+      // so recovery must compare the two histories itself.
+      await writer.stop("SIGKILL");
+      const rejectedDestination = pair.writerDisk + "-rejected";
+      const conflictMarker =
+        pair.replicaDisk + "/data/shop/fixed-replica-conflict";
+      await assert.rejects(stat(conflictMarker), { code: "ENOENT" });
+      const unmarked = await pair.recover(rejectedDestination).nothrow();
+      assert.notEqual(unmarked.exitCode, 0);
+      assert.match(
+        unmarked.stderr.toString(),
+        new RegExp(
+          `recovered writer differs from archive at revision ${replicaTail}\\b`,
+        ),
+      );
+      await assert.rejects(stat(rejectedDestination), { code: "ENOENT" });
+
       // A follower with a different commit at the same revision must never
       // attach the new writer's suffix to its old history.
+      writer = await pair.startWriter();
       replica = await pair.startReplica();
-      const deadline = performance.now() + 7000;
-      while (performance.now() < deadline) {
+      const deadline = performance.now() + 60_000;
+      for (;;) {
         const seen = await ledger(replicaUrl, true, newTail).catch(
           (error: Error) => {
             assert.match(error.message, /HTTP 503/);
@@ -321,11 +342,15 @@ test(
           },
         );
         if (seen) assert.deepEqual(seen, replacementRows);
+        if (await Bun.file(conflictMarker).exists()) break;
+        assert(
+          performance.now() < deadline,
+          "replica did not record the history conflict",
+        );
         await Bun.sleep(250);
       }
       await replica.stop("SIGKILL");
       await writer.stop("SIGKILL");
-      const rejectedDestination = pair.writerDisk + "-rejected";
       const rejected = await pair.recover(rejectedDestination).nothrow();
       assert.notEqual(rejected.exitCode, 0);
       assert.match(rejected.stderr.toString(), /known conflicting history/);
