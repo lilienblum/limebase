@@ -526,3 +526,62 @@ async fn session_settings_and_explicit_transactions_stay_private() -> anyhow::Re
     assert_eq!(pool.len(), 0);
     Ok(())
 }
+
+#[tokio::test]
+async fn final_commit_notification_releases_the_writer_for_immediate_reopen() -> anyhow::Result<()>
+{
+    use std::task::{Context, Wake, Waker};
+
+    struct OnReply {
+        writer: std::sync::Weak<NativePrimary>,
+        released: AtomicBool,
+        called: tokio::sync::Notify,
+    }
+    impl Wake for OnReply {
+        fn wake(self: Arc<Self>) {
+            self.released
+                .store(self.writer.upgrade().is_none(), Ordering::SeqCst);
+            self.called.notify_one();
+        }
+    }
+
+    let directory = tempdir()?;
+    let db = Database::open_native_local(directory.path(), KEY).await?;
+    let tx = db.begin().await?;
+    tx.execute("CREATE TABLE ledger(id INTEGER PRIMARY KEY)", ())
+        .await?;
+    let primary = db.native_primary.as_ref().unwrap();
+    let wake = Arc::new(OnReply {
+        writer: Arc::downgrade(primary),
+        released: AtomicBool::new(false),
+        called: Default::default(),
+    });
+    let (done, mut response) = oneshot::channel();
+    let waker = Waker::from(wake.clone());
+    assert!(
+        std::pin::Pin::new(&mut response)
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending()
+    );
+    primary
+        .commits
+        .try_send(Request {
+            db: tx.db,
+            conn: tx.connection,
+            id: tx.receipt.id,
+            revision: Arc::new(AtomicU64::new(0)),
+            done,
+        })
+        .expect("empty commit queue");
+    drop(db);
+    // Inspect ownership inside the wake, before the worker can run another instruction.
+    wake.called.notified().await;
+    let receipt = response.await??;
+    assert!(
+        wake.released.load(Ordering::SeqCst),
+        "commit worker still owns the writer at acknowledgment"
+    );
+    let reopened = Database::open_native_local(directory.path(), KEY).await?;
+    assert_eq!(reopened.committed_head().await?, Some(receipt));
+    Ok(())
+}

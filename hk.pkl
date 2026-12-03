@@ -2,6 +2,14 @@ amends "package://github.com/jdx/hk/releases/download/v2.14.0/hk@2.14.0#/Config.
 import "package://github.com/jdx/hk/releases/download/v2.14.0/hk@2.14.0#/Builtins.pkl"
 
 hooks {
+  ["pre-push"] {
+    steps {
+      ["rust-tests"] {
+        glob = List("*.rs", "Cargo.toml", "Cargo.lock", ".cargo/**", "hk.pkl")
+        check = "cargo test --locked --workspace"
+      }
+    }
+  }
   ["commit-msg"] {
     steps {
       ["conventional-commit"] = Builtins.check_conventional_commit

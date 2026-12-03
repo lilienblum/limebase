@@ -53,6 +53,8 @@ pub(super) struct NativePrimary {
     fail_next_group_flush: AtomicBool,
 }
 
+type CommitReply = (oneshot::Sender<Result<Receipt>>, Result<Receipt>);
+
 struct Request {
     db: Database,
     conn: Connection,
@@ -335,6 +337,7 @@ impl Database {
         });
         tokio::spawn(async move {
             let mut previous_wave = None::<(Instant, usize)>;
+            let mut replies = Vec::new();
             while let Some(first) = queue.recv().await {
                 let primary = first.db.native_primary.clone().expect("native request");
                 let mut group = vec![first];
@@ -367,7 +370,13 @@ impl Database {
                 }
                 primary.writer_starts.swap(0, Ordering::Relaxed);
                 previous_wave = (group.len() > 1).then(|| (Instant::now(), group.len()));
-                primary.finish(group).await;
+                primary.finish(group, &mut replies).await;
+                // A caller can drop its last handle and reopen this directory as soon
+                // as it receives the receipt. Release the worker's ownership first.
+                drop(primary);
+                for (done, result) in replies.drain(..) {
+                    let _ = done.send(result);
+                }
             }
         });
         self.publications
@@ -537,11 +546,11 @@ impl NativePrimary {
         })
     }
 
-    async fn finish(&self, requests: Vec<Request>) {
+    async fn finish(&self, requests: Vec<Request>, replies: &mut Vec<CommitReply>) {
         let mut state = self.state.write().await;
         if !state.available {
             for request in requests {
-                let _ = request.done.send(Err(unavailable()));
+                replies.push((request.done, Err(unavailable())));
             }
             return;
         }
@@ -554,19 +563,20 @@ impl NativePrimary {
         let mut failure = None;
         for request in requests {
             if failure.is_some() {
-                let _ = request.done.send(Err(unavailable()));
+                replies.push((request.done, Err(unavailable())));
                 continue;
             }
             let Some(revision) = next.checked_add(1) else {
-                let _ = request
-                    .done
-                    .send(Err(Error::Invalid("revision overflow".into())));
+                replies.push((
+                    request.done,
+                    Err(Error::Invalid("revision overflow".into())),
+                ));
                 continue;
             };
             // An import initializes revision one. Check the serialized head
             // again in case another publication won since the import began.
             if crate::sqlite_file::is_native_import_id(request.id) && revision != 1 {
-                let _ = request.done.send(Err(Error::Conflict(1)));
+                replies.push((request.done, Err(Error::Conflict(1))));
                 continue;
             }
             let receipt = Receipt {
@@ -580,11 +590,11 @@ impl NativePrimary {
                     pending.push((request, receipt));
                 }
                 Err(CommitFailure::Rejected(e)) => {
-                    let _ = request.done.send(Err(e));
+                    replies.push((request.done, Err(e)));
                 }
                 Err(CommitFailure::Unknown(e)) => {
                     failure = Some(e.to_string());
-                    let _ = request.done.send(Err(uncertain(receipt, e)));
+                    replies.push((request.done, Err(uncertain(receipt, e))));
                 }
             }
         }
@@ -599,7 +609,7 @@ impl NativePrimary {
         }
         if let Some(cause) = failure {
             for (request, receipt) in pending {
-                let _ = request.done.send(Err(uncertain(receipt, &cause)));
+                replies.push((request.done, Err(uncertain(receipt, &cause))));
             }
             return;
         }
@@ -614,7 +624,7 @@ impl NativePrimary {
             request.db.publications.changed.send_replace(());
         }
         for (request, receipt) in pending {
-            let _ = request.done.send(Ok(receipt));
+            replies.push((request.done, Ok(receipt)));
         }
         if next / 128 != previous / 128
             && std::fs::metadata(self.directory.join("main.db-log"))
