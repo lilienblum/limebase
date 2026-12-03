@@ -31,8 +31,10 @@ describe("Fixed primary recovery", () => {
         );
         const original = await room.startNode(oldPrimary);
         let replica = await room.startNode(follower, { writerUrl: oldPrimary });
-        const initial = await eventually(() =>
-          execute(oldPrimary, "CREATE TABLE notes AS SELECT 'initial' AS body"),
+        await eventually(() => execute(oldPrimary, "SELECT 1"));
+        const initial = await execute(
+          oldPrimary,
+          "CREATE TABLE notes AS SELECT 'initial' AS body",
         );
         await waitForArchive(oldPrimary, Number(initial.revision));
         await eventually(async () =>
@@ -45,8 +47,10 @@ describe("Fixed primary recovery", () => {
 
         await room.recover(room.nodeDir(replacement));
         await room.startNode(replacement);
-        const recovered = await eventually(() =>
-          execute(replacement, "INSERT INTO notes VALUES ('recovered')"),
+        await eventually(() => execute(replacement, selectNotes));
+        const recovered = await execute(
+          replacement,
+          "INSERT INTO notes VALUES ('recovered')",
         );
         const recoveredRevision = recovered.revision;
         assert(recoveredRevision);
@@ -102,8 +106,10 @@ describe("Fixed primary recovery", () => {
 
         await replica.stop("SIGKILL");
         replica = await room.startNode(follower, { writerUrl: replacement });
-        const forwarded = await eventually(() =>
-          execute(follower, "INSERT INTO notes VALUES ('forwarded')"),
+        await eventually(() => execute(follower, selectNotes));
+        const forwarded = await execute(
+          follower,
+          "INSERT INTO notes VALUES ('forwarded')",
         );
         assert.equal(await advertisedPrimary(follower), replacement);
         await expectNotes(replacement, ["initial", "recovered", "forwarded"]);

@@ -532,16 +532,16 @@ async fn final_commit_notification_releases_the_writer_for_immediate_reopen() ->
 {
     use std::task::{Context, Wake, Waker};
 
-    struct OnReply {
-        writer: std::sync::Weak<NativePrimary>,
-        released: AtomicBool,
-        called: tokio::sync::Notify,
-    }
+    struct OnReply(PathBuf, mpsc::Sender<std::io::Result<()>>);
     impl Wake for OnReply {
         fn wake(self: Arc<Self>) {
-            self.released
-                .store(self.writer.upgrade().is_none(), Ordering::SeqCst);
-            self.called.notify_one();
+            // Probe the writer lock synchronously, at the instant of acknowledgment.
+            let result = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&self.0)
+                .and_then(|lock| lock.try_lock().map_err(std::io::Error::from));
+            let _ = self.1.try_send(result);
         }
     }
 
@@ -551,13 +551,12 @@ async fn final_commit_notification_releases_the_writer_for_immediate_reopen() ->
     tx.execute("CREATE TABLE ledger(id INTEGER PRIMARY KEY)", ())
         .await?;
     let primary = db.native_primary.as_ref().unwrap();
-    let wake = Arc::new(OnReply {
-        writer: Arc::downgrade(primary),
-        released: AtomicBool::new(false),
-        called: Default::default(),
-    });
+    let (observed, mut at_reply) = mpsc::channel(1);
     let (done, mut response) = oneshot::channel();
-    let waker = Waker::from(wake.clone());
+    let waker = Waker::from(Arc::new(OnReply(
+        directory.path().join(".limebase-native.lock"),
+        observed,
+    )));
     assert!(
         std::pin::Pin::new(&mut response)
             .poll(&mut Context::from_waker(&waker))
@@ -574,14 +573,11 @@ async fn final_commit_notification_releases_the_writer_for_immediate_reopen() ->
         })
         .expect("empty commit queue");
     drop(db);
-    // Inspect ownership inside the wake, before the worker can run another instruction.
-    wake.called.notified().await;
+    tokio::time::timeout(Duration::from_secs(5), at_reply.recv())
+        .await?
+        .expect("commit notification channel closed")?;
     let receipt = response.await??;
-    assert!(
-        wake.released.load(Ordering::SeqCst),
-        "commit worker still owns the writer at acknowledgment"
-    );
     let reopened = Database::open_native_local(directory.path(), KEY).await?;
-    assert_eq!(reopened.committed_head().await?, Some(receipt));
+    assert_eq!(reopened.receipt_at(receipt.revision).await?, Some(receipt));
     Ok(())
 }

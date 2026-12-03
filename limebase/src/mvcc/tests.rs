@@ -788,9 +788,13 @@ async fn paced_open_can_probe_the_exact_successor_of_an_in_flight_publication() 
     let publishing = first.commit();
     tokio::pin!(publishing);
     assert!(futures_util::poll!(&mut publishing).is_pending());
-    while writer.published.try_write().is_ok() {
-        tokio::task::yield_now().await;
-    }
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while writer.published.try_write().is_ok() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("commit never acquired the publication lock");
     let opening = db.begin_concurrent();
     tokio::pin!(opening);
     assert!(futures_util::poll!(&mut opening).is_pending());

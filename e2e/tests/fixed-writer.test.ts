@@ -205,6 +205,11 @@ describe("Writer recovery", () => {
           assert(reply.revision);
           return reply.revision;
         };
+        const expectReplica = (revision: string, rows: number[][]) =>
+          eventually(async () => {
+            assert.equal(await appliedRevision(replicaUrl), Number(revision));
+            assert.deepEqual(await ledger(replicaUrl, true), rows);
+          }, 60_000);
         const standalone = await pair.startStandalone();
         await eventually(() => execute(standalone.url, "SELECT 1"));
         await execute(
@@ -217,12 +222,7 @@ describe("Writer recovery", () => {
         await eventually(() => execute(replicaUrl, "SELECT 1"));
         const anchor = await write(1, replicaUrl);
         await waitForArchive(writerUrl, Number(anchor));
-        await eventually(async () =>
-          assert.deepEqual(
-            await ledger(replicaUrl, true, anchor),
-            writerRows(1),
-          ),
-        );
+        await expectReplica(anchor, writerRows(1));
         await assert.rejects(
           execute(replicaUrl, "INSERT INTO ledger VALUES (-1,0)", {
             read: "replica",
@@ -277,28 +277,13 @@ describe("Writer recovery", () => {
         replica = await pair.startReplica();
         const checkpoint = await write(35);
         await waitForArchive(writerUrl, Number(checkpoint));
-        await eventually(
-          async () =>
-            assert.deepEqual(
-              await ledger(replicaUrl, true, checkpoint),
-              writerRows(35),
-            ),
-          60_000,
-        );
+        await expectReplica(checkpoint, writerRows(35));
 
         // The backup stops at 35. The replica has one additional commit,
         // and only the writer has the final acknowledged transaction.
         archive.access.available = false;
         const replicaTail = await write(36);
-        await eventually(async () => {
-          // A minimum-revision query can proxy to the primary. Its success
-          // alone does not establish which receipt will survive on this disk.
-          assert.equal(await appliedRevision(replicaUrl), Number(replicaTail));
-          assert.deepEqual(
-            await ledger(replicaUrl, true, replicaTail),
-            writerRows(36),
-          );
-        });
+        await expectReplica(replicaTail, writerRows(36));
         await replica.stop("SIGKILL");
         const lost = await write(37);
         await writer.stop("SIGKILL");
@@ -379,14 +364,7 @@ describe("Writer recovery", () => {
         writer = await pair.startWriter();
         await rm(pair.replicaDisk, { recursive: true });
         replica = await pair.startReplica();
-        await eventually(
-          async () =>
-            assert.deepEqual(
-              await ledger(replicaUrl, true, newTail),
-              replacementRows,
-            ),
-          60_000,
-        );
+        await expectReplica(newTail, replacementRows);
         await replica.stop("SIGKILL");
         await writer.stop("SIGKILL");
       }),

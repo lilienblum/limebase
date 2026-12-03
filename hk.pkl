@@ -2,14 +2,6 @@ amends "package://github.com/jdx/hk/releases/download/v2.14.0/hk@2.14.0#/Config.
 import "package://github.com/jdx/hk/releases/download/v2.14.0/hk@2.14.0#/Builtins.pkl"
 
 hooks {
-  ["pre-push"] {
-    steps {
-      ["rust-tests"] {
-        glob = List("*.rs", "Cargo.toml", "Cargo.lock", ".cargo/**", "hk.pkl")
-        check = "cargo test --locked --workspace"
-      }
-    }
-  }
   ["commit-msg"] {
     steps {
       ["conventional-commit"] = Builtins.check_conventional_commit
@@ -18,6 +10,11 @@ hooks {
 }
 
 steps {
+  ["rust-tests"] {
+    glob = List("*.rs", "Cargo.toml", "Cargo.lock", ".cargo/**", "hk.pkl")
+    // The server enables cluster features. RustFS also builds the standalone library.
+    check = "cargo check --locked -p limebase --tests && cargo test --locked --workspace"
+  }
   ["case-conflicts"] = Builtins.check_case_conflict
   ["merge-conflicts"] = Builtins.check_merge_conflict
   ["private-keys"] = Builtins.detect_private_key

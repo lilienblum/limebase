@@ -10,6 +10,7 @@ description = "Run formatting, lint, type, and test checks, including RustFS"
 run = [
   "cargo fmt --all --check",
   "cargo clippy --locked --workspace --all-features --all-targets -- -D warnings",
+  "cargo test --locked --workspace",
   "bun install --cwd e2e --frozen-lockfile",
   "bun check --project e2e/tsconfig.json",
   "bun check --project e2e/helpers/node/tsconfig.json",
@@ -24,12 +25,13 @@ run = [
 ]
 
 [tasks.e2e]
-description = "Run storage correctness, recovery, or 100-node streaming tests"
-usage = 'arg "[backend]" default="rustfs" { choices "rustfs" "scale" }'
+description = "Run end-to-end tests, the RustFS suite, or the manual 100-node test"
+usage = 'arg "[backend]" default="all" { choices "all" "rustfs" "scale" }'
 run = [
   "bun install --cwd e2e --frozen-lockfile",
   '''
   case "${usage_backend?}" in
+    all) exec bun test ;;
     rustfs) suite=tests/rustfs ;;
     scale) suite=manual/cluster-scale ;;
   esac

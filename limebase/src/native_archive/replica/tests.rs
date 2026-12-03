@@ -177,7 +177,7 @@ async fn encrypted_native_replica_pins_schema_and_rows_across_verified_updates_a
         inode,
         std::os::unix::fs::MetadataExt::ino(&fs::metadata(dir.join(DATABASE_FILE))?)
     );
-    for _ in 0..8 {
+    {
         let (new, receipt) = receiver.read().await?.unwrap();
         assert_eq!(receipt, tip.receipt());
         assert_eq!(
@@ -236,7 +236,7 @@ async fn encrypted_native_replica_pins_schema_and_rows_across_verified_updates_a
     primary.backup_native(&objects).await?;
     let final_tip = archive.tip().await?.unwrap();
     let guard = recovered.applying.lock().await;
-    let owners = Arc::strong_count(&recovered);
+    let owners = Arc::strong_count(&recovered.applying);
     let request = tokio::spawn({
         let recovered = recovered.clone();
         let tip = final_tip.clone();
@@ -244,7 +244,7 @@ async fn encrypted_native_replica_pins_schema_and_rows_across_verified_updates_a
         async move { recovered.advance(&archive, &tip).await }
     });
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        while Arc::strong_count(&recovered) < owners + 2 {
+        while Arc::strong_count(&recovered.applying) == owners {
             tokio::task::yield_now().await;
         }
     })

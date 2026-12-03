@@ -371,7 +371,7 @@ async fn exclusive_batch_releases_turn_before_following_statements() -> Result<(
     Ok(())
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn exclusive_batch_times_out_before_running_any_transaction_steps() -> Result<()> {
     let engine = engine();
     let _slow_batch = engine.exclusive_batches.lock().await;
