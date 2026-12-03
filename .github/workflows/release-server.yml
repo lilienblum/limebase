@@ -1,0 +1,143 @@
+name: Release server
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version already in Cargo.toml, without the leading v
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-server-${{ inputs.version }}
+
+jobs:
+  verify:
+    uses: ./.github/workflows/release-gate.yml
+    permissions:
+      actions: read
+      contents: read
+    with:
+      version: ${{ inputs.version }}
+
+  build:
+    needs: verify
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            platform: linux-x86_64-gnu
+          - runner: ubuntu-22.04-arm
+            platform: linux-aarch64-gnu
+          - runner: macos-15
+            platform: darwin-aarch64
+          - runner: macos-15-intel
+            platform: darwin-x86_64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: jdx/mise-action@v5
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-bin: false
+      - name: Build and package server
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          cargo build --locked --release -p limebase-server --bin limebase
+          mkdir -p dist package
+          cp target/release/limebase LICENSE package/
+          test "$(package/limebase --version)" = "limebase $RELEASE_VERSION"
+          tar -czf "dist/limebase-$RELEASE_VERSION-$PLATFORM.tar.gz" -C package limebase LICENSE
+      - uses: actions/upload-artifact@v7
+        with:
+          name: server-${{ matrix.platform }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+          overwrite: true
+
+  sign:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: server-*
+          path: dist
+          merge-multiple: true
+      - uses: jdx/packslip@e0340e0c1d10c90a434de2b90f3a1ba345923564 # v1.11.4
+        with:
+          artifacts: dist/*.tar.gz
+          bin: limebase
+          tag: v${{ inputs.version }}
+          version: ${{ inputs.version }}
+          upload: false
+      - uses: actions/upload-artifact@v7
+        with:
+          name: packslip-bundle
+          path: packslip/packslip.sigstore.json
+          if-no-files-found: error
+          overwrite: true
+
+  publish:
+    needs: sign
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: server-*
+          path: dist
+          merge-multiple: true
+      - uses: actions/download-artifact@v8
+        with:
+          name: packslip-bundle
+          path: dist
+      - name: Tag and publish the signed server release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: v${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          test -s dist/packslip.sigstore.json
+
+          refs=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$TAG")
+          tag_sha=$(jq -r --arg ref "refs/tags/$TAG" '.[] | select(.ref == $ref) | .object.sha' <<< "$refs")
+          if [[ -z "$tag_sha" ]]; then
+            gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
+              -f "ref=refs/tags/$TAG" -f "sha=$GITHUB_SHA" >/dev/null
+          elif [[ "$tag_sha" != "$GITHUB_SHA" ]]; then
+            echo "$TAG already points to a different commit." >&2
+            exit 1
+          fi
+
+          if draft=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq '.isDraft'); then
+            if [[ "$draft" == false ]]; then
+              echo "$TAG is already published."
+              exit 0
+            fi
+          else
+            prerelease=()
+            if [[ "${TAG%%+*}" == *-* ]]; then
+              prerelease=(--prerelease)
+            fi
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
+              --draft --generate-notes "${prerelease[@]}"
+          fi
+
+          gh release upload "$TAG" dist/*.tar.gz dist/packslip.sigstore.json \
+            --repo "$GITHUB_REPOSITORY" --clobber
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --draft=false

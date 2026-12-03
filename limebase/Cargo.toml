@@ -3,7 +3,7 @@ name = "limebase"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-publish.workspace = true
+publish = ["crates-io"]
 description = "Embedded Turso databases with object-store durability"
 
 [features]
