@@ -11,7 +11,7 @@ hooks {
 
 steps {
   ["rust-tests"] {
-    glob = List("*.rs", "Cargo.toml", "Cargo.lock", ".cargo/**", "hk.pkl")
+    glob = List("*.rs", "**/Cargo.toml", "Cargo.lock", ".cargo/**", "mise.toml", "hk.pkl")
     // The server enables cluster features. RustFS also builds the standalone library.
     check = "cargo check --locked -p limebase --tests && cargo test --locked --workspace"
   }
