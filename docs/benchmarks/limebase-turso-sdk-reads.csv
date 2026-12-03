@@ -1,0 +1,13 @@
+trial,engine,stage,queries,returned_rows,seconds,rows_per_sec,p95_ms
+1,limebase-turso-all,warmup,2048,32768,0.123125,266135.139,0.931
+1,limebase-turso-all,timed,65536,1048576,3.799786,275956.563,0.891
+1,limebase-turso-batch,warmup,2048,32768,0.070709,463420.773,0.373
+1,limebase-turso-batch,timed,65536,1048576,2.284721,458951.485,0.380
+2,limebase-turso-batch,warmup,2048,32768,0.075011,436841.379,0.410
+2,limebase-turso-batch,timed,65536,1048576,2.329560,450117.570,0.393
+2,limebase-turso-all,warmup,2048,32768,0.122621,267230.101,0.879
+2,limebase-turso-all,timed,65536,1048576,3.705864,282950.458,0.871
+3,limebase-turso-all,warmup,2048,32768,0.120318,272345.992,0.896
+3,limebase-turso-all,timed,65536,1048576,3.717136,282092.453,0.877
+3,limebase-turso-batch,warmup,2048,32768,0.072872,449667.221,0.387
+3,limebase-turso-batch,timed,65536,1048576,2.387233,439243.312,0.406

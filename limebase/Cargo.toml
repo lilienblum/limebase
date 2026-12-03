@@ -1,0 +1,88 @@
+[package]
+name = "limebase"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Embedded Turso databases with object-store durability"
+
+[features]
+default = ["s3"]
+# Only the macOS benchmark harness opts into the ordinary-fsync comparison.
+bench-macos-fsync = []
+s3 = ["object_store/aws"]
+cluster = ["dep:reqwest", "tokio/fs", "futures-util/io"]
+http = [
+  "cluster",
+  "dep:tower-service",
+  "dep:axum",
+  "dep:hyper-util",
+  "dep:ring",
+  "dep:subtle",
+]
+replication-tls = [
+  "cluster",
+  "reqwest/rustls-tls-native-roots",
+  "dep:webpki-root-certs",
+]
+
+[dependencies]
+anyhow = "1"
+bytes = "1"
+futures-util = "0.3"
+hex.workspace = true
+hmac = "0.12"
+log = "0.4"
+object_store.workspace = true
+prost = "0.14"
+serde = { version = "1", features = ["derive"] }
+serde_json.workspace = true
+sha2.workspace = true
+thiserror = "2"
+tokio = { workspace = true, features = ["sync"] }
+turso.workspace = true
+url = { version = "2", features = ["serde"] }
+uuid = { workspace = true, features = ["serde", "v4"] }
+
+# sha2 0.10 gates ARMv8 SHA detection behind this feature. CPUs without SHA
+# instructions still use its portable backend.
+[target.'cfg(all(target_arch = "aarch64", any(target_os = "linux", target_os = "macos")))'.dependencies]
+sha2 = { workspace = true, features = ["asm"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+winapi-util = "0.1"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+async-trait = "0.1"
+futures-timer = "3"
+axum = { version = "0.8", features = ["http2"], optional = true }
+hyper-util = { version = "0.1", features = ["service"], optional = true }
+tower-service = { version = "0.3", optional = true }
+ring = { version = "0.17", optional = true }
+subtle = { version = "2", optional = true }
+libsql-hrana = "0.10"
+same-file = "1"
+rusqlite = { version = "0.37", features = ["bundled", "backup"] }
+tempfile = "3"
+reqwest = { version = "0.12", default-features = false, features = ["http2", "json"], optional = true }
+webpki-root-certs = { version = "1", optional = true }
+turso_parser.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+
+[dev-dependencies]
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+axum = "0.8"
+tempfile = "3"
+tokio = { workspace = true, features = [
+  "macros",
+  "rt-multi-thread",
+  "test-util",
+] }
+
+[[example]]
+name = "write_paths"
+required-features = ["http"]

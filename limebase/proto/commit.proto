@@ -1,0 +1,44 @@
+syntax = "proto3";
+
+package limebase.storage.v1;
+
+// One raw Commit per numbered publication slot. Receipt, sha256, and payload
+// are mandatory. The payload field tags identify v1.
+message Commit {
+  reserved 1, 4 to 9;
+  reserved "format", "wal";
+  Receipt receipt = 2;
+  bytes sha256 = 3;  // 32 raw bytes of the payload's digest.
+  oneof payload {
+    Checkpoint checkpoint = 10;
+    Patch patch = 11;
+  }
+}
+
+message Receipt {
+  uint64 revision = 1;
+  bytes id = 2;  // 16 UUID bytes in network order.
+}
+
+message Checkpoint {
+  CheckpointIndex index = 1;
+}
+
+message CheckpointIndex {
+  uint64 len = 1; // Encrypted database length in bytes.
+  bytes mac = 2;  // HMAC-SHA256 authenticating the selected index layout.
+  // Exactly one must be present. Hashes are concatenated 32-byte digests.
+  optional bytes inline_hashes = 3;
+  optional bytes block_hashes = 4;
+}
+
+message Patch {
+  Receipt parent = 1;
+  uint64 preserved = 2;
+  uint64 len = 3;
+  repeated uint64 indices = 4;
+  bytes hashes = 5;
+  bytes mac = 6;
+  // Presence includes the empty patch. Absent payloads live in patches/<uuid>.
+  optional bytes inline_payload = 7;
+}

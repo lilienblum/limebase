@@ -1,0 +1,361 @@
+//! Embedded native archive ownership and atomic installation.
+use super::{Database, NativeArchive, NativeTip, Receipt};
+use anyhow::{Context, Result, ensure};
+use hmac::{Hmac, Mac};
+use sha2::Sha256;
+use std::{
+    fs::{self, File},
+    io::{self, Read, Write},
+    path::{Path, PathBuf},
+};
+use uuid::Uuid;
+
+const SCRATCH_DIRECTORY: &str = ".limebase-native-backup";
+const SOURCE_FILE: &str = ".limebase-native-source";
+const SOURCE_DOMAIN: &[u8] = b"limebase/native-source/v1\0";
+
+fn source_mac(key: &[u8; 32], id: Uuid) -> Hmac<Sha256> {
+    let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("32-byte database key");
+    mac.update(SOURCE_DOMAIN);
+    mac.update(id.as_bytes());
+    mac
+}
+
+fn load_source(dir: &Path, key: &[u8; 32]) -> Result<Option<Uuid>> {
+    let mut file = match File::open(dir.join(SOURCE_FILE)) {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err.into()),
+    };
+    ensure!(
+        file.metadata()?.len() == 48,
+        "invalid native source marker length"
+    );
+    let mut wire = [0; 48];
+    file.read_exact(&mut wire)?;
+    let source = Uuid::from_slice(&wire[..16])?;
+    ensure!(
+        source.get_version_num() == 4,
+        "invalid native source identity"
+    );
+    source_mac(key, source)
+        .verify_slice(&wire[16..])
+        .context("invalid native source signature")?;
+    // An initializer may have completed its rename but not the directory barrier.
+    sync_directory(dir)?;
+    Ok(Some(source))
+}
+
+pub(super) fn scratch_directory(dir: &Path) -> Result<std::path::PathBuf> {
+    let path = dir.join(SCRATCH_DIRECTORY);
+    match fs::create_dir(&path) {
+        Ok(()) => {}
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+            ensure!(
+                fs::symlink_metadata(&path)?.is_dir(),
+                "invalid native backup staging directory"
+            );
+        }
+        Err(err) => return Err(err.into()),
+    }
+    Ok(path)
+}
+
+fn bind_source(dir: &Path, key: &[u8; 32], proposed: Uuid) -> Result<Uuid> {
+    if let Some(id) = load_source(dir, key)? {
+        return Ok(id);
+    }
+    let mut file = tempfile::NamedTempFile::new_in(scratch_directory(dir)?)?;
+    file.write_all(proposed.as_bytes())?;
+    file.write_all(&source_mac(key, proposed).finalize().into_bytes())?;
+    file.as_file().sync_all()?;
+    match file.persist_noclobber(dir.join(SOURCE_FILE)) {
+        Ok(_) => {
+            sync_directory(dir)?;
+            Ok(proposed)
+        }
+        Err(err) if err.error.kind() == io::ErrorKind::AlreadyExists => {
+            load_source(dir, key)?.context("native source marker disappeared")
+        }
+        Err(err) => Err(err.error.into()),
+    }
+}
+
+fn sync_directory(path: &Path) -> Result<()> {
+    crate::local_publication::open_directory(path)?.sync_all()?;
+    Ok(())
+}
+
+// Local database handles expose their resolved archive prefix. Keep archive
+// objects, capture files and restored writer generations in disjoint directories.
+pub(super) fn check_directories(archive: &Database, directory: &Path) -> Result<()> {
+    if let Some(prefix) = archive.local_history_path()? {
+        ensure!(
+            !directory.starts_with(&prefix) && !prefix.starts_with(directory),
+            "native database directory overlaps the archive prefix"
+        );
+    }
+    Ok(())
+}
+
+async fn verify_receipt(db: &Database, tip: &NativeTip) -> Result<()> {
+    if let Some(receipt) = tip.receipt() {
+        ensure!(
+            db.receipt_at(receipt.revision).await? == Some(receipt),
+            "native archive diverges from source at revision {}",
+            receipt.revision
+        );
+    }
+    Ok(())
+}
+
+impl Database {
+    /// A durable local identity shared by direct replication and object storage.
+    pub(crate) fn native_source_id(&self) -> Result<Uuid> {
+        let primary = self
+            .native_primary
+            .as_ref()
+            .context("expected a native primary")?;
+        if let Some(id) = primary.backup_source.get() {
+            return Ok(*id);
+        }
+        let bound = bind_source(primary.directory(), &self.key, Uuid::new_v4())?;
+        Ok(*primary.backup_source.get_or_init(|| bound))
+    }
+
+    /// Back up this native local database to an object-store database handle.
+    /// The handle must have the same encryption key, and its prefix must be unused
+    /// or already bound to this native source. A filesystem-backed archive must
+    /// live outside the primary's dedicated directory. The returned receipt covers every
+    /// commit acknowledged before this call began. An empty checkpoint returns None.
+    ///
+    /// This method releases the writer barrier before doing object-store I/O.
+    /// Concurrent publications use immutable confirmation slots. A failed upload
+    /// can be retried without rolling back a previously confirmed backup.
+    pub async fn backup_native(&self, archive: &Database) -> Result<Option<Receipt>> {
+        let primary = self
+            .native_primary
+            .as_ref()
+            .context("backup requires a native local database")?;
+        ensure!(
+            archive.native_primary.is_none() && !archive.read_only,
+            "native backup requires a writable object-store destination"
+        );
+        ensure!(
+            self.key == archive.key,
+            "native backup encryption key mismatch"
+        );
+        let target = self.committed_head().await?;
+        let directory = primary.directory();
+        check_directories(archive, directory)?;
+        // This primary holds the exclusive directory lock. Cache only a binding
+        // whose creation or reconciliation completed its directory barrier.
+        let id = self.native_source_id()?;
+        // The owner is immutable for this archive handle. Its creation barrier
+        // is needed once. tip() still authenticates the live marker on every call.
+        let owner = archive
+            .publications
+            .native_archive_owner
+            .get_or_try_init(|| archive.claim_owner(id))
+            .await?;
+        ensure!(*owner == id, "archive belongs to a different source");
+        let archive = NativeArchive::new(archive, id);
+        let tip = archive.tip().await?;
+        if let Some(previous) = &tip
+            && covers(previous, target)
+        {
+            verify_receipt(self, previous).await?;
+            return Ok(previous.receipt());
+        }
+        let capture = primary
+            .capture_for_backup(tip.as_ref(), &scratch_directory(directory)?)
+            .await?
+            .context("missing native backup data for the requested receipt")?;
+        match archive.publish(tip.as_ref(), capture).await {
+            Ok(next) => {
+                ensure!(
+                    covers(&next, target),
+                    "native backup did not cover its target"
+                );
+                Ok(next.receipt())
+            }
+            Err(err) => {
+                // A concurrent capture, or a create whose response was lost, can
+                // already have confirmed a later receipt from this exact source.
+                if let Some(winner) = archive.tip().await? {
+                    verify_receipt(self, &winner).await?;
+                    if covers(&winner, target) {
+                        return Ok(winner.receipt());
+                    }
+                }
+                Err(err)
+            }
+        }
+    }
+
+    /// Restore this object-store archive to a new native local database in an
+    /// absent directory. Its parent must exist. Authenticate and open a private
+    /// staging generation, compare the restored receipt, then install it with
+    /// one rename. Restore a writable replacement only after fencing the old writer.
+    pub async fn restore_native_local(&self, destination: &Path) -> Result<Database> {
+        let owner = self
+            .read_owner()
+            .await?
+            .context("missing native archive storage owner")?;
+        ensure!(
+            owner.get_version_num() == 4,
+            "storage prefix is not an embedded native archive"
+        );
+        let destination = restore_destination(self, destination)?;
+        let parent = destination.parent().expect("canonical destination parent");
+        let archive = NativeArchive::new(self, owner);
+        let tip = archive
+            .tip()
+            .await?
+            .context("no confirmed native checkpoint")?;
+        let staged = archive.restore(&tip, parent).await?;
+        install_primary(&destination, staged, &tip, self.key).await
+    }
+}
+
+pub(super) fn restore_destination(archive: &Database, path: &Path) -> Result<PathBuf> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let name = path
+        .file_name()
+        .context("invalid native restore destination")?;
+    let path = parent.canonicalize()?.join(name);
+    ensure!(
+        !path.iter().any(|part| part == SCRATCH_DIRECTORY),
+        "native restore destination overlaps a reserved backup directory"
+    );
+    check_directories(archive, &path)?;
+    match fs::symlink_metadata(&path) {
+        Ok(_) => anyhow::bail!("native restore destination already exists"),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(path),
+        Err(err) => Err(err.into()),
+    }
+}
+
+pub(super) async fn install_primary(
+    destination: &Path,
+    staged: tempfile::TempDir,
+    tip: &NativeTip,
+    key: [u8; 32],
+) -> Result<Database> {
+    {
+        let recovered = Database::open_native_local(staged.path(), key).await?;
+        recovered
+            .native_primary
+            .as_ref()
+            .context("missing restored native primary")?
+            .verify_restored_position(tip)?;
+        ensure!(
+            bind_source(staged.path(), &key, tip.manifest.owner)? == tip.manifest.owner,
+            "native restore source mismatch"
+        );
+    }
+    install_directory(staged.path(), destination)?;
+    sync_directory(
+        destination
+            .parent()
+            .context("invalid native restore destination")?,
+    )?;
+    Ok(Database::open_native_local(destination, key).await?)
+}
+
+/// Atomically claim the destination. A concurrent creator of even an empty
+/// directory retains it, including in the interval after the initial check.
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+pub(crate) fn install_directory(source: &Path, destination: &Path) -> io::Result<()> {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+    let source = CString::new(source.as_os_str().as_bytes())?;
+    let destination = CString::new(destination.as_os_str().as_bytes())?;
+    // SAFETY: both NUL-terminated paths stay alive for the syscall.
+    #[cfg(target_os = "linux")]
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            libc::AT_FDCWD,
+            source.as_ptr(),
+            libc::AT_FDCWD,
+            destination.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    #[cfg(target_vendor = "apple")]
+    let result = unsafe {
+        libc::renameatx_np(
+            libc::AT_FDCWD,
+            source.as_ptr(),
+            libc::AT_FDCWD,
+            destination.as_ptr(),
+            libc::RENAME_EXCL,
+        )
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn install_directory(source: &Path, destination: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn MoveFileW(source: *const u16, destination: *const u16) -> i32;
+    }
+    let wide = |path: &Path| -> io::Result<Vec<u16>> {
+        let mut name: Vec<_> = path.as_os_str().encode_wide().collect();
+        if name.contains(&0) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        name.push(0);
+        Ok(name)
+    };
+    let source = wide(source)?;
+    let destination = wide(destination)?;
+    // SAFETY: both UTF-16 paths are terminated and live until MoveFileW returns.
+    if unsafe { MoveFileW(source.as_ptr(), destination.as_ptr()) } == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_vendor = "apple", windows)))]
+fn install_directory(_source: &Path, _destination: &Path) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "atomic no-replace directory rename unavailable",
+    ))
+}
+
+fn covers(tip: &NativeTip, target: Option<Receipt>) -> bool {
+    target.is_none_or(|target| {
+        tip.receipt()
+            .is_some_and(|receipt| receipt.revision > target.revision || receipt == target)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn concurrent_empty_destination_survives_restore_installation() -> io::Result<()> {
+        let parent = tempfile::tempdir()?;
+        let staged = tempfile::tempdir_in(parent.path())?;
+        fs::write(staged.path().join("payload"), [])?;
+        let destination = parent.path().join("concurrent");
+        fs::create_dir(&destination)?;
+        assert!(install_directory(staged.path(), &destination).is_err());
+        assert_eq!(fs::read_dir(destination)?.count(), 0);
+        assert!(staged.path().join("payload").exists());
+        Ok(())
+    }
+}

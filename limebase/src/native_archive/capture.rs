@@ -1,0 +1,206 @@
+//! Capture under the writer's transaction barrier. Object I/O and hashing the checkpoint
+//! happen after the caller releases that barrier.
+use super::{NativeTip, Receipt};
+use anyhow::{Result, ensure};
+use bytes::Bytes;
+use sha2::{Digest, Sha256};
+use std::fs::{File, OpenOptions};
+use std::io::{self, Write};
+use std::path::Path;
+use std::sync::Arc;
+use tempfile::TempDir;
+use turso::core::mvcc::replication::{MvccLogCursor, MvccLogRead};
+
+const READ_BUDGET: usize = 4 * 1024 * 1024;
+
+pub(crate) enum TailCapture {
+    CaughtUp,
+    CheckpointRequired,
+    Captured(Box<Capture>),
+}
+
+#[derive(Clone)]
+pub(crate) struct Capture {
+    pub(super) payload: Payload,
+    pub(super) after: Option<MvccLogCursor>,
+    pub(super) end: MvccLogCursor,
+    pub(super) receipt: Option<Receipt>,
+}
+
+impl Capture {
+    /// A joining replica can use the shared seed while its successor still fits
+    /// the native replay window. Checking the cursor reads only a frame header.
+    pub(crate) fn reusable_seed(
+        &self,
+        conn: &turso::Connection,
+        previous: Option<&NativeTip>,
+        log_bytes: u64,
+    ) -> Result<bool> {
+        let floor = previous.and_then(NativeTip::receipt);
+        if log_bytes > super::MAX_REPLAY
+            || floor.is_some_and(|r| self.receipt.is_none_or(|s| s.revision < r.revision))
+        {
+            return Ok(false);
+        }
+        Ok(match conn.read_mvcc_replication_log(&self.end, 0)? {
+            MvccLogRead::Batch { .. } => true,
+            MvccLogRead::LimitExceeded { required_bytes } => required_bytes <= READ_BUDGET as u64,
+            _ => false,
+        })
+    }
+}
+
+const CAPTURE_FILE: &str = "payload";
+
+#[derive(Clone)]
+pub(super) enum Payload {
+    Bytes(Bytes),
+    Staged(Arc<Staged>),
+}
+
+pub(super) struct Staged {
+    directory: TempDir,
+    digest: tokio::sync::OnceCell<(u64, [u8; 32])>,
+}
+
+impl Payload {
+    fn staged(directory: TempDir) -> Self {
+        Self::Staged(Arc::new(Staged {
+            directory,
+            digest: Default::default(),
+        }))
+    }
+
+    pub(super) async fn digest(&self) -> Result<(u64, [u8; 32])> {
+        match self {
+            Self::Bytes(bytes) => Ok((bytes.len() as u64, Sha256::digest(bytes).into())),
+            Self::Staged(stage) => {
+                let digest = stage
+                    .digest
+                    .get_or_try_init(|| async {
+                        let mut file = File::open(stage.directory.path().join(CAPTURE_FILE))?;
+                        tokio::task::spawn_blocking(move || -> io::Result<_> {
+                            let mut hash = Sha256::new();
+                            let size = io::copy(&mut file, &mut hash)?;
+                            Ok((size, hash.finalize().into()))
+                        })
+                        .await?
+                    })
+                    .await?;
+                Ok(*digest)
+            }
+        }
+    }
+
+    pub(super) fn into_reader(self) -> io::Result<Box<dyn tokio::io::AsyncRead + Unpin + Send>> {
+        match self {
+            Self::Bytes(bytes) => Ok(Box::new(io::Cursor::new(bytes))),
+            Self::Staged(stage) => Ok(Box::new(tokio::fs::File::from_std(File::open(
+                stage.directory.path().join(CAPTURE_FILE),
+            )?))),
+        }
+    }
+}
+
+/// The caller holds the writer barrier from reading the logical receipt through
+/// finishing a blocking TRUNCATE checkpoint and returning from this function.
+pub(crate) fn capture_checkpoint(
+    conn: &turso::Connection,
+    database_path: &Path,
+    scratch: &Path,
+    head: Option<Receipt>,
+) -> Result<Capture> {
+    let directory = tempfile::tempdir_in(scratch)?;
+    let target = directory.path().join(CAPTURE_FILE);
+    let end = conn.with_mvcc_replication_snapshot(|cursor| {
+        let capture = || -> io::Result<()> {
+            let mut source = File::open(database_path)?;
+            if !crate::native_file::clone_open(&source, &target)? {
+                let mut destination = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&target)?;
+                io::copy(&mut source, &mut destination)?;
+            }
+            Ok(())
+        };
+        capture().map_err(|err| turso::core::LimboError::InternalError(err.to_string()))?;
+        Ok(cursor.clone())
+    })?;
+    Ok(Capture {
+        payload: Payload::staged(directory),
+        after: None,
+        end,
+        receipt: head,
+    })
+}
+
+/// Associate a receipt only after reaching the durable tip under the caller's
+/// transaction barrier. A read that ends at the byte budget may be mid-backlog.
+pub(crate) fn capture_tail(
+    conn: &turso::Connection,
+    previous: &NativeTip,
+    scratch: &Path,
+    head: Option<Receipt>,
+) -> Result<TailCapture> {
+    let after = previous.cursor()?;
+    let mut cursor = after.clone();
+    let mut first = None;
+    let mut stage: Option<(TempDir, File)> = None;
+    loop {
+        match conn.read_mvcc_replication_log(&cursor, READ_BUDGET)? {
+            MvccLogRead::Unsynced { tail_bytes } => {
+                anyhow::bail!("{tail_bytes} unflushed bytes at native backup boundary")
+            }
+            MvccLogRead::SnapshotRequired | MvccLogRead::LimitExceeded { .. } => {
+                return Ok(TailCapture::CheckpointRequired);
+            }
+            MvccLogRead::Batch { end, bytes } if bytes.is_empty() => {
+                ensure!(cursor == end, "empty native batch moved its cursor");
+                let payload = if let Some((directory, _)) = stage {
+                    Payload::staged(directory)
+                } else if let Some(first) = first {
+                    Payload::Bytes(first)
+                } else {
+                    ensure!(
+                        head == previous.receipt(),
+                        "native log is missing the expected commit"
+                    );
+                    return Ok(TailCapture::CaughtUp);
+                };
+                return Ok(TailCapture::Captured(Box::new(Capture {
+                    payload,
+                    after: Some(after),
+                    end,
+                    receipt: head,
+                })));
+            }
+            MvccLogRead::Batch { end, bytes } => {
+                if end.offset > super::MAX_REPLAY {
+                    return Ok(TailCapture::CheckpointRequired);
+                }
+                ensure!(
+                    end.header == cursor.header
+                        && end.checkpoint_txid == cursor.checkpoint_txid
+                        && end.offset.checked_sub(cursor.offset) == Some(bytes.len() as u64),
+                    "invalid native log read boundary"
+                );
+                if let Some((_, file)) = &mut stage {
+                    file.write_all(&bytes)?;
+                } else if let Some(first_batch) = first.take() {
+                    // A single engine batch stays in memory. Spill only a backlog
+                    // requiring multiple reads, retaining a bounded buffer.
+                    let directory = tempfile::tempdir_in(scratch)?;
+                    let mut file = File::create_new(directory.path().join(CAPTURE_FILE))?;
+                    file.write_all(&first_batch)?;
+                    file.write_all(&bytes)?;
+                    stage = Some((directory, file));
+                } else {
+                    first = Some(Bytes::from(bytes));
+                }
+                cursor = end;
+            }
+            _ => anyhow::bail!("unsupported native replication response"),
+        }
+    }
+}

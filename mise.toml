@@ -1,0 +1,38 @@
+[tools]
+bun = "1.4.4"
+node = "24"
+hk = "2.14.0"
+sqlite = "3.54.0"
+rust = { version = "1.95.0", profile = "minimal", components = "rustfmt,clippy" }
+
+[tasks.test]
+description = "Run formatting, lint, type, and test checks, including RustFS"
+run = [
+  "cargo fmt --all --check",
+  "cargo clippy --locked --workspace --all-features --all-targets -- -D warnings",
+  "bun install --cwd e2e --frozen-lockfile",
+  "bun check --project e2e/tsconfig.json",
+  "bun check --project e2e/helpers/node/tsconfig.json",
+  "bun test",
+]
+
+[tasks.bench]
+description = "Measure primary and replica reads at 64 readers and writes at 2, 4, and 8 writers"
+run = [
+  "bun install --cwd e2e --frozen-lockfile >&2",
+  "bun run e2e/bench/primary.ts",
+]
+
+[tasks.e2e]
+description = "Run storage correctness, recovery, or 100-node streaming tests"
+usage = 'arg "[backend]" default="rustfs" { choices "rustfs" "scale" }'
+run = [
+  "bun install --cwd e2e --frozen-lockfile",
+  '''
+  case "${usage_backend?}" in
+    rustfs) suite=tests/rustfs ;;
+    scale) suite=manual/cluster-scale ;;
+  esac
+  exec bun test --path-ignore-patterns= "./e2e/$suite.test.ts"
+  ''',
+]

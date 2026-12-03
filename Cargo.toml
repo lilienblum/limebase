@@ -1,0 +1,20 @@
+[workspace]
+members = ["limebase", "limebase-server"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[workspace.dependencies]
+base64 = "0.22"
+hex = "0.4"
+object_store = "0.12.5"
+serde_json = "1"
+sha2 = "0.10"
+tokio = "1"
+turso = { git = "https://github.com/lilienblum/turso", rev = "b4d789b07bbe8e3f5d7efa69a809e4c0e71fd74d", default-features = false, features = ["pure-rust-crypto"] }
+turso_parser = { git = "https://github.com/lilienblum/turso", rev = "b4d789b07bbe8e3f5d7efa69a809e4c0e71fd74d" }
+uuid = "1"

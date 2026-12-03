@@ -1,0 +1,23 @@
+amends "package://github.com/jdx/hk/releases/download/v2.14.0/hk@2.14.0#/Config.pkl"
+import "package://github.com/jdx/hk/releases/download/v2.14.0/hk@2.14.0#/Builtins.pkl"
+
+hooks {
+  ["commit-msg"] {
+    steps {
+      ["conventional-commit"] = Builtins.check_conventional_commit
+    }
+  }
+}
+
+steps {
+  ["case-conflicts"] = Builtins.check_case_conflict
+  ["merge-conflicts"] = Builtins.check_merge_conflict
+  ["private-keys"] = Builtins.detect_private_key
+  ["bun-fmt"] = Builtins.bun_fmt
+  ["rustfmt"] {
+    glob = "*.rs"
+    // A staged module declaration can refer to an unstaged child file.
+    check = "rustfmt --edition 2024 --config skip_children=true --check {{files}}"
+    fix = "rustfmt --edition 2024 --config skip_children=true {{files}}"
+  }
+}

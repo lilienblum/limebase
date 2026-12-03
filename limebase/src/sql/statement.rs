@@ -1,0 +1,369 @@
+//! SQL statement classification, parameter binding and result conversion.
+
+use std::collections::HashMap;
+
+use anyhow::{Result, anyhow, bail, ensure};
+use libsql_hrana::proto as p;
+use turso::{Value, params::Params};
+use turso_parser::{
+    ast::{Cmd, Expr, Literal, PragmaBody, Stmt},
+    lexer::Lexer,
+    parser::Parser,
+    token::TokenType,
+};
+
+use super::Access;
+use crate::Transaction;
+
+pub(super) fn parse_one(sql: &str) -> Result<Cmd> {
+    let mut parser = Parser::new(sql.as_bytes());
+    let cmd = parser
+        .next_cmd()?
+        .ok_or_else(|| anyhow!("empty SQL statement"))?;
+    ensure!(
+        parser.next_cmd()?.is_none(),
+        "expected a single SQL statement"
+    );
+    Ok(cmd)
+}
+
+pub(super) fn statement_access(cmd: &Cmd) -> Result<Access> {
+    if cmd.is_explain() {
+        return Ok(Access::Snapshot);
+    }
+    match cmd.stmt() {
+        Stmt::Select(_) => Ok(Access::Snapshot),
+        Stmt::Pragma { name, body }
+            if !matches!(body, Some(PragmaBody::Equals(_)))
+                && matches!(
+                    name.name.as_str().to_ascii_lowercase().as_str(),
+                    "table_info"
+                        | "table_xinfo"
+                        | "index_info"
+                        | "index_list"
+                        | "foreign_key_list"
+                        | "integrity_check"
+                ) =>
+        {
+            Ok(Access::Snapshot)
+        }
+        Stmt::Pragma { name, body } if name.name.as_str().eq_ignore_ascii_case("user_version") => {
+            Ok(if body.is_some() {
+                Access::Exclusive
+            } else {
+                Access::Snapshot
+            })
+        }
+        Stmt::Pragma { name, body: None }
+            if name.name.as_str().eq_ignore_ascii_case("schema_version")
+                || name.name.as_str().eq_ignore_ascii_case("foreign_keys") =>
+        {
+            Ok(Access::Snapshot)
+        }
+        Stmt::Insert { .. } | Stmt::Update(_) | Stmt::Delete { .. } => Ok(Access::Concurrent),
+        Stmt::CreateTable {
+            temporary: false, ..
+        }
+        | Stmt::CreateView {
+            temporary: false, ..
+        }
+        | Stmt::CreateTrigger {
+            temporary: false, ..
+        }
+        | Stmt::CreateIndex { .. }
+        | Stmt::AlterTable(_)
+        | Stmt::DropTable { .. }
+        | Stmt::DropView { .. }
+        | Stmt::DropIndex { .. }
+        | Stmt::DropTrigger { .. } => Ok(Access::Exclusive),
+        _ => bail!("this statement is unsupported by the Limebase SQL service"),
+    }
+}
+
+pub(super) fn foreign_keys_assignment(cmd: &Cmd) -> Result<Option<bool>> {
+    let Stmt::Pragma {
+        name,
+        body: Some(PragmaBody::Equals(expr) | PragmaBody::Call(expr)),
+    } = cmd.stmt()
+    else {
+        return Ok(None);
+    };
+    if !name.name.as_str().eq_ignore_ascii_case("foreign_keys") {
+        return Ok(None);
+    }
+    ensure!(
+        name.db_name
+            .as_ref()
+            .is_none_or(|db| db.as_str().eq_ignore_ascii_case("main")),
+        "unknown database for PRAGMA foreign_keys"
+    );
+    let value = match expr.as_ref() {
+        Expr::Name(name) | Expr::Id(name) => name.as_str(),
+        Expr::Literal(Literal::Keyword(s) | Literal::Numeric(s)) => s,
+        Expr::Literal(Literal::String(s)) => s.trim_matches('\''),
+        Expr::Literal(Literal::True) => return Ok(Some(true)),
+        Expr::Literal(Literal::False) => return Ok(Some(false)),
+        _ => bail!("expected a boolean for PRAGMA foreign_keys"),
+    };
+    match value.to_ascii_lowercase().as_str() {
+        "on" | "true" | "yes" | "1" => Ok(Some(true)),
+        "off" | "false" | "no" | "0" => Ok(Some(false)),
+        _ => bail!("expected a boolean for PRAGMA foreign_keys"),
+    }
+}
+
+/// Turso applies some settings during preparation, even for EXPLAIN. These
+/// introspection pragmas take a query argument and can use the transaction's schema.
+pub(super) fn pragma_sets_value(cmd: &Cmd) -> bool {
+    let Stmt::Pragma {
+        name,
+        body: Some(_),
+    } = cmd.stmt()
+    else {
+        return false;
+    };
+    !matches!(
+        name.name.as_str().to_ascii_lowercase().as_str(),
+        "index_info"
+            | "index_xinfo"
+            | "index_list"
+            | "foreign_key_list"
+            | "table_list"
+            | "table_info"
+            | "table_xinfo"
+            | "integrity_check"
+            | "database_list"
+            | "quick_check"
+    )
+}
+
+// SQLite numbers each distinct named parameter once. The lexer skips parameter-like text in literals and comments.
+pub(super) fn slots(sql: &str) -> Result<Vec<Option<String>>> {
+    let mut slots = Vec::new();
+    for token in Lexer::new(sql.as_bytes()) {
+        let token = token?;
+        if token.token_type != TokenType::TK_VARIABLE {
+            continue;
+        }
+        let name = token.to_utf8();
+        if name == "?" {
+            slots.push(None);
+        } else if let Some(index) = name.strip_prefix('?') {
+            let index: usize = index.parse()?;
+            ensure!((1..=32766).contains(&index), "invalid parameter index");
+            slots.resize(slots.len().max(index), None);
+            if slots[index - 1].is_none() {
+                slots[index - 1] = Some(name);
+            }
+        } else if !slots.contains(&Some(name.clone())) {
+            slots.push(Some(name));
+        }
+    }
+    Ok(slots)
+}
+
+pub(super) fn parameters(
+    sql: &str,
+    cmd: &Cmd,
+    args: &[p::Value],
+    named: &[p::NamedArg],
+) -> Result<Params> {
+    let slots = slots(sql)?;
+    ensure!(
+        args.len() + named.len() <= slots.len(),
+        "incorrect number of bound arguments"
+    );
+    let mut values = args.iter().map(value).collect::<Result<Vec<_>>>()?;
+    values.resize(slots.len(), Value::Null);
+    let mut bound = args.len();
+    if !named.is_empty() {
+        let mut bindings = HashMap::with_capacity(named.len());
+        for arg in named {
+            ensure!(
+                bindings
+                    .insert(arg.name.as_str(), (&arg.value, false))
+                    .is_none(),
+                "duplicate bound argument"
+            );
+        }
+        for (index, name) in slots.iter().enumerate() {
+            let Some(name) = name.as_deref() else {
+                continue;
+            };
+            // A bare Hrana name can bind several SQLite slots. An explicit prefix
+            // overrides that fallback only for the matching slot.
+            let key = if bindings.contains_key(name) {
+                Some(name)
+            } else {
+                name.strip_prefix([':', '@', '$'])
+            };
+            if let Some((arg, used)) = key.and_then(|key| bindings.get_mut(key)) {
+                ensure!(index >= args.len(), "duplicate bound argument");
+                values[index] = value(arg)?;
+                *used = true;
+                bound += 1;
+            }
+        }
+        ensure!(
+            bindings.values().all(|(_, used)| *used),
+            "unknown named argument"
+        );
+    }
+    // EXPLAIN prepares a program without executing it; its unbound slots remain NULL.
+    ensure!(
+        bound == slots.len() || cmd.is_explain(),
+        "incorrect number of bound arguments"
+    );
+    Ok(Params::Positional(values))
+}
+
+fn value(value: &p::Value) -> Result<Value> {
+    Ok(match value {
+        p::Value::Null => Value::Null,
+        p::Value::Integer { value } => Value::Integer(*value),
+        p::Value::Float { value } => Value::Real(*value),
+        p::Value::Text { value } => Value::Text(value.to_string()),
+        p::Value::Blob { value } => Value::Blob(value.to_vec()),
+        p::Value::None => bail!("missing value"),
+    })
+}
+
+/// A pipeline collects its rows. A cursor encodes each row as Turso produces it.
+pub(crate) trait ResultRows {
+    fn begin(&mut self, cols: &[p::Col]);
+    async fn row(&mut self, row: p::Row) -> Result<()>;
+}
+
+impl ResultRows for Vec<p::Row> {
+    fn begin(&mut self, _: &[p::Col]) {}
+
+    async fn row(&mut self, row: p::Row) -> Result<()> {
+        self.push(row);
+        Ok(())
+    }
+}
+
+pub(super) async fn run_statement(
+    tx: &Transaction,
+    sql: &str,
+    cmd: &Cmd,
+    params: Params,
+    want_rows: bool,
+    output: &mut impl ResultRows,
+) -> Result<p::StmtResult> {
+    // A successful insert can have rowid zero or repeat the previous table's rowid.
+    let last_insert_rowid = |affected: u64| {
+        (affected > 0 && matches!(cmd, Cmd::Stmt(Stmt::Insert { .. })))
+            .then(|| tx.connection.last_insert_rowid())
+    };
+    let returning = match cmd {
+        Cmd::Stmt(Stmt::Insert { returning, .. } | Stmt::Delete { returning, .. }) => {
+            !returning.is_empty()
+        }
+        Cmd::Stmt(Stmt::Update(update)) => !update.returning.is_empty(),
+        _ => false,
+    };
+    let access = statement_access(cmd)?;
+    if !returning && access != Access::Snapshot {
+        let result = tx.run(sql, params).await?;
+        // The native engine counts internal catalog writes during DDL. Hrana
+        // exposes rows changed by INSERT, UPDATE and DELETE in user tables.
+        let affected = if access == Access::Concurrent {
+            result.rows_affected()
+        } else {
+            0
+        };
+        return Ok(p::StmtResult {
+            cols: columns(result.columns()),
+            affected_row_count: affected,
+            last_insert_rowid: last_insert_rowid(affected),
+            ..Default::default()
+        });
+    }
+
+    let savepoint = returning && want_rows;
+    if savepoint {
+        tx.execute("SAVEPOINT limebase_returning", ()).await?;
+    }
+    let mut statement_finished = false;
+    let response = async {
+        let mut rows = tx.query(sql, params).await?;
+        let cols = columns(&rows.columns());
+        // Step once before exposing metadata. A preparation/initial step error
+        // (including the imported-sequence retry) emits no partial step.
+        let mut next = rows.next().await?;
+        output.begin(&cols);
+        let mut encoded = Ok(());
+        while let Some(row) = next {
+            if want_rows && encoded.is_ok() {
+                encoded = match encode_row(row) {
+                    Ok(row) => output.row(row).await,
+                    Err(error) => Err(error),
+                };
+            }
+            // Large want_rows=false scans must also allow cancellation and peers to run.
+            tokio::task::consume_budget().await;
+            next = rows.next().await?;
+        }
+        drop(rows);
+        statement_finished = true;
+        encoded?;
+        let affected_row_count = if returning {
+            // Turso reports zero changes for a statement with result columns.
+            let result = tx.run("SELECT changes()", ()).await?;
+            let row = result
+                .rows()
+                .first()
+                .ok_or_else(|| anyhow!("missing statement change count"))?;
+            u64::try_from(row.get::<i64>(0)?)?
+        } else {
+            0
+        };
+        Ok(p::StmtResult {
+            cols,
+            affected_row_count,
+            last_insert_rowid: last_insert_rowid(affected_row_count),
+            ..Default::default()
+        })
+    }
+    .await;
+    if savepoint && tx.is_active()? {
+        // A SQL error preserves its conflict policy. A conversion failure rolls
+        // back the successful write, even inside a caller-owned transaction.
+        if statement_finished && response.is_err() {
+            tx.execute("ROLLBACK TO limebase_returning", ()).await?;
+        }
+        tx.execute("RELEASE limebase_returning", ()).await?;
+    }
+    response
+}
+
+pub(super) fn columns(cols: &[turso::Column]) -> Vec<p::Col> {
+    cols.iter()
+        .map(|c| p::Col {
+            name: Some(c.name().into()),
+            decltype: c.decl_type().map(str::to_owned),
+        })
+        .collect()
+}
+
+pub(super) fn encode_row(row: turso::Row) -> Result<p::Row> {
+    let mut values = Vec::with_capacity(row.column_count());
+    for i in 0..row.column_count() {
+        values.push(match row.get_value(i)? {
+            Value::Null => p::Value::Null,
+            Value::Integer(value) => p::Value::Integer { value },
+            Value::Real(value) => {
+                ensure!(value.is_finite(), "non-finite floating-point result");
+                p::Value::Float { value }
+            }
+            Value::Text(value) => p::Value::Text {
+                value: value.into(),
+            },
+            Value::Blob(value) => p::Value::Blob {
+                value: value.into(),
+            },
+        });
+    }
+    Ok(p::Row { values })
+}
