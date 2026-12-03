@@ -14,11 +14,17 @@ Limebase is a self-hosted SQL database built on top of [Turso](https://turso.com
 
 ## Quickstart
 
-Install Limebase on both hosts with [Packslip](https://packslip.dev/) or download the server archive for your platform from [GitHub Releases](https://github.com/lilienblum/limebase/releases). `--listen` chooses the local bind address. On a replica, `--primary-url` gives the reachable address of its primary, such as a private DNS name or WireGuard IP.
+Install Limebase on both hosts.
 
 ```sh
-packslip install github.com/lilienblum/limebase
+curl --proto '=https' --tlsv1.2 -fsSL https://github.com/lilienblum/limebase/releases/latest/download/limebase-installer.sh | sh
+```
 
+The installer uses `~/.local/bin` for the current user and `/usr/local/bin` when run as root. You can also download an archive or use the signed Packslip manifest from [GitHub Releases](https://github.com/lilienblum/limebase/releases).
+
+`--listen` chooses the local bind address. On a replica, `--primary-url` gives the reachable address of its primary, such as a private DNS name or WireGuard IP.
+
+```sh
 export LIMEBASE_STORAGE_BUCKET=your-bucket-name
 export LIMEBASE_STORAGE_REGION=us-east-1
 export LIMEBASE_AUTH_TOKEN="$(openssl rand -base64 32)"

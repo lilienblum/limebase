@@ -101,6 +101,10 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
       - uses: actions/download-artifact@v8
         with:
           pattern: server-*
@@ -117,6 +121,7 @@ jobs:
         run: |
           set -euo pipefail
           test -s dist/packslip.sigstore.json
+          sh scripts/package-installer.sh "${TAG#v}" dist
 
           refs=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$TAG")
           tag_sha=$(jq -r --arg ref "refs/tags/$TAG" '.[] | select(.ref == $ref) | .object.sha' <<< "$refs")
@@ -142,6 +147,6 @@ jobs:
               --draft --generate-notes "${prerelease[@]}"
           fi
 
-          gh release upload "$TAG" dist/*.tar.gz dist/packslip.sigstore.json \
+          gh release upload "$TAG" dist/*.tar.gz dist/limebase-installer.sh dist/packslip.sigstore.json \
             --repo "$GITHUB_REPOSITORY" --clobber
           gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --draft=false
