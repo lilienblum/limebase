@@ -147,6 +147,6 @@ jobs:
               --draft --generate-notes "${prerelease[@]}"
           fi
 
-          gh release upload "$TAG" dist/*.tar.gz dist/limebase-installer.sh dist/packslip.sigstore.json \
+          gh release upload "$TAG" dist/*.tar.gz dist/install.sh dist/packslip.sigstore.json \
             --repo "$GITHUB_REPOSITORY" --clobber
           gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --draft=false

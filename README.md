@@ -17,7 +17,7 @@ Limebase is a self-hosted SQL database built on top of [Turso](https://turso.com
 Install Limebase on both hosts.
 
 ```sh
-curl --proto '=https' --tlsv1.2 -fsSL https://github.com/lilienblum/limebase/releases/latest/download/limebase-installer.sh | sh
+curl --proto '=https' --tlsv1.2 -fsSL https://github.com/lilienblum/limebase/releases/latest/download/install.sh | sh
 ```
 
 The installer uses `~/.local/bin` for the current user and `/usr/local/bin` when run as root. You can also download an archive or use the signed Packslip manifest from [GitHub Releases](https://github.com/lilienblum/limebase/releases).
