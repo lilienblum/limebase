@@ -59,7 +59,7 @@ const dbReplica = connect({
 });
 ```
 
-Set `LIMEBASE_URL` to the server URL ending in `/sql/main/` and `LIMEBASE_URL_REPLICA` to the replica server URL ending in `/sql/main/replica/`. Every database has a name. Use `/sql/<name>/` for primary access and `/sql/<name>/replica/` for read-only queries that can lag.
+Set `LIMEBASE_URL` to the server URL ending in `/sql/main/` and `LIMEBASE_URL_REPLICA` to the replica server URL ending in `/sql/main-replica/`. Every database has a name. Use `/sql/<name>/` for primary access and `/sql/<name>-replica/` for read-only queries at the replica’s installed position, which can lag behind the primary. SQL reserves the `-replica` suffix for replica reads. KV store names may end in `-replica`.
 
 For KV, use Unstorage with its Upstash HTTP driver. Install `unstorage@1.17.6` and `@upstash/redis`. Choose `/kv/disk/sessions/` for local durability or `/kv/memory/sessions/` for an in-memory store. Clients using the same URL share its keys. [Unstorage driver](https://unstorage.unjs.io/drivers/upstash)
 
@@ -89,7 +89,7 @@ Disk checkpoints capture RocksDB files. Memory checkpoints copy encrypted record
 
 A successful write to `/sql/<name>/` has reached the primary’s persistent disk. Replication and backup run asynchronously. Each database has one operator-selected primary.
 
-| Scenario                             | Writes                                                                                                 | Reads at `/sql/<name>/replica/`                                                                                                    |
+| Scenario                             | Writes                                                                                                 | Reads at `/sql/<name>-replica/`                                                                                                    |
 | ------------------------------------ | ------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------- |
 | Primary process stops, disk survives | Pause until the primary reopens the same disk. Its acknowledged writes survive.                        | A healthy replica serves its verified local position.                                                                              |
 | Replica stops                        | Continue after the primary flushes locally. A returning replica fetches missing history.               | Other healthy nodes, including the primary, serve reads.                                                                           |

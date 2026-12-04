@@ -8,6 +8,8 @@ use reqwest::Url;
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct DatabaseName(String);
 
+pub(crate) const REPLICA_SUFFIX: &str = "-replica";
+
 impl Default for DatabaseName {
     fn default() -> Self {
         Self("main".into())
@@ -19,12 +21,12 @@ impl FromStr for DatabaseName {
 
     fn from_str(name: &str) -> Result<Self> {
         ensure!(
-            !name.is_empty()
-                && name.len() <= 255
-                && name.bytes().all(|b| b.is_ascii_lowercase()
-                    || b.is_ascii_digit()
-                    || matches!(b, b'-' | b'_')),
+            crate::is_valid_store_name(name),
             "database names must be 1–255 lowercase ASCII letters, digits, hyphens or underscores"
+        );
+        ensure!(
+            !name.ends_with(REPLICA_SUFFIX),
+            "SQL database names cannot end in {REPLICA_SUFFIX}"
         );
         Ok(Self(name.to_owned()))
     }
@@ -55,6 +57,11 @@ impl DatabaseName {
     /// The route to nest below the host application's mount.
     pub fn mount_path(&self) -> String {
         format!("/sql/{}", self.0)
+    }
+
+    #[cfg(feature = "http")]
+    pub(crate) fn replica_segment(&self) -> String {
+        format!("{}{REPLICA_SUFFIX}", self.0)
     }
 
     /// The directly reachable address of this database on a particular member.

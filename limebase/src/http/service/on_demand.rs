@@ -23,7 +23,7 @@ use tower_service::Service;
 use super::{Limebase, LimebaseConfig, MountedSql};
 use crate::{
     Database,
-    cluster::{Cluster, DatabaseName},
+    cluster::{Cluster, DatabaseName, REPLICA_SUFFIX},
     http::{authorized, unauthorized},
 };
 
@@ -213,9 +213,9 @@ async fn dispatch(State(catalog): State<Arc<Catalog>>, req: Request) -> Response
     else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let replica_path = path.strip_prefix("replica/");
-    let replica = replica_path.is_some();
-    let path = replica_path.unwrap_or(path);
+    let replica_name = name.strip_suffix(REPLICA_SUFFIX);
+    let replica = replica_name.is_some();
+    let name = replica_name.unwrap_or(name);
     let cached = catalog
         .mounts
         .read()

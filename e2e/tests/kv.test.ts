@@ -77,11 +77,19 @@ test("default Upstash pipelines share a named store and respect expiry and durab
 
 test("Unstorage can set, read, expire and remove named KV items", async () => {
   const { start, root } = await workspace("kv-unstorage");
-  const server = await start(["--dir", root]);
+  const server = await start(["--dir", root, "--database", "sessions-replica"]);
+  expect((await fetch(server.origin + "/ready")).status).toBe(204);
+  expect(
+    (
+      await fetch(server.origin + "/sql/sessions-replica/v1/pipeline", {
+        method: "POST",
+      })
+    ).status,
+  ).toBe(404);
   for (const mode of ["disk", "memory"]) {
     const storage = createStorage({
       driver: upstashDriver({
-        url: server.origin + "/kv/" + mode + "/sessions/",
+        url: server.origin + "/kv/" + mode + "/sessions-replica/",
         token: authToken,
       }),
     });

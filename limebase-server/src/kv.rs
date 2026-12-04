@@ -13,10 +13,7 @@ use axum::{
     routing::{get, post},
 };
 use base64::prelude::{BASE64_STANDARD, Engine as _};
-use limebase::{
-    cluster::DatabaseName,
-    kv::{KvMode, KvStore, Reply, archive},
-};
+use limebase::kv::{KvMode, KvStore, Reply, archive};
 use object_store::path::Path as ObjectPath;
 use serde_json::{Value, json};
 use tokio::sync::OnceCell;
@@ -30,7 +27,7 @@ struct Catalog {
     prefix: ObjectPath,
     connection: Arc<Connection>,
     backup: bool,
-    allowed: Vec<DatabaseName>,
+    allowed: Vec<String>,
     mounts: Mutex<HashMap<String, Mount>>,
 }
 
@@ -40,7 +37,7 @@ pub(crate) fn router(
     token: String,
     connection: Arc<Connection>,
     backup: bool,
-    allowed: Vec<DatabaseName>,
+    allowed: Vec<String>,
 ) -> Router {
     let catalog = Arc::new(Catalog {
         root,
@@ -71,8 +68,8 @@ pub(crate) fn router(
 }
 
 impl Catalog {
-    fn allows(&self, name: &DatabaseName) -> bool {
-        self.allowed.is_empty() || self.allowed.contains(name)
+    fn allows(&self, name: &str) -> bool {
+        self.allowed.is_empty() || self.allowed.iter().any(|allowed| allowed == name)
     }
 
     async fn resume_disk_uploads(&self) -> anyhow::Result<()> {
@@ -89,36 +86,31 @@ impl Catalog {
                     continue;
                 }
             };
-            let Some(name) = entry.file_name().to_str().and_then(|n| n.parse().ok()) else {
+            let filename = entry.file_name();
+            let Some(name) = filename
+                .to_str()
+                .filter(|n| limebase::is_valid_store_name(n))
+            else {
                 continue;
             };
-            if self.allows(&name)
-                && let Err(error) = self.resume_store(&entry, &name).await
+            if self.allows(name)
+                && let Err(error) = self.resume_store(&entry, name).await
             {
-                eprintln!("KV backup startup for {}: {error:#}", name.as_str());
+                eprintln!("KV backup startup for {name}: {error:#}");
             }
         }
         Ok(())
     }
 
-    async fn resume_store(
-        &self,
-        entry: &std::fs::DirEntry,
-        name: &DatabaseName,
-    ) -> anyhow::Result<()> {
+    async fn resume_store(&self, entry: &std::fs::DirEntry, name: &str) -> anyhow::Result<()> {
         if entry.path().join("CURRENT").try_exists()? {
             self.open("disk", KvMode::Disk, name).await?;
         }
         Ok(())
     }
 
-    async fn open(
-        &self,
-        label: &str,
-        mode: KvMode,
-        name: &DatabaseName,
-    ) -> anyhow::Result<Arc<KvStore>> {
-        let identity = format!("kv/{label}/{}", name.as_str());
+    async fn open(&self, label: &str, mode: KvMode, name: &str) -> anyhow::Result<Arc<KvStore>> {
+        let identity = format!("kv/{label}/{name}");
         let mount = self
             .mounts
             .lock()
@@ -129,12 +121,7 @@ impl Catalog {
         let store = mount
             .get_or_try_init(|| {
                 let archive = self.backup.then(|| {
-                    let prefix = self
-                        .prefix
-                        .clone()
-                        .join("kv")
-                        .join(label)
-                        .join(name.as_str());
+                    let prefix = self.prefix.clone().join("kv").join(label).join(name);
                     self.connection.open(prefix)
                 });
                 archive::open(
@@ -196,13 +183,13 @@ async fn dispatch(
         "memory" => KvMode::Memory,
         _ => return StatusCode::NOT_FOUND.into_response(),
     };
-    let Ok(name) = name.parse::<DatabaseName>() else {
+    if !limebase::is_valid_store_name(&name) {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({"error":"invalid store name"})),
         )
             .into_response();
-    };
+    }
     if !catalog.allows(&name) {
         return StatusCode::NOT_FOUND.into_response();
     }

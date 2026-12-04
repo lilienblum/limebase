@@ -126,7 +126,7 @@ export async function execute(
   } = {},
 ) {
   const base = url.replace(/\/$/, "");
-  const database = options.read ? base + "/replica" : base;
+  const database = options.read ? base + "-replica" : base;
   const response = await fetch(database + "/v1/pipeline", {
     method: "POST",
     redirect: "error",

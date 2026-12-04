@@ -187,7 +187,7 @@ describe("Cold replica reads", () => {
     minimum: string,
   ) {
     const resume = () =>
-      fetch(url + "/replica/v2/pipeline", {
+      fetch(url + "-replica/v2/pipeline", {
         method: "POST",
         headers: {
           authorization: "Bearer " + authToken,
@@ -287,7 +287,7 @@ describe("Cold replica reads", () => {
         const relay = await streamRelay(writerUrl, {
           beforeForward(path) {
             if (path.endsWith("/stream")) throw new Error("stream unavailable");
-            if (path.startsWith("/sql/main/replica/")) forwardedReads++;
+            if (path.startsWith("/sql/main-replica/")) forwardedReads++;
           },
         });
         onTestFinished(() => relay.close());

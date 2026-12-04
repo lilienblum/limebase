@@ -282,7 +282,7 @@ describe.serial("SQL over HTTP", () => {
       const { start } = await workspace("standalone-minimum");
       const server = await start(restricted ? ["--database", "main"] : []);
       const url = server.url;
-      const replica = "/replica";
+      const replica = "-replica";
       const first = await execute(url, "CREATE TABLE marker AS SELECT 1 AS n");
       const open = await execute(url, "BEGIN", {
         read: "replica",
@@ -376,6 +376,7 @@ describe.serial("SQL over HTTP", () => {
       "/sql/missing/v1/pipeline",
       "/main/v1/pipeline",
       "/main-replica/v1/pipeline",
+      "/sql/main/replica/v1/pipeline",
     ]) {
       expect(
         (await fetch(server.origin + path, { method: "POST" })).status,

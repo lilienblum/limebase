@@ -56,12 +56,12 @@ async fn on_demand_native_databases_are_isolated_and_reopen() -> anyhow::Result<
         .await?;
         assert_eq!(response.status(), 404);
         for (mount, replica, id) in [
-            ("/sql/replica", "/sql/replica/replica", 17),
-            ("/sql/notes-replica", "/sql/notes-replica/replica", 23),
-            ("/sql/shops", "/sql/shops/replica", 32),
-            ("/sql/cluster", "/sql/cluster/replica", 44),
-            ("/sql/ready", "/sql/ready/replica", 49),
-            ("/sql/v1", "/sql/v1/replica", 55),
+            ("/sql/replica", "/sql/replica-replica", 17),
+            ("/sql/notes-replica-1", "/sql/notes-replica-1-replica", 23),
+            ("/sql/shops", "/sql/shops-replica", 32),
+            ("/sql/cluster", "/sql/cluster-replica", 44),
+            ("/sql/ready", "/sql/ready-replica", 49),
+            ("/sql/v1", "/sql/v1-replica", 55),
         ] {
             if !restart {
                 sql(
@@ -470,7 +470,7 @@ async fn standalone_replica_is_read_only_and_cannot_consume_a_writer_baton() -> 
     let baton = opened["baton"].as_str().unwrap();
     let commit = json!({"baton":baton,"batch":{"steps":[{"stmt":{"sql":"COMMIT"}}]}});
     assert_eq!(
-        post("/sql/batons/replica", "cursor", commit.clone())
+        post("/sql/batons-replica", "cursor", commit.clone())
             .send()
             .await?
             .status(),
@@ -482,7 +482,7 @@ async fn standalone_replica_is_read_only_and_cannot_consume_a_writer_baton() -> 
         .error_for_status()?;
     assert!(committed.headers().contains_key("x-limebase-commit-id"));
     let reply: Value = post(
-        "/sql/batons/replica",
+        "/sql/batons-replica",
         "pipeline",
         json!({"requests":[
             {"type":"execute","stmt":{"sql":"INSERT INTO events VALUES (2)"}},
@@ -518,6 +518,11 @@ async fn invalid_database_lists_leave_the_previous_mounts_in_place() -> anyhow::
     assert!(
         config
             .set_databases([DatabaseConfig::primary("NOTES", db())])
+            .is_err()
+    );
+    assert!(
+        config
+            .set_databases([DatabaseConfig::primary("notes-replica", db())])
             .is_err()
     );
     assert!(

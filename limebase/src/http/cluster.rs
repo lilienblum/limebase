@@ -217,7 +217,8 @@ impl ClusterSql {
             let mut segments = endpoint.path_segments_mut().expect("HTTP base URL");
             segments.pop_if_empty();
             if mode == SqlEndpoint::Replica {
-                segments.push("replica");
+                let name = self.cluster.database_name().expect("named SQL mount");
+                segments.pop().push(&name.replica_segment());
             }
             segments.extend(path.trim_start_matches('/').split('/'));
         }

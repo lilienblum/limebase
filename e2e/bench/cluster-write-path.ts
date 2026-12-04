@@ -71,7 +71,7 @@ export async function clusterWritePath(
   const reader =
     mode === "two-node-local"
       ? createClient({
-          url: replica + "/replica/",
+          url: replica + "-replica/",
           authToken,
           fetch: (input: Request) =>
             fetch(input, { signal: AbortSignal.timeout(30_000) }),

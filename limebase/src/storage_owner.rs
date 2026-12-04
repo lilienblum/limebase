@@ -10,6 +10,15 @@ use uuid::Uuid;
 
 use crate::{Database, Error, Result};
 
+/// Names safe to use as one URL segment and one local or archive path component.
+pub fn is_valid_store_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 255
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+}
+
 // Named SQL databases share this namespace on disk and in object storage.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) const NAMED_DATABASES: &str = "sql";

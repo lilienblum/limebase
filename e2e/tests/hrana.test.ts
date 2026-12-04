@@ -465,7 +465,7 @@ describe("Hrana SQL sessions", () => {
     expect(transaction.baton).toBeTruthy();
     expect(
       (
-        await hrana(follower + "/replica").pipeline(
+        await hrana(follower + "-replica").pipeline(
           [execute("COMMIT")],
           transaction.baton,
         )

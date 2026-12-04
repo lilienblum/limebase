@@ -183,7 +183,7 @@ impl MountedSql {
         let (sql, replica) = self.authenticated_routes(token)?;
         Ok(Router::new()
             .nest(&name.mount_path(), sql)
-            .nest(&format!("{}/replica", name.mount_path()), replica))
+            .nest(&format!("/sql/{}", name.replica_segment()), replica))
     }
 
     fn authenticated_routes(&self, token: String) -> Result<(Router, Router)> {

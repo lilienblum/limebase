@@ -330,7 +330,7 @@ describe("libSQL client", () => {
     );
 
     const primary = connect(direct);
-    const reader = connect(direct + "/replica/");
+    const reader = connect(direct + "-replica/");
     await primary.batch([createNotes, insert(1, "first")]);
     const tx = await reader.transaction("read");
     expect(await bodies(tx)).toEqual(["first"]);
@@ -372,7 +372,7 @@ describe("libSQL client", () => {
 
     const writer = connect(writerUrl);
     const follower = connect(followerUrl);
-    const replica = connect(followerUrl + "/replica/");
+    const replica = connect(followerUrl + "-replica/");
     await writer.execute(createNotes);
     await eventually(async () => expect(await bodies(replica)).toEqual([]));
     const schemaRevision = await eventually(async () => {

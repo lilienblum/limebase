@@ -63,7 +63,7 @@ describe("Turso serverless SDK", () => {
       ),
     ).toEqual(streamed);
     await expect(client(url).get("SELECT * FROM notes")).rejects.toThrow();
-    const replica = client(name.replace(/\/$/, "/replica/"));
+    const replica = client(origin + "/sql/notes-replica/");
     expect(await replica.get("SELECT count(*) AS n FROM notes")).toMatchObject({
       n: 2,
     });
@@ -177,7 +177,7 @@ describe("Turso serverless SDK", () => {
     await eventually(async () =>
       expect(await appliedRevision(follower)).toBe(tip),
     );
-    const replica = client(follower + "/replica/");
+    const replica = client(follower + "-replica/");
     await writer.stop();
     expect(await replica.get("SELECT body FROM notes")).toMatchObject({
       body: "forwarded",

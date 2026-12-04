@@ -18,6 +18,8 @@ mod archive;
 pub use archive::BackupResult;
 mod authority;
 mod databases;
+#[cfg(feature = "http")]
+pub(crate) use databases::REPLICA_SUFFIX;
 pub(crate) use databases::check_storage_paths;
 mod diagnostics;
 pub use diagnostics::{ArchiveCheckpoint, ClusterDiagnostics, MemberDiagnostics};

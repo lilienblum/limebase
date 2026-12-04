@@ -114,9 +114,10 @@ enum Command {
 
 #[derive(clap::Args)]
 struct Serve {
-    /// Restrict SQL and KV service to these names. Omit to open stores on demand.
-    #[arg(long = "database", value_name = "NAME")]
-    databases: Vec<DatabaseName>,
+    /// Restrict SQL and KV service to these names. Names ending in -replica select KV only.
+    /// Omit to open stores on demand.
+    #[arg(long = "database", value_name = "NAME", value_parser = store_name)]
+    databases: Vec<String>,
     /// Address and port to bind. Repeat for multiple listeners. Use :PORT for all IPv4 interfaces.
     #[arg(long, default_value = "127.0.0.1:8080")]
     listen: Vec<String>,
@@ -277,6 +278,14 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+fn store_name(name: &str) -> Result<String> {
+    ensure!(
+        limebase::is_valid_store_name(name),
+        "store names must be 1–255 lowercase ASCII letters, digits, hyphens or underscores"
+    );
+    Ok(name.to_owned())
+}
+
 impl Serve {
     async fn router(self) -> Result<axum::Router> {
         #[cfg(feature = "s3")]
@@ -330,8 +339,22 @@ impl Serve {
             );
         }
         if !on_demand {
-            let mut databases = Vec::with_capacity(self.databases.len());
-            for name in self.databases {
+            // A KV-only allowlist serves no SQL mounts or peer routes.
+            let sql_names: Vec<DatabaseName> = self
+                .databases
+                .iter()
+                .filter_map(|n| n.parse().ok())
+                .collect();
+            if sql_names.is_empty() {
+                let kv =
+                    kv.context("a replica needs at least one SQL database in its allowlist")?;
+                return Ok(kv.route(
+                    "/ready",
+                    axum::routing::get(|| async { axum::http::StatusCode::NO_CONTENT }),
+                ));
+            }
+            let mut databases = Vec::with_capacity(sql_names.len());
+            for name in sql_names {
                 let db = if replicated {
                     connection.open(name.storage_prefix(&prefix))
                 } else {

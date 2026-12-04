@@ -30,7 +30,8 @@ describe("On-demand named databases", () => {
     const headers = { authorization: "Bearer " + authToken };
     for (const [path, init, status] of [
       ["absent/v1/pipeline", { method: "POST" }, 401],
-      ["absent/replica/v1/pipeline", { method: "POST" }, 401],
+      ["absent-replica/v1/pipeline", { method: "POST" }, 401],
+      ["absent/replica/v1/pipeline", { method: "POST", headers }, 404],
       ["absent/ready", {}, 404],
       ["absent/cluster/v1/diagnostics", { headers }, 404],
       ["absent/unknown", { method: "POST", headers }, 404],
@@ -59,6 +60,7 @@ describe("On-demand named databases", () => {
     ]) {
       await execute(url, `CREATE TABLE notes AS SELECT '${value}' AS body`);
       await expectNotes(url, [value]);
+      await expectNotes(url + "-replica", [value]);
     }
     await expect(
       execute(tenant, "DELETE FROM notes", { read: "replica" }),
@@ -67,6 +69,7 @@ describe("On-demand named databases", () => {
       read: "replica",
     });
     expect(read.result.rows).toEqual([[{ type: "text", value: "tenant" }]]);
+    expect(existsSync(join(dir, "sql", "org_27-x-replica"))).toBe(false);
     expect(
       (
         await fetch(server.origin + "/org_27-x-replica/v1/pipeline", {
