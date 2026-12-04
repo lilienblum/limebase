@@ -59,20 +59,23 @@ const dbReplica = connect({
 
 Set `LIMEBASE_URL` to the server URL ending in `/sql/main/` and `LIMEBASE_URL_REPLICA` to the replica server URL ending in `/sql/main/replica/`. Every database has a name. Use `/sql/<name>/` for primary access and `/sql/<name>/replica/` for read-only queries that can lag.
 
-For KV, install `@upstash/redis` and point the stock client at the primary. Choose `/kv/disk/sessions/` for local durability or `/kv/memory/sessions/` for memory-speed acknowledgments. Each URL identifies a separate store. Clients using the same URL share its keys.
+For KV, use Unstorage with its Upstash HTTP driver. Install `unstorage@1.17.6` and `@upstash/redis`. Choose `/kv/disk/sessions/` for local durability or `/kv/memory/sessions/` for an in-memory store. Clients using the same URL share its keys. [Unstorage driver](https://unstorage.unjs.io/drivers/upstash)
 
 ```ts
-import { Redis } from "@upstash/redis";
+import { createStorage } from "unstorage";
+import upstashDriver from "unstorage/drivers/upstash";
 
-const sessions = new Redis({
-  url: "http://localhost:8080/kv/disk/sessions/",
-  token: process.env.LIMEBASE_AUTH_TOKEN!,
+const sessions = createStorage({
+  driver: upstashDriver({
+    url: "http://localhost:8080/kv/disk/sessions/",
+    token: process.env.LIMEBASE_AUTH_TOKEN!,
+  }),
 });
-await sessions.set("session:42", { user: "alice" }, { ex: 60 });
-console.log(await sessions.get("session:42"));
+await sessions.setItem("session:42", { user: "alice" }, { ttl: 60 });
+console.log(await sessions.getItem("session:42"));
 ```
 
-Limebase KV supports `GET`, `SET` (with optional `EX` or `PX`), `DEL`, and `EXPIRE`. The stock client can use its default automatic pipelining. Each command commits independently. [KV HTTP API](docs/kv.md)
+Use `hasItem` to check a key and `removeItem` to delete it. TTLs are in seconds. [Supported methods and HTTP commands](docs/kv.md)
 
 ## What happens when a server goes down?
 
@@ -161,9 +164,9 @@ One trial on an Apple M1 Pro measured the release build of commit `741215c` usin
 
 During sustained writes, the largest sampled gap between local and confirmed sequences was 72 operations on disk and 1,243,612 in memory. After load stopped, the client observed full archive catch-up in 104 ms and 16,439 ms respectively. RocksDB's cumulative compaction output increased by 4.5 MB on disk and 1.43 GB in memory between the first and last samples. One pipeline can include several synchronous disk flushes, so disk latency includes time waiting for earlier commands. [Limebase raw results and five-second samples](docs/benchmarks/kv.jsonl) · [Redis raw results](docs/benchmarks/redis.jsonl)
 
-The KV benchmark uses 16 concurrent operations from one stock client over loopback. Each key is 16 ASCII bytes and each value is 1,024 bytes. Inserts create 8,192 distinct keys. Overwrites and the two mixed workloads rotate through 4,096 existing keys. Each mixed workload runs 8,192 commands, with GET and SET in the stated proportions. Deletes remove all 8,192 inserted keys and check the count. A final 60-second SET run samples compaction bytes and the confirmed archive sequence every five seconds. Latency measures a client call through its verified response, including time spent waiting for a pipeline.
+The KV benchmark uses 16 concurrent operations from one stock client over loopback. Each key is 16 ASCII bytes and each value is 1,024 bytes. Inserts create 8,192 distinct keys. Overwrites and the two mixed workloads rotate through 4,096 existing keys. Each mixed workload runs 8,192 commands, with GET and SET in the stated proportions. Deletes remove all 8,192 inserted keys with `UNLINK`. The harness verifies their absence after the timed interval. A final 60-second SET run samples compaction bytes and the confirmed archive sequence every five seconds. Latency measures a client call through its verified response, including time spent waiting for a pipeline.
 
-Limebase runs the release server with authenticated encryption, 4 MiB RocksDB write buffers, compression disabled, and background backup to a local filesystem archive. The stock `@upstash/redis` 1.41.1 client uses its default HTTP encoding and automatic pipelining. Disk mode synchronizes the WAL before acknowledging. Memory mode uses RocksDB's in-memory environment. Redis 8.2.3 runs natively on the same host with password authentication, RDB snapshots and AOF disabled, no encryption or backup, and Bun’s native Redis client over RESP. Each row compares end-to-end client paths.
+Limebase runs the release server with authenticated encryption, 4 MiB RocksDB write buffers, compression disabled, and background backup to a local filesystem archive. Unstorage 1.17.6 uses its stock Upstash driver with `@upstash/redis` 1.41.1, default HTTP encoding, and automatic pipelining. Disk mode synchronizes the WAL before acknowledging. Memory mode uses RocksDB's in-memory environment. Redis 8.2.3 runs natively on the same host with password authentication, RDB snapshots and AOF disabled, no encryption or backup, and Bun’s native Redis client over RESP. Each row compares end-to-end client paths.
 
 ```sh
 mise exec -- cargo build --locked --release -p limebase-server

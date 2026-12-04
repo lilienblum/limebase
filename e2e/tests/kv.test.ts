@@ -2,6 +2,8 @@ import { withArchive } from "../helpers/archive-fixture";
 import { eventually } from "../helpers/workspace";
 import { expect, test } from "bun:test";
 import { createClient } from "@libsql/client";
+import { createStorage } from "unstorage";
+import upstashDriver from "unstorage/drivers/upstash";
 import { Redis } from "@upstash/redis";
 import { join } from "node:path";
 import { authToken, buildTestServer, workspace } from "../helpers/fixtures";
@@ -53,9 +55,9 @@ test("default Upstash pipelines share a named store and respect expiry and durab
   await disk.set("expired", "v", { px: 5 });
   await Bun.sleep(20);
   expect(await disk.get("expired")).toBeNull();
-  expect(await disk.del("expired", "absent", "b", "b")).toBe(1);
-  expect(await disk.expire("absent", 1)).toBe(0);
-  expect(await disk.expire("a", 0)).toBe(1);
+  expect(await disk.unlink("expired", "absent", "b", "b")).toBe(1);
+  expect(await disk.exists("absent")).toBe(0);
+  expect(await disk.unlink("a")).toBe(1);
   expect(await disk.get("a")).toBeNull();
   await expect(disk.incr("count")).rejects.toThrow();
   await expect(disk.set("x", "a", { nx: true })).rejects.toThrow();
@@ -72,6 +74,34 @@ test("default Upstash pipelines share a named store and respect expiry and durab
   expect(await client("disk").get("short")).toBe("forever");
   expect(await client("memory").get("a")).toBeNull();
 }, 60_000);
+
+test("Unstorage can set, read, expire and remove named KV items", async () => {
+  const { start, root } = await workspace("kv-unstorage");
+  const server = await start(["--dir", root]);
+  for (const mode of ["disk", "memory"]) {
+    const storage = createStorage({
+      driver: upstashDriver({
+        url: server.origin + "/kv/" + mode + "/sessions/",
+        token: authToken,
+      }),
+    });
+    expect(await storage.hasItem("session:42")).toBe(false);
+    expect(await storage.getItem("session:42")).toBeNull();
+    const value = { user: "alice" };
+    await storage.setItem("session:42", value, { ttl: 1 });
+    expect(await storage.getItem("session:42")).toEqual(value);
+    expect(await storage.hasItem("session:42")).toBe(true);
+    await eventually(async () =>
+      expect(await storage.hasItem("session:42")).toBe(false),
+    );
+    expect(await storage.getItem("session:42")).toBeNull();
+    await storage.setItem("session:42", value);
+    await storage.removeItem("session:42");
+    await storage.removeItem("session:42");
+    expect(await storage.getItem("session:42")).toBeNull();
+    await storage.dispose();
+  }
+});
 
 test("RustFS recovery follows the confirmed position across a bucket outage", async () => {
   await withArchive(async (env, bucket) => {

@@ -1,5 +1,6 @@
 // Run from the repository root after building the release server.
-import { Redis } from "@upstash/redis";
+import { createStorage } from "unstorage";
+import upstashDriver from "unstorage/drivers/upstash";
 import { RedisClient } from "bun";
 import { strict as assert } from "node:assert";
 import { cpus } from "node:os";
@@ -19,9 +20,9 @@ type Workload =
 
 async function run(
   client: {
-    set(k: string, v: string): Promise<unknown>;
-    get(k: string): Promise<unknown>;
-    del(k: string): Promise<unknown>;
+    setItem(k: string, v: string): Promise<unknown>;
+    getItem(k: string): Promise<unknown>;
+    removeItem(k: string): Promise<unknown>;
   },
   engine: string,
   sample?: () => Promise<object>,
@@ -51,13 +52,13 @@ async function run(
           workload === "delete" || workload === "insert" ? i : i % keys,
         );
         const t = performance.now();
-        if (workload === "delete") assert.equal(await client.del(k), 1);
+        if (workload === "delete") await client.removeItem(k);
         else if (
           (workload === "read90" && i % 10 !== 0) ||
           (workload === "write90" && i % 10 === 0)
         )
-          assert.equal(await client.get(k), value);
-        else assert.equal(await client.set(k, value), "OK");
+          assert.equal(await client.getItem(k), value);
+        else await client.setItem(k, value);
         const micros = Math.ceil((performance.now() - t) * 1000);
         histogram.set(micros, (histogram.get(micros) ?? 0) + 1);
       }
@@ -81,6 +82,16 @@ async function run(
       clearInterval(timer);
     }
     const elapsed = performance.now() - start;
+    if (workload === "delete") {
+      // Unstorage resolves deletes with void. Verify absence outside the timed interval.
+      for (let i = 0; i < operations; i += concurrency) {
+        await Promise.all(
+          Array.from({ length: concurrency }, async (_, j) => {
+            assert.equal(await client.getItem(key(i + j)), null);
+          }),
+        );
+      }
+    }
     await Promise.all(observations);
     if (sample && workload === "sustained")
       samples.push({ offsetMs: Math.round(elapsed), ...(await sample()) });
@@ -132,7 +143,14 @@ if (process.env.REDIS_URL) {
         persistence: await redis.send("CONFIG", ["GET", "save", "appendonly"]),
       }),
     );
-    await run(redis, "redis");
+    await run(
+      {
+        getItem: (k) => redis.get(k),
+        setItem: (k, v) => redis.set(k, v),
+        removeItem: (k) => redis.send("UNLINK", [k]),
+      },
+      "redis",
+    );
   } finally {
     redis.close();
   }
@@ -147,9 +165,11 @@ if (process.env.REDIS_URL) {
   const archive = join(fixture.root, "backup");
   const server = await fixture.start(["--dir", root, "--archive-dir", archive]);
   for (const mode of ["disk", "memory"]) {
-    const client = new Redis({
-      url: server.origin + "/kv/" + mode + "/bench/",
-      token: authToken,
+    const client = createStorage({
+      driver: upstashDriver({
+        url: server.origin + "/kv/" + mode + "/bench/",
+        token: authToken,
+      }),
     });
     const progress = async () => {
       const response = await fetch(

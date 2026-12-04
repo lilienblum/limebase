@@ -237,7 +237,7 @@ impl KvStore {
                 )?;
                 Ok(Reply::Ok)
             }
-            (b"DEL", keys) if !keys.is_empty() => {
+            (b"UNLINK", keys) if !keys.is_empty() => {
                 let mut batch = WriteBatch::default();
                 let mut seen = HashSet::new();
                 for key in keys {
@@ -254,25 +254,16 @@ impl KvStore {
                 }
                 Ok(Reply::Count(count as i64))
             }
-            (b"EXPIRE", [key, seconds]) => {
-                let seconds = integer(seconds)?;
-                let expiry = deadline(now, seconds, 1000)?;
-                let key = key_hash(key);
-                let Some(value) = self.read(key.as_ref(), now)? else {
-                    return Ok(Reply::Count(0));
-                };
-                if seconds <= 0 {
-                    self.db.delete_opt(key.as_ref(), &self.options)?;
-                } else {
-                    self.db.put_opt(
-                        key.as_ref(),
-                        self.codec.encode(key.as_ref(), expiry, &value)?,
-                        &self.options,
-                    )?;
+            (b"EXISTS", keys) if !keys.is_empty() => {
+                let mut count = 0;
+                for key in keys {
+                    if self.read(key_hash(key).as_ref(), now)?.is_some() {
+                        count += 1;
+                    }
                 }
-                Ok(Reply::Count(1))
+                Ok(Reply::Count(count))
             }
-            (b"GET" | b"SET" | b"DEL" | b"EXPIRE", _) => {
+            (b"GET" | b"SET" | b"UNLINK" | b"EXISTS", _) => {
                 bail!("ERR wrong number of arguments or unsupported options")
             }
             _ => bail!("ERR unsupported command"),
@@ -319,7 +310,7 @@ mod tests {
         let temp = tempfile::tempdir()?;
         let db = KvStore::open(KvMode::Memory, temp.path(), [2; 32], "kv/memory/test")?;
         assert_eq!(command(&db, &["get", "k"])?, Reply::Value(None));
-        assert_eq!(command(&db, &["expire", "k", "33"])?, Reply::Count(0));
+        assert_eq!(command(&db, &["exists", "k"])?, Reply::Count(0));
         command(&db, &["set", "k", "old", "px", "1"])?;
         command(&db, &["set", "k", "new"])?;
         command(&db, &["set", "stale", "old", "px", "1"])?;
@@ -330,15 +321,20 @@ mod tests {
         assert!(db.db.get(stale_index.as_ref())?.is_none());
         command(&db, &["set", "l", "v", "ex", "99"])?;
         assert_eq!(
-            command(&db, &["del", "l", "k", "l", "missing"])?,
+            command(&db, &["exists", "l", "l", "missing"])?,
+            Reply::Count(2)
+        );
+        assert_eq!(
+            command(&db, &["unlink", "l", "k", "l", "missing"])?,
             Reply::Count(2)
         );
         command(&db, &["set", "x", "v"])?;
-        assert_eq!(command(&db, &["expire", "x", "-1"])?, Reply::Count(1));
-        assert_eq!(command(&db, &["del", "x"])?, Reply::Count(0));
+        assert_eq!(command(&db, &["unlink", "x"])?, Reply::Count(1));
+        assert_eq!(command(&db, &["unlink", "x"])?, Reply::Count(0));
         for args in [
             &["set", "x", "v", "nx"][..],
-            &["expire", "x", "30", "xx"],
+            &["expire", "x", "30"],
+            &["del", "x"],
             &["set", "k", "v", "px", "0"],
             &["hget", "k", "field"],
         ] {
@@ -401,7 +397,7 @@ mod tests {
                 }
             }
             command(&db, &["set", "new", "after"])?;
-            command(&db, &["del", "other", "new"])?;
+            command(&db, &["unlink", "other", "new"])?;
             command(&db, &["set", "new", "latest"])?;
             let (end, wal) = db.wal_since(seq)?.unwrap();
             let restored = KvStore::from_checkpoint(
