@@ -119,7 +119,7 @@ export async function workspace(
       const origin = await ready.promise;
       return {
         origin,
-        url: `${origin}/${testDatabase}`,
+        url: `${origin}/sql/${testDatabase}`,
         stop,
         signal: (signal: NodeJS.Signals) => child.kill(signal),
       };

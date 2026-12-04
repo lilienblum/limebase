@@ -5,6 +5,7 @@ export function meteredBucket(endpoint: string) {
     available: true,
     blockedPrefix: "",
     deniedPrefixRequests: 0,
+    beforeRequest: undefined as ((key: string) => Promise<void>) | undefined,
   };
   const proxy = Bun.serve({
     hostname: "127.0.0.1",
@@ -15,6 +16,7 @@ export function meteredBucket(endpoint: string) {
       const key =
         url.searchParams.get("prefix") ??
         url.pathname.split("/").slice(2).join("/");
+      await access.beforeRequest?.(key);
       if (access.blockedPrefix && key.startsWith(access.blockedPrefix)) {
         access.deniedPrefixRequests++;
         return new Response(null, { status: 403 });

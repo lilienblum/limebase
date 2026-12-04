@@ -56,11 +56,12 @@ async fn on_demand_native_databases_are_isolated_and_reopen() -> anyhow::Result<
         .await?;
         assert_eq!(response.status(), 404);
         for (mount, replica, id) in [
-            ("/replica", "/replica-replica", 17),
-            ("/shops", "/shops-replica", 32),
-            ("/cluster", "/cluster-replica", 44),
-            ("/ready", "/ready-replica", 49),
-            ("/v1", "/v1-replica", 55),
+            ("/sql/replica", "/sql/replica-replica", 17),
+            ("/sql/notes-replica-1", "/sql/notes-replica-1-replica", 23),
+            ("/sql/shops", "/sql/shops-replica", 32),
+            ("/sql/cluster", "/sql/cluster-replica", 44),
+            ("/sql/ready", "/sql/ready-replica", 49),
+            ("/sql/v1", "/sql/v1-replica", 55),
         ] {
             if !restart {
                 sql(
@@ -79,7 +80,7 @@ async fn on_demand_native_databases_are_isolated_and_reopen() -> anyhow::Result<
             let result = sql(&mut router, replica, "SELECT id FROM items").await?;
             assert_eq!(result["rows"][0][0]["value"], id.to_string());
         }
-        let name = disk.path().join(".limebase-databases/shops");
+        let name = disk.path().join("sql/shops");
         assert!(name.join("data/main.db").is_file());
         assert!(!disk.path().join("data").exists());
     }
@@ -162,7 +163,7 @@ async fn replacing_named_mounts_preserves_client_auth_logging_and_peer_settings(
     let service = Limebase::open(config).await?;
     let server = tokio::spawn(axum::serve(listener, service.router()).into_future());
     let client = Client::new();
-    let status = |name: &str| client.get(format!("{base}/{name}/cluster/v1/status"));
+    let status = |name: &str| client.get(format!("{base}/sql/{name}/cluster/v1/status"));
     assert_eq!(
         status("old")
             .bearer_auth("mount-peers")
@@ -178,10 +179,10 @@ async fn replacing_named_mounts_preserves_client_auth_logging_and_peer_settings(
         .error_for_status()?
         .json()
         .await?;
-    assert_eq!(status["node"], format!("{base}/healthy/"));
+    assert_eq!(status["node"], format!("{base}/sql/healthy/"));
     let sql = || {
         client
-            .post(format!("{base}/healthy/v1/pipeline"))
+            .post(format!("{base}/sql/healthy/v1/pipeline"))
             .json(&json!({"requests":[{"type":"execute","stmt":{"sql":"SELECT 42"}}]}))
     };
     assert_eq!(sql().send().await?.status(), 401);
@@ -247,7 +248,7 @@ async fn axum_mount_preserves_host_routes_and_database_names() -> anyhow::Result
             .await?,
         "host is up"
     );
-    let reply = query(addr, "/tenant/storage/notes").await?;
+    let reply = query(addr, "/tenant/storage/sql/notes").await?;
     assert_eq!(
         reply["results"][0]["response"]["result"]["rows"][0][0]["value"],
         "42"
@@ -291,7 +292,7 @@ async fn hyper_host_serves_its_own_route_and_forwards_sql() -> anyhow::Result<()
             .await?,
         "ready"
     );
-    let reply = query(addr, "/notes").await?;
+    let reply = query(addr, "/sql/notes").await?;
     assert_eq!(
         reply["results"][0]["response"]["result"]["rows"][0][0]["value"],
         "42"
@@ -374,7 +375,7 @@ async fn named_sql_uses_the_configured_authority() -> anyhow::Result<()> {
     let app = Router::new().nest("/app", service.router());
     let server = tokio::spawn(axum::serve(listener, app).into_future());
     let client = Client::new();
-    let base = format!("http://{addr}/app/notes");
+    let base = format!("http://{addr}/app/sql/notes");
     for old in ["push", "pull"] {
         assert_eq!(
             client
@@ -460,7 +461,7 @@ async fn standalone_replica_is_read_only_and_cannot_consume_a_writer_baton() -> 
         {"type":"execute","stmt":{"sql":"BEGIN"}},
         {"type":"execute","stmt":{"sql":"INSERT INTO events VALUES (1)"}}
     ]});
-    let opened: Value = post("/batons", "pipeline", begin)
+    let opened: Value = post("/sql/batons", "pipeline", begin)
         .send()
         .await?
         .error_for_status()?
@@ -469,19 +470,19 @@ async fn standalone_replica_is_read_only_and_cannot_consume_a_writer_baton() -> 
     let baton = opened["baton"].as_str().unwrap();
     let commit = json!({"baton":baton,"batch":{"steps":[{"stmt":{"sql":"COMMIT"}}]}});
     assert_eq!(
-        post("/batons-replica", "cursor", commit.clone())
+        post("/sql/batons-replica", "cursor", commit.clone())
             .send()
             .await?
             .status(),
         400
     );
-    let committed = post("/batons", "cursor", commit)
+    let committed = post("/sql/batons", "cursor", commit)
         .send()
         .await?
         .error_for_status()?;
     assert!(committed.headers().contains_key("x-limebase-commit-id"));
     let reply: Value = post(
-        "/batons-replica",
+        "/sql/batons-replica",
         "pipeline",
         json!({"requests":[
             {"type":"execute","stmt":{"sql":"INSERT INTO events VALUES (2)"}},
@@ -516,6 +517,11 @@ async fn invalid_database_lists_leave_the_previous_mounts_in_place() -> anyhow::
     );
     assert!(
         config
+            .set_databases([DatabaseConfig::primary("NOTES", db())])
+            .is_err()
+    );
+    assert!(
+        config
             .set_databases([DatabaseConfig::primary("notes-replica", db())])
             .is_err()
     );
@@ -532,11 +538,11 @@ async fn invalid_database_lists_leave_the_previous_mounts_in_place() -> anyhow::
     let addr = listener.local_addr()?;
     let server = tokio::spawn(axum::serve(listener, service.router()).into_future());
     assert_eq!(
-        query(addr, "/notes").await?["results"][0]["response"]["result"]["rows"][0][0]["value"],
+        query(addr, "/sql/notes").await?["results"][0]["response"]["result"]["rows"][0][0]["value"],
         "42"
     );
     assert_eq!(
-        reqwest::get(format!("http://{addr}/duplicate/ready"))
+        reqwest::get(format!("http://{addr}/sql/duplicate/ready"))
             .await?
             .status(),
         404
@@ -601,6 +607,24 @@ async fn native_transactions_use_the_named_primary_and_read_only_replica() -> an
     .await?;
     let replica_server =
         tokio::spawn(axum::serve(replica_listener, replica.router()).into_future());
+
+    let empty = timeout(Duration::from_secs(10), async {
+        loop {
+            if let Ok(tx) = replica.begin("notes").await {
+                break tx;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    assert_eq!(empty.run("SELECT 1", ()).await?.rows()[0].get::<i64>(0)?, 1);
+    assert!(
+        empty
+            .execute("CREATE TABLE forbidden(x)", ())
+            .await
+            .is_err()
+    );
+    drop(empty);
 
     let tx = primary.begin("notes").await?;
     tx.execute("CREATE TABLE notes(body TEXT)", ()).await?;

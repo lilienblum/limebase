@@ -174,6 +174,7 @@ fn validate(
         "replica reports that it accepts writes"
     );
     if status.write_ready
+        || status.local_ready
         || status.applied_revision.is_some()
         || status.archived_revision.is_some()
         || status.archive_read_revision.is_some()

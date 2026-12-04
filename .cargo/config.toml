@@ -2,3 +2,9 @@
 # CPUs without these instructions continue to use their portable implementation.
 [target.'cfg(all(target_arch = "aarch64", any(target_os = "linux", target_os = "macos")))']
 rustflags = ["--cfg", "aes_armv8", "--cfg", "polyval_armv8"]
+
+# The bundled RocksDB CMake build probes F_FULLFSYNC on Darwin. Its Cargo
+# build skips that probe; enable the same disk-cache flush for sync WAL writes.
+[env]
+CXXFLAGS_aarch64_apple_darwin = "-DHAVE_FULLFSYNC"
+CXXFLAGS_x86_64_apple_darwin = "-DHAVE_FULLFSYNC"

@@ -7,8 +7,6 @@ use sha2::Sha256;
 use std::fs::File;
 
 mod cold;
-#[cfg(feature = "http")]
-pub(super) use cold::verified_read_peer;
 pub(super) use cold::{ColdReads, open_read};
 
 pub(super) const ROLE_FILE: &str = ".limebase-fixed-role";
@@ -63,6 +61,8 @@ fn open_disk_with_control(
         .context("fixed database directory is already in use")?;
     Database::check_node_directory(directory)?;
     let (fresh, authority) = authority::open(directory, archive, name, writer, control)?;
+    // The control store is already rooted at this database. Its fixed records
+    // live directly under control/; their signatures bind the archive prefix.
     let mut db = Database::new_local(
         Arc::new(crate::open_local_store(directory.join("control"))?),
         archive.prefix.clone(),
@@ -85,7 +85,7 @@ pub(super) async fn activate_restored(
     );
     archive::immutable(
         metadata,
-        &metadata.prefix.clone().join("fixed-initialized"),
+        &"fixed-initialized".into(),
         archive::fixed_identity(metadata, owner, name.map(DatabaseName::as_str)),
     )
     .await
@@ -195,7 +195,7 @@ pub(super) async fn bind_primary_archive(
     owner: Uuid,
     name: Option<&str>,
 ) -> Result<()> {
-    let intent = metadata.prefix.clone().join("native-bootstrap");
+    let intent = "native-bootstrap".into();
     let proof = archive::fixed_identity(metadata, owner, name);
     if let Some(existing) = crate::archive_reader::get_small(metadata, &intent).await? {
         ensure!(existing == proof, "native writer bootstrap changed");
