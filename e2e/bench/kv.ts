@@ -27,6 +27,7 @@ async function run(
   engine: string,
   sample?: () => Promise<object>,
 ) {
+  let stopped = 0;
   for (const workload of [
     "insert",
     "overwrite",
@@ -81,7 +82,8 @@ async function run(
     } finally {
       clearInterval(timer);
     }
-    const elapsed = performance.now() - start;
+    stopped = performance.now();
+    const elapsed = stopped - start;
     if (workload === "delete") {
       // Unstorage resolves deletes with void. Verify absence outside the timed interval.
       for (let i = 0; i < operations; i += concurrency) {
@@ -111,6 +113,7 @@ async function run(
       }),
     );
   }
+  return stopped;
 }
 
 console.log(
@@ -183,21 +186,23 @@ if (process.env.REDIS_URL) {
         compacted_bytes: number;
       }>;
     };
-    await run(client, mode, progress);
-    const start = performance.now();
+    const stopped = await run(client, mode, progress);
     for (;;) {
       const status = await progress();
       if (status.sequence === status.confirmed_sequence) {
         console.log(
           JSON.stringify({
             engine: mode,
-            catchupMs: Math.round(performance.now() - start),
+            catchupMs: Math.round(performance.now() - stopped),
             ...status,
           }),
         );
         break;
       }
-      assert(performance.now() - start < 180_000, "archive failed to catch up");
+      assert(
+        performance.now() - stopped < 180_000,
+        "archive failed to catch up",
+      );
       await Bun.sleep(100);
     }
   }

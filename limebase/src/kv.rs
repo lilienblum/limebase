@@ -9,7 +9,7 @@ use ring::{
 };
 use rocksdb::{DB, Env, Options, WriteBatch, WriteOptions, compaction_filter::Decision};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     path::Path,
     sync::{
         Arc, Mutex,
@@ -189,20 +189,36 @@ impl KvStore {
         self.confirmed_sequence.load(Ordering::Acquire)
     }
 
-    fn read(&self, key: &[u8], now: i64) -> Result<Option<Vec<u8>>> {
+    fn read_live<T>(&self, key: &[u8], now: i64, f: impl FnOnce(&[u8]) -> T) -> Result<Option<T>> {
         let Some(mut record) = self.db.get(key)? else {
             return Ok(None);
         };
         let (deadline, value) = self.codec.decode(key, &mut record)?;
-        Ok((deadline == 0 || deadline > now).then(|| value.to_vec()))
+        Ok((deadline == 0 || deadline > now).then(|| f(value)))
+    }
+
+    fn contains_live(&self, key: &[u8], now: i64) -> Result<bool> {
+        Ok(self.read_live(key, now, |_| ())?.is_some())
     }
 
     pub fn command(&self, args: &[Vec<u8>]) -> Result<Reply> {
         let (cmd, rest) = args.split_first().context("ERR empty command")?;
         let cmd = cmd.to_ascii_uppercase();
         let key_hash = |k: &[u8]| hmac::sign(&self.codec.index, k);
-        if let (b"GET", [key]) = (cmd.as_slice(), rest) {
-            return Ok(Reply::Value(self.read(key_hash(key).as_ref(), now_ms()?)?));
+        match (cmd.as_slice(), rest) {
+            (b"GET", [key]) => {
+                return Ok(Reply::Value(self.read_live(
+                    key_hash(key).as_ref(),
+                    now_ms()?,
+                    <[u8]>::to_vec,
+                )?));
+            }
+            (b"EXISTS", [key]) => {
+                return Ok(Reply::Count(i64::from(
+                    self.contains_live(key_hash(key).as_ref(), now_ms()?)?,
+                )));
+            }
+            _ => {}
         }
         let _guard = self
             .writer
@@ -243,7 +259,7 @@ impl KvStore {
                 for key in keys {
                     if seen.insert(key) {
                         let key = key_hash(key);
-                        if self.read(key.as_ref(), now)?.is_some() {
+                        if self.contains_live(key.as_ref(), now)? {
                             batch.delete(key.as_ref());
                         }
                     }
@@ -255,10 +271,17 @@ impl KvStore {
                 Ok(Reply::Count(count as i64))
             }
             (b"EXISTS", keys) if !keys.is_empty() => {
-                let mut count = 0;
+                let mut occurrences = HashMap::new();
                 for key in keys {
-                    if self.read(key_hash(key).as_ref(), now)?.is_some() {
-                        count += 1;
+                    *occurrences.entry(key).or_insert(0) += 1;
+                }
+                let mut count = 0;
+                for (key, times) in occurrences {
+                    if self
+                        .read_live(key_hash(key).as_ref(), now, |_| ())?
+                        .is_some()
+                    {
+                        count += times;
                     }
                 }
                 Ok(Reply::Count(count))
