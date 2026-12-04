@@ -280,7 +280,7 @@ impl Batch {
     pub async fn execute(self, engine: &Engine, session: &mut Session) -> p::BatchResult {
         self.try_execute(engine, session)
             .await
-            .unwrap_or_else(super::ordered::FailedCommit::into_step_result)
+            .unwrap_or_else(|failure| failure.into_step_result())
     }
 
     // A staged member may have committed even if its provisional results have
@@ -290,7 +290,7 @@ impl Batch {
         self,
         engine: &Engine,
         session: &mut Session,
-    ) -> Result<p::BatchResult, super::ordered::FailedCommit> {
+    ) -> Result<p::BatchResult, Box<super::ordered::FailedCommit>> {
         let steps = if let Some(queue) = &engine.ordered_batches
             && session.autocommit()
             && !session.foreign_keys
@@ -304,7 +304,7 @@ impl Batch {
                     }
                     return Ok(result);
                 }
-                super::ordered::Outcome::Unconfirmed(failure) => return Err(failure),
+                super::ordered::Outcome::Unconfirmed(failure) => return Err(Box::new(failure)),
                 super::ordered::Outcome::Direct(batch) => batch.into_steps(engine, session).await,
                 super::ordered::Outcome::Busy(batch) => batch.steps(BatchAdmission::Busy),
             }

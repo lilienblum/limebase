@@ -3,7 +3,7 @@ bun = "1.4.5"
 node = "26"
 hk = "2.15.0"
 sqlite = "3.54.1"
-rust = { version = "1.95.0", profile = "minimal", components = "rustfmt,clippy" }
+rust = { version = "1.100.1", profile = "minimal", components = "rustfmt,clippy" }
 
 [tasks.test]
 description = "Run formatting, lint, type, and test checks, including RustFS"
