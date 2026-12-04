@@ -2,7 +2,7 @@
 use std::collections::{HashMap, VecDeque};
 
 use bytes::Bytes;
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use object_store::path::Path;
 use prost::Message;
 use sha2::{Digest, Sha256};

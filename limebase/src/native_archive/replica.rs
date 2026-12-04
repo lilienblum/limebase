@@ -4,6 +4,7 @@
 //! ongoing queries, including queries holding a transaction across requests.
 use super::{DATABASE_FILE, LOG_FILE, MAX_MANIFEST, MAX_REPLAY, NativeArchive, NativeTip, Receipt};
 use anyhow::{Context, Result, ensure};
+use digest_io::IoWrapper;
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
@@ -271,10 +272,10 @@ impl NativeReplica {
                 fs::copy(&image, &staged_image)?;
             }
             let mut image = File::options().read(true).write(true).open(staged_image)?;
-            let mut digest = Sha256::new();
+            let mut digest = IoWrapper(Sha256::new());
             std::io::copy(&mut image, &mut digest)?;
             ensure!(
-                <[u8; 32]>::from(digest.finalize()) == tip.manifest.checkpoint_digest,
+                <[u8; 32]>::from(digest.0.finalize()) == tip.manifest.checkpoint_digest,
                 "replica checkpoint digest differs from its signed manifest"
             );
             image.sync_all()?;

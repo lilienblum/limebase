@@ -1,7 +1,7 @@
 //! Crash-durable disk role and replica admission state.
 use super::{Control, Database, DatabaseName, Url, Uuid, fixed::ROLE_FILE};
 use anyhow::{Context, Result, ensure};
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use std::{

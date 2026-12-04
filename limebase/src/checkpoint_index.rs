@@ -2,7 +2,7 @@
 //! its receipt matches a physical checkpoint in the canonical numbered log.
 
 use bytes::Bytes;
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use object_store::{ObjectStore, PutMode, UpdateVersion, path::Path};
 use prost::Message;
 #[cfg(not(target_arch = "wasm32"))]
@@ -189,7 +189,10 @@ impl CheckpointIndex {
         std::fs::create_dir_all(dir).ok()?;
         let files = object_store::local::LocalFileSystem::new_with_prefix(dir).ok()?;
         let prefix = db.prefix.as_ref().as_bytes();
-        let name = format!("limebase-checkpoint-v1-{:x}", Sha256::digest(prefix));
+        let name = format!(
+            "limebase-checkpoint-v1-{}",
+            hex::encode(Sha256::digest(prefix))
+        );
         Some(Self::at(
             db,
             Arc::new(files),
