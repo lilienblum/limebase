@@ -1,8 +1,8 @@
 {"cpu":"Apple M1 Pro","arch":"arm64","bun":"1.4.5","concurrency":16,"keyBytes":16,"valueBytes":1024,"keys":4096,"duration":60000,"operations":8192}
-{"redisVersion":"8.2.3","persistence":{"appendonly":"no","save":""}}
-{"engine":"redis","workload":"insert","operations":8192,"elapsedMs":69.179667,"opsPerSecond":118416,"p99Ms":0.472,"samples":[]}
-{"engine":"redis","workload":"overwrite","operations":8192,"elapsedMs":49.440124999999995,"opsPerSecond":165695,"p99Ms":0.195,"samples":[]}
-{"engine":"redis","workload":"read90","operations":8192,"elapsedMs":55.409167,"opsPerSecond":147846,"p99Ms":0.207,"samples":[]}
-{"engine":"redis","workload":"write90","operations":8192,"elapsedMs":53.65733399999999,"opsPerSecond":152673,"p99Ms":0.202,"samples":[]}
-{"engine":"redis","workload":"delete","operations":8192,"elapsedMs":46.629459,"opsPerSecond":175683,"p99Ms":0.221,"samples":[]}
-{"engine":"redis","workload":"sustained","operations":9758002,"elapsedMs":60000.029167,"opsPerSecond":162633,"p99Ms":0.22,"samples":[]}
+{"redisVersion":"8.2.3","persistence":{"save":"","appendonly":"no"}}
+{"engine":"redis","workload":"insert","operations":8192,"elapsedMs":69.415042,"opsPerSecond":118015,"p99Ms":0.544,"samples":[]}
+{"engine":"redis","workload":"overwrite","operations":8192,"elapsedMs":54.41300000000001,"opsPerSecond":150552,"p99Ms":0.159,"samples":[]}
+{"engine":"redis","workload":"read90","operations":8192,"elapsedMs":64.772291,"opsPerSecond":126474,"p99Ms":0.179,"samples":[]}
+{"engine":"redis","workload":"write90","operations":8192,"elapsedMs":58.601999999999975,"opsPerSecond":139790,"p99Ms":0.168,"samples":[]}
+{"engine":"redis","workload":"delete","operations":8192,"elapsedMs":56.53941699999996,"opsPerSecond":144890,"p99Ms":0.154,"samples":[]}
+{"engine":"redis","workload":"sustained","operations":9822242,"elapsedMs":60000.053875,"opsPerSecond":163704,"p99Ms":0.177,"samples":[]}
