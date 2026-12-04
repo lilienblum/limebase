@@ -2,7 +2,7 @@ use super::*;
 use crate::{Payload, ReadReplica, Receipt, checkpoint_blocks};
 use bytes::Bytes;
 use object_store::{
-    ObjectStore,
+    ObjectStore, ObjectStoreExt,
     memory::InMemory,
     throttle::{ThrottleConfig, ThrottledStore},
 };

@@ -5,7 +5,7 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
-use object_store::ObjectStore;
+use object_store::ObjectStoreExt;
 
 use crate::{Database, Error, History, Receipt, Record, Result};
 

@@ -12,7 +12,7 @@ use hyper::{
 use hyper_util::rt::TokioIo;
 use limebase::{
     ClusterConfig, Database, DatabaseConfig, Limebase, LimebaseConfig, log,
-    object_store::{ObjectStore, memory::InMemory, path::Path},
+    object_store::{ObjectStoreExt, memory::InMemory, path::Path},
 };
 use reqwest::Client;
 use serde_json::{Value, json};

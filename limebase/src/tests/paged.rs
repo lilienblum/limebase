@@ -1,4 +1,5 @@
 use super::*;
+use object_store::ObjectStoreExt;
 
 #[test]
 fn concurrent_sql_reads_can_fault_pages_on_one_runtime_worker() -> Result<()> {

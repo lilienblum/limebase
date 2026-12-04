@@ -3,7 +3,7 @@ use super::*;
 use crate::archive_reader::{get_small, signature};
 use crate::native_archive::NativeArchive;
 use bytes::Bytes;
-use object_store::path::Path;
+use object_store::{ObjectStoreExt, path::Path};
 
 mod backup;
 pub use backup::BackupResult;

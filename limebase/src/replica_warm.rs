@@ -4,6 +4,7 @@ use crate::{
     patch::{RANGE, SourceRange, Sources},
     replica_seed::{cached_range, range_cache_key},
 };
+use object_store::ObjectStoreExt;
 use std::time::Duration;
 use tokio::time::timeout;
 

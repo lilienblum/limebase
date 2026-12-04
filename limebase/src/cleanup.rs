@@ -2,6 +2,7 @@
 //! Only an irrevocably lost slot proves that this attempt can never publish.
 use futures_util::TryStreamExt;
 use hmac::{Hmac, KeyInit, Mac};
+use object_store::ObjectStoreExt;
 use object_store::path::Path;
 use sha2::Sha256;
 
@@ -29,7 +30,7 @@ impl Database {
     }
 
     fn intent_path(&self, receipt: Receipt, kind: &str) -> Path {
-        self.prefix.child("upload-intents").child(format!(
+        self.prefix.clone().join("upload-intents").join(format!(
             "{}-{}-{kind}",
             receipt.revision,
             receipt.id.simple()
@@ -95,7 +96,10 @@ impl Database {
         let occupied = || Error::Invalid("import requires an empty destination database".into());
         let owner = self.storage_owner_path();
         // A root import must neither traverse nor count its named databases.
-        let named = self.prefix.child(crate::storage_owner::NAMED_DATABASES);
+        let named = self
+            .prefix
+            .clone()
+            .join(crate::storage_owner::NAMED_DATABASES);
         let contents = self.store.list_with_delimiter(Some(&self.prefix)).await?;
         for object in contents.objects {
             if object.location != owner || self.read_owner().await?.is_none_or(|id| !id.is_nil()) {
@@ -117,7 +121,7 @@ impl Database {
             let receipt = Receipt { revision: 1, id };
             let intent = self.intent_path(receipt, "images");
             if entry.location != intent
-                && entry.location != self.prefix.child("images").child(id.to_string())
+                && entry.location != self.prefix.clone().join("images").join(id.to_string())
                 && entry.location != pack_path(self, receipt)
             {
                 return Err(occupied());
@@ -148,7 +152,7 @@ impl Database {
             self.claim_direct_storage().await?;
         }
         let mut report = CleanupReport::default();
-        let directory = self.prefix.child("upload-intents");
+        let directory = self.prefix.clone().join("upload-intents");
         let mut entries = self.store.list(Some(&directory));
         while let Some(entry) = entries.try_next().await? {
             let invalid = || Error::Invalid("invalid upload intent".into());
@@ -187,7 +191,7 @@ impl Database {
                     }
                 }
                 Some(_) => {
-                    let payload = self.prefix.child(kind).child(id.to_string());
+                    let payload = self.prefix.clone().join(kind).join(id.to_string());
                     let index =
                         (kind == "images").then(|| pack_path(self, Receipt { revision, id }));
                     for path in std::iter::once(payload).chain(index) {
@@ -220,7 +224,7 @@ impl Database {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
-    use object_store::{ObjectStore, memory::InMemory};
+    use object_store::memory::InMemory;
     use std::sync::Arc;
 
     #[tokio::test]
@@ -229,14 +233,18 @@ mod tests {
         let db = Database::new(store.clone(), "root".into(), [4; 32]);
         let named = db
             .prefix
-            .child(crate::storage_owner::NAMED_DATABASES)
-            .child("commits");
+            .clone()
+            .join(crate::storage_owner::NAMED_DATABASES)
+            .join("commits");
         store
-            .put(&named.child("commits").child("slot"), vec![1].into())
+            .put(&named.join("commits").join("slot"), vec![1].into())
             .await?;
         db.check_import_destination().await?;
         store
-            .put(&db.prefix.child("commits").child("slot"), vec![1].into())
+            .put(
+                &db.prefix.clone().join("commits").join("slot"),
+                vec![1].into(),
+            )
             .await?;
         assert!(db.check_import_destination().await.is_err());
         Ok(())

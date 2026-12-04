@@ -3,6 +3,7 @@
 mod codec;
 use bytes::Bytes;
 pub(crate) use codec::ProtoReceipt;
+use object_store::ObjectStoreExt;
 use object_store::path::Path;
 use sha2::{Digest, Sha256};
 
@@ -82,8 +83,9 @@ impl Record {
 
     pub fn path(&self, prefix: &Path) -> Path {
         prefix
-            .child(self.payload_directory())
-            .child(self.receipt.id.to_string())
+            .clone()
+            .join(self.payload_directory())
+            .join(self.receipt.id.to_string())
     }
 
     pub async fn read_verified(&self, db: &Database) -> Result<Bytes> {

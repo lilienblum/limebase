@@ -51,7 +51,9 @@ pub(super) fn from_env() -> Result<Backend> {
     let endpoint = optional_env("LIMEBASE_STORAGE_ENDPOINT")?
         .map(|value| parse_endpoint(&value))
         .transpose()?;
+    // Keep deletes compatible with endpoints that only support single-object requests.
     let mut builder = AmazonS3Builder::new()
+        .with_disable_bulk_delete(true)
         .with_bucket_name(&bucket)
         .with_region(&region);
     let mut address_endpoint = String::new();

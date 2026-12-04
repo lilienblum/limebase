@@ -77,8 +77,9 @@ impl SourceRange {
 
     pub fn path(&self, prefix: &object_store::path::Path) -> object_store::path::Path {
         prefix
-            .child(if self.patch { "patches" } else { "images" })
-            .child(self.receipt.id.to_string())
+            .clone()
+            .join(if self.patch { "patches" } else { "images" })
+            .join(self.receipt.id.to_string())
     }
 }
 

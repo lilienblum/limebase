@@ -2,7 +2,7 @@
 
 use std::sync::atomic::Ordering;
 
-use object_store::{ObjectStore, PutMode};
+use object_store::{ObjectStore, ObjectStoreExt, PutMode};
 use sha2::{Digest, Sha256};
 
 use crate::{

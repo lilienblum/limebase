@@ -35,7 +35,7 @@ pub(super) async fn reclaim(state: Arc<Shared>) {
 
 async fn reclaim_ranges(cache: &WriterCache, prefix: &Key) -> Result<bool> {
     let restored = cache.restored.as_ref().expect("fixed member payloads");
-    let root = prefix.child("replica-ranges-v1");
+    let root = prefix.join("replica-ranges-v1");
     let mut pending = false;
     for directory in cache
         .disk
@@ -46,7 +46,7 @@ async fn reclaim_ranges(cache: &WriterCache, prefix: &Key) -> Result<bool> {
         let Some(id) = directory.filename().and_then(|s| s.parse::<Uuid>().ok()) else {
             continue;
         };
-        let path = prefix.child("images").child(id.to_string());
+        let path = prefix.join("images").join(id.to_string());
         let mut ranges = cache.disk.list(Some(&directory));
         while let Some(meta) = ranges.try_next().await? {
             // Patch entries share this namespace. A range larger than a patch
@@ -58,7 +58,7 @@ async fn reclaim_ranges(cache: &WriterCache, prefix: &Key) -> Result<bool> {
                 continue;
             };
             if !start.is_multiple_of(CHECKPOINT_RANGE)
-                || meta.location != directory.child(start.to_string())
+                || meta.location != directory.join(start.to_string())
             {
                 continue;
             }
@@ -114,7 +114,7 @@ mod tests {
         let key = range_cache_key(&reader.prefix, &source);
         disk.put(&key, bytes.clone().into()).await?;
         let partial = key.as_ref().rsplit_once('/').unwrap().0;
-        let tail = Key::from(partial).child(CHECKPOINT_RANGE.to_string());
+        let tail = Key::from(partial).join(CHECKPOINT_RANGE.to_string());
         disk.put(&tail, Bytes::from_static(b"short").into()).await?;
         assert!(reclaim_ranges(cache, &reader.prefix).await?);
         assert_eq!(reader.read_payload_range(&source).await?, bytes);

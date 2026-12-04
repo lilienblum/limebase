@@ -1,5 +1,6 @@
 use super::*;
 use crate::Receipt;
+use object_store::ObjectStoreExt;
 use std::{
     collections::HashMap,
     ffi::OsString,
@@ -60,7 +61,6 @@ impl Disk {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn power_cut_at_each_preparation_and_rollover_barrier_preserves_acknowledged_frames()
 -> Result<()> {
-    use object_store::ObjectStore;
     use std::sync::atomic::{AtomicUsize, Ordering};
     // Empty staging inode, directory, frame, watermark.
     for interrupted in 1..=5 {

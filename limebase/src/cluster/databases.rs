@@ -42,8 +42,9 @@ impl DatabaseName {
 
     pub fn storage_prefix(&self, parent: &Path) -> Path {
         parent
-            .child(crate::storage_owner::NAMED_DATABASES)
-            .child(self.0.as_str())
+            .clone()
+            .join(crate::storage_owner::NAMED_DATABASES)
+            .join(self.0.as_str())
     }
 
     pub fn replica_directory(&self, root: &std::path::Path) -> std::path::PathBuf {
@@ -103,7 +104,7 @@ impl crate::Database {
         let Some(store) = &self.local_store else {
             return Ok(None);
         };
-        let commits = store.path_to_filesystem(&self.prefix.child("commits"))?;
+        let commits = store.path_to_filesystem(&self.prefix.clone().join("commits"))?;
         Ok(Some(physical_path(
             commits.parent().expect("commit directory"),
         )?))

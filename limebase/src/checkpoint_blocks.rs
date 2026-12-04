@@ -1,4 +1,5 @@
 //! Address and authenticate a checkpoint's range hashes without loading the full map.
+use object_store::ObjectStoreExt;
 use std::collections::{HashMap, VecDeque};
 
 use bytes::Bytes;
@@ -64,8 +65,9 @@ fn invalid() -> Error {
 
 pub(crate) fn pack_path(db: &Database, checkpoint: Receipt) -> Path {
     db.prefix
-        .child("index-blocks")
-        .child(checkpoint.id.to_string())
+        .clone()
+        .join("index-blocks")
+        .join(checkpoint.id.to_string())
 }
 
 pub(crate) fn encoded_len(hashes: usize) -> usize {
@@ -206,8 +208,9 @@ impl Database {
             .unwrap_or(self.store.as_ref());
         let cache_key = self
             .prefix
-            .child("replica-index-blocks-v1")
-            .child(hex::encode(digest));
+            .clone()
+            .join("replica-index-blocks-v1")
+            .join(hex::encode(digest));
         let mut bytes = None;
         if let Some(restored) = self
             .writer_cache

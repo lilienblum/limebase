@@ -22,14 +22,14 @@ pub(in crate::cluster) async fn fixed_archive_id(
     db: &Database,
     name: Option<&str>,
 ) -> Result<Option<Uuid>> {
-    get_small(db, &db.prefix.child("fixed-initialized"))
+    get_small(db, &db.prefix.clone().join("fixed-initialized"))
         .await?
         .map(|marker| verify_identity(db, &marker, name))
         .transpose()
 }
 
 pub(in crate::cluster) async fn writer_proof(db: &Database, name: Option<&str>) -> Result<String> {
-    let marker = get_small(db, &db.prefix.child("fixed-initialized"))
+    let marker = get_small(db, &db.prefix.clone().join("fixed-initialized"))
         .await?
         .context("writer archive identity unavailable")?;
     verify_identity(db, &marker, name)?;
@@ -64,11 +64,11 @@ pub(in crate::cluster) async fn bind_stream(
         if replica != writer {
             return Err(WriterArchiveChanged { replica, writer }.into());
         }
-        db.confirm_local_object(&db.prefix.child("fixed-initialized"))
+        db.confirm_local_object(&db.prefix.clone().join("fixed-initialized"))
             .await?;
         return Ok(writer);
     }
-    if let Err(error) = immutable(db, &db.prefix.child("fixed-initialized"), marker).await {
+    if let Err(error) = immutable(db, &db.prefix.clone().join("fixed-initialized"), marker).await {
         // An archive read can bind this disk between the initial GET and the
         // create-only publication. Report an authenticated fork immediately.
         if let Some(replica) = fixed_archive_id(db, name).await?

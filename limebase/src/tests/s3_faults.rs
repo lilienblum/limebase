@@ -5,7 +5,7 @@ mod index_blocks;
 
 use super::*;
 use object_store::{
-    ClientOptions, RetryConfig,
+    ClientOptions, ObjectStoreExt, RetryConfig,
     client::{
         HttpClient, HttpConnector, HttpError, HttpErrorKind, HttpRequest, HttpResponse,
         HttpService, ReqwestConnector,
@@ -273,7 +273,7 @@ async fn warm_read_request_counts() -> Result<()> {
         .execute("UPDATE accounts SET balance = 11", ())
         .await?;
     let image = store
-        .head(&prefix.child("images").child(second.id.to_string()))
+        .head(&prefix.clone().join("images").join(second.id.to_string()))
         .await?
         .size as usize;
 

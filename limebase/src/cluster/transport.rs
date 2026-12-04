@@ -31,15 +31,15 @@ impl PeerTransport {
         let builder = Client::builder().no_proxy();
         #[cfg(feature = "replication-tls")]
         let builder = {
-            // Configure roots per client. Enabling reqwest's bundled-roots feature
-            // would also change the trust policy of the host's other HTTP clients.
-            let mut builder = builder.use_rustls_tls().tls_built_in_root_certs(false);
-            for certificate in webpki_root_certs::TLS_SERVER_ROOT_CERTS {
-                let root = reqwest::Certificate::from_der(certificate)
-                    .expect("compiled-in root certificate must be valid DER");
-                builder = builder.add_root_certificate(root);
-            }
-            builder
+            // Keep bundled roots scoped to this client. Other clients can use
+            // the platform verifier.
+            let roots = webpki_root_certs::TLS_SERVER_ROOT_CERTS
+                .iter()
+                .map(|certificate| {
+                    reqwest::Certificate::from_der(certificate)
+                        .expect("compiled-in root certificate must be valid DER")
+                });
+            builder.tls_backend_rustls().tls_certs_only(roots)
         };
         builder
     }

@@ -38,8 +38,9 @@ fn mac(db: &Database, domain: &[u8], bytes: &[u8]) -> Hmac<Sha256> {
 }
 fn pack_path(db: &Database, digest: &[u8]) -> Path {
     db.prefix
-        .child("recovery-packs-v1")
-        .child(hex::encode(digest))
+        .clone()
+        .join("recovery-packs-v1")
+        .join(hex::encode(digest))
 }
 
 #[derive(Clone, Copy)]

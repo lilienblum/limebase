@@ -6,6 +6,7 @@ use bytes::{Buf, Bytes};
 use bytes::{BufMut, BytesMut};
 use hmac::{Hmac, KeyInit, Mac};
 use object_store::ObjectStore;
+use object_store::ObjectStoreExt;
 use sha2::Sha256;
 use std::collections::VecDeque;
 

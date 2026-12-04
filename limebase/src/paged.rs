@@ -1,4 +1,5 @@
 //! Verified range reads for immutable encrypted checkpoints. WAL files stay private.
+use object_store::ObjectStoreExt;
 use std::collections::{BTreeSet, HashSet};
 use std::sync::{Arc, Mutex};
 
@@ -236,7 +237,12 @@ impl PagedFile {
         let Some((receipt, range)) = self.sources.cold_checkpoint_range(index) else {
             return Ok(None);
         };
-        let path = self.db.prefix.child("images").child(receipt.id.to_string());
+        let path = self
+            .db
+            .prefix
+            .clone()
+            .join("images")
+            .join(receipt.id.to_string());
         let key = crate::replica_seed::range_cache_path(&self.db.prefix, receipt, range.start);
         if let Some(restored) = &cache.restored
             && restored.store.head(&path).await.is_ok()

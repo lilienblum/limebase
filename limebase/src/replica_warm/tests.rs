@@ -2,7 +2,7 @@ use super::*;
 use crate::ReadReplica;
 use bytes::Bytes;
 use futures_util::TryStreamExt;
-use object_store::{ObjectStore, memory::InMemory};
+use object_store::{ObjectStore, ObjectStoreExt, memory::InMemory};
 use std::sync::Arc;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

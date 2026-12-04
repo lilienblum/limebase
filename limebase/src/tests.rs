@@ -7,7 +7,7 @@ mod s3_faults;
 use super::*;
 #[cfg(feature = "s3")]
 use object_store::aws::AmazonS3Builder;
-use object_store::{local::LocalFileSystem, memory::InMemory};
+use object_store::{ObjectStoreExt, local::LocalFileSystem, memory::InMemory};
 use std::process::Command;
 
 const KEY: [u8; 32] = [0x5a; 32];
@@ -55,8 +55,8 @@ fn s3_test_builder() -> AmazonS3Builder {
 fn s3_test_prefix() -> Path {
     let root = std::env::var("LIMEBASE_S3_TEST_PREFIX").unwrap_or_default();
     Path::from(root)
-        .child("limebase-tests")
-        .child(Uuid::new_v4().to_string())
+        .join("limebase-tests")
+        .join(Uuid::new_v4().to_string())
 }
 
 fn database(store: Arc<dyn ObjectStore>) -> Database {
@@ -98,7 +98,7 @@ async fn round_trip_rollback_and_key() -> Result<()> {
     let db = database(store.clone());
     let first = seed(&db).await?;
     let image = store
-        .get(&db.prefix.child("images").child(first.id.to_string()))
+        .get(&db.prefix.clone().join("images").join(first.id.to_string()))
         .await?
         .bytes()
         .await?;
@@ -199,7 +199,7 @@ async fn different_payload_at_receipt_key_prevents_publication() -> Result<()> {
         }
         let receipt = tx.receipt();
         let dir = if paged { "patches" } else { "images" };
-        let path = db.prefix.child(dir).child(receipt.id.to_string());
+        let path = db.prefix.clone().join(dir).join(receipt.id.to_string());
         store
             .put(&path, b"different bytes".as_slice().into())
             .await?;
@@ -240,7 +240,11 @@ async fn damaged_or_missing_published_image_fails_recovery() -> Result<()> {
     let store = Arc::new(InMemory::new());
     let db = database(store.clone());
     let receipt = seed(&db).await?;
-    let path = db.prefix.child("images").child(receipt.id.to_string());
+    let path = db
+        .prefix
+        .clone()
+        .join("images")
+        .join(receipt.id.to_string());
     store.put(&path, vec![0; 512].into()).await?;
     assert!(matches!(db.begin().await, Err(Error::Invalid(_))));
     store.delete(&path).await?;

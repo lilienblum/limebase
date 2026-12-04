@@ -1,4 +1,5 @@
 use super::*;
+use object_store::ObjectStoreExt;
 use object_store::memory::InMemory;
 
 fn database(store: Arc<InMemory>) -> Database {
@@ -330,7 +331,6 @@ async fn disjoint_writes_recover_in_order_on_both_image_types() -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn live_writer_advances_recovery_index_without_sql_reads() -> Result<()> {
-    use object_store::ObjectStore;
     use std::collections::BTreeSet;
     let store = Arc::new(InMemory::new());
     let db = database(store.clone()).with_read_cache_bytes(0);
@@ -911,7 +911,6 @@ async fn independently_published_slot_retires_speculative_writers() -> Result<()
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn grouped_publication_is_one_object_with_independently_recoverable_receipts() -> Result<()> {
     use crate::ReadReplica;
-    use object_store::ObjectStore;
 
     let store = Arc::new(InMemory::new());
     let db = database(store.clone());

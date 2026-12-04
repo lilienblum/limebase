@@ -130,7 +130,7 @@ pub(crate) async fn snapshot(archive: &NativeArchive, tip: &NativeTip) -> Result
 mod tests {
     use super::*;
     use crate::Database;
-    use object_store::memory::InMemory;
+    use object_store::{ObjectStoreExt, memory::InMemory};
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn indexed_cold_read_needs_only_touched_pages_and_replays_verified_schema_and_rows()
@@ -366,7 +366,7 @@ mod tests {
     }
 
     async fn read_with_one_storage_connection() -> Result<()> {
-        use object_store::{ObjectStore, limit::LimitStore};
+        use object_store::limit::LimitStore;
         let root = tempfile::tempdir()?;
         let writer = Database::open_native_local(root.path().join("writer"), [12; 32]).await?;
         writer.execute("CREATE TABLE photos(data BLOB)", ()).await?;

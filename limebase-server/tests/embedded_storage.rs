@@ -54,7 +54,7 @@ async fn embedded_configuration() -> Result<()> {
     let open = |name: &str| {
         Database::new(
             store.clone(),
-            Path::from(settings.prefix.as_str()).child(name),
+            Path::from(settings.prefix.as_str()).join(name),
             [37; 32],
         )
     };

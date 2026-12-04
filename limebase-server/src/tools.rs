@@ -88,8 +88,22 @@ pub(crate) fn endpoint(mut url: reqwest::Url, path: &[&str]) -> Result<reqwest::
     Ok(url)
 }
 
+pub(crate) fn http_builder() -> reqwest::ClientBuilder {
+    let builder = reqwest::Client::builder();
+    #[cfg(feature = "replication-tls")]
+    if std::env::var_os("SSL_CERT_FILE").is_some() || std::env::var_os("SSL_CERT_DIR").is_some() {
+        // Keep the explicit CA override when reqwest uses the platform verifier by default.
+        let roots = rustls_native_certs::load_native_certs()
+            .certs
+            .into_iter()
+            .filter_map(|cert| reqwest::Certificate::from_der(cert.as_ref()).ok());
+        return builder.tls_backend_rustls().tls_certs_only(roots);
+    }
+    builder
+}
+
 pub(crate) fn http_client() -> Result<reqwest::Client> {
-    Ok(reqwest::Client::builder()
+    Ok(http_builder()
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
         .build()?)

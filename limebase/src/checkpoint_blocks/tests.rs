@@ -1,6 +1,6 @@
 use super::*;
 use crate::{Payload, PreparedCommit, ReadReplica};
-use object_store::{ObjectStore, memory::InMemory};
+use object_store::{ObjectStoreExt, memory::InMemory};
 use std::sync::Arc;
 
 fn database() -> Database {
