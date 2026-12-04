@@ -171,7 +171,7 @@ export async function verifyTransferResume(fixture: {
     }
 
     const importing = ["import", "--dir", disk, source];
-    const ledger = prefix + "/.limebase-databases/main/archive/native-v1/";
+    const ledger = prefix + "/sql/main/archive/native-v1/";
     const confirmations = async () =>
       (
         await s3.send(

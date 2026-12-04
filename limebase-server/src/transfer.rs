@@ -64,11 +64,7 @@ pub(super) async fn dump(path: &Path, target: DatabaseTarget) -> Result<()> {
     #[cfg(feature = "s3")]
     let staging;
     let db = match &connection.backend {
-        Backend::Local(_) => {
-            connection
-                .database(prefix, target.database.as_ref())
-                .await?
-        }
+        Backend::Local(_) => connection.database(prefix, Some(&target.name())).await?,
         #[cfg(feature = "s3")]
         Backend::Bucket { .. } => {
             staging = tempfile::tempdir()?;
@@ -92,9 +88,7 @@ pub(super) async fn import(path: &Path, target: DatabaseTarget) -> Result<()> {
     let id = connection.transfer_id("import", &path, &prefix)?;
     let receipt = match &connection.backend {
         Backend::Local(_) => {
-            let db = connection
-                .database(prefix, target.database.as_ref())
-                .await?;
+            let db = connection.database(prefix, Some(&target.name())).await?;
             db.import_sqlite_file(&path, &id, None).await?
         }
         #[cfg(feature = "s3")]
@@ -104,7 +98,7 @@ pub(super) async fn import(path: &Path, target: DatabaseTarget) -> Result<()> {
                 target.dir.as_deref().unwrap_or(Path::new("replica")),
                 &target.storage.prefix()?,
             );
-            let name = target.database.as_ref();
+            let name = Some(&target.name());
             Cluster::import_sqlite_archive(&connection.open(prefix), name, &root, &path, &id)
                 .await?
         }

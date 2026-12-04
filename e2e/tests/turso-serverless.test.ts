@@ -26,7 +26,7 @@ describe("Turso serverless SDK", () => {
   test("prepared statements, cursors and sequences work on a new named database", async () => {
     const { start } = await workspace("serverless-named", null);
     const { origin, url } = await start([]);
-    const name = origin + "/notes/";
+    const name = origin + "/sql/notes/";
     await expect(client(name, "wrong-token").get("SELECT 1")).rejects.toThrow();
     const db = client(name);
     await db.exec(
@@ -63,7 +63,7 @@ describe("Turso serverless SDK", () => {
       ),
     ).toEqual(streamed);
     await expect(client(url).get("SELECT * FROM notes")).rejects.toThrow();
-    const replica = client(name.replace(/\/$/, "-replica/"));
+    const replica = client(name.replace(/\/$/, "/replica/"));
     expect(await replica.get("SELECT count(*) AS n FROM notes")).toMatchObject({
       n: 2,
     });
@@ -177,7 +177,7 @@ describe("Turso serverless SDK", () => {
     await eventually(async () =>
       expect(await appliedRevision(follower)).toBe(tip),
     );
-    const replica = client(follower + "-replica/");
+    const replica = client(follower + "/replica/");
     await writer.stop();
     expect(await replica.get("SELECT body FROM notes")).toMatchObject({
       body: "forwarded",

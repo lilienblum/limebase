@@ -6,7 +6,7 @@ use reqwest::{Method, Response, Url};
 
 #[derive(clap::Args)]
 pub(crate) struct Target {
-    /// HTTP(S) base URL of a running server, including any mount path.
+    /// SQL database URL, or a server URL when used with --database.
     #[arg(long, default_value = "http://127.0.0.1:8080/")]
     url: Url,
     /// Select a database on a server with named databases.
@@ -16,10 +16,7 @@ pub(crate) struct Target {
 
 impl Target {
     async fn request(&self, method: Method, action: &str, timeout: Duration) -> Result<Response> {
-        let base = match &self.database {
-            Some(name) => name.member_url(&self.url)?,
-            None => self.url.clone(),
-        };
+        let base = crate::tools::sql_url(self.url.clone(), self.database.as_ref())?;
         let url = crate::tools::endpoint(base, &["cluster", "v1", action])?;
         let response = crate::tools::http_client()?
             .request(method, url)

@@ -104,12 +104,12 @@ describe("100-node replication", () => {
     };
     const { startNode } = await clusterWorkspace(
       "stream-scale",
-      [],
+      ["main"],
       env,
       "",
       join(binaryDir!, "limebase"),
     );
-    const urls = nodeAddresses(memberCount);
+    const urls = nodeAddresses(memberCount, "main");
     const [writer, ...followers] = urls;
     const relay = await streamRelay(writer);
     onTestFinished(() => relay.close());

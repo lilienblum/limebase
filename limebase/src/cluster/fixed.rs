@@ -7,8 +7,6 @@ use sha2::Sha256;
 use std::fs::File;
 
 mod cold;
-#[cfg(feature = "http")]
-pub(super) use cold::verified_read_peer;
 pub(super) use cold::{ColdReads, open_read};
 
 pub(super) const ROLE_FILE: &str = ".limebase-fixed-role";

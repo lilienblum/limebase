@@ -200,7 +200,7 @@ describe("Replication streams", () => {
             room.nodeDir(replicaUrl),
             "replica",
             room.prefix,
-            ".limebase-databases",
+            "sql",
             "main",
             "data",
             "current",
@@ -266,7 +266,7 @@ describe("Replication streams", () => {
           room.nodeDir(primaryUrl),
           "replica",
           room.prefix,
-          ".limebase-databases",
+          "sql",
           "main",
           "data",
         );

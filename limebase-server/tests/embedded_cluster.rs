@@ -92,7 +92,7 @@ async fn request(
 ) -> Result<reqwest::Response> {
     let mut endpoint = db.clone();
     let base = db.path().trim_end_matches('/');
-    let suffix = if replica { "-replica" } else { "" };
+    let suffix = if replica { "/replica" } else { "" };
     endpoint.set_path(&format!("{base}{suffix}/v1/pipeline"));
     Ok(client
         .post(endpoint)

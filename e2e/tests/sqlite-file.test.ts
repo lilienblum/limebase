@@ -51,7 +51,7 @@ describe("SQLite import and export", () => {
     await execute(server.url, "INSERT INTO notes VALUES ('second')");
     await execute(server.url, "UPDATE padding SET body = randomblob(524288)");
     await server.stop();
-    const data = join(dir, ".limebase-databases", "main", "data");
+    const data = join(dir, "sql", "main", "data");
     expect(await Bun.file(join(data, "main.db")).exists()).toBe(true);
     expect(await Bun.file(join(data, "main.db-log")).exists()).toBe(true);
 
@@ -101,7 +101,7 @@ describe("SQLite import and export", () => {
   test("a foreign object, invalid source or late corrupt page cannot replace a database file", async () => {
     const { root } = await workspace("refuse-import");
     const store = join(root, "store");
-    const prefix = join(store, "used", "data");
+    const prefix = join(store, "used", "sql", "main", "data");
     await mkdir(prefix, { recursive: true });
     await Bun.write(join(prefix, "keep"), "untouched");
     const cli = (...args: string[]) =>
@@ -135,7 +135,7 @@ describe("SQLite import and export", () => {
     ).toContain("already exists");
     expect(await Bun.file(out + "-wal").text()).toBe("prior");
 
-    const image = join(store, "new", "data", "main.db");
+    const image = join(store, "new", "sql", "main", "data", "main.db");
     const bytes = await Bun.file(image).bytes();
     bytes[bytes.length - 100] ^= 1;
     await Bun.write(image, bytes);

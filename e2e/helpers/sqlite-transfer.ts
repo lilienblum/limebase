@@ -85,7 +85,7 @@ export async function verifySqliteTransfer(fixture: {
   const images = await client.send(
     new ListObjectsV2Command({
       Bucket: bucket,
-      Prefix: prefix + "/.limebase-databases/catalog/archive/native-v1/data/",
+      Prefix: prefix + "/sql/catalog/archive/native-v1/data/",
     }),
   );
   const image = await client.send(

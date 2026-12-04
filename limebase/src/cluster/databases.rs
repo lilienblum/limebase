@@ -8,7 +8,11 @@ use reqwest::Url;
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct DatabaseName(String);
 
-pub(crate) const REPLICA_SUFFIX: &str = "-replica";
+impl Default for DatabaseName {
+    fn default() -> Self {
+        Self("main".into())
+    }
+}
 
 impl FromStr for DatabaseName {
     type Err = anyhow::Error;
@@ -21,10 +25,6 @@ impl FromStr for DatabaseName {
                     || b.is_ascii_digit()
                     || matches!(b, b'-' | b'_')),
             "database names must be 1–255 lowercase ASCII letters, digits, hyphens or underscores"
-        );
-        ensure!(
-            !name.ends_with(REPLICA_SUFFIX),
-            "database names cannot end in {REPLICA_SUFFIX}"
         );
         Ok(Self(name.to_owned()))
     }
@@ -54,12 +54,7 @@ impl DatabaseName {
 
     /// The route to nest below the host application's mount.
     pub fn mount_path(&self) -> String {
-        format!("/{}", self.0)
-    }
-
-    #[cfg(feature = "http")]
-    pub(crate) fn replica_segment(&self) -> String {
-        format!("{}{REPLICA_SUFFIX}", self.0)
+        format!("/sql/{}", self.0)
     }
 
     /// The directly reachable address of this database on a particular member.
@@ -68,7 +63,7 @@ impl DatabaseName {
         url.path_segments_mut()
             .map_err(|_| anyhow::anyhow!("expected an HTTP(S) server base URL"))?
             .pop_if_empty()
-            .extend([self.0.as_str(), ""]);
+            .extend(["sql", self.0.as_str(), ""]);
         Ok(url)
     }
 }

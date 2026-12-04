@@ -151,7 +151,7 @@ async function limebase(trial: number) {
     trial,
     "limebase",
     primary + "/",
-    replica + "-replica/",
+    replica + "/replica/",
     authToken,
   );
 }

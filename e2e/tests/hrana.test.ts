@@ -451,8 +451,8 @@ describe("Hrana SQL sessions", () => {
   test("a forwarded cursor commits a named transaction and streams its results", async () => {
     const { startNode } = await clusterWorkspace("forward-cursor", ["orders"]);
     const [primary, secondary] = nodeAddresses(2);
-    const writer = primary + "/orders";
-    const follower = secondary + "/orders";
+    const writer = primary + "/sql/orders";
+    const follower = secondary + "/sql/orders";
     await startNode(primary);
     await primaryOf([writer]);
     await startNode(secondary, { writerUrl: primary });
@@ -465,7 +465,7 @@ describe("Hrana SQL sessions", () => {
     expect(transaction.baton).toBeTruthy();
     expect(
       (
-        await hrana(follower + "-replica").pipeline(
+        await hrana(follower + "/replica").pipeline(
           [execute("COMMIT")],
           transaction.baton,
         )

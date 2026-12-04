@@ -2,7 +2,7 @@
 
 # Limebase
 
-Limebase is a self-hosted SQL database built on top of [Turso](https://turso.com). Each database has a single primary that commits writes to a persistent volume. Read replicas follow the primary, while Limebase continuously backs up committed history to your S3-compatible bucket.
+Limebase serves [Turso](https://turso.com) SQL databases and RocksDB key-value stores over authenticated HTTP. Each SQL database has a single primary that commits writes to a persistent volume. Read replicas follow the primary, while Limebase continuously backs up committed history to your S3-compatible bucket.
 
 ## Goals
 
@@ -57,22 +57,52 @@ const dbReplica = connect({
 });
 ```
 
-Set `LIMEBASE_URL` to the server URL ending in `/main/` and `LIMEBASE_URL_REPLICA` to the replica server URL ending in `/main-replica/`. Every database has a name. Use `/<name>/` for primary access and `/<name>-replica/` for read-only queries that can lag. Database names cannot end in `-replica`.
+Set `LIMEBASE_URL` to the server URL ending in `/sql/main/` and `LIMEBASE_URL_REPLICA` to the replica server URL ending in `/sql/main/replica/`. Every database has a name. Use `/sql/<name>/` for primary access and `/sql/<name>/replica/` for read-only queries that can lag.
+
+For KV, install `@upstash/redis` and point the stock client at the primary. Choose `/kv/disk/sessions/` for local durability or `/kv/memory/sessions/` for memory-speed acknowledgments. Each URL identifies a separate store. Clients using the same URL share its keys.
+
+```ts
+import { Redis } from "@upstash/redis";
+
+const sessions = new Redis({
+  url: "http://localhost:8080/kv/disk/sessions/",
+  token: process.env.LIMEBASE_AUTH_TOKEN!,
+});
+await sessions.set("session:42", { user: "alice" }, { ex: 60 });
+console.log(await sessions.get("session:42"));
+```
+
+| KV command                                      | Behavior                                                                                               |
+| ----------------------------------------------- | ------------------------------------------------------------------------------------------------------ |
+| `GET key`                                       | Returns the value, or null for absent and expired keys.                                                |
+| `SET key value [EX seconds \| PX milliseconds]` | Atomically replaces the value and its expiry. Omitting expiry clears the previous TTL.                 |
+| `DEL key [key ...]`                             | Returns the number of live keys removed.                                                               |
+| `EXPIRE key seconds`                            | Returns 1 for a live key or 0 for a missing key. A nonpositive timeout deletes a live key immediately. |
+
+Single commands and ordered HTTP pipelines support the client's default automatic pipelining. Each command commits independently. Other commands and options return errors. Expiry uses absolute wall-clock time, including after recovery.
 
 ## What happens when a server goes down?
 
-A successful write to `/<name>/` has reached the primary’s persistent disk. Replication and backup run asynchronously. Each database has one operator-selected primary.
+**Disk KV** acknowledges after a synchronous local RocksDB WAL write. A process restart with the disk intact preserves acknowledged writes. Losing that disk can lose every write since the last confirmed backup. **Memory KV** acknowledges after the write is visible in RAM. A process restart loses all changes since the last confirmed backup, or the entire store if backup was disabled.
 
-| Scenario                             | Writes                                                                                                 | Reads at `/<name>-replica/`                                                                                                        |
+With `--bucket` (or `--archive-dir` for a local archive), each store publishes encrypted checkpoints and contiguous WAL batches asynchronously. During bucket outages the running store keeps serving. Recovery of a memory store or missing disk requires access to the archive. Fence the old writer before restoring another primary. Check progress with an authenticated GET to `/kv/<mode>/<name>/status` on an open store. The difference between `sequence` and `confirmed_sequence` counts unconfirmed RocksDB operations.
+
+Disk checkpoints capture RocksDB files. Memory checkpoints copy encrypted records from a pinned RocksDB snapshot. If retained WAL cannot bridge the gap, the publisher takes a fresh checkpoint. A signed manifest becomes visible only after its payload uploads complete. Local keys are keyed hashes, and values and TTLs are authenticated ciphertext in SSTs, WALs and checkpoints. Identical key accesses, record sizes, database names and sequence numbers can be observable. KV currently buffers a full checkpoint in RAM during capture and recovery, and retains historical archive objects, including abandoned uploads. Size the primary and bucket accordingly. KV endpoints run on the primary only.
+
+A successful write to `/sql/<name>/` has reached the primary’s persistent disk. Replication and backup run asynchronously. Each database has one operator-selected primary.
+
+| Scenario                             | Writes                                                                                                 | Reads at `/sql/<name>/replica/`                                                                                                    |
 | ------------------------------------ | ------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------- |
 | Primary process stops, disk survives | Pause until the primary reopens the same disk. Its acknowledged writes survive.                        | A healthy replica serves its verified local position.                                                                              |
 | Replica stops                        | Continue after the primary flushes locally. A returning replica fetches missing history.               | Other healthy nodes, including the primary, serve reads.                                                                           |
 | Bucket goes offline                  | An activated primary keeps writing. A connected replica can still fetch new commits directly.          | An installed replica serves locally. A new replica can seed from the reachable primary.                                            |
 | Primary disk is lost                 | Fence the old primary, then explicitly restore a replacement. Writes resume at the recovered position. | A surviving replica can serve its installed position. While the bucket is also offline, its stopped disk can seed the replacement. |
 
-Writes newer than both the surviving replica and the last confirmed backup can be lost with the primary disk. A replica that receives a request at `/<name>/` forwards it to the database’s configured primary. [Recovery procedure](#recover-the-writer)
+Writes newer than both the surviving replica and the last confirmed backup can be lost with the primary disk. A replica that receives a request at `/sql/<name>/` forwards it to the database’s configured primary. [Recovery procedure](#recover-the-writer)
 
 ## Performance
+
+### SQL
 
 Eight concurrent clients connected to the Limebase release server over loopback HTTP with a live replica and background filesystem backup. The read and write tests ran separately.
 

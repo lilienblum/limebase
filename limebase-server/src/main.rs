@@ -1,5 +1,6 @@
 #[cfg(feature = "s3")]
 mod bucket;
+mod kv;
 mod management;
 mod shutdown;
 mod tools;
@@ -77,9 +78,9 @@ enum Command {
         /// Deployment storage prefix (default: storage root).
         #[arg(long, value_name = "PREFIX")]
         storage_prefix: Option<String>,
-        /// Select a named database. Omit for the root database.
-        #[arg(long, value_name = "NAME")]
-        database: Option<DatabaseName>,
+        /// Select the SQL database to recover.
+        #[arg(long, value_name = "NAME", default_value = "main")]
+        database: DatabaseName,
         /// Local directory used by the stopped replica.
         #[arg(long)]
         from_replica_dir: Option<PathBuf>,
@@ -103,7 +104,7 @@ enum Command {
 
 #[derive(clap::Args)]
 struct Serve {
-    /// Restrict service to these named databases. Omit to open named databases on demand.
+    /// Restrict SQL and KV service to these names. Omit to open stores on demand.
     #[arg(long = "database", value_name = "NAME")]
     databases: Vec<DatabaseName>,
     /// Address and port to bind. Repeat for multiple listeners. Use :PORT for all IPv4 interfaces.
@@ -141,17 +142,18 @@ struct DatabaseTarget {
     /// Local node directory. Bucket imports keep the primary here (default: ./replica).
     #[arg(long)]
     dir: Option<PathBuf>,
-    /// Select a named database. Omit for the root database.
+    /// Select a SQL database (default: main for a local disk or bucket).
     #[arg(long, value_name = "NAME")]
     database: Option<DatabaseName>,
 }
 
 impl DatabaseTarget {
+    fn name(&self) -> DatabaseName {
+        self.database.clone().unwrap_or_default()
+    }
+
     fn path(&self) -> Result<Path> {
-        Ok(database_path(
-            self.storage.prefix()?,
-            self.database.as_ref(),
-        ))
+        Ok(self.name().storage_prefix(&self.storage.prefix()?))
     }
 
     fn open(&self) -> Result<Database> {
@@ -169,13 +171,6 @@ fn local_namespace(root: &std::path::Path, prefix: &Path) -> PathBuf {
     prefix
         .parts()
         .fold(root.to_path_buf(), |dir, part| dir.join(part.as_ref()))
-}
-
-fn database_path(prefix: Path, database: Option<&DatabaseName>) -> Path {
-    match database {
-        Some(name) => name.storage_prefix(&prefix),
-        None => prefix,
-    }
 }
 
 fn env_setting(name: &str) -> Result<String> {
@@ -223,11 +218,11 @@ async fn main() -> Result<()> {
             dir,
         }) => {
             use limebase::cluster::Cluster;
-            let name = database.as_ref();
+            let name = Some(&database);
             let namespace = Path::parse(storage_prefix.as_deref().unwrap_or_default())?;
             let dest = local_namespace(&dir, &namespace);
             let source = from_replica_dir.map(|p| local_namespace(&p, &namespace));
-            let prefix = database_path(namespace, name);
+            let prefix = database.storage_prefix(&namespace);
             let key = encryption_key()?;
             let position = if offline {
                 Cluster::recover_from_replica_offline(
@@ -297,6 +292,36 @@ impl Serve {
                 .unwrap_or(std::path::Path::new("replica")),
             &prefix,
         );
+        if let Some(archive) = &self.archive_dir {
+            let directory = self
+                .dir
+                .as_deref()
+                .unwrap_or(std::path::Path::new("replica"));
+            std::fs::create_dir_all(directory)?;
+            let local = local_namespace(&directory.canonicalize()?, &prefix);
+            let archive = local_namespace(&archive.canonicalize()?, &prefix);
+            ensure!(
+                !local.starts_with(&archive) && !archive.starts_with(&local),
+                "node directory overlaps shared storage"
+            );
+        }
+        let kv = if self.primary_url.is_none() {
+            let root = if replicated {
+                disk_dir.clone()
+            } else {
+                connection.standalone_directory(&prefix)?
+            };
+            Some(kv::router(
+                root,
+                prefix.clone(),
+                token.clone(),
+                Arc::new(connection.clone()),
+                replicated,
+                self.databases.clone(),
+            ))
+        } else {
+            None
+        };
         let mut seen = std::collections::HashSet::new();
         for name in &self.databases {
             ensure!(
@@ -342,7 +367,7 @@ impl Serve {
             peer.transport = Some(cli_peer_transport()?);
         }
         config.cluster = peer;
-        if on_demand {
+        let sql = if on_demand {
             let catalog = if replicated {
                 connection.open(prefix)
             } else {
@@ -351,10 +376,14 @@ impl Serve {
                     connection.key,
                 )?
             };
-            Limebase::on_demand_router(config, catalog).await
+            Limebase::on_demand_router(config, catalog).await?
         } else {
-            Ok(Limebase::open(config).await?.router())
-        }
+            Limebase::open(config).await?.router()
+        };
+        Ok(match kv {
+            Some(kv) => kv.merge(sql),
+            None => sql,
+        })
     }
 }
 
@@ -392,7 +421,7 @@ fn cli_peer_transport() -> Result<PeerTransport> {
         // Exporting every native trust anchor at startup costs a round of
         // Keychain calls per client, even when every peer speaks plain HTTP.
         let mut tls = rustls::ClientConfig::builder_with_provider(
-            rustls::crypto::ring::default_provider().into(),
+            rustls::crypto::aws_lc_rs::default_provider().into(),
         )
         .with_safe_default_protocol_versions()?
         .with_platform_verifier()?
@@ -428,6 +457,7 @@ impl Storage {
     }
 }
 
+#[derive(Clone)]
 enum Backend {
     Local(Arc<LocalFileSystem>),
     #[cfg(feature = "s3")]
@@ -437,6 +467,7 @@ enum Backend {
     },
 }
 
+#[derive(Clone)]
 struct Connection {
     backend: Backend,
     key: [u8; 32],

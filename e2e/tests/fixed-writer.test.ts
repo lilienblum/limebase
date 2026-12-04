@@ -20,7 +20,7 @@ import { waitForArchive, withArchive } from "../helpers/archive-fixture";
 
 describe("Writer recovery", () => {
   buildTestServer();
-  const databasePath = "/shop/.limebase-databases/main";
+  const databasePath = "/shop/sql/main";
 
   test(
     "a replica finishes a slow archive read and follows a returning writer during a stalled read",
@@ -407,7 +407,6 @@ describe("Writer recovery", () => {
           ],
         ];
         const rows = "SELECT id,cents FROM payments ORDER BY id";
-        // A minimum-revision read can be forwarded while this disk is catching up.
         // Exercise recovery from a revision reported as applied by this replica.
         await eventually(async () =>
           assert.equal(

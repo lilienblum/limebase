@@ -19,7 +19,7 @@ export function nodeAddresses(count: number, database?: string) {
   );
   const addresses = sockets.map(
     (socket) =>
-      `http://127.0.0.1:${socket.port}${database ? `/${database}` : ""}`,
+      `http://127.0.0.1:${socket.port}${database ? `/sql/${database}` : ""}`,
   );
   for (const socket of sockets) socket.stop(true);
   return addresses;
@@ -126,7 +126,7 @@ export async function execute(
   } = {},
 ) {
   const base = url.replace(/\/$/, "");
-  const database = options.read ? base + "-replica" : base;
+  const database = options.read ? base + "/replica" : base;
   const response = await fetch(database + "/v1/pipeline", {
     method: "POST",
     redirect: "error",

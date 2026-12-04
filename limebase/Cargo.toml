@@ -12,6 +12,7 @@ default = ["s3"]
 bench-macos-fsync = []
 s3 = ["object_store/aws"]
 cluster = ["dep:reqwest", "tokio/fs", "futures-util/io"]
+kv = ["cluster", "dep:ring", "dep:rocksdb"]
 http = [
   "cluster",
   "dep:tower-service",
@@ -20,11 +21,7 @@ http = [
   "dep:ring",
   "dep:subtle",
 ]
-replication-tls = [
-  "cluster",
-  "reqwest/rustls",
-  "dep:webpki-root-certs",
-]
+replication-tls = ["cluster", "reqwest/rustls", "dep:webpki-root-certs"]
 
 [dependencies]
 anyhow = "1"
@@ -57,6 +54,7 @@ futures-timer = "3"
 axum = { version = "0.8", features = ["http2"], optional = true }
 hyper-util = { version = "0.1", features = ["service"], optional = true }
 tower-service = { version = "0.3", optional = true }
+rocksdb = { version = "0.25", default-features = false, features = ["bindgen-runtime"], optional = true }
 ring = { version = "0.17", optional = true }
 subtle = { version = "2", optional = true }
 libsql-hrana = "0.10"

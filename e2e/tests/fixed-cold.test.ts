@@ -22,8 +22,7 @@ describe("Cold replica reads", () => {
 
   function gatedPayloads(env: NodeJS.ProcessEnv) {
     const endpoint = env.LIMEBASE_STORAGE_ENDPOINT!;
-    const counts = { blocked: 0, ranged: 0, confirmations: 0 };
-    let ownerGate: { wait: Promise<void>; calls: number } | undefined;
+    const counts = { blocked: 0, confirmations: 0 };
     const checkpoints = new Set<number>();
     let hold = false;
     let holdConfirmations = false;
@@ -32,14 +31,6 @@ describe("Cold replica reads", () => {
       port: 0,
       async fetch(req) {
         const url = new URL(req.url);
-        if (
-          ownerGate &&
-          req.method === "GET" &&
-          url.pathname.endsWith("/storage-owner")
-        ) {
-          ownerGate.calls++;
-          await ownerGate.wait;
-        }
         if (
           holdConfirmations &&
           req.method === "PUT" &&
@@ -58,7 +49,6 @@ describe("Cold replica reads", () => {
             counts.blocked++;
             return new Response(null, { status: 403 });
           }
-          counts.ranged++;
         }
         const bytes = req.body && (await req.arrayBuffer());
         if (
@@ -89,10 +79,6 @@ describe("Cold replica reads", () => {
       [Symbol.asyncDispose]: () => gateway.stop(true),
       env: { ...env, LIMEBASE_STORAGE_ENDPOINT: gateway.url.origin },
       counts,
-      holdOwner(wait: Promise<void>) {
-        ownerGate = { wait, calls: 0 };
-        return ownerGate;
-      },
       holdConfirmations() {
         holdConfirmations = true;
       },
@@ -119,7 +105,6 @@ describe("Cold replica reads", () => {
   async function status(url: string): Promise<{
     write_ready: boolean;
     applied_revision?: number;
-    archive_read_revision?: number;
   }> {
     const result = await fetch(url + "/cluster/v1/status", {
       headers: { authorization: "Bearer " + authToken },
@@ -129,51 +114,7 @@ describe("Cold replica reads", () => {
   }
 
   test(
-    "a timed-out cold read shares its unfinished archive verification with later clients",
-    () =>
-      withArchive(async (env) => {
-        await using gate = gatedPayloads(env);
-        await using pair = await fixedFixture(gate.env);
-        const writer = await pair.startWriter();
-        await eventually(() => execute(writer.url, "SELECT 1"));
-        const catalog = await execute(writer.url, createCatalog);
-        await waitForArchive(writer.url, Number(catalog.revision));
-        writer.signal("SIGSTOP");
-        const release = Promise.withResolvers<void>();
-        const owner = gate.holdOwner(release.promise);
-        try {
-          const replica = await pair.startReplica();
-          const read = () =>
-            execute(replica.url, lookup, {
-              read: "replica",
-              minimum: catalog.revision!,
-            });
-          // Wait for a real foreground deadline while the initial GET is pending.
-          await eventually(async () => {
-            const start = performance.now();
-            await assert.rejects(read(), /HTTP 503/);
-            assert(owner.calls > 0 && performance.now() - start >= 2900);
-          });
-          const waiting = owner.calls;
-          const clients = Array.from({ length: 4 }, () => eventually(read));
-          await Bun.sleep(150);
-          assert.equal(owner.calls, waiting);
-          release.resolve();
-          for (const reply of await Promise.all(clients)) {
-            assert.equal(reply.result.rows[0][0].value, "item-42");
-          }
-          assert.equal((await status(replica.url)).applied_revision ?? 0, 0);
-          assert(owner.calls > 0);
-        } finally {
-          release.resolve();
-          writer.signal("SIGCONT");
-        }
-      }),
-    120_000,
-  );
-
-  test(
-    "cold replicas read verified pages while a fresh writer waits for explicit recovery",
+    "reads on fresh disks wait for installation or explicit writer recovery",
     () =>
       withArchive(async (env) => {
         await using gate = gatedPayloads(env);
@@ -195,12 +136,10 @@ describe("Cold replica reads", () => {
         await rm(pair.writerDisk, { recursive: true });
         gate.block();
         const replica = await pair.startReplica();
-        await eventually(() => checkItem(replica.url, true));
+        await assert.rejects(checkItem(replica.url, true), /HTTP 503/);
         assert.equal((await status(replica.url)).applied_revision ?? 0, 0);
-        assert(gate.counts.ranged > 0);
-        assert.equal((await fetch(replica.url + "/ready")).status, 204);
         writer = await pair.startWriter();
-        await eventually(() => checkItem(writer.url, true));
+        await assert.rejects(checkItem(writer.url, true), /HTTP 503/);
         await assert.rejects(checkItem(writer.url, false), /HTTP 503/);
         assert.equal((await status(writer.url)).write_ready, false);
         await assert.rejects(
@@ -240,7 +179,7 @@ describe("Cold replica reads", () => {
     120_000,
   );
 
-  // A replica can read from different verified sources before and after COMMIT.
+  // COMMIT releases the pinned snapshot, so the next statement sees the installed head.
   async function readAcrossCommit(
     url: string,
     baton: string,
@@ -248,7 +187,7 @@ describe("Cold replica reads", () => {
     minimum: string,
   ) {
     const resume = () =>
-      fetch(url + "-replica/v2/pipeline", {
+      fetch(url + "/replica/v2/pipeline", {
         method: "POST",
         headers: {
           authorization: "Bearer " + authToken,
@@ -275,7 +214,7 @@ describe("Cold replica reads", () => {
   }
 
   test(
-    "an ordinary read refreshes a lagging replica while history replay is blocked",
+    "a lagging replica serves its installed position while history replay is blocked",
     () =>
       withArchive(async (env) => {
         await using gate = gatedPayloads(env);
@@ -321,33 +260,17 @@ describe("Cold replica reads", () => {
         await writer.stop("SIGKILL");
         gate.block();
         replica = await pair.startReplica();
-        await eventually(() => checkItem(replica.url, true));
-        const refreshed = await status(replica.url);
-        assert.equal(refreshed.archive_read_revision, Number(catalog.revision));
-        assert.equal(refreshed.applied_revision, Number(anchor.revision));
-        assert(gate.counts.ranged > 0);
-
-        const minimum = catalog.revision!;
-        const { baton } = await execute(
-          replica.url,
-          "BEGIN TRANSACTION READONLY",
-          {
-            read: "replica",
-            minimum,
-          },
-        );
-        assert(baton);
+        await waitApplied(anchor.revision!);
+        const stale = await execute(replica.url, "SELECT n FROM marker", {
+          read: "replica",
+        });
+        assert.equal(stale.result.rows[0][0].value, "2");
         await assert.rejects(
           execute(replica.url, lookup, {
             read: "replica",
-            baton,
-            minimum: String(Number(minimum) + 1),
+            minimum: catalog.revision!,
           }),
-          /HTTP 409/,
-        );
-        assert.deepEqual(
-          await readAcrossCommit(replica.url, baton, lookup, minimum),
-          ["item-42", "item-42"],
+          /HTTP 503/,
         );
         await replica.stop("SIGKILL");
       }),
@@ -355,25 +278,16 @@ describe("Cold replica reads", () => {
   );
 
   test(
-    "a cold follower proxies a newer snapshot only to a writer that proves the same archive",
+    "a cold follower never borrows the writer position for a replica read",
     () =>
       withArchive(async (env) => {
         const [writerUrl, replicaUrl] = nodeAddresses(2, "main");
         const room = await clusterWorkspace("cold-proxy", ["main"], env);
-        let mismatch = false;
         let forwardedReads = 0;
         const relay = await streamRelay(writerUrl, {
-          beforeForward(path, headers) {
+          beforeForward(path) {
             if (path.endsWith("/stream")) throw new Error("stream unavailable");
-            if (path.startsWith("/main-replica/")) {
-              assert.match(
-                String(headers["x-limebase-expected-archive"] ?? ""),
-                /^[0-9a-f]{96}$/,
-              );
-              forwardedReads++;
-              if (mismatch)
-                headers["x-limebase-expected-archive"] = "00".repeat(48);
-            }
+            if (path.startsWith("/sql/main/replica/")) forwardedReads++;
           },
         });
         onTestFinished(() => relay.close());
@@ -397,26 +311,6 @@ describe("Cold replica reads", () => {
             LIMEBASE_STORAGE_ENDPOINT: unavailable.url.origin,
           },
         });
-        const firstRead = performance.now();
-        await eventually(() => checkItem(replica.url, true));
-        assert(
-          performance.now() - firstRead < 2500,
-          "the cold read waited for the unresponsive bucket",
-        );
-        const write = await execute(
-          writer.url,
-          "INSERT INTO catalog VALUES(97,'new',null)",
-        );
-        const reply = await execute(
-          replica.url,
-          "SELECT title FROM catalog WHERE i=97",
-          { read: "replica", minimum: write.revision! },
-        );
-        assert.deepEqual(reply.result.rows, [[{ type: "text", value: "new" }]]);
-        assert.equal((await status(replica.url)).applied_revision ?? 0, 0);
-        assert.equal((await status(replica.url)).archive_read_revision ?? 0, 0);
-        assert(forwardedReads >= 2);
-        mismatch = true;
         await assert.rejects(
           execute(replica.url, lookup, {
             read: "replica",
@@ -424,6 +318,7 @@ describe("Cold replica reads", () => {
           }),
           /HTTP 503/,
         );
+        assert.equal(forwardedReads, 0);
         await replica.stop("SIGKILL");
         await writer.stop("SIGKILL");
       }),

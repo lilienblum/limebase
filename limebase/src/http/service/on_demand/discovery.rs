@@ -21,7 +21,7 @@ use uuid::Uuid;
 use super::Catalog;
 use crate::cluster::{DatabaseRole, read_control_body};
 
-const ROUTE: &str = "/cluster/v1/databases";
+const ROUTE: &str = "/cluster/v1/sql";
 const PAGE_SIZE: usize = 32;
 const LONG_POLL: Duration = Duration::from_secs(25);
 
@@ -48,7 +48,7 @@ pub(super) fn routes(catalog: &Arc<Catalog>) -> Router<Arc<Catalog>> {
         url.path_segments_mut()
             .expect("validated peer URL")
             .pop_if_empty()
-            .extend(["cluster", "v1", "databases"]);
+            .extend(["cluster", "v1", "sql"]);
         let client = config
             .transport
             .as_ref()

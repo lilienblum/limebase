@@ -330,7 +330,7 @@ describe("libSQL client", () => {
     );
 
     const primary = connect(direct);
-    const reader = connect(direct + "-replica/");
+    const reader = connect(direct + "/replica/");
     await primary.batch([createNotes, insert(1, "first")]);
     const tx = await reader.transaction("read");
     expect(await bodies(tx)).toEqual(["first"]);
@@ -372,7 +372,7 @@ describe("libSQL client", () => {
 
     const writer = connect(writerUrl);
     const follower = connect(followerUrl);
-    const replica = connect(followerUrl + "-replica/");
+    const replica = connect(followerUrl + "/replica/");
     await writer.execute(createNotes);
     await eventually(async () => expect(await bodies(replica)).toEqual([]));
     const schemaRevision = await eventually(async () => {
@@ -405,8 +405,7 @@ describe("libSQL client", () => {
       },
     );
     expect(await bodies(writer)).toEqual(["committed"]);
-    // A cold replica read can be forwarded. Wait for the follower's own
-    // journal to contain the transaction before taking the primary offline.
+    // Check that the replica has installed the writer's final receipt.
     await eventually(async () => {
       const tip = await appliedRevision(writerUrl);
       expect(Number(tip)).toBeGreaterThan(schemaRevision);

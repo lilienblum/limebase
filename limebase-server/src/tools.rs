@@ -13,10 +13,7 @@ pub(super) async fn query(
 ) -> Result<()> {
     let result = match url {
         Some(url) => {
-            let url = match &target.database {
-                Some(name) => name.member_url(&url)?,
-                None => url,
-            };
+            let url = sql_url(url, target.database.as_ref())?;
             remote_query(url, sql).await?
         }
         None => {
@@ -25,9 +22,7 @@ pub(super) async fn query(
             match &connection.backend {
                 crate::Backend::Local(_) => {
                     limebase::sql::query_once(
-                        connection
-                            .database(prefix, target.database.as_ref())
-                            .await?,
+                        connection.database(prefix, Some(&target.name())).await?,
                         sql,
                     )
                     .await?
@@ -72,6 +67,17 @@ pub(super) async fn query(
     )?;
     writeln!(out)?;
     Ok(())
+}
+
+pub(crate) fn sql_url(
+    url: reqwest::Url,
+    name: Option<&limebase::cluster::DatabaseName>,
+) -> Result<reqwest::Url> {
+    match name {
+        Some(name) => name.member_url(&url),
+        None if url.path() == "/" => limebase::cluster::DatabaseName::default().member_url(&url),
+        None => Ok(url),
+    }
 }
 
 pub(crate) fn endpoint(mut url: reqwest::Url, path: &[&str]) -> Result<reqwest::Url> {

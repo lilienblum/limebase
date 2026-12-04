@@ -234,7 +234,7 @@ async function limebase(
     trial,
     writers,
     primary + "/",
-    replica + "-replica/",
+    replica + "/replica/",
     async () => {
       const revision = await appliedRevision(primary);
       assert(revision);

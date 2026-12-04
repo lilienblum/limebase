@@ -1,0 +1,272 @@
+use super::*;
+use crate::kv::Reply;
+use object_store::{local::LocalFileSystem, memory::InMemory};
+
+const KEY: [u8; 32] = [11; 32];
+const ID: &str = "sessions";
+
+fn memory_archive() -> Database {
+    Database::new(
+        Arc::new(InMemory::new()),
+        Path::from("kv/memory/sessions"),
+        KEY,
+    )
+}
+
+fn source(mode: KvMode, path: &std::path::Path) -> Result<Arc<KvStore>> {
+    Ok(Arc::new(KvStore::open(mode, path, KEY, ID)?))
+}
+
+fn command(store: &KvStore, args: &[&str]) -> Result<Reply> {
+    store.command(
+        &args
+            .iter()
+            .map(|s| s.as_bytes().to_vec())
+            .collect::<Vec<_>>(),
+    )
+}
+
+fn assert_value(store: &KvStore, key: &str, value: Option<&str>) -> Result<()> {
+    assert_eq!(
+        command(store, &["GET", key])?,
+        Reply::Value(value.map(|s| s.as_bytes().to_vec()))
+    );
+    Ok(())
+}
+
+fn publisher(db: &Database) -> Publisher {
+    Publisher {
+        db: db.clone(),
+        cursor: Cursor::Verified(None),
+        pending: None,
+    }
+}
+
+#[tokio::test]
+async fn checkpoint_wal_restore_keeps_absolute_expiry_and_overwrites() -> Result<()> {
+    for mode in [KvMode::Disk, KvMode::Memory] {
+        let dir = tempfile::tempdir()?;
+        let db = memory_archive();
+        let mut uploader = publisher(&db);
+        let store = source(mode, &dir.path().join("writer"))?;
+        command(&store, &["SET", "before", "one"])?;
+        command(&store, &["SET", "persistent", "old", "PX", "1"])?;
+        uploader.publish(&store).await?;
+        command(&store, &["SET", "after", "two"])?;
+        command(&store, &["SET", "short", "three", "PX", "1"])?;
+        command(&store, &["SET", "persistent", "new"])?;
+        uploader.publish(&store).await?;
+        let head = latest(&db).await?.unwrap();
+        assert_eq!(head.segments.len(), 1);
+        assert_eq!(head.end(), store.sequence());
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let target = dir.path().join("restored");
+        let recovered = open(mode, target.clone(), KEY, ID.into(), Some(db.clone())).await?;
+        assert_value(&recovered, "before", Some("one"))?;
+        assert_value(&recovered, "after", Some("two"))?;
+        assert_value(&recovered, "short", None)?;
+        assert_value(&recovered, "persistent", Some("new"))?;
+        if mode == KvMode::Disk {
+            drop(recovered);
+            command(&store, &["SET", "local", "ack"])?;
+            // Confirm an intact primary can restart with its unpublished WAL.
+            let original = dir.path().join("writer");
+            drop(store);
+            let reopened = open(mode, original, KEY, ID.into(), None).await?;
+            assert_value(&reopened, "local", Some("ack"))?;
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn interrupted_upload_is_invisible_and_missing_wal_fails_cold_open() -> Result<()> {
+    let db = memory_archive();
+    let temp = tempfile::tempdir()?;
+    let mode = KvMode::Disk;
+    let store = source(mode, &temp.path().join("writer"))?;
+    let mut worker = publisher(&db);
+    command(&store, &["SET", "x", "old"])?;
+    worker.publish(&store).await?;
+    command(&store, &["SET", "x", "new"])?;
+    let head = latest(&db).await?.unwrap();
+    let unpublished = worker.prepare(&store, Some(&head)).await?;
+    assert_eq!(unpublished.end(), store.sequence());
+    let recovered = restore(
+        &db,
+        &latest(&db).await?.unwrap(),
+        mode,
+        temp.path().join("v1"),
+        KEY,
+        ID.into(),
+    )
+    .await?;
+    assert_value(&recovered, "x", Some("old"))?;
+    worker.publish(&store).await?;
+    let head = latest(&db).await?.unwrap();
+    db.store
+        .delete(&blob_path(&db, head.segments[0].blob))
+        .await?;
+    let target = temp.path().join("v2");
+    assert!(
+        open(mode, target.clone(), KEY, ID.into(), Some(db))
+            .await
+            .is_err()
+    );
+    assert!(!target.exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn bucket_failure_does_not_advance_confirmation_and_retry_catches_up() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let backend = Arc::new(LocalFileSystem::new_with_prefix(tmp.path())?);
+    let db = Database::new(backend.clone(), Path::from("kv"), KEY);
+    let store = source(KvMode::Memory, tmp.path())?;
+    let mut worker = publisher(&db);
+    command(&store, &["SET", "one", "before"])?;
+    worker.publish(&store).await?;
+    let first = store.confirmed_sequence();
+    let blobs = backend.path_to_filesystem(&db.prefix.clone().join("blobs"))?;
+    let aside = blobs.with_extension("offline");
+    fs::rename(&blobs, &aside)?;
+    fs::write(&blobs, [])?;
+    command(&store, &["SET", "two", "during outage"])?;
+    assert!(worker.publish(&store).await.is_err());
+    assert_eq!(store.confirmed_sequence(), first);
+    assert_eq!(latest(&db).await?.unwrap().end(), first);
+    command(&store, &["SET", "one", "still available"])?;
+    assert_value(&store, "two", Some("during outage"))?;
+    fs::remove_file(&blobs)?;
+    fs::rename(&aside, &blobs)?;
+    worker.publish(&store).await?;
+    let head = latest(&db).await?.unwrap();
+    assert_eq!(head.end(), store.sequence());
+    let restored = restore(
+        &db,
+        &head,
+        KvMode::Memory,
+        tmp.path().into(),
+        KEY,
+        ID.into(),
+    )
+    .await?;
+    assert_value(&restored, "one", Some("still available"))?;
+    assert_value(&restored, "two", Some("during outage"))?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn lagging_publisher_replaces_unavailable_wal_with_complete_checkpoint() -> Result<()> {
+    let db = memory_archive();
+    let temp = tempfile::tempdir()?;
+    let mode = KvMode::Memory;
+    let store = source(mode, temp.path())?;
+    let mut worker = publisher(&db);
+    command(&store, &["SET", "key", "old"])?;
+    worker.publish(&store).await?;
+    // A later local checkpoint contains writes the uploader hasn't seen.
+    // Reopening that snapshot discards those native WALs, reproducing a
+    // retention gap without depending on RocksDB's timed log scavenger.
+    for n in 0..20 {
+        command(&store, &["SET", "key", &n.to_string()])?;
+    }
+    let (base, files) = store.checkpoint()?;
+    drop(store);
+    let reopened = Arc::new(KvStore::from_checkpoint(
+        mode,
+        temp.path(),
+        KEY,
+        ID,
+        base,
+        files,
+    )?);
+    command(&reopened, &["SET", "tail", "ok"])?;
+    worker.publish(&reopened).await?;
+    let head = latest(&db).await?.unwrap();
+    assert!(head.segments.is_empty());
+    assert_eq!(head.checkpoint, reopened.sequence());
+    let restored = restore(&db, &head, mode, temp.path().into(), KEY, ID.into()).await?;
+    assert_value(&restored, "key", Some("19"))?;
+    assert_value(&restored, "tail", Some("ok"))?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn intact_disk_never_appends_to_an_unverified_prefix() -> Result<()> {
+    let db = memory_archive();
+    let temp = tempfile::tempdir()?;
+    let mode = KvMode::Disk;
+    let original = source(mode, &temp.path().join("original"))?;
+    let mut worker = publisher(&db);
+    command(&original, &["SET", "original", "one"])?;
+    worker.publish(&original).await?;
+    let other = source(mode, &temp.path().join("other"))?;
+    let stale = other.sequence();
+    command(&other, &["SET", "branch", "two"])?;
+    command(&other, &["SET", "tail", "three"])?;
+    let mut resumed = Publisher {
+        db: db.clone(),
+        cursor: Cursor::IntactDisk(stale),
+        pending: None,
+    };
+    assert!(resumed.publish(&other).await.is_err());
+    assert_eq!(latest(&db).await?.unwrap().end(), original.sequence());
+    resumed.cursor = Cursor::IntactDisk(other.sequence());
+    resumed.publish(&other).await?;
+    let head = latest(&db).await?.unwrap();
+    assert_eq!(head.checkpoint, other.sequence());
+    assert!(head.segments.is_empty());
+    let recovered = restore(
+        &db,
+        &head,
+        mode,
+        temp.path().join("recovered"),
+        KEY,
+        ID.into(),
+    )
+    .await?;
+    assert_value(&recovered, "original", None)?;
+    assert_value(&recovered, "branch", Some("two"))?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn retry_after_lost_confirmation_reply_recognizes_exact_manifest() -> Result<()> {
+    let db = memory_archive();
+    let temp = tempfile::tempdir()?;
+    let store = source(KvMode::Memory, temp.path())?;
+    command(&store, &["SET", "key", "value"])?;
+    let mut worker = publisher(&db);
+    worker.publish(&store).await?;
+    let original = latest(&db).await?.unwrap();
+    // The store accepted the create-only manifest but the uploader received
+    // no reply. Reissue the exact same publication after a transport retry.
+    let mut retry = Publisher {
+        db: db.clone(),
+        cursor: Cursor::Verified(None),
+        pending: Some(original.clone()),
+    };
+    retry.publish(&store).await?;
+    assert_eq!(latest(&db).await?.unwrap().generation, original.generation);
+    assert_eq!(store.confirmed_sequence(), store.sequence());
+
+    let (_, id) = original.files.first().unwrap();
+    let path = blob_path(&db, *id);
+    let mut bytes = db.store.get(&path).await?.bytes().await?.to_vec();
+    bytes[0] ^= 1;
+    db.store.put(&path, bytes.into()).await?;
+    assert!(
+        restore(
+            &db,
+            &original,
+            KvMode::Memory,
+            temp.path().into(),
+            KEY,
+            ID.into()
+        )
+        .await
+        .is_err()
+    );
+    Ok(())
+}

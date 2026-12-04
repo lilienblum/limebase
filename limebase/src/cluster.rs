@@ -29,8 +29,6 @@ mod recover;
 mod stream;
 mod transport;
 pub use databases::DatabaseName;
-#[cfg(feature = "http")]
-pub(crate) use databases::REPLICA_SUFFIX;
 
 pub use stream::ARCHIVE_PROOF;
 pub use transport::PeerTransport;
@@ -537,24 +535,31 @@ impl Cluster {
         self.0.state.is_writer() || *self.0.state.prepared.borrow()
     }
     #[cfg(feature = "http")]
-    pub(crate) fn replica_needs_remote_read(&self, minimum: u64) -> bool {
+    pub(crate) async fn installed_read(
+        &self,
+        minimum: u64,
+    ) -> Result<(Database, crate::Transaction)> {
         let state = &self.0.state;
-        !state.is_writer()
-            && *state.prepared.borrow()
-            && state.local_position().is_none_or(|r| r.revision < minimum)
-            && state
-                .readable_archive_revision()
-                .is_none_or(|r| r < minimum)
-    }
-    #[cfg(feature = "http")]
-    pub(crate) async fn verified_read_peer(&self, minimum: u64) -> Option<Url> {
-        fixed::verified_read_peer(&self.0.state, minimum).await
+        let mut db = if state.is_writer() {
+            state.writer_db().context("primary unavailable")?
+        } else {
+            ensure!(
+                state.local_position().is_some(),
+                "replica has no installed position"
+            );
+            state.local.clone()
+        };
+        db.read_only = true;
+        let tx = db.begin().await?;
+        ensure!(
+            self.replica_admitted() && tx.receipt().revision > minimum,
+            "requested revision is unavailable"
+        );
+        Ok((db, tx))
     }
 
     pub async fn can_serve_sql(&self) -> bool {
-        self.local_position().is_some()
-            || self.0.state.readable_archive_revision().is_some()
-            || self.primary_ready().await
+        self.local_position().is_some() || self.primary_ready().await
     }
 
     /// True when the configured writer is ready to acknowledge writes.

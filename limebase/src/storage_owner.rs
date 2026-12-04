@@ -10,9 +10,9 @@ use uuid::Uuid;
 
 use crate::{Database, Error, Result};
 
-// User databases live outside the root database's journal, archive and upload directories.
+// Named SQL databases share this namespace on disk and in object storage.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) const NAMED_DATABASES: &str = ".limebase-databases";
+pub(crate) const NAMED_DATABASES: &str = "sql";
 
 const ID_BYTES: usize = 16;
 const TAG_BYTES: usize = 32;

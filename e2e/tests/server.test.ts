@@ -250,7 +250,9 @@ describe("Server configuration", () => {
     });
     expect(created.exitCode).toBe(0);
     expect(
-      await Bun.file(join(root, "limebase-data", "data", "main.db")).exists(),
+      await Bun.file(
+        join(root, "limebase-data", "sql", "main", "data", "main.db"),
+      ).exists(),
     ).toBe(true);
   });
 });
@@ -261,7 +263,7 @@ describe.serial("SQL over HTTP", () => {
       const { start } = await workspace("standalone-minimum");
       const server = await start(restricted ? ["--database", "main"] : []);
       const url = server.url;
-      const replica = "-replica";
+      const replica = "/replica";
       const first = await execute(url, "CREATE TABLE marker AS SELECT 1 AS n");
       const open = await execute(url, "BEGIN", {
         read: "replica",
@@ -336,7 +338,7 @@ describe.serial("SQL over HTTP", () => {
     const names = ["--database", "main", "--database", "reports"];
     const server = await start(names);
     const main = server.url;
-    const reports = server.origin + "/reports";
+    const reports = server.origin + "/sql/reports";
     let { baton } = await execute(main, "BEGIN IMMEDIATE");
     ({ baton } = await execute(main, "INSERT INTO notes VALUES ('rollback')", {
       baton,
@@ -347,17 +349,15 @@ describe.serial("SQL over HTTP", () => {
     expect(await notes(reports)).toEqual(["report"]);
     expect(
       await Bun.file(
-        join(
-          root,
-          "limebase-data",
-          ".limebase-databases",
-          "reports",
-          "data",
-          "main.db",
-        ),
+        join(root, "limebase-data", "sql", "reports", "data", "main.db"),
       ).exists(),
     ).toBe(true);
-    for (const path of ["/v1/pipeline", "/missing/v1/pipeline"]) {
+    for (const path of [
+      "/v1/pipeline",
+      "/sql/missing/v1/pipeline",
+      "/main/v1/pipeline",
+      "/main-replica/v1/pipeline",
+    ]) {
       expect(
         (await fetch(server.origin + path, { method: "POST" })).status,
       ).toBe(404);
@@ -365,7 +365,7 @@ describe.serial("SQL over HTTP", () => {
 
     await server.stop();
     const subset = await start(["--database", "reports"]);
-    expect(await notes(subset.origin + "/reports")).toEqual(["report"]);
+    expect(await notes(subset.origin + "/sql/reports")).toEqual(["report"]);
     expect(
       (
         await fetch(subset.url + "/v1/pipeline", {
@@ -395,19 +395,12 @@ describe.serial("SQL over HTTP", () => {
       "--storage-prefix",
       "databases",
     ]);
-    const url = server.origin + "/notes";
+    const url = server.origin + "/sql/notes";
     await execute(url, "CREATE TABLE notes (body TEXT)");
     await execute(url, "INSERT INTO notes VALUES ('stored under databases')");
     expect(
       await Bun.file(
-        join(
-          dir,
-          "databases",
-          ".limebase-databases",
-          "notes",
-          "data",
-          "main.db",
-        ),
+        join(dir, "databases", "sql", "notes", "data", "main.db"),
       ).exists(),
     ).toBe(true);
     expect(await notes(url)).toEqual(["stored under databases"]);
@@ -448,14 +441,7 @@ describe.serial("SQL over HTTP", () => {
     expect(await notes(url)).toEqual(["initial note"]);
     expect(
       await Bun.file(
-        join(
-          dir,
-          "notes",
-          ".limebase-databases",
-          "main",
-          "data",
-          "main.db-log",
-        ),
+        join(dir, "notes", "sql", "main", "data", "main.db-log"),
       ).exists(),
     ).toBe(true);
 
@@ -579,7 +565,7 @@ describe.serial("Native primary recovery", () => {
     );
     await execute(writer.url, "UPDATE counter SET value = 1");
 
-    const data = join(dir, "notes", ".limebase-databases", "main", "data");
+    const data = join(dir, "notes", "sql", "main", "data");
     expect(await Bun.file(join(data, "main.db-log")).size).toBeGreaterThan(0);
     expect(await Bun.file(join(data, "main.db")).exists()).toBe(true);
     await writer.stop("SIGKILL");
@@ -610,7 +596,7 @@ describe.serial("Native primary recovery", () => {
     const name = "quiet-tenant";
     const standalone = await room.start(["--dir", disk]);
     await execute(
-      standalone.origin + "/" + name,
+      standalone.origin + "/sql/" + name,
       "CREATE TABLE ledger AS SELECT 175 AS cents",
     );
     await standalone.stop("SIGKILL");
@@ -619,7 +605,7 @@ describe.serial("Native primary recovery", () => {
     // Observe storage directly. Touching the tenant API could mount the database.
     const first = join(
       archive,
-      ".limebase-databases",
+      "sql",
       name,
       "archive",
       "native-v1",
