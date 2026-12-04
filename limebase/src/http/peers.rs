@@ -60,9 +60,7 @@ pub(crate) fn database_routes(db: Cluster, standalone_token: Option<Arc<String>>
         )
         .route(
             "/ready/local",
-            get(
-                |State(db): State<Cluster>| async move { readiness(db.local_position().is_some()) },
-            ),
+            get(|State(db): State<Cluster>| async move { readiness(db.local_read_ready()) }),
         )
         .with_state(db)
 }

@@ -6,7 +6,7 @@ Limebase serves [Turso](https://turso.com) SQL databases and RocksDB key-value s
 
 ## Goals
 
-- **Automatic backups.** Limebase saves writes to disk and automatically streams committed changes to your bucket.
+- **Automatic backups.** SQL and disk KV commit locally, and memory KV commits in RAM. With backups enabled, each streams committed changes to your bucket.
 - **Fast reads and writes.** Turso's row-level MVCC lets transactions update different rows at the same time. [Performance](#performance)
 - **Reads close to users.** Replicas keep serving their local copy even if the primary goes down.
 - **Many databases on one server.** Give each customer or project its own named database on demand.
@@ -83,9 +83,9 @@ Use `hasItem` to check a key and `removeItem` to delete it. TTLs are in seconds.
 
 **Disk KV** acknowledges after a synchronous local RocksDB WAL write. A process restart with the disk intact preserves acknowledged writes. Losing that disk can lose every write since the last confirmed backup. **Memory KV** acknowledges after the write is visible in RAM. A process restart loses all changes since the last confirmed backup, or the entire store if backup was disabled.
 
-With `--bucket` (or `--archive-dir` for a local archive), each store publishes encrypted checkpoints and contiguous WAL batches asynchronously. During bucket outages the running store keeps serving. Recovery of a memory store or missing disk requires access to the archive. Fence the old writer before restoring another primary. Check progress with an authenticated GET to `/kv/<mode>/<name>/status` on an open store. The difference between `sequence` and `confirmed_sequence` counts unconfirmed RocksDB operations.
+With `--bucket` (or `--archive-dir` for a local archive), each store publishes encrypted checkpoints and contiguous WAL batches asynchronously. During bucket outages the running store keeps serving. To recover KV, fence the old writer and start the primary with the same encryption key and archive settings. Opening the same KV URL restores the last confirmed backup when the local data is absent. This requires access to the archive. Check progress with an authenticated GET to `/kv/<mode>/<name>/status` on an open store. The difference between `sequence` and `confirmed_sequence` counts unconfirmed RocksDB operations.
 
-Disk checkpoints capture RocksDB files. Memory checkpoints copy encrypted records from a pinned RocksDB snapshot. If retained WAL cannot bridge the gap, the publisher takes a fresh checkpoint. A signed manifest becomes visible only after its payload uploads complete. Local keys are keyed hashes, and values and TTLs are authenticated ciphertext in SSTs, WALs and checkpoints. Identical key accesses, record sizes, database names and sequence numbers can be observable. KV currently buffers a full checkpoint in RAM during capture and recovery, and retains historical archive objects, including abandoned uploads. Size the primary and bucket accordingly. KV endpoints run on the primary only.
+Disk checkpoints capture RocksDB files. Memory checkpoints copy encrypted records from a pinned RocksDB snapshot. If retained WAL cannot bridge the gap, the publisher takes a fresh checkpoint. Checkpoint files are uploaded in encrypted parts of up to 16 MiB. The signed manifest lists those parts in order and is published after all uploads finish. Once a replacement disk confirms a new backup, the old disk can no longer advance that archive. Local keys are keyed hashes, and values and TTLs are authenticated ciphertext in SSTs, WALs and checkpoints. Identical key accesses, record sizes, database names and sequence numbers can be observable. KV currently buffers a full checkpoint in RAM during capture and recovery, and retains historical archive objects, including abandoned uploads. Size the primary and bucket accordingly. KV endpoints run on the primary only.
 
 A successful write to `/sql/<name>/` has reached the primary’s persistent disk. Replication and backup run asynchronously. Each database has one operator-selected primary.
 
@@ -96,7 +96,7 @@ A successful write to `/sql/<name>/` has reached the primary’s persistent disk
 | Bucket goes offline                  | An activated primary keeps writing. A connected replica can still fetch new commits directly.          | An installed replica serves locally. A new replica can seed from the reachable primary.                                            |
 | Primary disk is lost                 | Fence the old primary, then explicitly restore a replacement. Writes resume at the recovered position. | A surviving replica can serve its installed position. While the bucket is also offline, its stopped disk can seed the replacement. |
 
-Writes newer than both the surviving replica and the last confirmed backup can be lost with the primary disk. A replica that receives a request at `/sql/<name>/` forwards it to the database’s configured primary. [Recovery procedure](#recover-the-writer)
+Writes newer than both the surviving replica and the last confirmed backup can be lost with the primary disk. A replica that receives a request at `/sql/<name>/` forwards it to the database’s configured primary. [SQL recovery procedure](#recover-the-sql-writer)
 
 ## Performance
 
@@ -180,7 +180,7 @@ redis-server --bind 127.0.0.1 --port 16381 --save '' --appendonly no --requirepa
 REDIS_URL=redis://:limebase-bench@127.0.0.1:16381 mise exec -- bun e2e/bench/kv.ts
 ```
 
-## Recover the writer
+## Recover the SQL writer
 
 Fence the old primary first. If its disk survived, attach it to the replacement and restart with the same key and storage settings. If the disk is lost, restore to a fresh directory using the original bucket and encryption key.
 

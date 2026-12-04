@@ -196,12 +196,16 @@ pub(in crate::cluster) async fn open_read(
         *state.prepared.borrow(),
         "replica is not initialized or has a conflicting history"
     );
-    let local = state.local_position().filter(|r| r.revision >= minimum);
+    // An installed empty checkpoint is readable at revision zero and has no receipt.
+    let local = state
+        .local_read_ready()
+        .then(|| state.position.borrow().map_or(0, |r| r.revision))
+        .filter(|revision| *revision >= minimum);
     state.cold_reads.refresh_if_old();
     if let Some((_, db)) = state
         .cold_reads
         .snapshot(minimum)
-        .filter(|(r, _)| local.is_none_or(|local| local.revision < r.revision))
+        .filter(|(r, _)| local.is_none_or(|revision| revision < r.revision))
         && let Ok(tx) = db.begin().await
     {
         ensure!(
@@ -214,7 +218,7 @@ pub(in crate::cluster) async fn open_read(
         let db = &state.local;
         let tx = db.begin().await?;
         ensure!(
-            *state.prepared.borrow() && tx.receipt().revision > minimum.max(1),
+            *state.prepared.borrow() && tx.receipt().revision > minimum,
             "requested replica snapshot is unavailable"
         );
         return Ok((db.clone(), tx));

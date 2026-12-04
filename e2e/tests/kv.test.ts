@@ -104,6 +104,12 @@ test("Unstorage can set, read, expire and remove named KV items", async () => {
     );
     expect(await storage.getItem("session:42")).toBeNull();
     await storage.setItem("session:42", value);
+    await expect(storage.getItems(["session:42"])).rejects.toThrow(
+      "unsupported command",
+    );
+    await expect(storage.getKeys()).rejects.toThrow("unsupported command");
+    await expect(storage.clear()).rejects.toThrow("unsupported command");
+    expect(await storage.getItem("session:42")).toEqual(value);
     await storage.removeItem("session:42");
     await storage.removeItem("session:42");
     expect(await storage.getItem("session:42")).toBeNull();
@@ -204,6 +210,38 @@ test("RustFS recovery follows the confirmed position across a bucket outage", as
     expect(await redis("disk").get("later")).toBe("acknowledged");
   });
 }, 120_000);
+
+test("KV rejects oversized requests before executing any command", async () => {
+  const { start, root } = await workspace("kv-request-limits");
+  const server = await start(["--dir", root]);
+  const url = server.origin + "/kv/memory/limits";
+  const headers = {
+    authorization: "Bearer " + authToken,
+    "content-type": "application/json",
+  };
+  const post = (url: string, body: string) =>
+    fetch(url, { method: "POST", headers, body });
+  const empty = JSON.stringify(["SET", "large", ""]);
+  const large = "v".repeat(2 * 1024 * 1024 - empty.length);
+  const body = JSON.stringify(["SET", "large", large]);
+  expect(await (await post(url, body)).json()).toEqual({ result: "OK" });
+  expect((await post(url, body + " ")).status).toBe(413);
+  const commands = Array.from({ length: 1024 }, () => ["GET", "missing"]);
+  const pipeline = url + "/pipeline";
+  expect(await (await post(pipeline, JSON.stringify(commands))).json()).toEqual(
+    Array.from({ length: 1024 }, () => ({ result: null })),
+  );
+  commands.unshift(["SET", "rejected", "v"]);
+  expect((await post(pipeline, JSON.stringify(commands))).status).toBe(400);
+  const oversized = JSON.stringify([
+    ["SET", "rejected", "v"],
+    ["SET", "other", large],
+  ]);
+  expect((await post(pipeline, oversized)).status).toBe(413);
+  expect(await (await post(url, '["EXISTS","rejected"]')).json()).toEqual({
+    result: 0,
+  });
+});
 
 test("an oversized HTTP pipeline reply preserves later commands", async () => {
   const { start, root } = await workspace("kv-pipeline-limit");

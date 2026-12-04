@@ -360,6 +360,26 @@ describe("libSQL client", () => {
     expect(requests).toEqual([]);
   }, 30_000);
 
+  test("a follower serves its installed empty checkpoint while the primary is offline", async () => {
+    const { startNode } = await clusterWorkspace("empty-installed-replica");
+    const [primary, follower] = nodeAddresses(2, "main");
+    const writer = await startNode(primary);
+    await startNode(follower, { writerUrl: primary });
+    await eventually(async () => {
+      const response = await fetch(follower + "/cluster/v1/status", {
+        headers: { authorization: "Bearer " + authToken },
+      });
+      expect((await response.json()).seed_download_complete).toBe(true);
+    });
+    await writer.stop();
+    expect((await fetch(follower + "/ready/local")).status).toBe(204);
+    const reader = connect(follower + "-replica/");
+    expect((await reader.execute("SELECT 1 AS n")).rows[0].n).toBe(1);
+    await expect(
+      execute(follower, "SELECT 1", { read: "replica", minimum: "1" }),
+    ).rejects.toThrow(/HTTP 503/);
+  }, 30_000);
+
   test("libSQL client forwards transactions and reads committed data on the replica", async () => {
     const { startNode } = await clusterWorkspace("libsql-replica");
     const [writerUrl, followerUrl] = nodeAddresses(2, "main");

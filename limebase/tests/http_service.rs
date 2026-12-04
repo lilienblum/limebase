@@ -608,6 +608,24 @@ async fn native_transactions_use_the_named_primary_and_read_only_replica() -> an
     let replica_server =
         tokio::spawn(axum::serve(replica_listener, replica.router()).into_future());
 
+    let empty = timeout(Duration::from_secs(10), async {
+        loop {
+            if let Ok(tx) = replica.begin("notes").await {
+                break tx;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    assert_eq!(empty.run("SELECT 1", ()).await?.rows()[0].get::<i64>(0)?, 1);
+    assert!(
+        empty
+            .execute("CREATE TABLE forbidden(x)", ())
+            .await
+            .is_err()
+    );
+    drop(empty);
+
     let tx = primary.begin("notes").await?;
     tx.execute("CREATE TABLE notes(body TEXT)", ()).await?;
     tx.execute("INSERT INTO notes VALUES (?)", ["local commit"])

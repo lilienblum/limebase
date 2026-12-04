@@ -24,6 +24,7 @@ use std::{
 use uuid::Uuid;
 
 const MAX_SEGMENTS: usize = 64;
+const CHECKPOINT_PART_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Segment {
@@ -37,12 +38,12 @@ struct Manifest {
     generation: u64,
     disk_lineage: Option<[u8; 32]>,
     checkpoint: u64,
-    files: Vec<(String, Uuid)>,
+    files: Vec<(String, Vec<Uuid>)>,
     segments: Vec<Segment>,
 }
 
 // The authenticated RocksDB key marker has a fresh random nonce on creation.
-// Physical checkpoints preserve it across recovery, including while offline.
+// Physical checkpoints preserve the current publisher's marker.
 fn disk_lineage(store: &KvStore) -> Result<Option<[u8; 32]>> {
     if store.mode == KvMode::Memory {
         return Ok(None);
@@ -56,6 +57,10 @@ fn disk_lineage(store: &KvStore) -> Result<Option<[u8; 32]>> {
 }
 
 impl Manifest {
+    fn fingerprint(&self, db: &Database) -> Result<Bytes> {
+        Ok(signature(db, b"kv-manifest", &serde_json::to_vec(self)?))
+    }
+
     fn end(&self) -> u64 {
         self.segments.last().map_or(self.checkpoint, |s| s.end)
     }
@@ -88,7 +93,8 @@ async fn latest(db: &Database) -> Result<Option<Manifest>> {
     if generation == 0 {
         return Ok(None);
     }
-    let object = db.store.get(&manifest_path(db, generation)).await?;
+    let path = manifest_path(db, generation);
+    let object = db.store.get(&path).await?;
     let bytes = object.bytes().await?;
     ensure!(bytes.len() >= 32, "truncated KV manifest");
     let (tag, json) = bytes.split_at(32);
@@ -97,6 +103,9 @@ async fn latest(db: &Database) -> Result<Option<Manifest>> {
         .context("KV manifest authentication failed")?;
     let manifest: Manifest = serde_json::from_slice(json)?;
     manifest.validate(generation)?;
+    // A killed filesystem publisher can leave a visible link before syncing
+    // its parent. Finish its barrier before adopting this head as confirmed.
+    db.confirm_local_object(&path).await?;
     Ok(Some(manifest))
 }
 
@@ -161,6 +170,19 @@ async fn read_blob(db: &Database, id: Uuid) -> Result<Vec<u8>> {
     .await?
 }
 
+async fn put_checkpoint_file(db: &Database, data: Vec<u8>, part_bytes: usize) -> Result<Vec<Uuid>> {
+    if data.len() <= part_bytes {
+        return Ok(vec![put_blob(db, data).await?]);
+    }
+    // A logical memory checkpoint may exceed the bucket's single-PUT limit.
+    // Give each part its own immutable object and authenticated encryption.
+    let mut parts = Vec::with_capacity(data.len().div_ceil(part_bytes));
+    for chunk in data.chunks(part_bytes) {
+        parts.push(put_blob(db, chunk.to_vec()).await?);
+    }
+    Ok(parts)
+}
+
 async fn restore(
     db: &Database,
     manifest: &Manifest,
@@ -170,8 +192,15 @@ async fn restore(
     identity: String,
 ) -> Result<Arc<KvStore>> {
     let mut files = Vec::new();
-    for (name, id) in &manifest.files {
-        files.push((name.clone(), read_blob(db, *id).await?));
+    for (name, parts) in &manifest.files {
+        let (first, rest) = parts
+            .split_first()
+            .context("KV checkpoint file has no parts")?;
+        let mut data = read_blob(db, *first).await?;
+        for part in rest {
+            data.extend_from_slice(&read_blob(db, *part).await?);
+        }
+        files.push((name.clone(), data));
     }
     let sequence = manifest.checkpoint;
     let store = Arc::new(
@@ -194,6 +223,19 @@ async fn restore(
         store.sequence() == manifest.end(),
         "KV restore sequence mismatch"
     );
+    if mode == KvMode::Disk {
+        // The replacement must own a different archive lineage before it can
+        // confirm a write. Bind its new key marker to exactly the manifest it
+        // recovered, so restart is safe even before its first checkpoint PUT.
+        let proof = manifest.fingerprint(db)?;
+        let store = store.clone();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let marker = store.codec.encode(super::MARKER, 0, &proof)?;
+            store.db.put_opt(super::MARKER, marker, &store.options)?;
+            Ok(())
+        })
+        .await??;
+    }
     Ok(store)
 }
 
@@ -217,6 +259,10 @@ pub async fn open(
     identity: String,
     archive: Option<Database>,
 ) -> Result<Arc<KvStore>> {
+    let path = match mode {
+        KvMode::Disk => std::path::absolute(path)?,
+        KvMode::Memory => path,
+    };
     if mode == KvMode::Disk
         && let Some(db) = &archive
     {
@@ -228,6 +274,12 @@ pub async fn open(
             path.join("CURRENT").is_file(),
             "existing KV directory has no RocksDB CURRENT file"
         );
+        // A prior initializer may have stopped just after renaming its
+        // staging directory into place. Make that installation durable too.
+        crate::local_publication::open_directory(
+            path.parent().context("KV directory needs a parent")?,
+        )?
+        .sync_all()?;
         let store = open_local(mode, path, key, identity).await?;
         cursor = Cursor::IntactDisk(store.sequence());
         store
@@ -258,7 +310,11 @@ pub async fn open(
             }
             _ => open_local(mode, working.clone(), key, identity.clone()).await?,
         };
-        cursor = Cursor::Verified(head);
+        cursor = if mode == KvMode::Disk && head.is_some() {
+            Cursor::IntactDisk(store.sequence())
+        } else {
+            Cursor::Verified(head)
+        };
         if let Some(staging) = staging {
             let destination = path.clone();
             tokio::task::spawn_blocking(move || -> Result<()> {
@@ -333,9 +389,16 @@ impl Publisher {
                 // checkpoint, and refuses to supersede a newer archive.
                 Cursor::IntactDisk(startup) => {
                     let head = latest(&self.db).await?;
-                    if let Some(head) = &head {
+                    if let Some(head) = &head
+                        && head.disk_lineage != disk_lineage(store)?
+                    {
+                        let mut marker = store
+                            .db
+                            .get(super::MARKER)?
+                            .context("missing KV key marker")?;
+                        let (_, parent) = store.codec.decode(super::MARKER, &mut marker)?;
                         ensure!(
-                            head.disk_lineage == disk_lineage(store)?,
+                            parent == head.fingerprint(&self.db)?.as_ref(),
                             "KV archive belongs to another disk; refusing to replace its history"
                         );
                     }
@@ -409,7 +472,10 @@ impl Publisher {
             tokio::task::spawn_blocking(move || source.checkpoint()).await??;
         let mut files = Vec::new();
         for (name, bytes) in snapshot {
-            files.push((name, put_blob(&self.db, bytes).await?));
+            files.push((
+                name,
+                put_checkpoint_file(&self.db, bytes, CHECKPOINT_PART_BYTES).await?,
+            ));
         }
         Ok(Manifest {
             generation,

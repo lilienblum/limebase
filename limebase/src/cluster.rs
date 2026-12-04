@@ -278,17 +278,22 @@ impl Shared {
         self.authority.writer_url()
     }
 
+    fn local_read_ready(&self) -> bool {
+        if self.is_writer() {
+            return self.writer_ready();
+        }
+        *self.prepared.borrow()
+            && self.local.replica_available()
+            && self
+                .local_probe_started
+                .lock()
+                .unwrap()
+                .is_none_or(|t| t.elapsed() < IDLE_INTERVAL)
+    }
+
     fn local_position(&self) -> Option<Receipt> {
-        self.position.borrow().filter(|_| {
-            self.is_writer()
-                || *self.prepared.borrow()
-                    && self.local.replica_available()
-                    && self
-                        .local_probe_started
-                        .lock()
-                        .unwrap()
-                        .is_none_or(|t| t.elapsed() < IDLE_INTERVAL)
-        })
+        let receipt = *self.position.borrow();
+        receipt.filter(|_| self.local_read_ready())
     }
 
     fn readable_archive_revision(&self) -> Option<u64> {
@@ -426,6 +431,9 @@ impl Cluster {
     pub fn local_position(&self) -> Option<Receipt> {
         self.0.state.local_position()
     }
+    pub(crate) fn local_read_ready(&self) -> bool {
+        self.0.state.local_read_ready()
+    }
     pub fn route(&self) -> Result<Route> {
         let state = &self.0.state;
         state.authority.check_health()?;
@@ -546,7 +554,7 @@ impl Cluster {
             state.writer_db().context("primary unavailable")?
         } else {
             ensure!(
-                state.local_position().is_some(),
+                state.local_read_ready(),
                 "replica has no installed position"
             );
             state.local.clone()
@@ -561,7 +569,7 @@ impl Cluster {
     }
 
     pub async fn can_serve_sql(&self) -> bool {
-        self.local_position().is_some() || self.primary_ready().await
+        self.local_read_ready() || self.primary_ready().await
     }
 
     /// True when the configured writer is ready to acknowledge writes.
@@ -638,7 +646,8 @@ impl Cluster {
         let archive_id = state.replica_session.get().map(|domain| domain.archive);
         #[cfg(not(feature = "http"))]
         let archive_id = None;
-        let position = state.local_position();
+        let local_ready = state.local_read_ready();
+        let position = state.position.borrow().filter(|_| local_ready);
         let (archived_revision, oldest_unarchived_observed_ms) = state
             .archive_progress
             .lock()
@@ -651,7 +660,7 @@ impl Cluster {
             disk_id: state.authority.disk_id(),
             archive_id,
             write_ready: state.writer_ready(),
-            local_ready: position.is_some(),
+            local_ready,
             applied_revision: position.map(|p| p.revision),
             archived_revision,
             oldest_unarchived_observed_ms,

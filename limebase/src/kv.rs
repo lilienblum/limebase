@@ -367,6 +367,45 @@ mod tests {
     }
 
     #[test]
+    fn compaction_of_expired_versions_preserves_concurrent_overwrites() -> Result<()> {
+        for mode in [KvMode::Memory, KvMode::Disk] {
+            let temp = tempfile::tempdir()?;
+            let db = KvStore::open(mode, temp.path(), [3; 32], "compaction")?;
+            let keys: Vec<_> = (0..32).map(|i| format!("key-{i}")).collect();
+            // Flush known-expired records to an SST before racing compaction
+            // against writes to the same keys in the current memtable.
+            let mut expired = WriteBatch::default();
+            for key in keys.iter().map(String::as_str).chain(["expired-only"]) {
+                let index = hmac::sign(&db.codec.index, key.as_bytes());
+                expired.put(
+                    index.as_ref(),
+                    db.codec.encode(index.as_ref(), 1, &[0; 4096])?,
+                );
+            }
+            db.db.write_opt(expired, &db.options)?;
+            db.db.flush()?;
+            let start = std::sync::Barrier::new(2);
+            std::thread::scope(|scope| -> Result<()> {
+                scope.spawn(|| {
+                    start.wait();
+                    db.db.compact_range(None::<&[u8]>, None::<&[u8]>);
+                });
+                start.wait();
+                for key in &keys {
+                    command(&db, &["SET", key, "replacement"])?;
+                }
+                Ok(())
+            })?;
+            for key in keys {
+                assert_eq!(command(&db, &["GET", &key])?, value("replacement"));
+            }
+            let expired_only = hmac::sign(&db.codec.index, b"expired-only");
+            assert!(db.db.get(expired_only.as_ref())?.is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn missing_archived_rocksdb_wals_require_a_new_checkpoint() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let open = || KvStore::open(KvMode::Disk, temp.path(), [4; 32], "kv/disk/test");

@@ -88,14 +88,12 @@ fn print_cluster(report: ClusterDiagnostics) {
                     }
                 } else if status.local_ready {
                     "local reads ready"
-                } else if status.archive_read_revision.is_some() {
-                    "serving archive snapshot"
                 } else {
                     "local reads unavailable"
                 };
                 println!("{role}  {}  applied {applied}  {readiness}", member.node);
                 if let Some(revision) = status.archive_read_revision {
-                    println!("  Readable archive snapshot  {revision}");
+                    println!("  Cached archive snapshot  {revision}");
                 }
                 if let Some(age) = status.oldest_unarchived_observed_ms.filter(|age| *age > 0) {
                     println!("  Oldest observed unarchived work  {age} ms");
