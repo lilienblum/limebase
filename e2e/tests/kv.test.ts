@@ -199,7 +199,41 @@ test("RustFS recovery follows the confirmed position across a bucket outage", as
     await server.stop("SIGKILL");
     server = await start(["--dir", dir, "--bucket"]);
     expect(await redis("disk").get("later")).toBe("acknowledged");
+    const read = {
+      method: "POST",
+      headers: {
+        authorization: "Bearer " + authToken,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify(["GET", "confirmed"]),
+    };
+    expect((await fetch(at("memory"), read)).status).toBe(503);
     bucket.access.available = true;
+
+    // Disconnect while the first HTTP request is waiting for the cold memory archive.
+    // The shared recovery must finish even if no other client issues a command.
+    let recoveryStarted = false;
+    const release = Promise.withResolvers<void>();
+    bucket.access.beforeRequest = async (key) => {
+      if (key.startsWith("kv/memory/tenant/manifests")) {
+        recoveryStarted = true;
+        await release.promise;
+      }
+    };
+    const controller = new AbortController();
+    const coldRead = fetch(at("memory"), {
+      ...read,
+      signal: controller.signal,
+    });
+    try {
+      await eventually(async () => expect(recoveryStarted).toBe(true), 5000);
+      controller.abort();
+      await expect(coldRead).rejects.toThrow();
+    } finally {
+      release.resolve();
+      bucket.access.beforeRequest = undefined;
+    }
+    await wait("memory");
     expect(await redis("memory").get("confirmed")).toBe("subsequent WAL");
     expect(await redis("memory").get("later")).toBeNull();
     await wait("disk");

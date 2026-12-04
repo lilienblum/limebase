@@ -16,11 +16,11 @@ use base64::prelude::{BASE64_STANDARD, Engine as _};
 use limebase::kv::{KvMode, KvStore, Reply, archive};
 use object_store::path::Path as ObjectPath;
 use serde_json::{Value, json};
-use tokio::sync::OnceCell;
+use tokio::sync::watch;
 
 use crate::Connection;
 
-type Mount = Arc<OnceCell<Arc<KvStore>>>;
+type Mount = watch::Receiver<Option<Result<Arc<KvStore>, String>>>;
 
 struct Catalog {
     root: PathBuf,
@@ -72,7 +72,7 @@ impl Catalog {
         self.allowed.is_empty() || self.allowed.iter().any(|allowed| allowed == name)
     }
 
-    async fn resume_disk_uploads(&self) -> anyhow::Result<()> {
+    async fn resume_disk_uploads(self: &Arc<Self>) -> anyhow::Result<()> {
         let entries = match std::fs::read_dir(self.root.join("kv/disk")) {
             Ok(entries) => entries,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -102,38 +102,54 @@ impl Catalog {
         Ok(())
     }
 
-    async fn resume_store(&self, entry: &std::fs::DirEntry, name: &str) -> anyhow::Result<()> {
+    async fn resume_store(
+        self: &Arc<Self>,
+        entry: &std::fs::DirEntry,
+        name: &str,
+    ) -> anyhow::Result<()> {
         if entry.path().join("CURRENT").try_exists()? {
             self.open("disk", KvMode::Disk, name).await?;
         }
         Ok(())
     }
 
-    async fn open(&self, label: &str, mode: KvMode, name: &str) -> anyhow::Result<Arc<KvStore>> {
+    async fn open(
+        self: &Arc<Self>,
+        label: &str,
+        mode: KvMode,
+        name: &str,
+    ) -> anyhow::Result<Arc<KvStore>> {
         let identity = format!("kv/{label}/{name}");
-        let mount = self
-            .mounts
-            .lock()
-            .unwrap()
-            .entry(identity.clone())
-            .or_default()
-            .clone();
-        let store = mount
-            .get_or_try_init(|| {
+        let mut opening = {
+            let mut mounts = self.mounts.lock().unwrap();
+            let mount = mounts.entry(identity.clone()).or_insert_with(|| {
                 let archive = self.backup.then(|| {
                     let prefix = self.prefix.clone().join("kv").join(label).join(name);
                     self.connection.open(prefix)
                 });
-                archive::open(
-                    mode,
-                    self.root.join(&identity),
-                    self.connection.key,
-                    identity,
-                    archive,
-                )
-            })
-            .await?;
-        Ok(store.clone())
+                let path = self.root.join(&identity);
+                let key = self.connection.key;
+                let catalog = self.clone();
+                let (sender, receiver) = watch::channel(None);
+                // One worker owns recovery even if every waiting HTTP client disconnects.
+                tokio::spawn(async move {
+                    let result = archive::open(mode, path, key, identity.clone(), archive)
+                        .await
+                        .map_err(|error| format!("{error:#}"));
+                    if result.is_err() {
+                        catalog.mounts.lock().unwrap().remove(&identity);
+                    }
+                    sender.send_replace(Some(result));
+                });
+                receiver
+            });
+            if let Some(Ok(store)) = mount.borrow().as_ref() {
+                return Ok(store.clone());
+            }
+            mount.clone()
+        };
+        let ready = opening.wait_for(Option::is_some).await?;
+        ready.as_ref().unwrap().clone().map_err(anyhow::Error::msg)
     }
 }
 
@@ -142,9 +158,8 @@ type Endpoint = Path<(String, String)>;
 /// Report progress only for stores that have already been opened.
 async fn status(State(catalog): State<Arc<Catalog>>, Path((mode, name)): Endpoint) -> Response {
     let mounts = catalog.mounts.lock().unwrap();
-    if let Some(store) = mounts
-        .get(&format!("kv/{mode}/{name}"))
-        .and_then(|cell| cell.get())
+    if let Some(mount) = mounts.get(&format!("kv/{mode}/{name}"))
+        && let Some(Ok(store)) = mount.borrow().as_ref()
     {
         Json(json!({"confirmed_sequence":store.confirmed_sequence(), "sequence":store.sequence(), "compacted_bytes":store.compacted_bytes()}))
             .into_response()

@@ -384,28 +384,33 @@ impl Publisher {
     async fn publish(&mut self, store: &Arc<KvStore>) -> Result<()> {
         if self.pending.is_none() {
             let manifest = match &self.cursor {
-                // Equal sequence numbers on two disks do not establish shared
-                // history. The fenced primary restarts its chain at a complete
-                // checkpoint, and refuses to supersede a newer archive.
                 Cursor::IntactDisk(startup) => {
                     let head = latest(&self.db).await?;
-                    if let Some(head) = &head
-                        && head.disk_lineage != disk_lineage(store)?
-                    {
-                        let mut marker = store
-                            .db
-                            .get(super::MARKER)?
-                            .context("missing KV key marker")?;
-                        let (_, parent) = store.codec.decode(super::MARKER, &mut marker)?;
+                    if let Some(manifest) = &head {
                         ensure!(
-                            parent == head.fingerprint(&self.db)?.as_ref(),
-                            "KV archive belongs to another disk; refusing to replace its history"
+                            manifest.end() <= *startup,
+                            "KV archive is ahead of the disk at startup; restore to a fresh directory"
                         );
+                        if manifest.disk_lineage == disk_lineage(store)? {
+                            if manifest.end() == *startup {
+                                // This intact disk restarted at its own confirmed head.
+                                // The next tick can stream any writes accepted since open.
+                                store.confirmed_sequence.store(*startup, Ordering::Release);
+                                self.cursor = Cursor::Verified(head);
+                                return Ok(());
+                            }
+                        } else {
+                            let mut marker = store
+                                .db
+                                .get(super::MARKER)?
+                                .context("missing KV key marker")?;
+                            let (_, parent) = store.codec.decode(super::MARKER, &mut marker)?;
+                            ensure!(
+                                parent == manifest.fingerprint(&self.db)?.as_ref(),
+                                "KV archive belongs to another disk; refusing to replace its history"
+                            );
+                        }
                     }
-                    ensure!(
-                        head.as_ref().is_none_or(|h| h.end() <= *startup),
-                        "KV archive is ahead of the disk at startup; restore to a fresh directory"
-                    );
                     self.checkpoint(store, next_generation(head.as_ref())?)
                         .await?
                 }

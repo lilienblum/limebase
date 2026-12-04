@@ -242,6 +242,49 @@ async fn lagging_publisher_replaces_unavailable_wal_with_complete_checkpoint() -
 }
 
 #[tokio::test]
+async fn fully_confirmed_intact_disk_resumes_without_uploading_another_checkpoint() -> Result<()> {
+    let db = memory_archive();
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("writer");
+    let store = source(KvMode::Disk, &path)?;
+    command(&store, &["SET", "key", "first"])?;
+    let mut uploader = publisher(&db);
+    uploader.publish(&store).await?;
+    command(&store, &["SET", "key", "second"])?;
+    uploader.publish(&store).await?;
+    let confirmed = latest(&db).await?.unwrap();
+    assert_eq!(confirmed.segments.len(), 1);
+    drop(store);
+
+    let reopened = source(KvMode::Disk, &path)?;
+    let mut resumed = Publisher {
+        db: db.clone(),
+        cursor: Cursor::IntactDisk(reopened.sequence()),
+        pending: None,
+    };
+    resumed.publish(&reopened).await?;
+    assert_eq!(latest(&db).await?.unwrap().generation, confirmed.generation);
+    assert_eq!(reopened.confirmed_sequence(), confirmed.end());
+    command(&reopened, &["SET", "key", "third"])?;
+    resumed.publish(&reopened).await?;
+    let head = latest(&db).await?.unwrap();
+    assert_eq!(head.generation, confirmed.generation + 1);
+    assert_eq!(head.checkpoint, confirmed.checkpoint);
+    assert_eq!(head.segments.len(), 2);
+    let cold = restore(
+        &db,
+        &head,
+        KvMode::Disk,
+        root.path().join("cold"),
+        KEY,
+        ID.into(),
+    )
+    .await?;
+    assert_value(&cold, "key", Some("third"))?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn intact_disk_never_appends_to_an_unverified_prefix() -> Result<()> {
     let db = memory_archive();
     let temp = tempfile::tempdir()?;
