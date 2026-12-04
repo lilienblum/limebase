@@ -94,7 +94,40 @@ pub(super) fn physical_path(path: &std::path::Path) -> std::io::Result<std::path
     Err(std::io::ErrorKind::NotFound.into())
 }
 
+/// Local SQL and KV data directories must be separate from archive objects.
+pub fn check_server_storage_paths(
+    local: &std::path::Path,
+    archive: &std::path::Path,
+) -> Result<()> {
+    let namespaces =
+        |root: &std::path::Path| ["sql", "kv"].map(|name| physical_path(&root.join(name)));
+    let [sql, kv] = namespaces(archive);
+    let archives = [sql?, kv?];
+    for path in namespaces(local) {
+        let path = path?;
+        ensure!(
+            !archives
+                .iter()
+                .any(|a| path.starts_with(a) || a.starts_with(&path)),
+            "node directory overlaps shared storage"
+        );
+    }
+    Ok(())
+}
+
 impl crate::Database {
+    #[cfg(feature = "kv")]
+    pub(crate) fn check_kv_directory(&self, directory: &std::path::Path) -> Result<()> {
+        if let Some(archive) = self.local_history_path()? {
+            let data = physical_path(directory)?;
+            ensure!(
+                !data.starts_with(&archive) && !archive.starts_with(&data),
+                "KV directory overlaps shared storage"
+            );
+        }
+        Ok(())
+    }
+
     pub(crate) fn local_history_path(&self) -> Result<Option<std::path::PathBuf>> {
         let Some(store) = &self.local_store else {
             return Ok(None);

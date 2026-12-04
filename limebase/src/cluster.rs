@@ -28,7 +28,7 @@ mod recover;
 
 mod stream;
 mod transport;
-pub use databases::DatabaseName;
+pub use databases::{DatabaseName, check_server_storage_paths};
 
 pub use stream::ARCHIVE_PROOF;
 pub use transport::PeerTransport;

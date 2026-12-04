@@ -293,17 +293,10 @@ impl Serve {
             &prefix,
         );
         if let Some(archive) = &self.archive_dir {
-            let directory = self
-                .dir
-                .as_deref()
-                .unwrap_or(std::path::Path::new("replica"));
-            std::fs::create_dir_all(directory)?;
-            let local = local_namespace(&directory.canonicalize()?, &prefix);
-            let archive = local_namespace(&archive.canonicalize()?, &prefix);
-            ensure!(
-                !local.starts_with(&archive) && !archive.starts_with(&local),
-                "node directory overlaps shared storage"
-            );
+            limebase::cluster::check_server_storage_paths(
+                &disk_dir,
+                &local_namespace(archive, &prefix),
+            )?;
         }
         let kv = if self.primary_url.is_none() {
             let root = if replicated {
