@@ -60,6 +60,8 @@ Scripts run in a restricted Lua 5.1 environment with `redis.call`, `redis.pcall`
 | [Celery 5.7.0](https://github.com/celery/celery)   | Publish through the stock Kombu Redis broker, retry after a countdown, acknowledge after execution, and retrieve and forget the result through the Redis backend. |
 | [Huey 3.5.4](https://github.com/coleifer/huey)     | Enqueue tasks, run a stock worker, schedule work, retry on failure, and retrieve results.                                                                         |
 
+For URL-based clients, percent-encode the username and token separately. For example, the username `disk/jobs` becomes `disk%2Fjobs` in `redis://disk%2Fjobs:<encoded-token>@127.0.0.1:6379/0`. Configure both the broker and result backend with this URL for Celery. For Huey with redis-py 8, append `?protocol=2`.
+
 ## What queue clients need
 
 Sidekiq's basic fetch and Celery's Redis broker use blocking list pops. Celery also maintains unacknowledged deliveries in a hash and sorted set, and uses pub/sub for fanout. Laravel reserves and migrates jobs using Lua and sorted sets. Bull uses separate command, blocking, and subscriber connections. BullMQ’s default backend uses atomic scripts for transitions and Redis Streams for queue events. Each library exercises a different subset of Redis. [Sidekiq fetch](https://github.com/sidekiq/sidekiq/blob/main/lib/sidekiq/fetch.rb) · [Celery Redis transport](https://github.com/celery/kombu/blob/main/kombu/transport/redis.py) · [Laravel Redis queue](https://github.com/laravel/framework/blob/13.x/src/Illuminate/Queue/RedisQueue.php) · [Bull connections](https://github.com/OptimalBits/bull/blob/develop/REFERENCE.md) · [BullMQ architecture](https://docs.bullmq.io/guide/architecture)
