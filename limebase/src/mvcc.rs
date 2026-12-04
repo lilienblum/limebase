@@ -74,7 +74,7 @@ impl Database {
             // writers only need the cache lock to select their generation.
             let paced = writer
                 .paced_opens
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
                 .is_ok();
             let gate = paced.then_some(cache);
             if let Some(tx) = writer.open_current(self, paced).await? {

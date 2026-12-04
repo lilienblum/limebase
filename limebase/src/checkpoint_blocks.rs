@@ -339,10 +339,11 @@ impl Database {
             return Err(invalid());
         }
         let bytes = object.bytes().await?;
+        let (hashes, _) = map.blocks.as_chunks::<HASH_BYTES>();
         if bytes.len() as u64 != expected_len
             || bytes
                 .chunks(full)
-                .zip(map.blocks.chunks_exact(HASH_BYTES))
+                .zip(hashes)
                 .any(|(leaf, digest)| Sha256::digest(leaf).as_slice() != digest)
         {
             return Err(invalid());

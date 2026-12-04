@@ -91,7 +91,8 @@ impl WorkingImage {
         }
         self.resize(patch.preserved)?;
         self.resize(patch.len)?;
-        for (&index, chunk) in patch.indices.iter().zip(bytes.chunks_exact(RANGE as usize)) {
+        let (chunks, _) = bytes.as_chunks::<{ RANGE as usize }>();
+        for (&index, chunk) in patch.indices.iter().zip(chunks) {
             let offset = index * RANGE;
             let len = RANGE.min(patch.len - offset) as usize;
             self.write_range(offset, &chunk[..len])?;
