@@ -9,7 +9,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use bytes::{Bytes, BytesMut};
 use capture::Payload;
-use futures_util::TryStreamExt;
+use futures_util::{StreamExt, TryStreamExt, stream};
 use hmac::Mac;
 use object_store::{GetOptions, GetRange, GetResult, ObjectStoreExt, path::Path as Key};
 use serde::{Deserialize, Serialize};
@@ -41,6 +41,7 @@ pub(crate) mod replica;
 pub(crate) use capture::{Capture, TailCapture, capture_checkpoint, capture_tail};
 
 const PART_SIZE: usize = 4 * 1024 * 1024;
+const PART_DOWNLOADS: usize = 4;
 const NATIVE_RANGE: usize = 64 * 1024;
 // Each reader generation bootstraps its MVCC versions from this checkpoint's log.
 // Rotate the source checkpoint before publishing a tail the receiver cannot open.
@@ -516,23 +517,31 @@ impl NativeArchive {
     }
 
     async fn receive_payload(&self, manifest: &Manifest, file: &mut tokio::fs::File) -> Result<()> {
+        let checkpoint = manifest.after.is_none();
+        // Bound both active downloads and completed parts waiting for their turn.
+        let parts = stream::iter(0..manifest.size.div_ceil(PART_SIZE as u64))
+            .map(|index| async move {
+                let expected = part_size(manifest.size, index);
+                let length = expected
+                    + if checkpoint {
+                        expected.div_ceil(NATIVE_RANGE) * TAG_SIZE
+                    } else {
+                        0
+                    };
+                let wire = self
+                    .body(
+                        &self.part(manifest.sequence, &manifest.digest, index),
+                        length,
+                    )
+                    .await?;
+                ensure!(wire.len() == length, "short native archive part");
+                Ok((index, expected, wire))
+            })
+            .buffered(PART_DOWNLOADS);
+        tokio::pin!(parts);
+
         let mut digest = Sha256::new();
-        for index in 0..manifest.size.div_ceil(PART_SIZE as u64) {
-            let expected = part_size(manifest.size, index);
-            let checkpoint = manifest.after.is_none();
-            let length = expected
-                + if checkpoint {
-                    expected.div_ceil(NATIVE_RANGE) * TAG_SIZE
-                } else {
-                    0
-                };
-            let wire = self
-                .body(
-                    &self.part(manifest.sequence, &manifest.digest, index),
-                    length,
-                )
-                .await?;
-            ensure!(wire.len() == length, "short native archive part");
+        while let Some((index, expected, wire)) = parts.try_next().await? {
             if checkpoint {
                 let mut plain = BytesMut::with_capacity(expected);
                 for (slot, chunk) in wire.chunks(NATIVE_RANGE + TAG_SIZE).enumerate() {
