@@ -2,7 +2,7 @@
 //! ranges written by Turso's checkpoint, in increasing database-offset order.
 //! The authenticated manifest lets a reader verify one range independently.
 use bytes::Bytes;
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};
 
 use crate::{Database, Error, History, Receipt, Record, Result, storage::RangeMap};

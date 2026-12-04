@@ -1,7 +1,7 @@
 //! A writer records its intended slot before uploading an immutable payload.
 //! Only an irrevocably lost slot proves that this attempt can never publish.
 use futures_util::TryStreamExt;
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use object_store::ObjectStoreExt;
 use object_store::path::Path;
 use sha2::Sha256;

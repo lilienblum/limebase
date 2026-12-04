@@ -31,7 +31,7 @@ anyhow = "1"
 bytes = "1"
 futures-util = "0.3"
 hex.workspace = true
-hmac = "0.12"
+hmac = "0.13"
 log = "0.4"
 object_store.workspace = true
 prost = "0.14"
@@ -44,11 +44,6 @@ turso.workspace = true
 url = { version = "2", features = ["serde"] }
 uuid = { workspace = true, features = ["serde", "v4"] }
 
-# sha2 0.10 gates ARMv8 SHA detection behind this feature. CPUs without SHA
-# instructions still use its portable backend.
-[target.'cfg(all(target_arch = "aarch64", any(target_os = "linux", target_os = "macos")))'.dependencies]
-sha2 = { workspace = true, features = ["asm"] }
-
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
@@ -57,6 +52,7 @@ winapi-util = "0.1"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 async-trait = "0.1"
+digest-io = "0.1"
 futures-timer = "3"
 axum = { version = "0.8", features = ["http2"], optional = true }
 hyper-util = { version = "0.1", features = ["service"], optional = true }

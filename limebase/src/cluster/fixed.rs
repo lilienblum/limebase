@@ -1,7 +1,7 @@
 //! A fixed writer commits to its encrypted native database. Replicas pull its flushed log.
 use super::*;
 #[cfg(feature = "http")]
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 #[cfg(feature = "http")]
 use sha2::Sha256;
 use std::fs::File;

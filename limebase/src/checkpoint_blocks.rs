@@ -3,7 +3,7 @@ use object_store::ObjectStoreExt;
 use std::collections::{HashMap, VecDeque};
 
 use bytes::Bytes;
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use object_store::path::Path;
 use prost::Message;
 use sha2::{Digest, Sha256};
@@ -342,10 +342,11 @@ impl Database {
             return Err(invalid());
         }
         let bytes = object.bytes().await?;
+        let (hashes, _) = map.blocks.as_chunks::<HASH_BYTES>();
         if bytes.len() as u64 != expected_len
             || bytes
                 .chunks(full)
-                .zip(map.blocks.chunks_exact(HASH_BYTES))
+                .zip(hashes)
                 .any(|(leaf, digest)| Sha256::digest(leaf).as_slice() != digest)
         {
             return Err(invalid());

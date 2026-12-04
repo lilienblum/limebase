@@ -4,7 +4,7 @@
 use bytes::{Buf, Bytes};
 #[cfg(not(target_arch = "wasm32"))]
 use bytes::{BufMut, BytesMut};
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use object_store::ObjectStore;
 use object_store::ObjectStoreExt;
 use sha2::Sha256;

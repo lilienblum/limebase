@@ -1,7 +1,7 @@
 //! Bind a resumable SQLite file operation to the CLI's configured storage.
 use crate::{Backend, Connection, DatabaseTarget};
 use anyhow::{Context, Result};
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 use std::path::{Path, PathBuf};
 

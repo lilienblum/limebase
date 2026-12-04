@@ -3,7 +3,7 @@ use crate::Database;
 use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
 use futures_util::TryStreamExt;
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use object_store::ObjectStoreExt;
 use object_store::path::Path;
 use sha2::Sha256;

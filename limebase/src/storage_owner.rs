@@ -2,7 +2,7 @@
 //! first mutation. A nil UUID identifies a direct database, a v4 UUID
 //! the backup archive of a fixed writer.
 use bytes::Bytes;
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use object_store::ObjectStoreExt;
 use sha2::Sha256;
 use std::{borrow::Cow, sync::Arc};
