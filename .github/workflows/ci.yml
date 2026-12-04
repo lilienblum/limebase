@@ -26,3 +26,11 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/master' }}
       - name: Run all checks
         run: mise run test
+      - name: Exercise Python queue clients
+        env:
+          LIMEBASE_BIN: ${{ github.workspace }}/target/debug/limebase
+        run: |
+          python3 -m venv "$RUNNER_TEMP/queue-tests"
+          "$RUNNER_TEMP/queue-tests/bin/pip" install uv
+          "$RUNNER_TEMP/queue-tests/bin/uv" run --isolated e2e/manual/huey_smoke.py
+          "$RUNNER_TEMP/queue-tests/bin/uv" run --isolated e2e/manual/celery_smoke.py

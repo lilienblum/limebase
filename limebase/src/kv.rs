@@ -1,6 +1,16 @@
 //! Authenticated KV records stored in RocksDB.
 pub mod archive;
 mod backup;
+mod collections;
+mod commands;
+mod data;
+mod lists;
+mod script;
+mod watch;
+pub use watch::WatchedKeys;
+
+use commands::{Publish, RedisTransaction, index_range, wrong_type};
+use data::Data;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use ring::{
@@ -24,11 +34,33 @@ pub enum KvMode {
     Memory,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Reply {
     Value(Option<Vec<u8>>),
     Count(i64),
+    Array(Vec<Vec<u8>>),
+    Nested(Vec<Reply>),
+    Status(Vec<u8>),
+    Error(String),
     Ok,
+}
+
+const MAX_REPLY_BYTES: usize = 16 * 1024 * 1024;
+
+impl Reply {
+    fn owned_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + match self {
+                Self::Value(Some(v)) | Self::Status(v) => v.len(),
+                Self::Error(e) => e.len(),
+                Self::Array(v) => v
+                    .iter()
+                    .map(|s| std::mem::size_of::<Vec<u8>>() + s.len())
+                    .sum(),
+                Self::Nested(v) => v.iter().map(Self::owned_bytes).sum(),
+                _ => 0,
+            }
+    }
 }
 
 // User keys are always 32-byte keyed hashes. This marker authenticates the key
@@ -49,7 +81,7 @@ impl Codec {
             hmac::HMAC_SHA256,
             hmac::sign(&scoped, b"kv/key-index/v1").as_ref(),
         );
-        let encryption = hmac::sign(&scoped, b"kv/value-aead/v1");
+        let encryption = hmac::sign(&scoped, b"kv/value-aead/v2");
         let cipher = aead::UnboundKey::new(&aead::AES_256_GCM, encryption.as_ref()).unwrap();
         Self {
             index,
@@ -58,15 +90,20 @@ impl Codec {
         }
     }
 
-    fn encode(&self, key: &[u8], expires: i64, value: &[u8]) -> Result<Vec<u8>> {
+    fn encode(&self, key: &[u8], expires: i64, value: &Data) -> Result<Vec<u8>> {
         let mut nonce = [0; 12];
         self.rng
             .fill(&mut nonce)
             .map_err(|_| anyhow!("KV nonce generation failed"))?;
-        let mut record = Vec::with_capacity(12 + 8 + value.len() + 16);
+        let mut record = Vec::with_capacity(
+            37 + match value {
+                Data::String(bytes) => bytes.len(),
+                _ => 0,
+            },
+        );
         record.extend(nonce);
         record.extend(expires.to_be_bytes());
-        record.extend(value);
+        value.encode(&mut record)?;
         let tag = self
             .cipher
             .seal_in_place_separate_tag(
@@ -101,7 +138,8 @@ pub struct KvStore {
     db: DB,
     mode: KvMode,
     codec: Arc<Codec>,
-    writer: Mutex<()>,
+    writer: Mutex<script::Cache>,
+    watchers: Arc<watch::Registry>,
     options: WriteOptions,
     statistics: Options,
     // A logical in-memory snapshot contains current records only. Align its new
@@ -111,11 +149,15 @@ pub struct KvStore {
     _memory_dir: Option<tempfile::TempDir>,
 }
 
-fn now_ms() -> Result<i64> {
+fn now_micros() -> Result<i64> {
     Ok(SystemTime::now()
         .duration_since(UNIX_EPOCH)?
-        .as_millis()
+        .as_micros()
         .try_into()?)
+}
+
+fn now_ms() -> Result<i64> {
+    Ok(now_micros()? / 1000)
 }
 
 impl KvStore {
@@ -164,13 +206,18 @@ impl KvStore {
                 db.latest_sequence_number() == 0,
                 "KV store key marker missing"
             );
-            db.put_opt(MARKER, codec.encode(MARKER, 0, b"")?, &options)?;
+            db.put_opt(
+                MARKER,
+                codec.encode(MARKER, 0, &Data::String(Vec::new()))?,
+                &options,
+            )?;
         }
         Ok(Self {
             db,
             mode,
             codec,
-            writer: Mutex::new(()),
+            writer: Mutex::default(),
+            watchers: Arc::default(),
             options,
             statistics: opts,
             sequence_offset: 0,
@@ -189,94 +236,143 @@ impl KvStore {
         self.confirmed_sequence.load(Ordering::Acquire)
     }
 
-    fn read(&self, key: &[u8], now: i64) -> Result<Option<Vec<u8>>> {
-        let Some(mut record) = self.db.get(key)? else {
+    fn read(&self, key: &[u8], now: i64) -> Result<Option<(i64, Data)>> {
+        let index = hmac::sign(&self.codec.index, key);
+        self.decode_record(index.as_ref(), self.db.get(index.as_ref())?, now)
+    }
+    fn decode_record(
+        &self,
+        index: &[u8],
+        record: Option<Vec<u8>>,
+        now: i64,
+    ) -> Result<Option<(i64, Data)>> {
+        let Some(mut record) = record else {
             return Ok(None);
         };
-        let (deadline, value) = self.codec.decode(key, &mut record)?;
-        Ok((deadline == 0 || deadline > now).then(|| value.to_vec()))
+        let (deadline, value) = self.codec.decode(index, &mut record)?;
+        if deadline != 0 && deadline <= now {
+            return Ok(None);
+        }
+        Ok(Some((deadline, Data::decode(value)?)))
     }
 
     pub fn command(&self, args: &[Vec<u8>]) -> Result<Reply> {
+        self.command_with_publish(args, &|_, _| 0)
+    }
+
+    pub fn command_with_publish(&self, args: &[Vec<u8>], publish: &Publish<'_>) -> Result<Reply> {
         let (cmd, rest) = args.split_first().context("ERR empty command")?;
         let cmd = cmd.to_ascii_uppercase();
-        let key_hash = |k: &[u8]| hmac::sign(&self.codec.index, k);
         if let (b"GET", [key]) = (cmd.as_slice(), rest) {
-            return Ok(Reply::Value(self.read(key_hash(key).as_ref(), now_ms()?)?));
+            return match self.read(key, now_ms()?)? {
+                None => Ok(Reply::Value(None)),
+                Some((_, Data::String(v))) => Ok(Reply::Value(Some(v))),
+                Some(_) => Err(wrong_type()),
+            };
         }
-        let _guard = self
+        let mut cache = self
             .writer
             .lock()
             .map_err(|_| anyhow!("KV writer unavailable"))?;
-        let now = now_ms()?;
-        match (cmd.as_slice(), rest) {
-            (b"SET", [key, value, options @ ..]) => {
-                let expiry = match options {
-                    [] => 0,
-                    [unit, amount]
-                        if unit.eq_ignore_ascii_case(b"EX") || unit.eq_ignore_ascii_case(b"PX") =>
-                    {
-                        let scale = if unit.eq_ignore_ascii_case(b"EX") {
-                            1000
-                        } else {
-                            1
-                        };
-                        let duration = integer(amount)?;
-                        ensure!(duration > 0, "ERR invalid expire time in SET");
-                        deadline(now, duration, scale)?
-                    }
-                    _ => bail!(
-                        "ERR unsupported SET options (expected EX seconds or PX milliseconds)"
-                    ),
-                };
-                let key = key_hash(key);
-                self.db.put_opt(
-                    key.as_ref(),
-                    self.codec.encode(key.as_ref(), expiry, value)?,
-                    &self.options,
-                )?;
-                Ok(Reply::Ok)
+        let mut tx = RedisTransaction::new(
+            self,
+            now_micros()?,
+            publish,
+            matches!(cmd.as_slice(), b"EVAL" | b"EVALSHA"),
+        );
+        let result = dispatch(&mut cache, &mut tx, &cmd, rest);
+        // Redis retains the successful commands preceding a script runtime error.
+        tx.commit()?;
+        result
+    }
+
+    /// Atomically reserve from the first ready list in the caller's key order.
+    pub fn probe_lists(&self, probes: &[Vec<Vec<u8>>]) -> Result<Option<(usize, Reply)>> {
+        let _writer = self
+            .writer
+            .lock()
+            .map_err(|_| anyhow!("KV writer unavailable"))?;
+        let mut tx = RedisTransaction::new(self, now_micros()?, &|_, _| 0, false);
+        for (index, args) in probes.iter().enumerate() {
+            let (cmd, rest) = args.split_first().context("ERR empty list probe")?;
+            let cmd = cmd.to_ascii_uppercase();
+            ensure!(
+                matches!(
+                    (cmd.as_slice(), rest.len()),
+                    (b"LPOP" | b"RPOP", 1) | (b"LMOVE", 4) | (b"RPOPLPUSH", 2)
+                ),
+                "ERR invalid blocking list probe"
+            );
+            if let reply @ Reply::Value(Some(_)) = tx.call(&cmd, rest)? {
+                tx.commit()?;
+                return Ok(Some((index, reply)));
             }
-            (b"DEL", keys) if !keys.is_empty() => {
-                let mut batch = WriteBatch::default();
-                let mut seen = HashSet::new();
-                for key in keys {
-                    if seen.insert(key) {
-                        let key = key_hash(key);
-                        if self.read(key.as_ref(), now)?.is_some() {
-                            batch.delete(key.as_ref());
-                        }
-                    }
-                }
-                let count = batch.len();
-                if count > 0 {
-                    self.db.write_opt(batch, &self.options)?;
-                }
-                Ok(Reply::Count(count as i64))
-            }
-            (b"EXPIRE", [key, seconds]) => {
-                let seconds = integer(seconds)?;
-                let expiry = deadline(now, seconds, 1000)?;
-                let key = key_hash(key);
-                let Some(value) = self.read(key.as_ref(), now)? else {
-                    return Ok(Reply::Count(0));
-                };
-                if seconds <= 0 {
-                    self.db.delete_opt(key.as_ref(), &self.options)?;
-                } else {
-                    self.db.put_opt(
-                        key.as_ref(),
-                        self.codec.encode(key.as_ref(), expiry, &value)?,
-                        &self.options,
-                    )?;
-                }
-                Ok(Reply::Count(1))
-            }
-            (b"GET" | b"SET" | b"DEL" | b"EXPIRE", _) => {
-                bail!("ERR wrong number of arguments or unsupported options")
-            }
-            _ => bail!("ERR unsupported command"),
         }
+        Ok(None)
+    }
+
+    pub fn transaction(
+        &self,
+        commands: &[Vec<Vec<u8>>],
+        publish: &Publish<'_>,
+    ) -> Result<Vec<Reply>> {
+        Ok(self
+            .transaction_if_unchanged(commands, &[], publish)?
+            .expect("no watched keys"))
+    }
+
+    /// Returns None when any watched key was modified or expired before EXEC.
+    pub fn transaction_if_unchanged(
+        &self,
+        commands: &[Vec<Vec<u8>>],
+        watched: &[WatchedKeys],
+        publish: &Publish<'_>,
+    ) -> Result<Option<Vec<Reply>>> {
+        let mut cache = self
+            .writer
+            .lock()
+            .map_err(|_| anyhow!("KV writer unavailable"))?;
+        let micros = now_micros()?;
+        if !watched.iter().all(|w| w.valid(self, micros / 1000)) {
+            return Ok(None);
+        }
+        let mut tx = RedisTransaction::new(self, micros, publish, true);
+        let mut budget = MAX_REPLY_BYTES;
+        let mut replies = Vec::with_capacity(commands.len());
+        for args in commands {
+            tx.reply_budget = budget;
+            let result = args
+                .split_first()
+                .context("ERR empty command")
+                .and_then(|(cmd, rest)| {
+                    if cmd.eq_ignore_ascii_case(b"UNWATCH") && rest.is_empty() {
+                        return Ok(Reply::Ok);
+                    }
+                    dispatch(&mut cache, &mut tx, &cmd.to_ascii_uppercase(), rest)
+                });
+            let reply = result.unwrap_or_else(|err| Reply::Error(err.to_string()));
+            match budget.checked_sub(reply.owned_bytes()) {
+                Some(left) => {
+                    budget = left;
+                    replies.push(reply);
+                }
+                None => replies.push(Reply::Error("ERR transaction reply budget exceeded".into())),
+            }
+        }
+        tx.commit()?;
+        Ok(Some(replies))
+    }
+}
+
+fn dispatch(
+    cache: &mut script::Cache,
+    tx: &mut RedisTransaction<'_>,
+    cmd: &[u8],
+    args: &[Vec<u8>],
+) -> Result<Reply> {
+    match cmd {
+        b"EVAL" | b"EVALSHA" | b"SCRIPT" => cache.run(tx, cmd, args),
+        _ => tx.call(cmd, args),
     }
 }
 
@@ -300,135 +396,4 @@ fn integer(s: &[u8]) -> Result<i64> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    fn command(db: &KvStore, words: &[&str]) -> Result<Reply> {
-        db.command(
-            &words
-                .iter()
-                .map(|s| s.as_bytes().to_vec())
-                .collect::<Vec<_>>(),
-        )
-    }
-    fn value(text: &str) -> Reply {
-        Reply::Value(Some(text.as_bytes().to_vec()))
-    }
-
-    #[test]
-    fn set_expire_delete_and_options() -> Result<()> {
-        let temp = tempfile::tempdir()?;
-        let db = KvStore::open(KvMode::Memory, temp.path(), [2; 32], "kv/memory/test")?;
-        assert_eq!(command(&db, &["get", "k"])?, Reply::Value(None));
-        assert_eq!(command(&db, &["expire", "k", "33"])?, Reply::Count(0));
-        command(&db, &["set", "k", "old", "px", "1"])?;
-        command(&db, &["set", "k", "new"])?;
-        command(&db, &["set", "stale", "old", "px", "1"])?;
-        std::thread::sleep(std::time::Duration::from_millis(5));
-        db.db.compact_range(None::<&[u8]>, None::<&[u8]>);
-        assert_eq!(command(&db, &["get", "k"])?, value("new"));
-        let stale_index = hmac::sign(&db.codec.index, b"stale");
-        assert!(db.db.get(stale_index.as_ref())?.is_none());
-        command(&db, &["set", "l", "v", "ex", "99"])?;
-        assert_eq!(
-            command(&db, &["del", "l", "k", "l", "missing"])?,
-            Reply::Count(2)
-        );
-        command(&db, &["set", "x", "v"])?;
-        assert_eq!(command(&db, &["expire", "x", "-1"])?, Reply::Count(1));
-        assert_eq!(command(&db, &["del", "x"])?, Reply::Count(0));
-        for args in [
-            &["set", "x", "v", "nx"][..],
-            &["expire", "x", "30", "xx"],
-            &["set", "k", "v", "px", "0"],
-            &["hget", "k", "field"],
-        ] {
-            assert!(command(&db, args).is_err());
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn missing_archived_rocksdb_wals_require_a_new_checkpoint() -> Result<()> {
-        let temp = tempfile::tempdir()?;
-        let open = || KvStore::open(KvMode::Disk, temp.path(), [4; 32], "kv/disk/test");
-        let db = open()?;
-        let confirmed = db.sequence();
-        for value in ["first", "second", "third"] {
-            command(&db, &["SET", "key", value])?;
-            db.db.flush()?;
-        }
-        drop(db);
-        // Expire the closed log files while the DB is offline, exactly the
-        // files reclaimed by RocksDB's time/size retention policy.
-        let mut removed = 0;
-        for entry in std::fs::read_dir(temp.path().join("archive"))? {
-            let path = entry?.path();
-            if path.extension().is_some_and(|s| s == "log") {
-                std::fs::remove_file(path)?;
-                removed += 1;
-            }
-        }
-        assert!(removed > 0);
-        let db = open()?;
-        command(&db, &["SET", "key", "latest"])?;
-        assert!(db.wal_since(confirmed)?.is_none());
-        assert_eq!(db.checkpoint()?.0, db.sequence());
-        Ok(())
-    }
-
-    #[test]
-    fn checkpoint_wal_and_expiry_survive_restore() -> Result<()> {
-        for mode in [KvMode::Memory, KvMode::Disk] {
-            let temp = tempfile::tempdir()?;
-            let path = temp.path().join("primary");
-            let db = KvStore::open(mode, &path, [5; 32], "sessions")?;
-            command(
-                &db,
-                &[
-                    "set",
-                    "private-key-canary",
-                    "sensitive-value-canary",
-                    "px",
-                    "1",
-                ],
-            )?;
-            command(&db, &["set", "other", "here"])?;
-            let (_, initial_wal) = db.wal_since(1)?.context("missing initial WAL")?;
-            let (seq, files) = db.checkpoint()?;
-            for file in files.iter().map(|(_, f)| f).chain([&initial_wal]) {
-                for needle in ["private-key-canary", "sensitive-value-canary"] {
-                    assert!(!file.windows(needle.len()).any(|s| s == needle.as_bytes()));
-                }
-            }
-            command(&db, &["set", "new", "after"])?;
-            command(&db, &["del", "other", "new"])?;
-            command(&db, &["set", "new", "latest"])?;
-            let (end, wal) = db.wal_since(seq)?.unwrap();
-            let restored = KvStore::from_checkpoint(
-                mode,
-                &temp.path().join("restored"),
-                [5; 32],
-                "sessions",
-                seq,
-                files,
-            )?;
-            restored.apply_wal(seq, end, &wal)?;
-            std::thread::sleep(std::time::Duration::from_millis(3));
-            assert_eq!(
-                command(&restored, &["get", "private-key-canary"])?,
-                Reply::Value(None)
-            );
-            assert_eq!(command(&restored, &["get", "new"])?, value("latest"));
-            assert_eq!(command(&restored, &["get", "other"])?, Reply::Value(None));
-            command(&restored, &["set", "more", "new"])?;
-            assert_eq!(restored.wal_since(end)?.unwrap().0, end + 1);
-            if mode == KvMode::Disk {
-                drop(db);
-                assert!(KvStore::open(mode, &path, [6; 32], "sessions").is_err());
-                let reopened = KvStore::open(mode, &path, [5; 32], "sessions")?;
-                assert_eq!(command(&reopened, &["get", "new"])?, value("latest"));
-            }
-        }
-        Ok(())
-    }
-}
+mod tests;

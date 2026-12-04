@@ -10,6 +10,8 @@ on:
       - "limebase/src/kv.rs"
       - "limebase/src/kv/**"
       - "limebase-server/src/kv.rs"
+      - "limebase-server/src/kv/**"
+      - "limebase-server/src/resp/**"
       - "scripts/*install*.sh"
       - "scripts/test-packaged-kv.sh"
       - ".github/workflows/package-server.yml"

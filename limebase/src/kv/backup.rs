@@ -1,21 +1,9 @@
+use super::data::{frame, next_frame};
 use super::*;
 use rocksdb::{IteratorMode, checkpoint::Checkpoint};
 use std::{fs, path::Component};
 
 pub type CheckpointFiles = Vec<(String, Vec<u8>)>;
-
-fn frame(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
-    out.extend(u32::try_from(data.len())?.to_be_bytes());
-    out.extend_from_slice(data);
-    Ok(())
-}
-
-fn next_frame<'a>(input: &mut &'a [u8]) -> Result<&'a [u8]> {
-    let size = input.split_off(..4).context("truncated KV frame length")?;
-    input
-        .split_off(..u32::from_be_bytes(size.try_into()?) as usize)
-        .context("truncated KV frame data")
-}
 
 // RocksDB reports a gap as NotFound or Corruption depending on whether it
 // happened during the initial seek or while reading subsequent log files.

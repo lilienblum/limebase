@@ -72,14 +72,9 @@ await sessions.set("session:42", { user: "alice" }, { ex: 60 });
 console.log(await sessions.get("session:42"));
 ```
 
-| KV command                                      | Behavior                                                                                               |
-| ----------------------------------------------- | ------------------------------------------------------------------------------------------------------ |
-| `GET key`                                       | Returns the value, or null for absent and expired keys.                                                |
-| `SET key value [EX seconds \| PX milliseconds]` | Atomically replaces the value and its expiry. Omitting expiry clears the previous TTL.                 |
-| `DEL key [key ...]`                             | Returns the number of live keys removed.                                                               |
-| `EXPIRE key seconds`                            | Returns 1 for a live key or 0 for a missing key. A nonpositive timeout deletes a live key immediately. |
+Queue producers and workers can use the same KV store over Redis TCP. Tested workflows include delayed jobs and retries with [Bull](https://github.com/OptimalBits/bull), [Celery](https://github.com/celery/celery), and [Huey](https://github.com/coleifer/huey).
 
-Single commands and ordered HTTP pipelines support the client's default automatic pipelining. Each command commits independently. Other commands and options return errors. Expiry uses absolute wall-clock time, including after recovery.
+To connect over TCP, start the primary with `--redis-listen 127.0.0.1:6379`, set the username to `disk/<name>` or `memory/<name>`, and use the Limebase token as the password. Both protocols share the same store. [Redis commands and queue workflows](docs/redis.md)
 
 ## What happens when a server goes down?
 
