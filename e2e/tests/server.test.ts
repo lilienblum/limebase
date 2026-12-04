@@ -86,26 +86,32 @@ describe("Server configuration", () => {
     }
   });
 
-  test("a standalone server can use --dir for persistent data", async () => {
-    const { root, start } = await workspace("standalone-disk");
+  test("standalone SQL reopens the same local data across archive prefix changes", async () => {
+    const { root, start } = await workspace("standalone-disk", null);
     const dir = join(root, "retained");
-    const first = await start(["--dir", dir]);
+    const first = await start(["--dir", dir, "--storage-prefix", "first"]);
     await execute(first.url, "CREATE TABLE notes(body TEXT)");
     await execute(first.url, "INSERT INTO notes VALUES ('retained')");
     await first.stop();
 
-    const replacement = await start(["--dir", dir]);
-    expect(await notes(replacement.url)).toEqual(["retained"]);
-    await replacement.stop();
+    for (const prefix of [["--storage-prefix", "second"], []]) {
+      const replacement = await start(["--dir", dir, ...prefix]);
+      expect(await notes(replacement.url)).toEqual(["retained"]);
+      await replacement.stop();
+    }
+    expect(
+      await Bun.file(join(dir, "sql", "main", "data", "main.db")).exists(),
+    ).toBe(true);
   });
 
-  test("a symlinked deployment prefix cannot alias its archive", async () => {
+  test("a symlinked SQL directory cannot alias its prefixed archive", async () => {
     const { root, start } = await workspace("storage-overlap", "tenant");
     const disk = join(root, "primary");
     const archive = join(root, "archive");
     await mkdir(disk);
-    await mkdir(join(archive, "tenant"), { recursive: true });
-    await symlink(join(archive, "tenant"), join(disk, "tenant"), "dir");
+    const archivedSql = join(archive, "tenant", "sql");
+    await mkdir(archivedSql, { recursive: true });
+    await symlink(archivedSql, join(disk, "sql"), "dir");
     await expect(
       start(["--dir", disk, "--archive-dir", archive]),
     ).rejects.toThrow("node directory overlaps shared storage");
@@ -124,7 +130,7 @@ describe("Server configuration", () => {
   test("CLI requires a 32-byte key in standard padded Base64", async () => {
     const { root } = await workspace("encryption-key");
     const check = (value: string) =>
-      Bun.$`${binary} cleanup --dir ${root}`
+      Bun.$`${binary} cleanup --archive-dir ${root}`
         .env({ ...Bun.env, LIMEBASE_ENCRYPTION_KEY: value })
         .quiet()
         .nothrow();
@@ -397,27 +403,48 @@ describe.serial("SQL over HTTP", () => {
     }
   }, 30_000);
 
-  test("named databases use the configured parent prefix", async () => {
+  test("named SQL uses the deployment prefix only in its archive", async () => {
     const { root, start } = await workspace("named-prefix", null);
-    const dir = join(root, "objects");
+    const dir = join(root, "primary");
+    const archive = join(root, "archive");
     const server = await start([
       "--dir",
       dir,
+      "--archive-dir",
+      archive,
       "--database",
       "notes",
       "--storage-prefix",
       "databases",
     ]);
     const url = server.origin + "/sql/notes";
-    await execute(url, "CREATE TABLE notes (body TEXT)");
-    await execute(url, "INSERT INTO notes VALUES ('stored under databases')");
+    await eventually(async () =>
+      expect((await fetch(url + "/ready/primary")).status).toBe(204),
+    );
+    await execute(url, "CREATE TABLE notes AS SELECT 'archived' AS body");
+    expect(await notes(url)).toEqual(["archived"]);
+    expect(
+      await Bun.file(join(dir, "sql", "notes", "data", "main.db")).exists(),
+    ).toBe(true);
     expect(
       await Bun.file(
-        join(dir, "databases", "sql", "notes", "data", "main.db"),
+        join(dir, "sql", "notes", "control", "fixed-initialized"),
       ).exists(),
     ).toBe(true);
-    expect(await notes(url)).toEqual(["stored under databases"]);
-  });
+    const confirmation = join(
+      archive,
+      "databases",
+      "sql",
+      "notes",
+      "archive",
+      "native-v1",
+      "through",
+      "00000000000000000001",
+    );
+    await eventually(async () =>
+      expect(await Bun.file(confirmation).exists()).toBe(true),
+    );
+  }, 30_000);
 
   test("v1 can commit, roll back, and recover after restart", async () => {
     const { root, start } = await workspace("http-recovery");
@@ -453,9 +480,7 @@ describe.serial("SQL over HTTP", () => {
     );
     expect(await notes(url)).toEqual(["initial note"]);
     expect(
-      await Bun.file(
-        join(dir, "notes", "sql", "main", "data", "main.db-log"),
-      ).exists(),
+      await Bun.file(join(dir, "sql", "main", "data", "main.db-log")).exists(),
     ).toBe(true);
 
     await statements(
@@ -578,7 +603,7 @@ describe.serial("Native primary recovery", () => {
     );
     await execute(writer.url, "UPDATE counter SET value = 1");
 
-    const data = join(dir, "notes", "sql", "main", "data");
+    const data = join(dir, "sql", "main", "data");
     expect(await Bun.file(join(data, "main.db-log")).size).toBeGreaterThan(0);
     expect(await Bun.file(join(data, "main.db")).exists()).toBe(true);
     await writer.stop("SIGKILL");

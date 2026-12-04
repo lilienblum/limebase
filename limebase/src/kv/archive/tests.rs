@@ -210,12 +210,18 @@ async fn intact_disk_never_appends_to_an_unverified_prefix() -> Result<()> {
         cursor: Cursor::IntactDisk(stale),
         pending: None,
     };
+    assert!(resumed.publish(&original).await.is_err());
     assert!(resumed.publish(&other).await.is_err());
     assert_eq!(latest(&db).await?.unwrap().end(), original.sequence());
     resumed.cursor = Cursor::IntactDisk(other.sequence());
-    resumed.publish(&other).await?;
+    assert!(resumed.publish(&other).await.is_err());
+    assert_eq!(latest(&db).await?.unwrap().end(), original.sequence());
+
+    command(&original, &["SET", "local", "ack"])?;
+    resumed.cursor = Cursor::IntactDisk(original.sequence());
+    resumed.publish(&original).await?;
     let head = latest(&db).await?.unwrap();
-    assert_eq!(head.checkpoint, other.sequence());
+    assert_eq!(head.checkpoint, original.sequence());
     assert!(head.segments.is_empty());
     let recovered = restore(
         &db,
@@ -226,8 +232,9 @@ async fn intact_disk_never_appends_to_an_unverified_prefix() -> Result<()> {
         ID.into(),
     )
     .await?;
-    assert_value(&recovered, "original", None)?;
-    assert_value(&recovered, "branch", Some("two"))?;
+    assert_value(&recovered, "original", Some("one"))?;
+    assert_value(&recovered, "local", Some("ack"))?;
+    assert_value(&recovered, "branch", None)?;
     Ok(())
 }
 

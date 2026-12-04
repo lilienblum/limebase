@@ -132,7 +132,8 @@ export async function clusterWritePath(
           join(
             room.nodeDir(replica),
             "replica",
-            room.prefix,
+            "sql",
+            "main",
             "data",
             "current",
           ),

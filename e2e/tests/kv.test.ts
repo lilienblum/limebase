@@ -103,11 +103,47 @@ test("Unstorage can set, read, expire and remove named KV items", async () => {
   }
 });
 
+test("adding a prefixed archive backs up the existing local KV disk", async () => {
+  const { start, root } = await workspace("kv-attach-archive", null);
+  const disk = join(root, "disk");
+  const archive = [
+    "--archive-dir",
+    join(root, "archive"),
+    "--storage-prefix",
+    "team/prod",
+  ];
+  let server = await start(["--dir", disk, "--storage-prefix", "unused"]);
+  const url = () => server.origin + "/kv/disk/sessions";
+  const client = () => new Redis({ url: url(), token: authToken });
+  await client().set("session", "local value");
+  await server.stop();
+  expect(
+    await Bun.file(join(disk, "kv", "disk", "sessions", "CURRENT")).exists(),
+  ).toBe(true);
+
+  server = await start(["--dir", disk, ...archive]);
+  // The startup scan backs up the intact store before a client opens it.
+  await eventually(async () => {
+    const reply = await fetch(url() + "/status", {
+      headers: { authorization: "Bearer " + authToken },
+    });
+    expect(reply.status).toBe(200);
+    const { confirmed_sequence, sequence } = await reply.json();
+    expect(confirmed_sequence).toBeGreaterThan(0);
+    expect(confirmed_sequence).toBe(sequence);
+  });
+  expect(await client().get("session")).toBe("local value");
+  await server.stop();
+
+  server = await start(["--dir", join(root, "replacement"), ...archive]);
+  expect(await client().get("session")).toBe("local value");
+}, 60_000);
+
 test("RustFS recovery follows the confirmed position across a bucket outage", async () => {
   await withArchive(async (env, bucket) => {
     const { start, root } = await workspace("kv-rustfs", null, env);
     const dir = join(root, "primary");
-    let server = await start(["--dir", dir, "--bucket"]);
+    let server = await start(["--dir", dir]);
     const at = (mode: string) => server.origin + "/kv/" + mode + "/tenant";
     const redis = (mode: string) =>
       new Redis({ url: at(mode), token: authToken });
@@ -127,6 +163,13 @@ test("RustFS recovery follows the confirmed position across a bucket outage", as
         expect(confirmed_sequence).toBeGreaterThan(0);
         expect(confirmed_sequence).toBe(sequence);
       });
+    await redis("disk").set("local", "before backup");
+    await server.stop();
+    bucket.access.available = false;
+    server = await start(["--dir", dir, "--bucket"]);
+    expect(await redis("disk").get("local")).toBe("before backup");
+    expect(await redis("disk").set("offline", "accepted")).toBe("OK");
+    bucket.access.available = true;
     for (const mode of ["disk", "memory"]) {
       await redis(mode).set("confirmed", "checkpoint");
       await wait(mode);
@@ -148,6 +191,8 @@ test("RustFS recovery follows the confirmed position across a bucket outage", as
     await wait("disk");
     await server.stop("SIGKILL");
     server = await start(["--dir", join(root, "replacement"), "--bucket"]);
+    expect(await redis("disk").get("local")).toBe("before backup");
+    expect(await redis("disk").get("offline")).toBe("accepted");
     expect(await redis("disk").get("later")).toBe("acknowledged");
   });
 }, 120_000);

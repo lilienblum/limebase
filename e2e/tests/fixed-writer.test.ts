@@ -20,7 +20,7 @@ import { waitForArchive, withArchive } from "../helpers/archive-fixture";
 
 describe("Writer recovery", () => {
   buildTestServer();
-  const databasePath = "/shop/sql/main";
+  const databasePath = "/sql/main";
 
   test(
     "a replica finishes a slow archive read and follows a returning writer during a stalled read",
@@ -463,7 +463,7 @@ describe("Writer recovery", () => {
           (await pair.recover(standaloneDisk).nothrow()).exitCode,
           0,
         );
-        await Bun.$`${binary} recover --offline --database main --storage-prefix shop --from-replica-dir ${pair.replicaDisk} --dir ${standaloneDisk}`
+        await Bun.$`${binary} recover --offline --database main --from-replica-dir ${pair.replicaDisk} --dir ${standaloneDisk}`
           .env({ LIMEBASE_ENCRYPTION_KEY: encryptionKey })
           .quiet();
         const standalone = await pair.startStandalone(standaloneDisk);

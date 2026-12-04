@@ -35,9 +35,24 @@ struct Segment {
 #[derive(Clone, Serialize, Deserialize)]
 struct Manifest {
     generation: u64,
+    disk_lineage: Option<[u8; 32]>,
     checkpoint: u64,
     files: Vec<(String, Uuid)>,
     segments: Vec<Segment>,
+}
+
+// The authenticated RocksDB key marker has a fresh random nonce on creation.
+// Physical checkpoints preserve it across recovery, including while offline.
+fn disk_lineage(store: &KvStore) -> Result<Option<[u8; 32]>> {
+    if store.mode == KvMode::Memory {
+        return Ok(None);
+    }
+    let marker = store
+        .db
+        .get(super::MARKER)?
+        .context("missing KV key marker")?;
+    let digest = ring::digest::digest(&ring::digest::SHA256, &marker);
+    Ok(Some(digest.as_ref().try_into()?))
 }
 
 impl Manifest {
@@ -164,6 +179,10 @@ async fn restore(
             KvStore::from_checkpoint(mode, &path, key, &identity, sequence, files)
         })
         .await??,
+    );
+    ensure!(
+        disk_lineage(&store)? == manifest.disk_lineage,
+        "KV checkpoint does not match its archive lineage"
     );
     for seg in &manifest.segments {
         let data = read_blob(db, seg.blob).await?;
@@ -314,6 +333,12 @@ impl Publisher {
                 // checkpoint, and refuses to supersede a newer archive.
                 Cursor::IntactDisk(startup) => {
                     let head = latest(&self.db).await?;
+                    if let Some(head) = &head {
+                        ensure!(
+                            head.disk_lineage == disk_lineage(store)?,
+                            "KV archive belongs to another disk; refusing to replace its history"
+                        );
+                    }
                     ensure!(
                         head.as_ref().is_none_or(|h| h.end() <= *startup),
                         "KV archive is ahead of the disk at startup; restore to a fresh directory"
@@ -388,6 +413,7 @@ impl Publisher {
         }
         Ok(Manifest {
             generation,
+            disk_lineage: disk_lineage(store)?,
             checkpoint,
             files,
             segments: vec![],

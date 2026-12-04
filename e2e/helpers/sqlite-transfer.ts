@@ -63,6 +63,11 @@ export async function verifySqliteTransfer(fixture: {
   other.close();
   await run("import", ...reports, "--dir", disk, sibling);
   await run("import", ...args, "--dir", disk, input);
+  for (const name of ["reports", "catalog"]) {
+    expect(
+      await Bun.file(join(disk, "sql", name, "data", "main.db")).exists(),
+    ).toBe(true);
+  }
   expect(
     JSON.parse(await run("query", ...reports, "SELECT count(*) FROM totals"))
       .rows,

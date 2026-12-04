@@ -18,11 +18,12 @@ pub(super) async fn query(
         }
         None => {
             let connection = target.connect()?;
-            let prefix = target.path()?;
             match &connection.backend {
                 crate::Backend::Local(_) => {
                     limebase::sql::query_once(
-                        connection.database(prefix, Some(&target.name())).await?,
+                        connection
+                            .database(target.local_path(), Some(&target.name()))
+                            .await?,
                         sql,
                     )
                     .await?
@@ -31,7 +32,7 @@ pub(super) async fn query(
                 crate::Backend::Bucket { .. } => {
                     let temporary = tempfile::tempdir()?;
                     let replica = connection
-                        .open(prefix)
+                        .open(target.archive_path()?)
                         .open_archive_replica(temporary.path())
                         .await?;
                     let snapshot = replica

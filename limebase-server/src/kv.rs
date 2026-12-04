@@ -126,20 +126,23 @@ impl Catalog {
             .entry(identity.clone())
             .or_default()
             .clone();
-        let prefix = self
-            .prefix
-            .clone()
-            .join("kv")
-            .join(label)
-            .join(name.as_str());
         let store = mount
             .get_or_try_init(|| {
+                let archive = self.backup.then(|| {
+                    let prefix = self
+                        .prefix
+                        .clone()
+                        .join("kv")
+                        .join(label)
+                        .join(name.as_str());
+                    self.connection.open(prefix)
+                });
                 archive::open(
                     mode,
                     self.root.join(&identity),
                     self.connection.key,
-                    prefix.to_string(),
-                    self.backup.then(|| self.connection.open(prefix)),
+                    identity,
+                    archive,
                 )
             })
             .await?;

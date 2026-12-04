@@ -199,7 +199,6 @@ describe("Replication streams", () => {
           join(
             room.nodeDir(replicaUrl),
             "replica",
-            room.prefix,
             "sql",
             "main",
             "data",
@@ -265,7 +264,6 @@ describe("Replication streams", () => {
         const data = join(
           room.nodeDir(primaryUrl),
           "replica",
-          room.prefix,
           "sql",
           "main",
           "data",

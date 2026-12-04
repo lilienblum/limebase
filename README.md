@@ -41,6 +41,8 @@ limebase --listen :8080 --bucket --dir /mnt/limebase \
   --primary-url http://db.internal:8080
 ```
 
+With `--dir /mnt/limebase --bucket --storage-prefix prod`, SQL data lives at `/mnt/limebase/sql/main/data/` and its backups use the bucket prefix `prod/sql/main/`. A disk KV store named `sessions` lives at `/mnt/limebase/kv/disk/sessions/` and backs up under `prod/kv/disk/sessions/`. The same archive keys apply to a filesystem archive selected with `--archive-dir`.
+
 Connect your app to Limebase the same way you’d connect it to Turso Cloud.
 
 ```ts
@@ -186,7 +188,7 @@ Fence the old primary first. If its disk survived, attach it to the replacement 
 limebase recover --database main --dir /mnt/new-writer
 ```
 
-For a filesystem archive, pass its original `--archive-dir` to `recover`. Use the original `--storage-prefix` and `--database` if set. Add `--from-replica-dir` if a stopped replica may have newer commits. When the bucket is unavailable, add `--offline` to explicitly recover only what the replica installed. Once the replacement is ready, repoint the primary DNS name or update each replica's `--primary-url`. [Storage format](docs/storage-format.md#commits-and-recovery)
+For a filesystem archive, pass its original `--archive-dir` to `recover`. For archive recovery, supply the original `--storage-prefix` and `--database` if set. Add `--from-replica-dir` if a stopped replica may have newer commits. When the bucket is unavailable, add `--offline` to recover its installed position using the archive identity recorded on disk. Once the replacement is ready, repoint the primary DNS name or update each replica's `--primary-url`. [Storage format](docs/storage-format.md#commits-and-recovery)
 
 ## Embed Limebase in Rust
 

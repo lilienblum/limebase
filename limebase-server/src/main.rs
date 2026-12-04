@@ -11,7 +11,7 @@ use base64::prelude::{BASE64_STANDARD, Engine as _};
 use clap::{Parser, Subcommand};
 use limebase::{
     ClusterConfig, Database, DatabaseConfig, Limebase, LimebaseConfig,
-    cluster::{DatabaseName, PeerTransport},
+    cluster::{Cluster, DatabaseName, PeerTransport},
 };
 use object_store::{local::LocalFileSystem, path::Path};
 use std::{borrow::Cow, env, path::PathBuf, sync::Arc};
@@ -75,7 +75,7 @@ enum Command {
         /// Use an existing filesystem archive. The default source is LIMEBASE_STORAGE_BUCKET.
         #[arg(long, conflicts_with = "offline")]
         archive_dir: Option<PathBuf>,
-        /// Deployment storage prefix (default: storage root).
+        /// Prefix for archive objects in the bucket or filesystem archive (default: archive root).
         #[arg(long, value_name = "PREFIX")]
         storage_prefix: Option<String>,
         /// Select the SQL database to recover.
@@ -92,10 +92,20 @@ enum Command {
         dir: PathBuf,
     },
     /// Inspect backup parts and optionally remove proven losing uploads.
-    #[cfg_attr(feature = "s3", command(group(clap::ArgGroup::new("storage-source").args(["dir", "bucket"]))))]
     Cleanup {
         #[command(flatten)]
-        target: DatabaseTarget,
+        storage: Storage,
+        /// Filesystem archive to inspect.
+        #[arg(long)]
+        #[cfg_attr(
+            feature = "s3",
+            arg(conflicts_with = "bucket", required_unless_present = "bucket")
+        )]
+        #[cfg_attr(not(feature = "s3"), arg(required = true))]
+        archive_dir: Option<PathBuf>,
+        /// Select the SQL archive to inspect.
+        #[arg(long, value_name = "NAME", default_value = "main")]
+        database: DatabaseName,
         /// Delete payload parts proven unreachable by a confirmed upload.
         #[arg(long)]
         apply: bool,
@@ -130,7 +140,7 @@ struct Storage {
     #[cfg(feature = "s3")]
     #[arg(long)]
     bucket: bool,
-    /// Deployment storage prefix (default: storage root).
+    /// Prefix for archive objects in the bucket or filesystem archive (default: archive root).
     #[arg(long, value_name = "PREFIX")]
     storage_prefix: Option<String>,
 }
@@ -152,25 +162,18 @@ impl DatabaseTarget {
         self.database.clone().unwrap_or_default()
     }
 
-    fn path(&self) -> Result<Path> {
-        Ok(self.name().storage_prefix(&self.storage.prefix()?))
+    fn local_path(&self) -> Path {
+        self.name().storage_prefix(&Path::default())
     }
 
-    fn open(&self) -> Result<Database> {
-        Ok(self.connect()?.open(self.path()?))
+    #[cfg(feature = "s3")]
+    fn archive_path(&self) -> Result<Path> {
+        Ok(self.name().storage_prefix(&self.storage.prefix()?))
     }
 
     fn connect(&self) -> Result<Connection> {
         self.storage.connect(self.dir.as_deref())
     }
-}
-
-// Both the local node and the object store use the validated namespace. This
-// keeps import, named serving, and offline recovery on the same physical disk.
-fn local_namespace(root: &std::path::Path, prefix: &Path) -> PathBuf {
-    prefix
-        .parts()
-        .fold(root.to_path_buf(), |dir, part| dir.join(part.as_ref()))
 }
 
 fn env_setting(name: &str) -> Result<String> {
@@ -217,24 +220,22 @@ async fn main() -> Result<()> {
             offline,
             dir,
         }) => {
-            use limebase::cluster::Cluster;
             let name = Some(&database);
             let namespace = Path::parse(storage_prefix.as_deref().unwrap_or_default())?;
-            let dest = local_namespace(&dir, &namespace);
-            let source = from_replica_dir.map(|p| local_namespace(&p, &namespace));
             let prefix = database.storage_prefix(&namespace);
             let key = encryption_key()?;
             let position = if offline {
-                Cluster::recover_from_replica_offline(
-                    key,
-                    prefix,
-                    name,
-                    source
-                        .as_deref()
-                        .context("offline recovery requires a replica disk")?,
-                    &dest,
-                )
-                .await?
+                let source = from_replica_dir
+                    .as_deref()
+                    .context("offline recovery requires a replica disk")?;
+                let recorded =
+                    Cluster::retained_archive_path(key, name, &database.replica_directory(source))?
+                        .context("replica disk has no recorded archive")?;
+                ensure!(
+                    storage_prefix.is_none() || recorded == prefix,
+                    "replica is bound to a different archive prefix"
+                );
+                Cluster::recover_from_replica_offline(key, recorded, name, source, &dir).await?
             } else {
                 let backend = match archive_dir {
                     Some(path) => Backend::Local(Arc::new(LocalFileSystem::new_with_prefix(path)?)),
@@ -244,11 +245,11 @@ async fn main() -> Result<()> {
                     None => anyhow::bail!("recovery needs --archive-dir or --offline"),
                 };
                 let archive = Connection { backend, key }.open(prefix);
-                match source {
+                match from_replica_dir {
                     Some(source) => {
-                        Cluster::recover_from_replica(&archive, name, &source, &dest).await?
+                        Cluster::recover_from_replica(&archive, name, &source, &dir).await?
                     }
-                    None => Cluster::recover_from_archive(&archive, name, &dest).await?,
+                    None => Cluster::recover_from_archive(&archive, name, &dir).await?,
                 }
             };
             println!(
@@ -256,8 +257,16 @@ async fn main() -> Result<()> {
                 position.map_or(0, |r| r.revision)
             );
         }
-        Some(Command::Cleanup { target, apply }) => {
-            let report = target.open()?.cleanup_native_archive(apply).await?;
+        Some(Command::Cleanup {
+            storage,
+            archive_dir,
+            database,
+            apply,
+        }) => {
+            let archive = storage
+                .connect(archive_dir.as_deref())?
+                .open(database.storage_prefix(&storage.prefix()?));
+            let report = archive.cleanup_native_archive(apply).await?;
             println!(
                 "published={} unreachable={} unresolved={} applied={apply}",
                 report.published, report.unreachable, report.unresolved
@@ -286,26 +295,23 @@ impl Serve {
         decode_secret("LIMEBASE_AUTH_TOKEN", &token)?;
         let mut config = LimebaseConfig::new().with_client_token(token.clone());
         let on_demand = self.databases.is_empty();
-        let disk_dir = local_namespace(
-            self.dir
-                .as_deref()
-                .unwrap_or(std::path::Path::new("replica")),
-            &prefix,
-        );
-        if let Some(archive) = &self.archive_dir {
+        let disk_dir = self.dir.unwrap_or_else(|| {
+            PathBuf::from(if replicated {
+                "replica"
+            } else {
+                "limebase-data"
+            })
+        });
+        if let (true, Backend::Local(store)) = (replicated, &connection.backend) {
+            let sql = store.path_to_filesystem(&prefix.clone().join("sql"))?;
             limebase::cluster::check_server_storage_paths(
                 &disk_dir,
-                &local_namespace(archive, &prefix),
+                sql.parent().context("invalid archive directory")?,
             )?;
         }
         let kv = if self.primary_url.is_none() {
-            let root = if replicated {
-                disk_dir.clone()
-            } else {
-                connection.standalone_directory(&prefix)?
-            };
             Some(kv::router(
-                root,
+                disk_dir.clone(),
                 prefix.clone(),
                 token.clone(),
                 Arc::new(connection.clone()),
@@ -326,15 +332,11 @@ impl Serve {
         if !on_demand {
             let mut databases = Vec::with_capacity(self.databases.len());
             for name in self.databases {
-                let path = name.storage_prefix(&prefix);
                 let db = if replicated {
-                    connection.open(path)
+                    connection.open(name.storage_prefix(&prefix))
                 } else {
-                    Database::open_native_node(
-                        connection.standalone_directory(&path)?,
-                        connection.key,
-                    )
-                    .await?
+                    Database::open_native_node(name.replica_directory(&disk_dir), connection.key)
+                        .await?
                 };
                 databases.push(match &self.primary_url {
                     Some(url) => DatabaseConfig::replica(name.as_str(), db, url.clone()),
@@ -344,7 +346,7 @@ impl Serve {
             config.set_databases(databases)?;
         }
         let mut peer = if replicated {
-            let config = ClusterConfig::fixed(disk_dir, token)?;
+            let config = ClusterConfig::fixed(&disk_dir, token)?;
             Some(if on_demand {
                 match self.primary_url {
                     Some(url) => config.follow(url),
@@ -364,10 +366,7 @@ impl Serve {
             let catalog = if replicated {
                 connection.open(prefix)
             } else {
-                Database::open_native_catalog(
-                    connection.standalone_directory(&prefix)?,
-                    connection.key,
-                )?
+                Database::open_native_catalog(&disk_dir, connection.key)?
             };
             Limebase::on_demand_router(config, catalog).await?
         } else {
@@ -475,31 +474,15 @@ impl Connection {
         }
     }
 
-    fn standalone_directory(&self, prefix: &Path) -> Result<PathBuf> {
-        match &self.backend {
-            Backend::Local(store) => {
-                let path = store.path_to_filesystem(&prefix.clone().join("data"))?;
-                let root = path.parent().context("invalid native disk directory")?;
-                Ok(root.to_path_buf())
-            }
-            #[cfg(feature = "s3")]
-            Backend::Bucket { .. } => anyhow::bail!("standalone serving requires a local disk"),
-        }
-    }
-
     /// Offline commands take the same native engine lock as a running primary.
     /// A bucket is an archive handle and uses its own transfer operations.
     async fn database(&self, prefix: Path, name: Option<&DatabaseName>) -> Result<Database> {
         match &self.backend {
             Backend::Local(store) => {
-                let data = store.path_to_filesystem(&prefix.clone().join("data"))?;
-                let directory = data.parent().context("invalid local database directory")?;
-                limebase::cluster::Cluster::open_offline_primary(
-                    &self.open(prefix),
-                    name,
-                    directory,
-                )
-                .await
+                let directory = store.path_to_filesystem(&prefix)?;
+                let binding =
+                    Cluster::retained_archive_path(self.key, name, &directory)?.unwrap_or(prefix);
+                Cluster::open_offline_primary(&self.open(binding), name, &directory).await
             }
             #[cfg(feature = "s3")]
             Backend::Bucket { .. } => {
