@@ -198,6 +198,11 @@ pub async fn open(
     identity: String,
     archive: Option<Database>,
 ) -> Result<Arc<KvStore>> {
+    if mode == KvMode::Disk
+        && let Some(db) = &archive
+    {
+        db.check_kv_directory(&path)?;
+    }
     let cursor;
     let store = if mode == KvMode::Disk && path.try_exists()? {
         ensure!(

@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { mkdir, symlink } from "node:fs/promises";
 import { join } from "node:path";
 import { execute, nodeAddresses } from "../helpers/cluster-scenarios";
 import {
@@ -96,6 +97,18 @@ describe("Server configuration", () => {
     const replacement = await start(["--dir", dir]);
     expect(await notes(replacement.url)).toEqual(["retained"]);
     await replacement.stop();
+  });
+
+  test("a symlinked deployment prefix cannot alias its archive", async () => {
+    const { root, start } = await workspace("storage-overlap", "tenant");
+    const disk = join(root, "primary");
+    const archive = join(root, "archive");
+    await mkdir(disk);
+    await mkdir(join(archive, "tenant"), { recursive: true });
+    await symlink(join(archive, "tenant"), join(disk, "tenant"), "dir");
+    await expect(
+      start(["--dir", disk, "--archive-dir", archive]),
+    ).rejects.toThrow("node directory overlaps shared storage");
   });
 
   test("multiple listeners serve the same database", async () => {

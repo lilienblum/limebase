@@ -82,15 +82,32 @@ impl Catalog {
             Err(error) => return Err(error.into()),
         };
         for entry in entries {
-            let entry = entry?;
-            if entry.file_type()?.is_dir()
-                && entry.path().join("CURRENT").try_exists()?
-                && let Some(name) = entry.file_name().to_str().and_then(|n| n.parse().ok())
-                && self.allows(&name)
-                && let Err(error) = self.open("disk", KvMode::Disk, &name).await
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    eprintln!("cannot inspect KV disk entry: {error}");
+                    continue;
+                }
+            };
+            let Some(name) = entry.file_name().to_str().and_then(|n| n.parse().ok()) else {
+                continue;
+            };
+            if self.allows(&name)
+                && let Err(error) = self.resume_store(&entry, &name).await
             {
                 eprintln!("KV backup startup for {}: {error:#}", name.as_str());
             }
+        }
+        Ok(())
+    }
+
+    async fn resume_store(
+        &self,
+        entry: &std::fs::DirEntry,
+        name: &DatabaseName,
+    ) -> anyhow::Result<()> {
+        if entry.path().join("CURRENT").try_exists()? {
+            self.open("disk", KvMode::Disk, name).await?;
         }
         Ok(())
     }
