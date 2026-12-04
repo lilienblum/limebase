@@ -1,7 +1,11 @@
 use super::*;
-use object_store::ObjectStoreExt;
-use object_store::memory::InMemory;
-use std::sync::Arc;
+use futures_util::stream::BoxStream;
+use object_store::{
+    CopyOptions, ListResult, MultipartUpload, ObjectMeta, ObjectStore, ObjectStoreExt,
+    PutMultipartOptions, PutOptions, PutPayload, PutResult, memory::InMemory,
+};
+use std::{fmt, sync::Arc, time::Duration};
+use tokio::sync::Notify;
 use turso::{Builder, Connection, EncryptionOpts};
 
 const KEY: [u8; 32] = [0x35; 32];
@@ -106,6 +110,73 @@ async fn count(path: &Path) -> Result<i64> {
     let (_db, conn) = native(path).await?;
     let mut rows = conn.query("SELECT count(*) FROM orders", ()).await?;
     Ok(rows.next().await?.context("missing row")?.get(0)?)
+}
+
+#[derive(Debug)]
+struct GatedPartReads {
+    store: Arc<dyn ObjectStore>,
+    first: Key,
+    second: Key,
+    second_started: Notify,
+}
+
+impl fmt::Display for GatedPartReads {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("GatedPartReads")
+    }
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for GatedPartReads {
+    async fn get_opts(&self, key: &Key, options: GetOptions) -> object_store::Result<GetResult> {
+        if key == &self.first {
+            self.second_started.notified().await;
+        } else if key == &self.second {
+            self.second_started.notify_one();
+        }
+        self.store.get_opts(key, options).await
+    }
+
+    async fn put_opts(
+        &self,
+        key: &Key,
+        payload: PutPayload,
+        options: PutOptions,
+    ) -> object_store::Result<PutResult> {
+        self.store.put_opts(key, payload, options).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        key: &Key,
+        options: PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn MultipartUpload>> {
+        self.store.put_multipart_opts(key, options).await
+    }
+
+    fn delete_stream(
+        &self,
+        keys: BoxStream<'static, object_store::Result<Key>>,
+    ) -> BoxStream<'static, object_store::Result<Key>> {
+        self.store.delete_stream(keys)
+    }
+
+    fn list(&self, prefix: Option<&Key>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        self.store.list(prefix)
+    }
+
+    async fn list_with_delimiter(&self, prefix: Option<&Key>) -> object_store::Result<ListResult> {
+        self.store.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &Key,
+        to: &Key,
+        options: CopyOptions,
+    ) -> object_store::Result<()> {
+        self.store.copy_opts(from, to, options).await
+    }
 }
 
 #[tokio::test]
@@ -259,6 +330,7 @@ async fn oversized_transaction_rotates_and_partial_checkpoint_upload_can_resume(
     db.store.delete(&second).await?;
     let next = archive.publish(Some(&base), snapshot()?).await?;
     let image = std::fs::read(&path)?;
+    let target = tempfile::tempdir_in(disk.path())?;
     for range in [
         0,
         1,
@@ -272,6 +344,12 @@ async fn oversized_transaction_rotates_and_partial_checkpoint_upload_can_resume(
         );
     }
     assert!(archive.checkpoint_range(&next, u64::MAX).await.is_err());
+    let saved_second = db.store.get(&second).await?.bytes().await?;
+    db.store.delete(&second).await?;
+    assert!(archive.restore(&next, target.path()).await.is_err());
+    assert_eq!(std::fs::read_dir(target.path())?.count(), 0);
+    db.store.put(&second, saved_second.into()).await?;
+
     let key = archive.part(base.manifest.sequence + 1, &digest, 0);
     let width = NATIVE_RANGE + TAG_SIZE;
     let saved = archive
@@ -282,9 +360,29 @@ async fn oversized_transaction_rotates_and_partial_checkpoint_upload_can_resume(
     db.store.put(&key, shifted.into()).await?;
     assert!(archive.checkpoint_range(&next, 0).await.is_err());
     assert!(archive.checkpoint_range(&next, 1).await.is_ok());
-    assert!(archive.restore(&next, disk.path()).await.is_err());
+    assert!(archive.restore(&next, target.path()).await.is_err());
+    assert_eq!(std::fs::read_dir(target.path())?.count(), 0);
     db.store.put(&key, saved.into()).await?;
-    let restored = archive.restore(&next, disk.path()).await?;
+
+    // The first part cannot be read until the second GET starts.
+    let reader = Database::new(
+        Arc::new(GatedPartReads {
+            store: db.store.clone(),
+            first: key,
+            second,
+            second_started: Notify::new(),
+        }),
+        db.prefix.clone(),
+        KEY,
+    );
+    let reader = NativeArchive::new(&reader, archive.owner);
+    let restored = tokio::time::timeout(
+        Duration::from_secs(10),
+        reader.restore(&next, target.path()),
+    )
+    .await
+    .context("second part GET did not start while the first was pending")??;
+    assert_eq!(std::fs::read(restored.path().join(DATABASE_FILE))?, image);
     let (_db, conn) = native(&restored.path().join(DATABASE_FILE)).await?;
     let mut rows = conn
         .query("SELECT length(note) FROM orders WHERE id=1", ())
