@@ -6,6 +6,7 @@ use std::{
     path::Path,
 };
 
+use digest_io::IoWrapper;
 use hmac::Mac;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -33,9 +34,9 @@ struct Pin {
 }
 
 fn digest(path: &Path) -> Result<[u8; 32]> {
-    let mut hash = Sha256::new();
+    let mut hash = IoWrapper(Sha256::new());
     std::io::copy(&mut File::open(path)?, &mut hash)?;
-    Ok(hash.finalize().into())
+    Ok(hash.0.finalize().into())
 }
 
 impl Pin {

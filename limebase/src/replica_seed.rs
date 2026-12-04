@@ -3,7 +3,7 @@
 //! the entire range, including when the checkpoint is revision one.
 use bytes::Bytes;
 use futures_util::TryStreamExt;
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use object_store::{ObjectStore, WriteMultipart, path::Path};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};

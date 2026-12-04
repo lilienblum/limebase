@@ -3,6 +3,7 @@
 use super::{NativeTip, Receipt};
 use anyhow::{Result, ensure};
 use bytes::Bytes;
+use digest_io::IoWrapper;
 use sha2::{Digest, Sha256};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
@@ -80,9 +81,9 @@ impl Payload {
                     .get_or_try_init(|| async {
                         let mut file = File::open(stage.directory.path().join(CAPTURE_FILE))?;
                         tokio::task::spawn_blocking(move || -> io::Result<_> {
-                            let mut hash = Sha256::new();
+                            let mut hash = IoWrapper(Sha256::new());
                             let size = io::copy(&mut file, &mut hash)?;
-                            Ok((size, hash.finalize().into()))
+                            Ok((size, hash.0.finalize().into()))
                         })
                         .await?
                     })

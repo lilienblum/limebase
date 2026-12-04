@@ -1,7 +1,7 @@
 //! Embedded native archive ownership and atomic installation.
 use super::{Database, NativeArchive, NativeTip, Receipt};
 use anyhow::{Context, Result, ensure};
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 use std::{
     fs::{self, File},

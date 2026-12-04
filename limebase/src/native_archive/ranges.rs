@@ -3,7 +3,7 @@
 use super::{Manifest, NATIVE_RANGE, NativeArchive, NativeTip, PART_SIZE, TAG_SIZE};
 use anyhow::{Result, ensure};
 use bytes::{Bytes, BytesMut};
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 
 impl NativeArchive {
