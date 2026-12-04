@@ -153,18 +153,18 @@ Rerun all three Limebase read rows with `bun e2e/bench/reads.ts --limebase`. [Cu
 
 ### KV
 
-One trial on an Apple M1 Pro measured the release build of commit `cd84afc` using Bun 1.4.5. Throughput and p99 latency are measured at the client.
+One trial on an Apple M1 Pro measured the release build of commit `b568ae6` using Bun 1.4.5. Throughput and p99 latency are measured at the client.
 
 | Workload           | Disk ops/s | Disk p99 (ms) | Memory ops/s | Memory p99 (ms) | Redis ops/s | Redis p99 (ms) |
 | ------------------ | ---------: | ------------: | -----------: | --------------: | ----------: | -------------: |
-| Insert             |        213 |       102.707 |       60,011 |           0.780 |     152,348 |          0.375 |
-| Overwrite          |        198 |       117.400 |       88,096 |           0.482 |     232,020 |          0.104 |
-| 90% GET            |      2,174 |        84.591 |       52,259 |           0.795 |     186,772 |          0.136 |
-| 90% SET            |        221 |       141.723 |       51,519 |           0.795 |     212,852 |          0.126 |
-| Delete             |        215 |       112.089 |       86,931 |           0.327 |     241,461 |          0.113 |
-| 60 s sustained SET |        200 |       217.114 |       90,113 |           0.462 |     227,390 |          0.126 |
+| Insert             |        220 |       102.286 |       54,904 |           0.672 |     118,416 |          0.472 |
+| Overwrite          |        222 |       102.542 |       64,752 |           0.507 |     165,695 |          0.195 |
+| 90% GET            |      2,330 |        79.217 |       43,572 |           1.132 |     147,846 |          0.207 |
+| 90% SET            |        249 |       116.532 |       42,513 |           1.061 |     152,673 |          0.202 |
+| Delete             |        230 |        99.045 |       58,269 |           0.588 |     175,683 |          0.221 |
+| 60 s sustained SET |        207 |       129.792 |       70,094 |           0.602 |     162,633 |          0.220 |
 
-During sustained writes, the largest sampled gap between local and confirmed sequences was 67 operations on disk and 1,353,224 in memory. After load stopped, the client observed full archive catch-up in 211 ms and 13,381 ms respectively. RocksDB's cumulative compaction output increased by 4.5 MB on disk and 1.55 GB in memory between the first and last samples. One pipeline can include several synchronous disk flushes, so disk latency includes time waiting for earlier commands. [Limebase raw results and five-second samples](docs/benchmarks/kv.jsonl) · [Redis raw results](docs/benchmarks/redis.jsonl)
+During sustained writes, the largest sampled gap between local and confirmed sequences was 65 operations on disk and 977,531 in memory. After load stopped, the client observed full archive catch-up in 117 ms and 13,228 ms respectively. RocksDB's cumulative compaction output increased by 4.5 MB on disk and 1.21 GB in memory between the first and last samples. One pipeline can include several synchronous disk flushes, so disk latency includes time waiting for earlier commands. [Limebase raw results and five-second samples](docs/benchmarks/kv.jsonl) · [Redis raw results](docs/benchmarks/redis.jsonl)
 
 The KV benchmark uses 16 concurrent operations from one stock client over loopback. Each key is 16 ASCII bytes and each value is 1,024 bytes. Inserts create 8,192 distinct keys. Overwrites and the two mixed workloads rotate through 4,096 existing keys. Each mixed workload runs 8,192 commands, with GET and SET in the stated proportions. Deletes remove all 8,192 inserted keys with `UNLINK`. The harness verifies their absence after the timed interval. A final 60-second SET run samples compaction bytes and the confirmed archive sequence every five seconds. Latency measures a client call through its verified response, including time spent waiting for a pipeline.
 
