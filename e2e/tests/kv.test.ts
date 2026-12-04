@@ -133,7 +133,16 @@ test("an oversized HTTP pipeline reply preserves later commands", async () => {
   const client = new Redis({ url, token: authToken });
   const value = "v".repeat(1024 * 1024);
   await client.set("large", value);
-  const commands = Array.from({ length: 32 }, () => ["GET", "large"]);
+  // Choose the last GET to fill the entire reply buffer before the SET and closing bracket.
+  const replySize = JSON.stringify({ result: value }).length;
+  const tailLength =
+    32 * 1024 * 1024 -
+    31 * (replySize + 1) -
+    JSON.stringify({ result: "" }).length -
+    1;
+  await client.set("tail", value.slice(0, tailLength));
+  const commands = Array.from({ length: 31 }, () => ["GET", "large"]);
+  commands.push(["GET", "tail"]);
   commands.push(["SET", "after", "written"]);
   const response = await fetch(url + "/pipeline", {
     method: "POST",
@@ -141,7 +150,9 @@ test("an oversized HTTP pipeline reply preserves later commands", async () => {
     body: JSON.stringify(commands),
   });
   expect(response.status).toBe(200);
-  const replies = await response.json();
+  const bytes = await response.bytes();
+  expect(bytes.length).toBeLessThanOrEqual(32 * 1024 * 1024);
+  const replies = JSON.parse(new TextDecoder().decode(bytes));
   expect(replies).toHaveLength(33);
   expect(replies[31].error).toContain("reply budget");
   expect(replies[32].result).toBe("OK");
