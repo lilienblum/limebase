@@ -153,6 +153,35 @@ Rerun all three Limebase read rows with `bun e2e/bench/reads.ts --limebase`. [Cu
 
 </details>
 
+### KV
+
+One trial on an Apple M1 Pro using Bun 1.4.5 yielded the following client-observed results.
+
+| Workload           | Disk ops/s | Disk p99 (ms) | Memory ops/s | Memory p99 (ms) | Redis ops/s | Redis p99 (ms) |
+| ------------------ | ---------: | ------------: | -----------: | --------------: | ----------: | -------------: |
+| Insert             |        199 |       184.348 |       69,134 |           0.564 |     119,419 |          0.516 |
+| Overwrite          |        195 |       128.593 |       76,425 |           0.455 |     156,306 |          0.161 |
+| 90% GET            |      2,369 |        79.133 |       50,588 |           0.928 |     169,252 |          0.154 |
+| 90% SET            |        245 |       116.991 |       45,287 |           0.883 |     175,675 |          0.153 |
+| Delete             |        218 |       103.914 |       69,602 |           0.465 |     196,695 |          0.145 |
+| 60 s sustained SET |        221 |       103.581 |       82,815 |           0.476 |     179,062 |          0.162 |
+
+During sustained writes, the largest sampled gap between local and confirmed sequences was 66 operations on disk and 1,431,196 in memory. After load stopped, the client observed full archive catch-up in 204 ms and 2,040 ms respectively. RocksDB's cumulative compaction output increased by 8.6 MB on disk and 1.42 GB in memory between the first and last samples. One pipeline can include several synchronous disk flushes, so disk latency includes time waiting for earlier commands. [Limebase raw results and five-second samples](docs/benchmarks/kv.jsonl) · [Redis raw results](docs/benchmarks/redis.jsonl)
+
+The KV benchmark uses 16 concurrent operations from one stock client over loopback. Each key is 16 ASCII bytes and each value is 1,024 bytes. Inserts create 8,192 distinct keys. Overwrites and the two mixed workloads rotate through 4,096 existing keys. Each mixed workload runs 8,192 commands, with GET and SET in the stated proportions. Deletes remove all 8,192 inserted keys and check the count. A final 60-second SET run samples compaction bytes and the confirmed archive sequence every five seconds. Latency measures a client call through its verified response, including time spent waiting for a pipeline.
+
+Limebase runs the release server with authenticated encryption, 4 MiB RocksDB write buffers, compression disabled, and background backup to a local filesystem archive. The stock `@upstash/redis` 1.41.1 client uses its default HTTP encoding and automatic pipelining. Disk mode synchronizes the WAL before acknowledging. Memory mode uses RocksDB's in-memory environment. Redis 8.2.3 runs natively on the same host with password authentication, RDB snapshots and AOF disabled, no encryption or backup, and Bun’s native Redis client over RESP. Each row compares end-to-end client paths.
+
+```sh
+mise exec -- cargo build --locked --release -p limebase-server
+mise exec -- bun install --cwd e2e --frozen-lockfile
+mise exec -- bun e2e/bench/kv.ts
+
+# Start a dedicated, empty Redis 8.2.3 server in another terminal.
+redis-server --bind 127.0.0.1 --port 16381 --save '' --appendonly no --requirepass limebase-bench
+REDIS_URL=redis://:limebase-bench@127.0.0.1:16381 mise exec -- bun e2e/bench/kv.ts
+```
+
 ## Recover the writer
 
 Fence the old primary first. If its disk survived, attach it to the replacement and restart with the same key and storage settings. If the disk is lost, restore to a fresh directory using the original bucket and encryption key.
