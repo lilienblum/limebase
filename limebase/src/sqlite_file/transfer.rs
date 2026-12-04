@@ -278,7 +278,7 @@ fn snapshot(source: &Path, state: &Workspace, output_path: &Path, native: bool) 
         snapshot.query_row("SELECT count(*) FROM main.sqlite_schema", [], |r| {
             r.get::<_, i64>(0)
         })?;
-        snapshot.backup("main", &staged, None)?;
+        snapshot.backup("main", &staged, None::<fn(rusqlite::backup::Progress)>)?;
         snapshot.commit()?;
         rusqlite::Connection::open(&staged)?.execute_batch("PRAGMA journal_mode=DELETE")?;
     } else {
