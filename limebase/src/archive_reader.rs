@@ -4,6 +4,7 @@ use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
 use futures_util::TryStreamExt;
 use hmac::{Hmac, Mac};
+use object_store::ObjectStoreExt;
 use object_store::path::Path;
 use sha2::Sha256;
 
@@ -37,11 +38,11 @@ pub(crate) async fn get_small(db: &Database, path: &Path) -> Result<Option<Bytes
 }
 
 pub(crate) fn archive_path(db: &Database) -> Path {
-    db.prefix.child("archive")
+    db.prefix.clone().join("archive")
 }
 
 pub(crate) async fn largest_after(db: &Database, prefix: &Path, after: u64) -> Result<u64> {
-    let mut offset = (after > 0).then(|| prefix.child(format!("{after:020}")));
+    let mut offset = (after > 0).then(|| prefix.clone().join(format!("{after:020}")));
     let mut objects = match &offset {
         Some(key) => db.store.list_with_offset(Some(prefix), key),
         None => db.store.list(Some(prefix)),

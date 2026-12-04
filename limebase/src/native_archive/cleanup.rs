@@ -4,6 +4,7 @@ use super::{Database, NativeArchive, PART_SIZE};
 use crate::CleanupReport;
 use anyhow::{Context, Result, ensure};
 use futures_util::TryStreamExt;
+use object_store::ObjectStoreExt;
 
 impl Database {
     /// Count external parts in a native archive. Delete proven losing parts when
@@ -19,7 +20,7 @@ impl Database {
         );
         let archive = NativeArchive::new(self, owner);
         let last = archive.tip().await?.map_or(0, |t| t.manifest.sequence);
-        let directory = archive.root.child("data");
+        let directory = archive.root.clone().join("data");
         let mut entries = self.store.list(Some(&directory));
         let mut cached: Option<super::NativeTip> = None;
         let mut report = CleanupReport::default();
@@ -68,7 +69,7 @@ impl Database {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use object_store::{ObjectStore, memory::InMemory};
+    use object_store::memory::InMemory;
     use std::sync::Arc;
     #[tokio::test]
     async fn native_collection_retains_confirmed_and_in_flight_parts() -> Result<()> {

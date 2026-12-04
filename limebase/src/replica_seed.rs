@@ -4,7 +4,7 @@
 use bytes::Bytes;
 use futures_util::TryStreamExt;
 use hmac::{Hmac, Mac};
-use object_store::{ObjectStore, WriteMultipart, path::Path};
+use object_store::{ObjectStore, ObjectStoreExt, WriteMultipart, path::Path};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -18,9 +18,10 @@ pub(crate) fn range_cache_key(prefix: &Path, source: &SourceRange) -> Path {
 
 pub(crate) fn range_cache_path(prefix: &Path, receipt: Receipt, offset: u64) -> Path {
     prefix
-        .child("replica-ranges-v1")
-        .child(receipt.id.to_string())
-        .child(offset.to_string())
+        .clone()
+        .join("replica-ranges-v1")
+        .join(receipt.id.to_string())
+        .join(offset.to_string())
 }
 
 /// Recovery can repair a damaged local entry from its immutable source.
@@ -49,19 +50,17 @@ pub(crate) struct ReplicaBase {
 
 impl ReplicaBase {
     fn root(db: &Database) -> Path {
-        db.prefix.child("replica-seed-v1")
+        db.prefix.clone().join("replica-seed-v1")
     }
 
     pub fn slot_path(db: &Database, revision: u64) -> Path {
         Self::root(db)
-            .child("commits")
-            .child(format!("{revision:020}"))
+            .join("commits")
+            .join(format!("{revision:020}"))
     }
 
     pub(crate) fn index_path(&self, db: &Database) -> Path {
-        Self::root(db)
-            .child("indexes")
-            .child(self.tip.id.to_string())
+        Self::root(db).join("indexes").join(self.tip.id.to_string())
     }
 
     pub(crate) fn is_sparse(&self) -> bool {
@@ -116,7 +115,7 @@ impl ReplicaBase {
     }
 
     pub async fn load(db: &Database) -> Result<Option<Self>> {
-        let object = match db.store.get(&Self::root(db).child("base")).await {
+        let object = match db.store.get(&Self::root(db).join("base")).await {
             Ok(object) => object,
             Err(object_store::Error::NotFound { .. }) => return Ok(None),
             Err(err) => return Err(err.into()),
@@ -350,7 +349,7 @@ impl ReadReplica {
                 .await?;
         }
         self.put_immutable(
-            &ReplicaBase::root(&self.db).child("base"),
+            &ReplicaBase::root(&self.db).join("base"),
             base.encode(&self.db)?,
         )
         .await?;
@@ -414,8 +413,8 @@ impl ReadReplica {
         };
         let mut stream = source.store.get(&path).await?.into_stream();
         let staging = ReplicaBase::root(&self.db)
-            .child("uploads")
-            .child(Uuid::new_v4().to_string());
+            .join("uploads")
+            .join(Uuid::new_v4().to_string());
         const PART: usize = 8 * 1024 * 1024;
         let mut writer =
             WriteMultipart::new_with_chunk_size(self.db.store.put_multipart(&staging).await?, PART);

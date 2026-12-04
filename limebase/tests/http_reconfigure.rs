@@ -7,7 +7,7 @@ use axum::Router;
 use limebase::{
     ClusterConfig, Database, DatabaseConfig, Limebase, LimebaseConfig,
     object_store::{
-        ObjectStore,
+        ObjectStore, ObjectStoreExt,
         memory::InMemory,
         path::Path,
         throttle::{ThrottleConfig, ThrottledStore},

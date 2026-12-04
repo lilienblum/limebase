@@ -1,6 +1,6 @@
 use super::*;
 use crate::{patch::Patch, storage::Payload};
-use object_store::{ObjectStore, memory::InMemory};
+use object_store::{ObjectStoreExt, memory::InMemory};
 
 fn receipt(revision: u64) -> Receipt {
     Receipt {

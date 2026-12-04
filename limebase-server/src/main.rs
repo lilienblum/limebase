@@ -400,10 +400,10 @@ fn cli_peer_transport() -> Result<PeerTransport> {
         tls.alpn_protocols.push(b"h2".to_vec());
         tls.alpn_protocols.push(b"http/1.1".to_vec());
         return PeerTransport::from_builder(|| {
-            reqwest::Client::builder().use_preconfigured_tls(tls.clone())
+            reqwest::Client::builder().tls_backend_preconfigured(tls.clone())
         });
     }
-    PeerTransport::from_builder(reqwest::Client::builder)
+    PeerTransport::from_builder(tools::http_builder)
 }
 
 impl Storage {
@@ -454,7 +454,7 @@ impl Connection {
     fn standalone_directory(&self, prefix: &Path) -> Result<PathBuf> {
         match &self.backend {
             Backend::Local(store) => {
-                let path = store.path_to_filesystem(&prefix.child("data"))?;
+                let path = store.path_to_filesystem(&prefix.clone().join("data"))?;
                 let root = path.parent().context("invalid native disk directory")?;
                 Ok(root.to_path_buf())
             }
@@ -468,7 +468,7 @@ impl Connection {
     async fn database(&self, prefix: Path, name: Option<&DatabaseName>) -> Result<Database> {
         match &self.backend {
             Backend::Local(store) => {
-                let data = store.path_to_filesystem(&prefix.child("data"))?;
+                let data = store.path_to_filesystem(&prefix.clone().join("data"))?;
                 let directory = data.parent().context("invalid local database directory")?;
                 limebase::cluster::Cluster::open_offline_primary(
                     &self.open(prefix),

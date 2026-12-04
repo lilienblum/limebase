@@ -3,7 +3,7 @@
 use std::sync::{Arc, OnceLock};
 
 use bytes::Bytes;
-use object_store::{ObjectStore, path::Path};
+use object_store::{ObjectStore, ObjectStoreExt, path::Path};
 use sha2::{Digest, Sha256};
 
 use crate::{
@@ -289,7 +289,7 @@ mod tests {
             .len
             .div_ceil(CHECKPOINT_RANGE);
         let cached = disk
-            .list(Some(&db.prefix.child("replica-ranges-v1")))
+            .list(Some(&db.prefix.clone().join("replica-ranges-v1")))
             .count()
             .await as u64;
         assert!(cached > 0 && cached < total);
@@ -331,9 +331,10 @@ mod tests {
         // The authority repairs a corrupt seed range for subsequent readers.
         let header = db
             .prefix
-            .child("replica-ranges-v1")
-            .child(base.id.to_string())
-            .child("0");
+            .clone()
+            .join("replica-ranges-v1")
+            .join(base.id.to_string())
+            .join("0");
         disk.put(&header, vec![7; CHECKPOINT_RANGE as usize].into())
             .await?;
         assert_eq!(tail(&writer).await?, initial);
@@ -365,8 +366,9 @@ mod tests {
         assert_eq!(
             disk.list(Some(
                 &db.prefix
-                    .child("replica-ranges-v1")
-                    .child(revision.id.to_string())
+                    .clone()
+                    .join("replica-ranges-v1")
+                    .join(revision.id.to_string())
             ))
             .count()
             .await,

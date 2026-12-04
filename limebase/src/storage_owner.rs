@@ -3,6 +3,7 @@
 //! the backup archive of a fixed writer.
 use bytes::Bytes;
 use hmac::{Hmac, Mac};
+use object_store::ObjectStoreExt;
 use sha2::Sha256;
 use std::{borrow::Cow, sync::Arc};
 use uuid::Uuid;
@@ -49,7 +50,7 @@ impl Database {
 }
 impl Database {
     pub(crate) fn storage_owner_path(&self) -> object_store::path::Path {
-        self.prefix.child("storage-owner")
+        self.prefix.clone().join("storage-owner")
     }
 
     // The nil UUID denotes direct writes. Every archive belongs to the random
@@ -95,7 +96,8 @@ impl Database {
         }
         let contents = self.store.list_with_delimiter(Some(&self.prefix)).await?;
         if contents.common_prefixes.iter().any(|prefix| {
-            prefix == &self.prefix.child("commits") || prefix == &self.prefix.child("archive")
+            prefix == &self.prefix.clone().join("commits")
+                || prefix == &self.prefix.clone().join("archive")
         }) {
             // A concurrent initializer can publish between our GET and LIST.
             return self.read_owner().await?.map(Some).ok_or_else(|| {

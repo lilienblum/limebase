@@ -1,5 +1,6 @@
 use super::*;
 use crate::{Error, Result, checkpoint_blocks::pack_path};
+use object_store::ObjectStoreExt;
 use std::sync::{Arc, Mutex};
 
 #[cfg(unix)]
@@ -83,7 +84,7 @@ async fn failed_local_barriers_prevent_acknowledgment() -> Result<()> {
         let key = if failed == "slot file" {
             db.record_path(1)
         } else {
-            db.prefix.child(failed)
+            db.prefix.clone().join(failed)
         };
         let obstacle = db.local_object(&key)?.unwrap().path;
         *db.publications.local_sync_probe.lock().unwrap() = Some(Arc::new(move |path, _| {
@@ -152,7 +153,7 @@ async fn warm_local_directory_barriers_recheck_the_entire_chain() -> Result<()> 
         let db = db.clone();
         async move {
             db.create_immutable(
-                &db.prefix.child("objects").child(n.to_string()),
+                &db.prefix.clone().join("objects").join(n.to_string()),
                 Bytes::from(vec![n]),
             )
             .await
@@ -234,7 +235,7 @@ async fn journal_appends_sync_data_then_watermark_and_preserve_create_only_acros
         .await?;
     let mut slots: Vec<_> = db
         .store
-        .list(Some(&db.prefix.child("commits")))
+        .list(Some(&db.prefix.clone().join("commits")))
         .map_ok(|meta| meta.location)
         .try_collect()
         .await?;
@@ -245,7 +246,6 @@ async fn journal_appends_sync_data_then_watermark_and_preserve_create_only_acros
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn torn_journal_tail_can_be_replaced_but_corruption_fails_closed() -> Result<()> {
-    use object_store::ObjectStore;
     let dir = tempfile::tempdir()?;
     let disk = Arc::new(open_local_store(dir.path())?);
     let open = || Database::new_local(disk.clone(), "notes".into(), [6; 32]);

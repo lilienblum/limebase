@@ -4,7 +4,7 @@ use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
 use hmac::{Hmac, Mac};
-use object_store::{ObjectStore, path::Path};
+use object_store::{ObjectStoreExt, path::Path};
 use sha2::{Digest, Sha256};
 
 use crate::{Database, Error, History, Receipt, Record, Result};

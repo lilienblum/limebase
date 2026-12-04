@@ -123,7 +123,7 @@ mod tests {
     use super::*;
     use crate::{Database, cluster::ClusterConfig};
     use futures_util::{FutureExt, poll};
-    use object_store::{ObjectStore, limit::LimitStore, memory::InMemory, path::Path};
+    use object_store::{ObjectStoreExt, limit::LimitStore, memory::InMemory, path::Path};
     use std::sync::Arc;
 
     #[tokio::test]

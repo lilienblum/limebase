@@ -1,5 +1,6 @@
 //! Durable transfer state for one locked CLI workspace. Parts name the same
 //! encrypted bytes across retries, including after an ambiguous S3 response.
+use object_store::ObjectStoreExt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;

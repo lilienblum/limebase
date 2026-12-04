@@ -1,4 +1,5 @@
 use super::*;
+use object_store::ObjectStoreExt;
 use object_store::memory::InMemory;
 use std::sync::Arc;
 use turso::{Builder, Connection, EncryptionOpts};

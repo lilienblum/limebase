@@ -1,4 +1,5 @@
 use super::*;
+use object_store::ObjectStoreExt;
 
 fn archive(prefix: &str) -> Database {
     Database::new(
@@ -157,7 +158,7 @@ async fn a_fixed_replica_forwards_primary_batons_only_to_its_configured_url() ->
 #[cfg(feature = "http")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_replica_serves_direct_suffixes_while_archive_is_blocked() -> Result<()> {
-    use object_store::{ObjectStore, limit::LimitStore, memory::InMemory};
+    use object_store::{limit::LimitStore, memory::InMemory};
     let storage = Arc::new(LimitStore::new(InMemory::new(), 1));
     let bucket = Database::new(storage.clone(), "shop".into(), [51; 32]);
     let root = tempfile::tempdir()?;

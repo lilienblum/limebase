@@ -1,5 +1,6 @@
 //! Opening private SQL snapshots from the durable commit log.
 
+use object_store::ObjectStoreExt;
 use std::sync::Mutex;
 
 mod read_engine;
@@ -34,8 +35,9 @@ impl Database {
 
     pub(super) fn canonical_record_path(&self, revision: u64) -> Path {
         self.prefix
-            .child("commits")
-            .child(format!("{revision:020}"))
+            .clone()
+            .join("commits")
+            .join(format!("{revision:020}"))
     }
 
     pub(super) async fn record_group(&self, revision: u64) -> Result<Option<Group>> {

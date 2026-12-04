@@ -10,8 +10,8 @@ use futures_util::{
     stream::{self, BoxStream},
 };
 use object_store::{
-    GetOptions, GetResult, GetResultPayload, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
-    PutMode, PutMultipartOptions, PutOptions, PutPayload, PutResult, Result,
+    CopyOptions, GetOptions, GetResult, GetResultPayload, ListResult, MultipartUpload, ObjectMeta,
+    ObjectStore, PutMode, PutMultipartOptions, PutOptions, PutPayload, PutResult, Result,
 };
 use std::{fmt, sync::Arc, time::UNIX_EPOCH};
 
@@ -58,8 +58,8 @@ impl JournalStore {
         let Some(start) = journal::segment_revision(&self.prefix, &physical.location) else {
             return Ok(vec![physical]);
         };
-        let slots = self.prefix.child("commits");
-        let object = self.object(&slots.child(format!("{start:020}")))?;
+        let slots = self.prefix.clone().join("commits");
+        let object = self.object(&slots.clone().join(format!("{start:020}")))?;
         object
             .blocking(move |object| {
                 object.with_segment(false, |index, file| {
@@ -71,7 +71,7 @@ impl JournalStore {
                         .iter()
                         .map(|frame| {
                             Self::meta(
-                                slots.child(format!("{:020}", frame.revision)),
+                                slots.clone().join(format!("{:020}", frame.revision)),
                                 frame.len,
                                 frame.digest,
                             )
@@ -119,6 +119,7 @@ impl ObjectStore for JournalStore {
         Ok(PutResult {
             e_tag: None,
             version: None,
+            extensions: Default::default(),
         })
     }
 
@@ -164,14 +165,26 @@ impl ObjectStore for JournalStore {
             range,
             meta,
             attributes: Default::default(),
+            extensions: Default::default(),
         })
     }
 
-    async fn delete(&self, location: &ObjectPath) -> Result<()> {
-        if self.reserved(location) {
-            return Err(immutable());
-        }
-        self.disk.delete(location).await
+    fn delete_stream(
+        &self,
+        locations: BoxStream<'static, Result<ObjectPath>>,
+    ) -> BoxStream<'static, Result<ObjectPath>> {
+        let store = self.clone();
+        self.disk.delete_stream(
+            locations
+                .map(move |location| {
+                    let location = location?;
+                    if store.reserved(&location) {
+                        return Err(immutable());
+                    }
+                    Ok(location)
+                })
+                .boxed(),
+        )
     }
 
     fn list(&self, prefix: Option<&ObjectPath>) -> BoxStream<'static, Result<ObjectMeta>> {
@@ -201,17 +214,15 @@ impl ObjectStore for JournalStore {
         Ok(result)
     }
 
-    async fn copy(&self, from: &ObjectPath, to: &ObjectPath) -> Result<()> {
+    async fn copy_opts(
+        &self,
+        from: &ObjectPath,
+        to: &ObjectPath,
+        options: CopyOptions,
+    ) -> Result<()> {
         if self.reserved(from) || self.reserved(to) {
             return Err(immutable());
         }
-        self.disk.copy(from, to).await
-    }
-
-    async fn copy_if_not_exists(&self, from: &ObjectPath, to: &ObjectPath) -> Result<()> {
-        if self.reserved(from) || self.reserved(to) {
-            return Err(immutable());
-        }
-        self.disk.copy_if_not_exists(from, to).await
+        self.disk.copy_opts(from, to, options).await
     }
 }

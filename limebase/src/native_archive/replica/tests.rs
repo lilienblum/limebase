@@ -1,5 +1,6 @@
 use super::*;
 use crate::Database;
+use object_store::ObjectStoreExt;
 use object_store::memory::InMemory;
 
 const KEY: [u8; 32] = [0x63; 32];

@@ -11,7 +11,7 @@ use bytes::{Bytes, BytesMut};
 use capture::Payload;
 use futures_util::TryStreamExt;
 use hmac::Mac;
-use object_store::{GetOptions, GetRange, GetResult, path::Path as Key};
+use object_store::{GetOptions, GetRange, GetResult, ObjectStoreExt, path::Path as Key};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{fs::File, path::Path};
@@ -223,16 +223,19 @@ impl NativeArchive {
         Self {
             db: db.clone(),
             owner,
-            root: archive_path(db).child("native-v1"),
+            root: archive_path(db).join("native-v1"),
         }
     }
 
     fn marker(&self, sequence: u64) -> Key {
-        self.root.child("through").child(format!("{sequence:020}"))
+        self.root
+            .clone()
+            .join("through")
+            .join(format!("{sequence:020}"))
     }
 
     fn part(&self, sequence: u64, digest: &[u8; 32], index: u64) -> Key {
-        self.root.child("data").child(format!(
+        self.root.clone().join("data").join(format!(
             "{sequence:020}-{}-{index:020}",
             hex::encode(digest)
         ))
@@ -330,7 +333,7 @@ impl NativeArchive {
         let known = &self.db.publications.native_archive_sequence;
         let last = largest_after(
             &self.db,
-            &self.root.child("through"),
+            &self.root.clone().join("through"),
             known.load(std::sync::atomic::Ordering::Relaxed),
         )
         .await?;

@@ -1,5 +1,5 @@
 use super::*;
-use object_store::{ObjectStore, local::LocalFileSystem, memory::InMemory};
+use object_store::{ObjectStore, ObjectStoreExt, local::LocalFileSystem, memory::InMemory};
 use std::sync::Arc;
 
 fn authority() -> Database {
@@ -25,7 +25,7 @@ async fn signed_replica_base_requires_seed_mode_fields() -> Result<()> {
         sparse: false,
         indexed: false,
     };
-    let path = ReplicaBase::root(&db).child("base");
+    let path = ReplicaBase::root(&db).join("base");
     db.store.put(&path, base.encode(&db)?.into()).await?;
     assert_eq!(
         ReplicaBase::load(&db).await?.unwrap().checkpoint,
@@ -273,7 +273,7 @@ async fn indexed_sparse_replica_resumes_after_many_range_updates() -> Result<()>
     assert_eq!(replica.seed_from(&fresh).await?, last);
     assert!(replica.db.replica_base.get().unwrap().indexed);
     assert_eq!(count(&replica.db).await?, 36);
-    let staged = ReplicaBase::root(&replica.db).child("commits");
+    let staged = ReplicaBase::root(&replica.db).join("commits");
     assert_eq!(
         disk.list(Some(&staged))
             .try_collect::<Vec<_>>()
@@ -517,7 +517,7 @@ async fn empty_authority_and_invalid_tail_do_not_publish_partial_snapshots() -> 
     );
     assert!(
         local
-            .head(&ReplicaBase::root(&reader).child("base"))
+            .head(&ReplicaBase::root(&reader).join("base"))
             .await
             .is_err()
     );
@@ -553,7 +553,7 @@ async fn empty_authority_and_invalid_tail_do_not_publish_partial_snapshots() -> 
     assert_eq!(count(&reader).await?, 2);
     // A corrupt marker in an otherwise complete directory is a failed
     // restore, rather than permission to serve an empty database.
-    let marker = ReplicaBase::root(&reader).child("base");
+    let marker = ReplicaBase::root(&reader).join("base");
     let mut bytes = local.get(&marker).await?.bytes().await?.to_vec();
     *bytes.last_mut().unwrap() ^= 1;
     local.put(&marker, bytes.into()).await?;

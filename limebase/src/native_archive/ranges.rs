@@ -4,6 +4,7 @@ use super::{Manifest, NATIVE_RANGE, NativeArchive, NativeTip, PART_SIZE, TAG_SIZ
 use anyhow::{Result, ensure};
 use bytes::{Bytes, BytesMut};
 use hmac::{Hmac, Mac};
+use object_store::ObjectStoreExt;
 use sha2::Sha256;
 
 impl NativeArchive {

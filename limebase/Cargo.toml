@@ -22,7 +22,7 @@ http = [
 ]
 replication-tls = [
   "cluster",
-  "reqwest/rustls-tls-native-roots",
+  "reqwest/rustls",
   "dep:webpki-root-certs",
 ]
 
@@ -67,7 +67,7 @@ libsql-hrana = "0.10"
 same-file = "1"
 rusqlite = { version = "0.37", features = ["bundled", "backup"] }
 tempfile = "3"
-reqwest = { version = "0.13", default-features = false, features = ["http2", "json"], optional = true }
+reqwest = { version = "0.13", default-features = false, features = ["http2", "json", "query"], optional = true }
 webpki-root-certs = { version = "1", optional = true }
 turso_parser.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }

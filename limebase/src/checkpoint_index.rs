@@ -3,7 +3,7 @@
 
 use bytes::Bytes;
 use hmac::{Hmac, Mac};
-use object_store::{ObjectStore, PutMode, UpdateVersion, path::Path};
+use object_store::{ObjectStore, ObjectStoreExt, PutMode, UpdateVersion, path::Path};
 use prost::Message;
 #[cfg(not(target_arch = "wasm32"))]
 use sha2::Digest;
@@ -28,7 +28,7 @@ pub(super) struct IndexWork {
 
 impl Database {
     pub(crate) fn recovery_index_path(&self) -> Path {
-        self.prefix.child("recovery-index-v1")
+        self.prefix.clone().join("recovery-index-v1")
     }
 
     /// Reconstruct a range map only after checking its signed contents and
@@ -172,7 +172,10 @@ impl Database {
             // Stores supporting immutable data but lacking conditional updates
             // can still host disposable hints. Pinning and hash checks in the
             // reader protect SQL if it opens a superseded hint.
-            Err(object_store::Error::NotImplemented | object_store::Error::NotSupported { .. }) => {
+            Err(
+                object_store::Error::NotImplemented { .. }
+                | object_store::Error::NotSupported { .. },
+            ) => {
                 self.store.put(&path, bytes.into()).await?;
             }
             Err(err) => return Err(err.into()),
@@ -202,7 +205,7 @@ impl CheckpointIndex {
         Self::at(
             db,
             db.store.clone(),
-            db.prefix.child("checkpoint-hint-v1"),
+            db.prefix.clone().join("checkpoint-hint-v1"),
             b"limebase/shared-checkpoint-hint/protobuf/v1\0",
         )
     }

@@ -1,6 +1,7 @@
 use super::*;
 use futures_util::TryStreamExt;
 use object_store::ObjectStore;
+use object_store::ObjectStoreExt;
 use std::{sync::mpsc, time::Duration};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -43,7 +44,7 @@ async fn completed_preparations_move_directory_flushes_off_consecutive_rollovers
                 cold.store.get(&next).await,
                 Err(object_store::Error::NotFound { .. })
             ));
-            let prefix = cold.prefix.child("commits");
+            let prefix = cold.prefix.clone().join("commits");
             let mut listed: Vec<_> = cold
                 .store
                 .list(Some(&prefix))

@@ -3,7 +3,7 @@ use std::{sync::Arc, task::Poll};
 use anyhow::Result;
 
 use libsql_hrana::proto as p;
-use object_store::{memory::InMemory, path::Path};
+use object_store::{ObjectStoreExt, memory::InMemory, path::Path};
 
 use super::{Database, Engine, Session};
 
@@ -438,8 +438,6 @@ async fn reads_share_only_the_verified_image_and_observe_independent_commits() -
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cached_reads_reuse_verified_ranges_after_an_unrelated_commit() -> Result<()> {
-    use object_store::ObjectStore;
-
     let store = Arc::new(InMemory::new());
     let open = || {
         Database::new(store.clone(), "adjacent-snapshots".into(), [42; 32]).with_paged_checkpoints()

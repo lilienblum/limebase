@@ -1,4 +1,5 @@
 use super::*;
+use object_store::ObjectStoreExt;
 use std::collections::BTreeSet;
 
 #[derive(Debug, Default)]
@@ -76,7 +77,7 @@ async fn s3_cold_indexed_read_fetches_only_its_checkpoint_index_blocks() -> Resu
         let index = record.ranges.unwrap();
         let block_count = index.blocks.len() / 32;
         let key = receipt.id.to_string();
-        let object = prefix.child("index-blocks").child(key.as_str());
+        let object = prefix.clone().join("index-blocks").join(key.as_str());
         if rows == 64 {
             assert_eq!(block_count, 0);
             assert!(!index.hashes.is_empty());

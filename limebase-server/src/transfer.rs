@@ -39,7 +39,7 @@ impl Connection {
                 field(b"local");
                 field(
                     store
-                        .path_to_filesystem(&prefix.child("data"))?
+                        .path_to_filesystem(&prefix.clone().join("data"))?
                         .as_os_str()
                         .as_encoded_bytes(),
                 );

@@ -85,7 +85,7 @@ pub(super) async fn activate_restored(
     );
     archive::immutable(
         metadata,
-        &metadata.prefix.child("fixed-initialized"),
+        &metadata.prefix.clone().join("fixed-initialized"),
         archive::fixed_identity(metadata, owner, name.map(DatabaseName::as_str)),
     )
     .await
@@ -195,7 +195,7 @@ pub(super) async fn bind_primary_archive(
     owner: Uuid,
     name: Option<&str>,
 ) -> Result<()> {
-    let intent = metadata.prefix.child("native-bootstrap");
+    let intent = metadata.prefix.clone().join("native-bootstrap");
     let proof = archive::fixed_identity(metadata, owner, name);
     if let Some(existing) = crate::archive_reader::get_small(metadata, &intent).await? {
         ensure!(existing == proof, "native writer bootstrap changed");

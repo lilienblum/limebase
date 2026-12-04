@@ -13,9 +13,10 @@ doc = false
 [features]
 default = ["s3", "replication-tls"]
 replication-tls = [
-  "reqwest/rustls-tls-native-roots",
+  "reqwest/rustls",
   "limebase/replication-tls",
   "dep:rustls",
+  "dep:rustls-native-certs",
   "dep:rustls-platform-verifier",
 ]
 s3 = ["limebase/s3", "object_store/aws", "replication-tls"]
@@ -34,6 +35,7 @@ sha2.workspace = true
 reqwest = { version = "0.13", default-features = false, features = ["json"] }
 libsql-hrana = "0.10"
 object_store.workspace = true
+rustls-native-certs = { version = "0.8", optional = true }
 serde_json.workspace = true
 tokio = { workspace = true, features = [
   "macros",

@@ -1,4 +1,5 @@
 use super::*;
+use object_store::ObjectStoreExt;
 
 #[tokio::test]
 async fn warm_readers_follow_commits_and_keep_open_transactions_pinned() -> Result<()> {
@@ -127,7 +128,11 @@ async fn indexed_restart_rejects_unreadable_history_and_wrong_key() -> Result<()
         );
     }
     store.delete(&slot).await?;
-    let path = db.prefix.child("images").child(receipt.id.to_string());
+    let path = db
+        .prefix
+        .clone()
+        .join("images")
+        .join(receipt.id.to_string());
     store.put(&path, vec![0; 512].into()).await?;
     assert!(matches!(reopen().begin().await, Err(Error::Invalid(_))));
     store.delete(&path).await?;
