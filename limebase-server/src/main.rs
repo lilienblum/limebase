@@ -2,7 +2,6 @@
 mod bucket;
 mod kv;
 mod management;
-mod resp;
 mod shutdown;
 mod tools;
 mod transfer;
@@ -111,9 +110,6 @@ struct Serve {
     /// Address and port to bind. Repeat for multiple listeners. Use :PORT for all IPv4 interfaces.
     #[arg(long, default_value = "127.0.0.1:8080")]
     listen: Vec<String>,
-    /// Optional Redis RESP2 TCP listen address for authenticated KV clients.
-    #[arg(long, value_name = "ADDRESS", conflicts_with = "primary_url")]
-    redis_listen: Option<String>,
     #[command(flatten)]
     storage: Storage,
     /// Follow this primary as a replica.
@@ -273,7 +269,7 @@ async fn main() -> Result<()> {
 }
 
 impl Serve {
-    async fn routes(self) -> Result<(axum::Router, Option<Arc<kv::Catalog>>)> {
+    async fn router(self) -> Result<axum::Router> {
         #[cfg(feature = "s3")]
         let backed_up = self.storage.bucket;
         #[cfg(not(feature = "s3"))]
@@ -378,8 +374,8 @@ impl Serve {
             Limebase::open(config).await?.router()
         };
         Ok(match kv {
-            Some((kv, catalog)) => (kv.merge(sql), Some(catalog)),
-            None => (sql, None),
+            Some(kv) => kv.merge(sql),
+            None => sql,
         })
     }
 }
@@ -392,22 +388,9 @@ async fn serve(args: Serve) -> Result<()> {
             .with_context(|| format!("bind --listen {address}"))?;
         listeners.push((listener.local_addr()?, listener));
     }
-    let redis_listener = match &args.redis_listen {
-        Some(address) => Some(
-            TcpListener::bind(listen_address(address).as_ref())
-                .await
-                .with_context(|| format!("bind --redis-listen {address}"))?,
-        ),
-        None => None,
-    };
-    let (routes, catalog) = args.routes().await?;
+    let routes = args.router().await?;
     let stop = shutdown::signal()?;
     let mut servers = JoinSet::new();
-    if let Some(listener) = redis_listener {
-        let catalog = catalog.context("Redis listener requires a KV primary")?;
-        eprintln!("Serving Limebase Redis on {}", listener.local_addr()?);
-        servers.spawn(resp::serve(listener, catalog));
-    }
     for (bound, listener) in listeners {
         let routes = routes.clone();
         servers.spawn(async move { axum::serve(listener, routes).await });

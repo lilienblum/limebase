@@ -9,8 +9,6 @@
     "@types/bun": "^1.4.5",
     "@types/node": "26",
     "@upstash/redis": "^1.41.1",
-    "bull": "4.16.5",
-    "ioredis": "^6.1.1",
     "testcontainers": "12.2.2"
   }
 }

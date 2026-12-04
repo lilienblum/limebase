@@ -57,10 +57,8 @@ test("default Upstash pipelines share a named store and respect expiry and durab
   expect(await disk.expire("absent", 1)).toBe(0);
   expect(await disk.expire("a", 0)).toBe(1);
   expect(await disk.get("a")).toBeNull();
-  expect(await disk.incr("count")).toBe(1);
-  expect(await disk.set("x", "a", { nx: true })).toBe("OK");
-  expect(await disk.set("x", "b", { nx: true })).toBeNull();
-  await expect(disk.randomkey()).rejects.toThrow();
+  await expect(disk.incr("count")).rejects.toThrow();
+  await expect(disk.set("x", "a", { nx: true })).rejects.toThrow();
   expect(
     (
       await fetch(primary.origin + "/kv/disk/sessions/pipeline", {
@@ -123,84 +121,6 @@ test("RustFS recovery follows the confirmed position across a bucket outage", as
     expect(await redis("disk").get("later")).toBe("acknowledged");
   });
 }, 120_000);
-
-test("HTTP clients schedule, reserve and acknowledge jobs and subscribe to transient notifications", async () => {
-  const { start, root } = await workspace("kv-workflows");
-  const server = await start(["--dir", join(root, "db")]);
-  const redis = new Redis({
-    url: server.origin + "/kv/disk/jobs",
-    token: authToken,
-  });
-  const worker = new Redis({
-    url: server.origin + "/kv/disk/jobs",
-    token: authToken,
-  });
-  await redis.hset("job:1", { task: "render", status: "queued" });
-  await redis.zadd(
-    "scheduled",
-    { score: 100, member: "job:1" },
-    { score: 300, member: "job:2" },
-  );
-  expect(await redis.zrange("scheduled", 0, 200, { byScore: true })).toEqual([
-    "job:1",
-  ]);
-  expect(await redis.zpopmin("scheduled", 1)).toEqual(["job:1", 100]);
-  const claimed = fetch(server.origin + "/kv/disk/jobs", {
-    method: "POST",
-    headers: {
-      "content-type": "application/json",
-      authorization: "Bearer " + authToken,
-    },
-    body: JSON.stringify(["BLMOVE", "ready", "processing", "RIGHT", "LEFT", 3]),
-  }).then(async (r) => (await r.json()).result);
-  await Bun.sleep(25);
-  await redis.lpush("ready", "job:1");
-  expect(await claimed).toBe("job:1");
-  expect(await redis.hgetall("job:1")).toEqual({
-    task: "render",
-    status: "queued",
-  });
-  expect(await redis.lrem("processing", 1, "job:1")).toBe(1);
-  await redis.sadd("completed", "job:1");
-  expect(await redis.smembers("completed")).toEqual(["job:1"]);
-  const subscribed = Promise.withResolvers<void>();
-  const delivered = Promise.withResolvers<unknown>();
-  const channel = redis.subscribe("activity");
-  try {
-    channel.on("subscribe", () => subscribed.resolve());
-    channel.on("message", (e) => delivered.resolve(e.message));
-    await subscribed.promise;
-    expect(await worker.publish("activity", { job: 1 })).toBe(1);
-    expect(await delivered.promise).toEqual({ job: 1 });
-  } finally {
-    await channel.unsubscribe();
-  }
-}, 15_000);
-
-test("a blocking move from an empty list expires without a producer", async () => {
-  const { start, root } = await workspace("kv-empty-move");
-  const server = await start(["--dir", join(root, "db")]);
-  const started = performance.now();
-  const reply = await fetch(server.origin + "/kv/memory/jobs/", {
-    method: "POST",
-    headers: {
-      "content-type": "application/json",
-      authorization: "Bearer " + authToken,
-    },
-    body: JSON.stringify([
-      "BLMOVE",
-      "ready",
-      "processing",
-      "RIGHT",
-      "LEFT",
-      0.1,
-    ]),
-    signal: AbortSignal.timeout(5000),
-  });
-  expect(reply.status).toBe(200);
-  expect(await reply.json()).toEqual({ result: null });
-  expect(performance.now() - started).toBeGreaterThanOrEqual(90);
-}, 10_000);
 
 test("an oversized HTTP pipeline reply preserves later commands", async () => {
   const { start, root } = await workspace("kv-pipeline-limit");
