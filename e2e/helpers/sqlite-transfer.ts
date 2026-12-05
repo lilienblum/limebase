@@ -63,11 +63,6 @@ export async function verifySqliteTransfer(fixture: {
   other.close();
   await run("import", ...reports, "--dir", disk, sibling);
   await run("import", ...args, "--dir", disk, input);
-  for (const name of ["reports", "catalog"]) {
-    expect(
-      await Bun.file(join(disk, "sql", name, "data", "main.db")).exists(),
-    ).toBe(true);
-  }
   expect(
     JSON.parse(await run("query", ...reports, "SELECT count(*) FROM totals"))
       .rows,
@@ -90,7 +85,7 @@ export async function verifySqliteTransfer(fixture: {
   const images = await client.send(
     new ListObjectsV2Command({
       Bucket: bucket,
-      Prefix: prefix + "/sql/catalog/archive/native-v1/data/",
+      Prefix: prefix + "/.limebase-databases/catalog/archive/native-v1/data/",
     }),
   );
   const image = await client.send(

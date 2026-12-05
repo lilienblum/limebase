@@ -20,7 +20,7 @@ import { waitForArchive, withArchive } from "../helpers/archive-fixture";
 
 describe("Writer recovery", () => {
   buildTestServer();
-  const databasePath = "/sql/main";
+  const databasePath = "/shop/.limebase-databases/main";
 
   test(
     "a replica finishes a slow archive read and follows a returning writer during a stalled read",
@@ -407,6 +407,7 @@ describe("Writer recovery", () => {
           ],
         ];
         const rows = "SELECT id,cents FROM payments ORDER BY id";
+        // A minimum-revision read can be forwarded while this disk is catching up.
         // Exercise recovery from a revision reported as applied by this replica.
         await eventually(async () =>
           assert.equal(
@@ -463,7 +464,7 @@ describe("Writer recovery", () => {
           (await pair.recover(standaloneDisk).nothrow()).exitCode,
           0,
         );
-        await Bun.$`${binary} recover --offline --database main --from-replica-dir ${pair.replicaDisk} --dir ${standaloneDisk}`
+        await Bun.$`${binary} recover --offline --database main --storage-prefix shop --from-replica-dir ${pair.replicaDisk} --dir ${standaloneDisk}`
           .env({ LIMEBASE_ENCRYPTION_KEY: encryptionKey })
           .quiet();
         const standalone = await pair.startStandalone(standaloneDisk);

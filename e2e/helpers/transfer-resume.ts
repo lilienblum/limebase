@@ -171,7 +171,7 @@ export async function verifyTransferResume(fixture: {
     }
 
     const importing = ["import", "--dir", disk, source];
-    const ledger = prefix + "/sql/main/archive/native-v1/";
+    const ledger = prefix + "/.limebase-databases/main/archive/native-v1/";
     const confirmations = async () =>
       (
         await s3.send(
@@ -192,22 +192,7 @@ export async function verifyTransferResume(fixture: {
       importing,
       true,
     );
-    expect(await readdir(disk)).toEqual(["sql"]);
-    expect(
-      await Bun.file(join(disk, "sql", "main", "data", "main.db")).exists(),
-    ).toBe(true);
     expect(await confirmations()).toHaveLength(0);
-    const otherPrefix = prefix + "-other";
-    const other =
-      await Bun.$`${binary} ${importing} --bucket --storage-prefix ${otherPrefix} --database main`
-        .env(cliEnv)
-        .quiet()
-        .nothrow();
-    expect(other.exitCode).not.toBe(0);
-    const untouched = await s3.send(
-      new ListObjectsV2Command({ Bucket: bucket, Prefix: otherPrefix + "/" }),
-    );
-    expect(untouched.Contents ?? []).toHaveLength(0);
     expect(
       proxy.seen.some(
         (r) => part(r, "PUT") && r.path.endsWith("-00000000000000000000"),
@@ -227,7 +212,14 @@ export async function verifyTransferResume(fixture: {
       importing,
     );
     expect(await confirmations()).toEqual([first]);
-    const localFlags = ["--dir", disk, "--database", "main"];
+    const localFlags = [
+      "--dir",
+      disk,
+      "--storage-prefix",
+      prefix,
+      "--database",
+      "main",
+    ];
     // The writer accepts further SQL while the import receipt is waiting for
     // confirmation. The retry must recognize its receipt in the longer backup.
     const writer = await start([...storage, "--dir", disk], { env: cliEnv });

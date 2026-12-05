@@ -2,11 +2,11 @@
 
 # Limebase
 
-Limebase serves [Turso](https://turso.com) SQL databases and RocksDB key-value stores over authenticated HTTP. Each SQL database has a single primary that commits writes to a persistent volume. Read replicas follow the primary, while Limebase continuously backs up committed history to your S3-compatible bucket.
+Limebase is a self-hosted SQL database built on top of [Turso](https://turso.com). Each database has a single primary that commits writes to a persistent volume. Read replicas follow the primary, while Limebase continuously backs up committed history to your S3-compatible bucket.
 
 ## Goals
 
-- **Automatic backups.** SQL and disk KV commit locally, and memory KV commits in RAM. With backups enabled, each streams committed changes to your bucket.
+- **Automatic backups.** Limebase saves writes to disk and automatically streams committed changes to your bucket.
 - **Fast reads and writes.** Turso's row-level MVCC lets transactions update different rows at the same time. [Performance](#performance)
 - **Reads close to users.** Replicas keep serving their local copy even if the primary goes down.
 - **Many databases on one server.** Give each customer or project its own named database on demand.
@@ -41,8 +41,6 @@ limebase --listen :8080 --bucket --dir /mnt/limebase \
   --primary-url http://db.internal:8080
 ```
 
-With `--dir /mnt/limebase --bucket --storage-prefix prod`, SQL data lives at `/mnt/limebase/sql/main/data/` and its backups use the bucket prefix `prod/sql/main/`. A disk KV store named `sessions` lives at `/mnt/limebase/kv/disk/sessions/` and backs up under `prod/kv/disk/sessions/`. The same archive keys apply to a filesystem archive selected with `--archive-dir`.
-
 Connect your app to Limebase the same way you’d connect it to Turso Cloud.
 
 ```ts
@@ -59,48 +57,22 @@ const dbReplica = connect({
 });
 ```
 
-Set `LIMEBASE_URL` to the server URL ending in `/sql/main/` and `LIMEBASE_URL_REPLICA` to the replica server URL ending in `/sql/main-replica/`. Every database has a name. Use `/sql/<name>/` for primary access and `/sql/<name>-replica/` for read-only queries at the replica’s installed position, which can lag behind the primary. SQL reserves the `-replica` suffix for replica reads. KV store names may end in `-replica`.
-
-For KV, use Unstorage with its Upstash HTTP driver. Install `unstorage@1.17.6` and `@upstash/redis`. Choose `/kv/disk/sessions/` for local durability or `/kv/memory/sessions/` for an in-memory store. Clients using the same URL share its keys. [Unstorage driver](https://unstorage.unjs.io/drivers/upstash)
-
-```ts
-import { createStorage } from "unstorage";
-import upstashDriver from "unstorage/drivers/upstash";
-
-const sessions = createStorage({
-  driver: upstashDriver({
-    url: "http://localhost:8080/kv/disk/sessions/",
-    token: process.env.LIMEBASE_AUTH_TOKEN!,
-  }),
-});
-await sessions.setItem("session:42", { user: "alice" }, { ttl: 60 });
-console.log(await sessions.getItem("session:42"));
-```
-
-Use `hasItem` to check a key and `removeItem` to delete it. TTLs are in seconds. [Supported methods and HTTP commands](docs/kv.md)
+Set `LIMEBASE_URL` to the server URL ending in `/main/` and `LIMEBASE_URL_REPLICA` to the replica server URL ending in `/main-replica/`. Every database has a name. Use `/<name>/` for primary access and `/<name>-replica/` for read-only queries that can lag. Database names cannot end in `-replica`.
 
 ## What happens when a server goes down?
 
-**Disk KV** acknowledges after a synchronous local RocksDB WAL write. A process restart with the disk intact preserves acknowledged writes. Losing that disk can lose every write since the last confirmed backup. **Memory KV** acknowledges after the write is visible in RAM. A process restart loses all changes since the last confirmed backup, or the entire store if backup was disabled.
+A successful write to `/<name>/` has reached the primary’s persistent disk. Replication and backup run asynchronously. Each database has one operator-selected primary.
 
-With `--bucket` (or `--archive-dir` for a local archive), each store publishes encrypted checkpoints and contiguous WAL batches asynchronously. During bucket outages the running store keeps serving. To recover KV, fence the old writer and start the primary with the same encryption key and archive settings. Opening the same KV URL restores the last confirmed backup when the local data is absent. This requires access to the archive. Check progress with an authenticated GET to `/kv/<mode>/<name>/status` on an open store. The difference between `sequence` and `confirmed_sequence` counts unconfirmed RocksDB operations.
-
-Disk checkpoints capture RocksDB files. Memory checkpoints copy encrypted records from a pinned RocksDB snapshot. If retained WAL cannot bridge the gap, the publisher takes a fresh checkpoint. Checkpoint files are uploaded in encrypted parts of up to 16 MiB. The signed manifest lists those parts in order and is published after all uploads finish. Once a replacement disk confirms a new backup, the old disk can no longer advance that archive. Local keys are keyed hashes, and values and TTLs are authenticated ciphertext in SSTs, WALs and checkpoints. Identical key accesses, record sizes, database names and sequence numbers can be observable. KV currently buffers a full checkpoint in RAM during capture and recovery, and retains historical archive objects, including abandoned uploads. Size the primary and bucket accordingly. KV endpoints run on the primary only.
-
-A successful write to `/sql/<name>/` has reached the primary’s persistent disk. Replication and backup run asynchronously. Each database has one operator-selected primary.
-
-| Scenario                             | Writes                                                                                                 | Reads at `/sql/<name>-replica/`                                                                                                    |
+| Scenario                             | Writes                                                                                                 | Reads at `/<name>-replica/`                                                                                                        |
 | ------------------------------------ | ------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------- |
 | Primary process stops, disk survives | Pause until the primary reopens the same disk. Its acknowledged writes survive.                        | A healthy replica serves its verified local position.                                                                              |
 | Replica stops                        | Continue after the primary flushes locally. A returning replica fetches missing history.               | Other healthy nodes, including the primary, serve reads.                                                                           |
 | Bucket goes offline                  | An activated primary keeps writing. A connected replica can still fetch new commits directly.          | An installed replica serves locally. A new replica can seed from the reachable primary.                                            |
 | Primary disk is lost                 | Fence the old primary, then explicitly restore a replacement. Writes resume at the recovered position. | A surviving replica can serve its installed position. While the bucket is also offline, its stopped disk can seed the replacement. |
 
-Writes newer than both the surviving replica and the last confirmed backup can be lost with the primary disk. A replica that receives a request at `/sql/<name>/` forwards it to the database’s configured primary. [SQL recovery procedure](#recover-the-sql-writer)
+Writes newer than both the surviving replica and the last confirmed backup can be lost with the primary disk. A replica that receives a request at `/<name>/` forwards it to the database’s configured primary. [Recovery procedure](#recover-the-writer)
 
 ## Performance
-
-### SQL
 
 Eight concurrent clients connected to the Limebase release server over loopback HTTP with a live replica and background filesystem backup. The read and write tests ran separately.
 
@@ -151,36 +123,7 @@ Rerun all three Limebase read rows with `bun e2e/bench/reads.ts --limebase`. [Cu
 
 </details>
 
-### KV
-
-One trial on an Apple M1 Pro measured the release build of commit `ba42e53` using Bun 1.4.5. Throughput and p99 latency are measured at the client.
-
-| Workload           | Disk ops/s | Disk p99 (ms) | Memory ops/s | Memory p99 (ms) | Redis ops/s | Redis p99 (ms) |
-| ------------------ | ---------: | ------------: | -----------: | --------------: | ----------: | -------------: |
-| Insert             |        204 |       113.465 |       64,443 |           0.620 |     118,015 |          0.544 |
-| Overwrite          |        221 |        98.685 |       78,370 |           0.503 |     150,552 |          0.159 |
-| 90% GET            |      2,253 |        79.726 |       48,415 |           0.923 |     126,474 |          0.179 |
-| 90% SET            |        238 |       138.525 |       48,292 |           0.901 |     139,790 |          0.168 |
-| Delete             |        226 |        98.098 |       77,828 |           0.386 |     144,890 |          0.154 |
-| 60 s sustained SET |        210 |       198.392 |       78,876 |           0.528 |     163,704 |          0.177 |
-
-During sustained writes, the largest sampled gap between local and confirmed sequences was 56 operations on disk and 1,176,989 in memory. After load stopped, the client observed full archive catch-up in 103 ms and 14,029 ms respectively. RocksDB's cumulative compaction output increased by 4.5 MB on disk and 1.35 GB in memory between the first and last samples. One pipeline can include several synchronous disk flushes, so disk latency includes time waiting for earlier commands. [Limebase raw results and five-second samples](docs/benchmarks/kv.jsonl) · [Redis raw results](docs/benchmarks/redis.jsonl)
-
-The KV benchmark uses 16 concurrent operations from one stock client over loopback. Each key is 16 ASCII bytes and each value is 1,024 bytes. Inserts create 8,192 distinct keys. Overwrites and the two mixed workloads rotate through 4,096 existing keys. Each mixed workload runs 8,192 commands, with GET and SET in the stated proportions. Deletes remove all 8,192 inserted keys with `UNLINK`. The harness verifies their absence after the timed interval. A final 60-second SET run samples compaction bytes and the confirmed archive sequence every five seconds. Latency measures a client call through its verified response, including time spent waiting for a pipeline.
-
-Limebase runs the release server with authenticated encryption, 4 MiB RocksDB write buffers, compression disabled, and background backup to a local filesystem archive. Unstorage 1.17.6 uses its stock Upstash driver with `@upstash/redis` 1.41.1, default HTTP encoding, and automatic pipelining. Disk mode synchronizes the WAL before acknowledging. Memory mode uses RocksDB's in-memory environment. Redis 8.2.3 runs natively on the same host with password authentication, RDB snapshots and AOF disabled, no encryption or backup, and Bun’s native Redis client over RESP. Each row compares end-to-end client paths.
-
-```sh
-mise exec -- cargo build --locked --release -p limebase-server
-mise exec -- bun install --cwd e2e --frozen-lockfile
-mise exec -- bun e2e/bench/kv.ts
-
-# Start a dedicated, empty Redis 8.2.3 server in another terminal.
-redis-server --bind 127.0.0.1 --port 16381 --save '' --appendonly no --requirepass limebase-bench
-REDIS_URL=redis://:limebase-bench@127.0.0.1:16381 mise exec -- bun e2e/bench/kv.ts
-```
-
-## Recover the SQL writer
+## Recover the writer
 
 Fence the old primary first. If its disk survived, attach it to the replacement and restart with the same key and storage settings. If the disk is lost, restore to a fresh directory using the original bucket and encryption key.
 
@@ -188,7 +131,7 @@ Fence the old primary first. If its disk survived, attach it to the replacement 
 limebase recover --database main --dir /mnt/new-writer
 ```
 
-For a filesystem archive, pass its original `--archive-dir` to `recover`. For archive recovery, supply the original `--storage-prefix` and `--database` if set. Add `--from-replica-dir` if a stopped replica may have newer commits. When the bucket is unavailable, add `--offline` to recover its installed position using the archive identity recorded on disk. Once the replacement is ready, repoint the primary DNS name or update each replica's `--primary-url`. [Storage format](docs/storage-format.md#commits-and-recovery)
+For a filesystem archive, pass its original `--archive-dir` to `recover`. Use the original `--storage-prefix` and `--database` if set. Add `--from-replica-dir` if a stopped replica may have newer commits. When the bucket is unavailable, add `--offline` to explicitly recover only what the replica installed. Once the replacement is ready, repoint the primary DNS name or update each replica's `--primary-url`. [Storage format](docs/storage-format.md#commits-and-recovery)
 
 ## Embed Limebase in Rust
 

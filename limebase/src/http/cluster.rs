@@ -101,6 +101,7 @@ impl ClusterSql {
         mode: SqlEndpoint,
         baton: Option<&str>,
         minimum: Option<u64>,
+        forwarded: bool,
     ) -> Result<Destination, Failure> {
         let owner = if let Some(baton) = baton {
             let mut fields = baton.splitn(3, '.');
@@ -135,8 +136,26 @@ impl ClusterSql {
                 ));
             }
             if let Some(baton) = baton
-                && let Some((_, db)) = self.local.pinned_snapshot(baton, minimum)?
+                && let Some((revision, db)) = self.local.pinned_snapshot(baton, minimum)?
             {
+                // A pipeline can end this transaction and read again. Use the live
+                // journal for those reads once it has caught up to the pinned source.
+                let db = if self
+                    .cluster
+                    .local_position()
+                    .is_some_and(|p| p.revision >= revision)
+                {
+                    self.cluster.local_database()
+                } else if db.pending_replica_history() {
+                    // The existing transaction owns its snapshot. After COMMIT,
+                    // a second statement in the pipeline must open a verified source.
+                    self.cluster
+                        .open_replica_read(minimum)
+                        .await
+                        .map_or(db, |(db, _)| db)
+                } else {
+                    db
+                };
                 return Ok(Destination::Here(
                     self.local.replica_request(
                         db,
@@ -147,21 +166,9 @@ impl ClusterSql {
                     ),
                 ));
             }
-            let (db, tx) = self.cluster.installed_read(minimum).await.map_err(|_| {
-                (
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "requested revision is not installed".into(),
-                )
-            })?;
-            return Ok(Destination::Here(
-                self.local.replica_request(
-                    db,
-                    Some(tx),
-                    self.cluster
-                        .replica_baton_prefix()
-                        .ok_or_else(unavailable)?,
-                ),
-            ));
+            return self
+                .replica_destination(minimum, !forwarded && baton.is_none())
+                .await;
         }
         if minimum.is_some() {
             return Err((
@@ -198,6 +205,49 @@ impl ClusterSql {
             }
             Err(_) => Err(unavailable()),
         }
+    }
+
+    async fn replica_destination(
+        &self,
+        minimum: u64,
+        may_proxy: bool,
+    ) -> Result<Destination, Failure> {
+        let local = async {
+            let (db, tx) = self.cluster.open_replica_read(minimum).await.ok()?;
+            Some(Destination::Here(self.local.replica_request(
+                db,
+                Some(tx),
+                self.cluster.replica_baton_prefix()?,
+            )))
+        };
+        let writer = async {
+            self.cluster
+                .verified_read_peer(minimum)
+                .await
+                .map(Destination::Peer)
+        };
+        let destination = if may_proxy && self.cluster.replica_needs_remote_read(minimum) {
+            // Either source may be offline. Only resolve the destination here;
+            // the winning transaction or peer executes the request exactly once.
+            tokio::pin!(local, writer);
+            tokio::select! {
+                Some(ready) = &mut local => Some(ready),
+                Some(ready) = &mut writer => Some(ready),
+                else => None,
+            }
+        } else if let Some(ready) = local.await {
+            Some(ready)
+        } else if may_proxy {
+            writer.await
+        } else {
+            None
+        };
+        destination.ok_or_else(|| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "no readable snapshot at the requested revision".into(),
+            )
+        })
     }
 
     async fn forward(
@@ -293,7 +343,15 @@ async fn route_query(
         ));
     }
     let minimum = minimum_revision(&parts.headers)?;
-    match sql.destination(mode, baton.as_deref(), minimum).await? {
+    match sql
+        .destination(
+            mode,
+            baton.as_deref(),
+            minimum,
+            parts.headers.contains_key(FORWARDED),
+        )
+        .await?
+    {
         Destination::Peer(url) => {
             sql.forward(url, mode, parts.uri.path(), &parts.headers, body)
                 .await

@@ -196,16 +196,12 @@ pub(in crate::cluster) async fn open_read(
         *state.prepared.borrow(),
         "replica is not initialized or has a conflicting history"
     );
-    // An installed empty checkpoint is readable at revision zero and has no receipt.
-    let local = state
-        .local_read_ready()
-        .then(|| state.position.borrow().map_or(0, |r| r.revision))
-        .filter(|revision| *revision >= minimum);
+    let local = state.local_position().filter(|r| r.revision >= minimum);
     state.cold_reads.refresh_if_old();
     if let Some((_, db)) = state
         .cold_reads
         .snapshot(minimum)
-        .filter(|(r, _)| local.is_none_or(|revision| revision < r.revision))
+        .filter(|(r, _)| local.is_none_or(|local| local.revision < r.revision))
         && let Ok(tx) = db.begin().await
     {
         ensure!(
@@ -218,7 +214,7 @@ pub(in crate::cluster) async fn open_read(
         let db = &state.local;
         let tx = db.begin().await?;
         ensure!(
-            *state.prepared.borrow() && tx.receipt().revision > minimum,
+            *state.prepared.borrow() && tx.receipt().revision > minimum.max(1),
             "requested replica snapshot is unavailable"
         );
         return Ok((db.clone(), tx));
@@ -229,4 +225,48 @@ pub(in crate::cluster) async fn open_read(
         "replica has a conflicting history"
     );
     Ok(result)
+}
+
+#[cfg(feature = "http")]
+pub(in crate::cluster) async fn verified_read_peer(state: &Shared, minimum: u64) -> Option<Url> {
+    if state.is_writer() || !*state.prepared.borrow() {
+        return None;
+    }
+    let role = state.authority.current();
+    let url = state.database_url(&role.writer);
+    let response = state
+        .control
+        .client
+        .get(url.join("cluster/v1/status").ok()?)
+        .bearer_auth(state.control.token())
+        .timeout(TICK)
+        .send()
+        .await
+        .ok()?
+        .error_for_status()
+        .ok()?;
+    let proof = response
+        .headers()
+        .get(stream::ARCHIVE_PROOF)?
+        .to_str()
+        .ok()?
+        .to_owned();
+    let status: PeerStatus = response.json().await.ok()?;
+    if state.authority.current().rejected_primary
+        || state.is_writer()
+        || !status.write_ready
+        || (!state.control.configured_only && status.node != url.as_str())
+    {
+        return None;
+    }
+    if let Err(err) = state.bind_stream(&proof).await {
+        if err.is::<archive::WriterArchiveChanged>() {
+            reject_primary(state);
+        }
+        return None;
+    }
+    if status.applied_revision.unwrap_or(0) < minimum {
+        return None;
+    }
+    (!state.authority.current().rejected_primary && *state.prepared.borrow()).then_some(url)
 }

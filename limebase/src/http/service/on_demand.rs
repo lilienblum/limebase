@@ -208,7 +208,7 @@ async fn dispatch(State(catalog): State<Arc<Catalog>>, req: Request) -> Response
     let Some((name, path)) = req
         .uri()
         .path()
-        .strip_prefix("/sql/")
+        .strip_prefix('/')
         .and_then(|p| p.split_once('/'))
     else {
         return StatusCode::NOT_FOUND.into_response();

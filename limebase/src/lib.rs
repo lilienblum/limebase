@@ -34,8 +34,6 @@ pub use cluster::ClusterConfig;
 pub mod http;
 #[cfg(all(feature = "http", not(target_arch = "wasm32")))]
 pub use http::{DatabaseConfig, Limebase, LimebaseConfig};
-#[cfg(all(feature = "kv", not(target_arch = "wasm32")))]
-pub mod kv;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod sql;
 
@@ -82,7 +80,6 @@ mod publication;
 mod snapshot;
 mod storage;
 mod storage_owner;
-pub use storage_owner::is_valid_store_name;
 mod transaction;
 pub use transaction::{QueryRows, Rows};
 pub use turso::{Column, Row, Value, params};

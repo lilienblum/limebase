@@ -10,23 +10,21 @@ pub struct DatabaseName(String);
 
 pub(crate) const REPLICA_SUFFIX: &str = "-replica";
 
-impl Default for DatabaseName {
-    fn default() -> Self {
-        Self("main".into())
-    }
-}
-
 impl FromStr for DatabaseName {
     type Err = anyhow::Error;
 
     fn from_str(name: &str) -> Result<Self> {
         ensure!(
-            crate::is_valid_store_name(name),
+            !name.is_empty()
+                && name.len() <= 255
+                && name.bytes().all(|b| b.is_ascii_lowercase()
+                    || b.is_ascii_digit()
+                    || matches!(b, b'-' | b'_')),
             "database names must be 1–255 lowercase ASCII letters, digits, hyphens or underscores"
         );
         ensure!(
             !name.ends_with(REPLICA_SUFFIX),
-            "SQL database names cannot end in {REPLICA_SUFFIX}"
+            "database names cannot end in {REPLICA_SUFFIX}"
         );
         Ok(Self(name.to_owned()))
     }
@@ -56,7 +54,7 @@ impl DatabaseName {
 
     /// The route to nest below the host application's mount.
     pub fn mount_path(&self) -> String {
-        format!("/sql/{}", self.0)
+        format!("/{}", self.0)
     }
 
     #[cfg(feature = "http")]
@@ -70,7 +68,7 @@ impl DatabaseName {
         url.path_segments_mut()
             .map_err(|_| anyhow::anyhow!("expected an HTTP(S) server base URL"))?
             .pop_if_empty()
-            .extend(["sql", self.0.as_str(), ""]);
+            .extend([self.0.as_str(), ""]);
         Ok(url)
     }
 }
@@ -101,40 +99,7 @@ pub(super) fn physical_path(path: &std::path::Path) -> std::io::Result<std::path
     Err(std::io::ErrorKind::NotFound.into())
 }
 
-/// Local SQL and KV data directories must be separate from archive objects.
-pub fn check_server_storage_paths(
-    local: &std::path::Path,
-    archive: &std::path::Path,
-) -> Result<()> {
-    let namespaces =
-        |root: &std::path::Path| ["sql", "kv"].map(|name| physical_path(&root.join(name)));
-    let [sql, kv] = namespaces(archive);
-    let archives = [sql?, kv?];
-    for path in namespaces(local) {
-        let path = path?;
-        ensure!(
-            !archives
-                .iter()
-                .any(|a| path.starts_with(a) || a.starts_with(&path)),
-            "node directory overlaps shared storage"
-        );
-    }
-    Ok(())
-}
-
 impl crate::Database {
-    #[cfg(feature = "kv")]
-    pub(crate) fn check_kv_directory(&self, directory: &std::path::Path) -> Result<()> {
-        if let Some(archive) = self.local_history_path()? {
-            let data = physical_path(directory)?;
-            ensure!(
-                !data.starts_with(&archive) && !archive.starts_with(&data),
-                "KV directory overlaps shared storage"
-            );
-        }
-        Ok(())
-    }
-
     pub(crate) fn local_history_path(&self) -> Result<Option<std::path::PathBuf>> {
         let Some(store) = &self.local_store else {
             return Ok(None);
