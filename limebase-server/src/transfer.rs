@@ -18,6 +18,14 @@ fn transfer_path(path: &Path) -> Result<PathBuf> {
 }
 
 impl Connection {
+    fn transfer_target(&self, target: &DatabaseTarget) -> Result<object_store::path::Path> {
+        match &self.backend {
+            Backend::Local(_) => Ok(target.local_path()),
+            #[cfg(feature = "s3")]
+            Backend::Bucket { .. } => target.archive_path(),
+        }
+    }
+
     // Bind local state to the actual target without persisting credentials.
     fn transfer_id(
         &self,
@@ -59,16 +67,12 @@ impl Connection {
 pub(super) async fn dump(path: &Path, target: DatabaseTarget) -> Result<()> {
     let path = transfer_path(path)?;
     let connection = target.connect()?;
-    let prefix = target.path()?;
+    let prefix = connection.transfer_target(&target)?;
     let id = connection.transfer_id("dump", &path, &prefix)?;
     #[cfg(feature = "s3")]
     let staging;
     let db = match &connection.backend {
-        Backend::Local(_) => {
-            connection
-                .database(prefix, target.database.as_ref())
-                .await?
-        }
+        Backend::Local(_) => connection.database(prefix, Some(&target.name())).await?,
         #[cfg(feature = "s3")]
         Backend::Bucket { .. } => {
             staging = tempfile::tempdir()?;
@@ -88,25 +92,19 @@ pub(super) async fn dump(path: &Path, target: DatabaseTarget) -> Result<()> {
 pub(super) async fn import(path: &Path, target: DatabaseTarget) -> Result<()> {
     let path = transfer_path(path)?;
     let connection = target.connect()?;
-    let prefix = target.path()?;
+    let prefix = connection.transfer_target(&target)?;
     let id = connection.transfer_id("import", &path, &prefix)?;
     let receipt = match &connection.backend {
         Backend::Local(_) => {
-            let db = connection
-                .database(prefix, target.database.as_ref())
-                .await?;
+            let db = connection.database(prefix, Some(&target.name())).await?;
             db.import_sqlite_file(&path, &id, None).await?
         }
         #[cfg(feature = "s3")]
         Backend::Bucket { .. } => {
             use limebase::cluster::Cluster;
-            let root = crate::local_namespace(
-                target.dir.as_deref().unwrap_or(Path::new("replica")),
-                &target.storage.prefix()?,
-            );
-            let name = target.database.as_ref();
-            Cluster::import_sqlite_archive(&connection.open(prefix), name, &root, &path, &id)
-                .await?
+            let root = target.dir.as_deref().unwrap_or(Path::new("replica"));
+            let name = Some(&target.name());
+            Cluster::import_sqlite_archive(&connection.open(prefix), name, root, &path, &id).await?
         }
     };
     eprintln!(

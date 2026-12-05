@@ -10,9 +10,22 @@ use uuid::Uuid;
 
 use crate::{Database, Error, Result};
 
-// User databases live outside the root database's journal, archive and upload directories.
+/// Names safe to use as one URL segment and one local or archive path component.
+pub fn is_valid_store_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 255
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+}
+
+// Named stores share the same namespaces on disk and in object storage.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) const NAMED_DATABASES: &str = ".limebase-databases";
+pub(crate) const NAMED_DATABASES: &str = "sql";
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const NAMED_KV: &str = "kv";
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const CATALOG_DIRECTORIES: [&str; 2] = [NAMED_DATABASES, NAMED_KV];
 
 const ID_BYTES: usize = 16;
 const TAG_BYTES: usize = 32;

@@ -80,7 +80,7 @@ pub(super) async fn follow(state: &Shared, url: &Url) -> Result<()> {
         let request = state
             .control
             .client
-            .post(url.join("cluster/v1/stream")?)
+            .post(state.control_url(url, "stream")?)
             .bearer_auth(token)
             .header("content-type", "application/octet-stream")
             .body(cursor)

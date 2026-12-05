@@ -180,7 +180,10 @@ impl Database {
         let mut stale_backup = None;
         for entry in std::fs::read_dir(&directory)? {
             let entry = entry?;
-            if entry.file_name() == crate::storage_owner::NAMED_DATABASES
+            if entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| crate::storage_owner::CATALOG_DIRECTORIES.contains(&name))
                 && entry.file_type()?.is_dir()
             {
                 // The HTTP catalog owns the named databases below this directory.

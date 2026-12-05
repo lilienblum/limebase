@@ -26,11 +26,12 @@ describe("On-demand named databases", () => {
     const dir = join(root, "store");
     const flags = ["--dir", dir];
     const server = await start(flags);
-    const base = server.origin + "/";
+    const base = server.origin + "/sql/";
     const headers = { authorization: "Bearer " + authToken };
     for (const [path, init, status] of [
       ["absent/v1/pipeline", { method: "POST" }, 401],
       ["absent-replica/v1/pipeline", { method: "POST" }, 401],
+      ["absent/replica/v1/pipeline", { method: "POST", headers }, 404],
       ["absent/ready", {}, 404],
       ["absent/cluster/v1/diagnostics", { headers }, 404],
       ["absent/unknown", { method: "POST", headers }, 404],
@@ -42,7 +43,7 @@ describe("On-demand named databases", () => {
     ] as const) {
       expect((await fetch(base + path, init)).status).toBe(status);
     }
-    expect(existsSync(join(dir, ".limebase-databases"))).toBe(false);
+    expect(existsSync(join(dir, "sql"))).toBe(false);
 
     const tenant = base + "org_27-x";
     const replies = await Promise.all(
@@ -59,6 +60,7 @@ describe("On-demand named databases", () => {
     ]) {
       await execute(url, `CREATE TABLE notes AS SELECT '${value}' AS body`);
       await expectNotes(url, [value]);
+      await expectNotes(url + "-replica", [value]);
     }
     await expect(
       execute(tenant, "DELETE FROM notes", { read: "replica" }),
@@ -67,9 +69,10 @@ describe("On-demand named databases", () => {
       read: "replica",
     });
     expect(read.result.rows).toEqual([[{ type: "text", value: "tenant" }]]);
+    expect(existsSync(join(dir, "sql", "org_27-x-replica"))).toBe(false);
     expect(
       (
-        await fetch(tenant + "/replica/v1/pipeline", {
+        await fetch(server.origin + "/org_27-x-replica/v1/pipeline", {
           method: "POST",
           headers,
         })
@@ -83,10 +86,10 @@ describe("On-demand named databases", () => {
         .json();
     expect(result.rows).toEqual([["tenant"]]);
     const restricted = await start([...flags, "--database", "org_27-x"]);
-    await expectNotes(restricted.origin + "/org_27-x", ["tenant"]);
+    await expectNotes(restricted.origin + "/sql/org_27-x", ["tenant"]);
     expect(
       (
-        await fetch(restricted.origin + "/other/v1/pipeline", {
+        await fetch(restricted.origin + "/sql/other/v1/pipeline", {
           method: "POST",
           headers,
         })
@@ -95,12 +98,12 @@ describe("On-demand named databases", () => {
     await restricted.stop();
     const reopened = await start(flags);
     const status = await fetch(
-      reopened.origin + "/org_27-x/cluster/v1/diagnostics",
+      reopened.origin + "/sql/org_27-x/cluster/v1/diagnostics",
       { headers },
     );
     expect(await status.json()).toMatchObject({ applied_revision: 1 });
     await expectNotes(reopened.url, ["main"]);
-    await expectNotes(reopened.origin + "/commits", ["another tenant"]);
+    await expectNotes(reopened.origin + "/sql/commits", ["another tenant"]);
   }, 30_000);
 
   test("a first write through a replica reaches the primary and streaming resumes after restart", async () => {
@@ -108,14 +111,14 @@ describe("On-demand named databases", () => {
     const [primary, replica] = nodeAddresses(2);
     const writer = await startNode(primary);
     let follower = await startNode(replica, { writerUrl: primary });
-    const path = "/checkpoint-index";
+    const path = "/sql/checkpoint-index";
     await execute(
       replica + path,
       "CREATE TABLE notes AS SELECT 'first' AS body",
     );
     await expectNotes(primary + path, ["first"]);
     await eventually(() => expectNotes(replica + path, ["first"], true));
-    const untouched = "/primary-only";
+    const untouched = "/sql/primary-only";
     await execute(
       primary + untouched,
       "CREATE TABLE notes AS SELECT 'replicated' AS body",
@@ -126,7 +129,7 @@ describe("On-demand named databases", () => {
     );
     expect(
       (
-        await fetch(primary + "/cluster/v1/databases", {
+        await fetch(primary + "/cluster/v1/sql", {
           headers: { authorization: "Bearer wrong-token" },
         })
       ).status,
@@ -137,16 +140,18 @@ describe("On-demand named databases", () => {
     for (let start = 0; start < 32; start += 8) {
       await Promise.all(
         Array.from({ length: 8 }, (_, i) =>
-          execute(primary + "/shop-" + (start + i), "SELECT 1"),
+          execute(primary + "/sql/shop-" + (start + i), "SELECT 1"),
         ),
       );
     }
     await execute(
-      primary + "/offline",
+      primary + "/sql/offline",
       "CREATE TABLE notes AS SELECT 'missed' AS body",
     );
     follower = await startNode(replica, { writerUrl: primary });
-    await eventually(() => expectNotes(replica + "/offline", ["missed"], true));
+    await eventually(() =>
+      expectNotes(replica + "/sql/offline", ["missed"], true),
+    );
     // A readiness probe cannot create the mount. The restarted node must reopen it.
     await eventually(() =>
       expectNotes(replica + path, ["first", "second"], true),
@@ -154,7 +159,7 @@ describe("On-demand named databases", () => {
     await writer.stop("SIGKILL");
     await expectNotes(replica + untouched, ["replicated"], true);
     await startNode(primary);
-    const replacement = "/after-restart";
+    const replacement = "/sql/after-restart";
     await execute(
       primary + replacement,
       "CREATE TABLE notes AS SELECT 'new catalog' AS body",
@@ -171,15 +176,14 @@ describe("On-demand named databases", () => {
         const room = await clusterWorkspace("named-recovery", [], env);
         const [primary, replacement] = nodeAddresses(2);
         const name = "receipts";
-        const path = "/" + name;
+        const path = "/sql/" + name;
         let writer = await room.startNode(primary);
         const first = await execute(
           primary + path,
           "CREATE TABLE notes AS SELECT 'archived' AS body",
         );
         await waitForArchive(primary + path, Number(first.revision));
-        access.blockedPrefix =
-          room.prefix + "/.limebase-databases/" + name + "/";
+        access.blockedPrefix = room.prefix + "/sql/" + name + "/";
         const last = await execute(
           primary + path,
           "INSERT INTO notes VALUES ('local')",

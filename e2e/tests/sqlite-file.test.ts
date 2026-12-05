@@ -51,7 +51,7 @@ describe("SQLite import and export", () => {
     await execute(server.url, "INSERT INTO notes VALUES ('second')");
     await execute(server.url, "UPDATE padding SET body = randomblob(524288)");
     await server.stop();
-    const data = join(dir, ".limebase-databases", "main", "data");
+    const data = join(dir, "sql", "main", "data");
     expect(await Bun.file(join(data, "main.db")).exists()).toBe(true);
     expect(await Bun.file(join(data, "main.db-log")).exists()).toBe(true);
 
@@ -72,8 +72,7 @@ describe("SQLite import and export", () => {
 
   test("competing imports preserve the winning first revision across retries", async () => {
     const { root } = await workspace("competing-import");
-    const store = join(root, "bucket");
-    const prefix = "new";
+    const store = join(root, "disk");
     const paths = ["alpha", "beta"].map((name) => join(root, name + ".sqlite"));
     for (const [index, path] of paths.entries()) {
       const db = new SQLite(path, { create: true });
@@ -82,7 +81,7 @@ describe("SQLite import and export", () => {
       db.close();
     }
     const cli = (...args: string[]) =>
-      Bun.$`${binary} ${args} --dir ${store} --storage-prefix ${prefix}`
+      Bun.$`${binary} ${args} --dir ${store} --database new`
         .env({ ...Bun.env, LIMEBASE_ENCRYPTION_KEY: encryptionKey })
         .quiet()
         .nothrow();
@@ -92,7 +91,12 @@ describe("SQLite import and export", () => {
     const read = async () =>
       JSON.parse((await cli("query", "SELECT value FROM notes")).text()).rows;
     expect(await read()).toEqual([[winner]]);
-    const retry = await cli("import", paths[1 - winner]);
+    const retry = await cli(
+      "import",
+      paths[1 - winner],
+      "--storage-prefix",
+      "another-archive",
+    );
     expect(retry.exitCode).not.toBe(0);
     expect(retry.stderr.toString()).toContain("empty destination database");
     expect(await read()).toEqual([[winner]]);
@@ -101,9 +105,9 @@ describe("SQLite import and export", () => {
   test("a foreign object, invalid source or late corrupt page cannot replace a database file", async () => {
     const { root } = await workspace("refuse-import");
     const store = join(root, "store");
-    const prefix = join(store, "used", "data");
-    await mkdir(prefix, { recursive: true });
-    await Bun.write(join(prefix, "keep"), "untouched");
+    const used = join(store, "sql", "used", "data");
+    await mkdir(used, { recursive: true });
+    await Bun.write(join(used, "keep"), "untouched");
     const cli = (...args: string[]) =>
       Bun.$`${binary} ${args} --dir ${store}`
         .env({ ...Bun.env, LIMEBASE_ENCRYPTION_KEY: encryptionKey })
@@ -116,33 +120,31 @@ describe("SQLite import and export", () => {
     );
     db.close();
     expect(
-      (await cli("import", source, "--storage-prefix", "used")).exitCode,
+      (await cli("import", source, "--database", "used")).exitCode,
     ).not.toBe(0);
-    expect(await Bun.file(join(prefix, "keep")).text()).toBe("untouched");
+    expect(await Bun.file(join(used, "keep")).text()).toBe("untouched");
     const invalid = join(root, "bad.db");
     await Bun.write(invalid, "invalid database");
     expect(
-      (await cli("import", invalid, "--storage-prefix", "new")).exitCode,
+      (await cli("import", invalid, "--database", "new")).exitCode,
     ).not.toBe(0);
     // A failed source read cannot occupy the destination's first native receipt.
-    expect(
-      (await cli("import", source, "--storage-prefix", "new")).exitCode,
-    ).toBe(0);
+    expect((await cli("import", source, "--database", "new")).exitCode).toBe(0);
     const out = join(root, "local.db");
     await Bun.write(out + "-wal", "prior");
     expect(
-      (await cli("dump", out, "--storage-prefix", "new")).stderr.toString(),
+      (await cli("dump", out, "--database", "new")).stderr.toString(),
     ).toContain("already exists");
     expect(await Bun.file(out + "-wal").text()).toBe("prior");
 
-    const image = join(store, "new", "data", "main.db");
+    const image = join(store, "sql", "new", "data", "main.db");
     const bytes = await Bun.file(image).bytes();
     bytes[bytes.length - 100] ^= 1;
     await Bun.write(image, bytes);
     const damaged = join(root, "damaged.sqlite");
-    expect(
-      (await cli("dump", damaged, "--storage-prefix", "new")).exitCode,
-    ).not.toBe(0);
+    expect((await cli("dump", damaged, "--database", "new")).exitCode).not.toBe(
+      0,
+    );
     expect(await Bun.file(damaged).exists()).toBe(false);
   }, 30_000);
 

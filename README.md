@@ -57,20 +57,36 @@ const dbReplica = connect({
 });
 ```
 
-Set `LIMEBASE_URL` to the server URL ending in `/main/` and `LIMEBASE_URL_REPLICA` to the replica server URL ending in `/main-replica/`. Every database has a name. Use `/<name>/` for primary access and `/<name>-replica/` for read-only queries that can lag. Database names cannot end in `-replica`.
+Set `LIMEBASE_URL` to the server URL ending in `/sql/main/` and `LIMEBASE_URL_REPLICA` to the replica server URL ending in `/sql/main-replica/`. Every database has a name. Use `/sql/<name>/` for primary access and `/sql/<name>-replica/` for read-only queries that can lag. Database names cannot end in `-replica`.
+
+Install `unstorage` and use its HTTP driver to write a session with a 60-second TTL. Use `/kv/sessions-replica/` for read-only access on a replica. [KV API](docs/kv.md)
+
+```ts
+import { createStorage } from "unstorage";
+import httpDriver from "unstorage/drivers/http";
+
+const sessions = createStorage({
+  driver: httpDriver({
+    base: "http://localhost:8080/kv/sessions/",
+    headers: { authorization: `Bearer ${process.env.LIMEBASE_AUTH_TOKEN}` },
+  }),
+});
+await sessions.setItem("session:42", { user: "alice" }, { ttl: 60 });
+console.log(await sessions.getItem("session:42"));
+```
 
 ## What happens when a server goes down?
 
-A successful write to `/<name>/` has reached the primary’s persistent disk. Replication and backup run asynchronously. Each database has one operator-selected primary.
+A successful write to `/sql/<name>/` has reached the primary’s persistent disk. Replication and backup run asynchronously. Each database has one operator-selected primary.
 
-| Scenario                             | Writes                                                                                                 | Reads at `/<name>-replica/`                                                                                                        |
+| Scenario                             | Writes                                                                                                 | Reads at `/sql/<name>-replica/`                                                                                                    |
 | ------------------------------------ | ------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------- |
 | Primary process stops, disk survives | Pause until the primary reopens the same disk. Its acknowledged writes survive.                        | A healthy replica serves its verified local position.                                                                              |
 | Replica stops                        | Continue after the primary flushes locally. A returning replica fetches missing history.               | Other healthy nodes, including the primary, serve reads.                                                                           |
 | Bucket goes offline                  | An activated primary keeps writing. A connected replica can still fetch new commits directly.          | An installed replica serves locally. A new replica can seed from the reachable primary.                                            |
 | Primary disk is lost                 | Fence the old primary, then explicitly restore a replacement. Writes resume at the recovered position. | A surviving replica can serve its installed position. While the bucket is also offline, its stopped disk can seed the replacement. |
 
-Writes newer than both the surviving replica and the last confirmed backup can be lost with the primary disk. A replica that receives a request at `/<name>/` forwards it to the database’s configured primary. [Recovery procedure](#recover-the-writer)
+Writes newer than both the surviving replica and the last confirmed backup can be lost with the primary disk. A replica that receives a request at `/sql/<name>/` forwards it to the database’s configured primary. [Recovery procedure](#recover-the-writer)
 
 ## Performance
 

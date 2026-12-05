@@ -97,7 +97,7 @@ async fn embedded_configuration() -> Result<()> {
     }
     timeout(Duration::from_secs(30), async {
         while !client
-            .get(a.join("cluster/ready/primary").unwrap())
+            .get(a.join("sql/cluster/ready/primary").unwrap())
             .send()
             .await
             .is_ok_and(|response| response.status() == 204)
@@ -106,7 +106,7 @@ async fn embedded_configuration() -> Result<()> {
         }
     })
     .await?;
-    let sql = b.join("cluster/v1/pipeline")?;
+    let sql = b.join("sql/cluster/v1/pipeline")?;
     let request = json!({
         "requests": [{"type":"execute","stmt":{"sql":"CREATE TABLE notes AS SELECT 42 AS answer"}},{"type":"execute","stmt":{"sql":"SELECT answer FROM notes"}},{"type":"close"}]
     });

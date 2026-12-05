@@ -96,17 +96,18 @@ impl Database {
         let occupied = || Error::Invalid("import requires an empty destination database".into());
         let owner = self.storage_owner_path();
         // A root import must neither traverse nor count its named databases.
-        let named = self
-            .prefix
-            .clone()
-            .join(crate::storage_owner::NAMED_DATABASES);
+        let catalogs =
+            crate::storage_owner::CATALOG_DIRECTORIES.map(|name| self.prefix.clone().join(name));
         let contents = self.store.list_with_delimiter(Some(&self.prefix)).await?;
         for object in contents.objects {
             if object.location != owner || self.read_owner().await?.is_none_or(|id| !id.is_nil()) {
                 return Err(occupied());
             }
         }
-        let directories = contents.common_prefixes.into_iter().filter(|p| p != &named);
+        let directories = contents
+            .common_prefixes
+            .into_iter()
+            .filter(|p| !catalogs.contains(p));
         let mut entries = futures_util::stream::iter(
             directories.map(|dir| Ok::<_, object_store::Error>(self.store.list(Some(&dir)))),
         )
@@ -231,14 +232,12 @@ mod tests {
     async fn root_import_ignores_named_histories_and_still_rejects_its_own_objects() -> Result<()> {
         let store = Arc::new(InMemory::new());
         let db = Database::new(store.clone(), "root".into(), [4; 32]);
-        let named = db
-            .prefix
-            .clone()
-            .join(crate::storage_owner::NAMED_DATABASES)
-            .join("commits");
-        store
-            .put(&named.join("commits").join("slot"), vec![1].into())
-            .await?;
+        for catalog in ["sql", "kv"] {
+            let named = db.prefix.clone().join(catalog).join("shop");
+            store
+                .put(&named.join("commits").join("slot"), vec![1].into())
+                .await?;
+        }
         db.check_import_destination().await?;
         store
             .put(

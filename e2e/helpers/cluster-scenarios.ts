@@ -19,7 +19,7 @@ export function nodeAddresses(count: number, database?: string) {
   );
   const addresses = sockets.map(
     (socket) =>
-      `http://127.0.0.1:${socket.port}${database ? `/${database}` : ""}`,
+      `http://127.0.0.1:${socket.port}${database ? `/sql/${database}` : ""}`,
   );
   for (const socket of sockets) socket.stop(true);
   return addresses;
@@ -101,6 +101,22 @@ export async function advertisedPrimary(url: string): Promise<string | null> {
 export async function appliedRevision(url: string): Promise<number | null> {
   const status = await peerGet(url, "status");
   return status.applied_revision;
+}
+
+export async function kvRevisions(origin: string, name: string) {
+  const response = await fetch(`${origin}/cluster/v1/kv/${name}/status`, {
+    headers: { authorization: "Bearer " + authToken },
+    signal: AbortSignal.timeout(5000),
+  });
+  assert.equal(response.status, 200);
+  const { applied_revision = null, archived_revision = null } =
+    await response.json();
+  assert(applied_revision === null || Number.isSafeInteger(applied_revision));
+  assert(archived_revision === null || Number.isSafeInteger(archived_revision));
+  return {
+    applied_revision: Number(applied_revision),
+    archived_revision: Number(archived_revision),
+  };
 }
 
 export async function primaryOf(urls: string[]) {

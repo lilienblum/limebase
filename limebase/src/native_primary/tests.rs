@@ -5,6 +5,20 @@ use tempfile::tempdir;
 const KEY: [u8; 32] = [0x42; 32];
 
 #[tokio::test]
+async fn native_root_opens_beside_named_catalogs_but_rejects_unknown_directories()
+-> anyhow::Result<()> {
+    let root = tempdir()?;
+    for catalog in ["sql", "kv"] {
+        std::fs::create_dir_all(root.path().join(catalog).join("shop"))?;
+    }
+    let db = Database::open_native_local(root.path(), KEY).await?;
+    drop(db);
+    std::fs::create_dir(root.path().join("unexpected"))?;
+    assert!(Database::open_native_local(root.path(), KEY).await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
 async fn backup_staging_is_only_reclaimed_by_its_authenticated_owner() -> anyhow::Result<()> {
     let directory = tempdir()?;
     let scratch = directory.path().join(".limebase-native-backup");

@@ -4,6 +4,7 @@
 mod cluster;
 mod cursor;
 mod databases;
+mod kv;
 mod peers;
 mod service;
 pub use crate::cluster::ClusterConfig;
@@ -134,31 +135,7 @@ impl MountedSql {
         let sql = sql_routes()
             .layer(Extension(SqlEndpoint::Primary))
             .layer(Extension(primary.clone()))
-            .route(
-                "/cluster/v1/diagnostics",
-                get(move || {
-                    let db = diagnostics_db.clone();
-                    async move {
-                        let head = db
-                            .committed_head()
-                            .await
-                            .map_err(|err| (StatusCode::SERVICE_UNAVAILABLE, err.to_string()))?;
-                        Ok::<_, Failure>(Json(serde_json::json!({
-                            "storage_mode": "direct",
-                            "applied_revision": head.map_or(0, |r| r.revision),
-                        })))
-                    }
-                }),
-            )
-            .route(
-                "/cluster/v1/backup",
-                post(|| async {
-                    (
-                        StatusCode::CONFLICT,
-                        "no separate backup archive is configured",
-                    )
-                }),
-            );
+            .nest("/cluster/v1", direct_control_routes(diagnostics_db));
         Self {
             sql,
             replica,
@@ -183,7 +160,7 @@ impl MountedSql {
         let (sql, replica) = self.authenticated_routes(token)?;
         Ok(Router::new()
             .nest(&name.mount_path(), sql)
-            .nest(&format!("/{}", name.replica_segment()), replica))
+            .nest(&format!("/sql/{}", name.replica_segment()), replica))
     }
 
     fn authenticated_routes(&self, token: String) -> Result<(Router, Router)> {
@@ -205,6 +182,35 @@ impl MountedSql {
     }
 }
 
+fn direct_control_routes(diagnostics_db: crate::Database) -> Router {
+    Router::new()
+        .route(
+            "/diagnostics",
+            get(move || {
+                let db = diagnostics_db.clone();
+                async move {
+                    let head = db
+                        .committed_head()
+                        .await
+                        .map_err(|err| (StatusCode::SERVICE_UNAVAILABLE, err.to_string()))?;
+                    Ok::<_, Failure>(Json(serde_json::json!({
+                        "storage_mode": "direct",
+                        "applied_revision": head.map_or(0, |r| r.revision),
+                    })))
+                }
+            }),
+        )
+        .route(
+            "/backup",
+            post(|| async {
+                (
+                    StatusCode::CONFLICT,
+                    "no separate backup archive is configured",
+                )
+            }),
+        )
+}
+
 pub(crate) fn sql_routes() -> Router {
     Router::new()
         .route("/v1/pipeline", post(pipeline::<false>))
@@ -214,7 +220,8 @@ pub(crate) fn sql_routes() -> Router {
         .route("/v3/cursor", post(cursor::cursor))
 }
 
-pub(crate) async fn authorize(
+/// Require the configured Limebase bearer token before dispatch.
+pub async fn authorize(
     State(token): State<Arc<String>>,
     headers: HeaderMap,
     req: Request,
