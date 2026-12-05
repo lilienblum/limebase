@@ -2,17 +2,9 @@ name: Publish Rust library
 
 on:
   workflow_dispatch:
-    inputs:
-      version:
-        description: Version already in Cargo.toml, without the leading v
-        required: true
-        type: string
 
 permissions:
   contents: read
-
-concurrency:
-  group: publish-crate-${{ inputs.version }}
 
 jobs:
   verify:
@@ -20,8 +12,6 @@ jobs:
     permissions:
       actions: read
       contents: read
-    with:
-      version: ${{ inputs.version }}
 
   package:
     needs: verify
@@ -39,8 +29,10 @@ jobs:
       - run: cargo publish --locked --dry-run -p limebase
 
   publish:
-    needs: package
+    needs: [verify, package]
     runs-on: ubuntu-latest
+    concurrency:
+      group: publish-crate-${{ needs.verify.outputs.version }}
     environment: crates-io
     permissions:
       contents: read

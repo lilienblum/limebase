@@ -2,10 +2,11 @@ name: Check release commit
 
 on:
   workflow_call:
-    inputs:
+    outputs:
       version:
-        required: true
-        type: string
+        value: ${{ jobs.verify.outputs.version }}
+      ci-run-id:
+        value: ${{ jobs.verify.outputs.ci-run-id }}
 
 permissions:
   actions: read
@@ -15,6 +16,9 @@ jobs:
   verify:
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    outputs:
+      version: ${{ steps.ci.outputs.version }}
+      ci-run-id: ${{ steps.ci.outputs.run-id }}
     steps:
       - name: Require master
         run: |
@@ -27,17 +31,17 @@ jobs:
           ref: ${{ github.sha }}
           persist-credentials: false
       - name: Verify version and wait for CI
+        id: ci
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
-          cargo metadata --no-deps --format-version 1 --locked |
-            jq -e --arg version "$RELEASE_VERSION" '
+          version=$(cargo metadata --no-deps --format-version 1 --locked |
+            jq -er '
               [.packages[] | select(.name == "limebase" or .name == "limebase-server")]
-              | length == 2 and all(.[]; .version == $version)
-            ' >/dev/null || {
-              echo 'The release version must match both Cargo package versions.' >&2
+              | select(length == 2) | map(.version) | unique | select(length == 1) | .[0]
+            ') || {
+              echo 'The limebase and limebase-server Cargo package versions must match.' >&2
               exit 1
             }
 
@@ -60,3 +64,5 @@ jobs:
             fi
             sleep 15
           done
+
+          printf 'version=%s\nrun-id=%s\n' "$version" "$run_id" >> "$GITHUB_OUTPUT"
