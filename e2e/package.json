@@ -8,6 +8,7 @@
     "@tursodatabase/serverless": "1.4.1",
     "@types/bun": "^1.4.5",
     "@types/node": "26",
-    "testcontainers": "12.2.2"
+    "testcontainers": "12.2.2",
+    "unstorage": "1.17.6"
   }
 }

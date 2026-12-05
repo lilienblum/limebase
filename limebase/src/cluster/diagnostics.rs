@@ -174,6 +174,7 @@ fn validate(
         "replica reports that it accepts writes"
     );
     if status.write_ready
+        || status.local_ready
         || status.applied_revision.is_some()
         || status.archived_revision.is_some()
         || status.archive_read_revision.is_some()
@@ -199,7 +200,7 @@ async fn probe(state: &Shared, node: &Url, deadline: Instant) -> Result<PeerStat
     let mut reply = state
         .control
         .client
-        .get(node.join("cluster/v1/status")?)
+        .get(state.control_url(node, "status")?)
         .bearer_auth(state.control.token())
         .timeout(remaining.min(Duration::from_secs(2)))
         .send()

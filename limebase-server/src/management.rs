@@ -6,21 +6,32 @@ use reqwest::{Method, Response, Url};
 
 #[derive(clap::Args)]
 pub(crate) struct Target {
-    /// HTTP(S) base URL of a running server, including any mount path.
+    /// SQL or KV mount URL, or the server URL when using --database or --kv.
     #[arg(long, default_value = "http://127.0.0.1:8080/")]
     url: Url,
-    /// Select a database on a server with named databases.
-    #[arg(long, value_name = "NAME")]
-    database: Option<DatabaseName>,
+    #[command(flatten)]
+    store: crate::StoreSelector,
 }
 
 impl Target {
+    fn endpoint(&self, action: &str) -> Result<Url> {
+        let url = crate::tools::endpoint(self.url.clone(), &[])?;
+        if let Some(name) = &self.store.kv {
+            return name.control_url(&name.member_url(&url)?, action);
+        }
+        if self.store.database.is_none() {
+            let mut segments = url.path().trim_end_matches('/').rsplit('/');
+            let last = segments.next().unwrap_or_default();
+            if segments.next() == Some("kv") {
+                return DatabaseName::kv(last)?.control_url(&url, action);
+            }
+        }
+        let base = crate::tools::sql_url(url, self.store.database.as_ref())?;
+        crate::tools::endpoint(base, &["cluster", "v1", action])
+    }
+
     async fn request(&self, method: Method, action: &str, timeout: Duration) -> Result<Response> {
-        let base = match &self.database {
-            Some(name) => name.member_url(&self.url)?,
-            None => self.url.clone(),
-        };
-        let url = crate::tools::endpoint(base, &["cluster", "v1", action])?;
+        let url = self.endpoint(action)?;
         let response = crate::tools::http_client()?
             .request(method, url)
             .bearer_auth(crate::env_setting("LIMEBASE_AUTH_TOKEN")?)
@@ -91,14 +102,12 @@ fn print_cluster(report: ClusterDiagnostics) {
                     }
                 } else if status.local_ready {
                     "local reads ready"
-                } else if status.archive_read_revision.is_some() {
-                    "serving archive snapshot"
                 } else {
                     "local reads unavailable"
                 };
                 println!("{role}  {}  applied {applied}  {readiness}", member.node);
                 if let Some(revision) = status.archive_read_revision {
-                    println!("  Readable archive snapshot  {revision}");
+                    println!("  Cached archive snapshot  {revision}");
                 }
                 if let Some(age) = status.oldest_unarchived_observed_ms.filter(|age| *age > 0) {
                     println!("  Oldest observed unarchived work  {age} ms");

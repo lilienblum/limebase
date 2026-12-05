@@ -5,61 +5,117 @@ use anyhow::{Result, ensure};
 use object_store::path::Path;
 use reqwest::Url;
 
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub struct DatabaseName(String);
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) enum Primitive {
+    Sql,
+    Kv,
+}
 
-pub(crate) const REPLICA_SUFFIX: &str = "-replica";
+impl Primitive {
+    pub(crate) fn segment(self) -> &'static str {
+        match self {
+            Self::Sql => crate::storage_owner::NAMED_DATABASES,
+            Self::Kv => crate::storage_owner::NAMED_KV,
+        }
+    }
 
-impl FromStr for DatabaseName {
-    type Err = anyhow::Error;
-
-    fn from_str(name: &str) -> Result<Self> {
+    pub(crate) fn name(self, name: &str) -> Result<DatabaseName> {
         ensure!(
-            !name.is_empty()
-                && name.len() <= 255
-                && name.bytes().all(|b| b.is_ascii_lowercase()
-                    || b.is_ascii_digit()
-                    || matches!(b, b'-' | b'_')),
+            crate::is_valid_store_name(name),
             "database names must be 1–255 lowercase ASCII letters, digits, hyphens or underscores"
         );
         ensure!(
             !name.ends_with(REPLICA_SUFFIX),
             "database names cannot end in {REPLICA_SUFFIX}"
         );
-        Ok(Self(name.to_owned()))
+        Ok(DatabaseName {
+            primitive: self,
+            name: name.to_owned(),
+        })
+    }
+}
+
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct DatabaseName {
+    pub(crate) primitive: Primitive,
+    name: String,
+}
+
+pub(crate) const REPLICA_SUFFIX: &str = "-replica";
+
+impl Default for DatabaseName {
+    fn default() -> Self {
+        Self {
+            primitive: Primitive::Sql,
+            name: "main".into(),
+        }
+    }
+}
+
+impl FromStr for DatabaseName {
+    type Err = anyhow::Error;
+
+    fn from_str(name: &str) -> Result<Self> {
+        Primitive::Sql.name(name)
     }
 }
 
 impl DatabaseName {
+    /// Identify a private KV database in the disk, archive, and peer namespaces.
+    pub fn kv(name: &str) -> Result<Self> {
+        Primitive::Kv.name(name)
+    }
+
     #[cfg(feature = "http")]
     pub(crate) fn retained(directory: &std::path::Path) -> std::io::Result<bool> {
         directory.join(super::fixed::ROLE_FILE).try_exists()
     }
 
     pub fn as_str(&self) -> &str {
-        &self.0
+        &self.name
     }
 
     pub fn storage_prefix(&self, parent: &Path) -> Path {
         parent
             .clone()
-            .join(crate::storage_owner::NAMED_DATABASES)
-            .join(self.0.as_str())
+            .join(self.primitive.segment())
+            .join(self.name.as_str())
     }
 
     pub fn replica_directory(&self, root: &std::path::Path) -> std::path::PathBuf {
-        root.join(crate::storage_owner::NAMED_DATABASES)
-            .join(&self.0)
+        root.join(self.primitive.segment()).join(&self.name)
     }
 
     /// The route to nest below the host application's mount.
     pub fn mount_path(&self) -> String {
-        format!("/{}", self.0)
+        format!("/{}/{}", self.primitive.segment(), self.name)
     }
 
     #[cfg(feature = "http")]
     pub(crate) fn replica_segment(&self) -> String {
-        format!("{}{REPLICA_SUFFIX}", self.0)
+        format!("{}{REPLICA_SUFFIX}", self.name)
+    }
+
+    /// Build a control request from this database's public member URL.
+    /// KV item paths are arbitrary, so its peer traffic has a separate namespace.
+    pub fn control_url(&self, member: &Url, action: &str) -> Result<Url> {
+        let mut url = member.clone();
+        let mut path = url
+            .path_segments_mut()
+            .map_err(|_| anyhow::anyhow!("expected an HTTP(S) member URL"))?;
+        path.pop_if_empty();
+        match self.primitive {
+            Primitive::Sql => {
+                path.extend(["cluster", "v1", action]);
+            }
+            Primitive::Kv => {
+                path.pop()
+                    .pop()
+                    .extend(["cluster", "v1", "kv", self.as_str(), action]);
+            }
+        }
+        drop(path);
+        Ok(url)
     }
 
     /// The directly reachable address of this database on a particular member.
@@ -68,7 +124,7 @@ impl DatabaseName {
         url.path_segments_mut()
             .map_err(|_| anyhow::anyhow!("expected an HTTP(S) server base URL"))?
             .pop_if_empty()
-            .extend([self.0.as_str(), ""]);
+            .extend([self.primitive.segment(), self.name.as_str(), ""]);
         Ok(url)
     }
 }
@@ -97,6 +153,27 @@ pub(super) fn physical_path(path: &std::path::Path) -> std::io::Result<std::path
         }
     }
     Err(std::io::ErrorKind::NotFound.into())
+}
+
+/// Local SQL and KV data directories must be separate from archive objects.
+pub fn check_server_storage_paths(
+    local: &std::path::Path,
+    archive: &std::path::Path,
+) -> Result<()> {
+    let namespaces =
+        |root: &std::path::Path| ["sql", "kv"].map(|name| physical_path(&root.join(name)));
+    let [sql, kv] = namespaces(archive);
+    let archives = [sql?, kv?];
+    for path in namespaces(local) {
+        let path = path?;
+        ensure!(
+            !archives
+                .iter()
+                .any(|a| path.starts_with(a) || a.starts_with(&path)),
+            "node directory overlaps shared storage"
+        );
+    }
+    Ok(())
 }
 
 impl crate::Database {

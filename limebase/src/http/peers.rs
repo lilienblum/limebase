@@ -17,7 +17,7 @@ use tokio::sync::watch;
 pub(crate) fn database_routes(db: Cluster, standalone_token: Option<Arc<String>>) -> Router {
     let mut routes = Router::new()
         .route(
-            "/cluster/v1/status",
+            "/status",
             get(|State(db): State<Cluster>| async move {
                 let mut response = Json(db.status()).into_response();
                 if let Ok(proof) = db.stream_archive_proof().await {
@@ -28,14 +28,14 @@ pub(crate) fn database_routes(db: Cluster, standalone_token: Option<Arc<String>>
                 response
             }),
         )
-        .route("/cluster/v1/backup", post(backup))
+        .route("/backup", post(backup))
         .route(
-            "/cluster/v1/diagnostics",
+            "/diagnostics",
             get(|State(db): State<Cluster>| async move { Json(db.diagnostics().await) }),
         );
     if !db.single_node() {
         routes = routes.route(
-            "/cluster/v1/stream",
+            "/stream",
             post(subscribe).layer(axum::extract::DefaultBodyLimit::max(
                 crate::native_archive::peer::MAX_CURSOR,
             )),
@@ -49,6 +49,14 @@ pub(crate) fn database_routes(db: Cluster, standalone_token: Option<Arc<String>>
     } else {
         routes.route_layer(middleware::from_fn_with_state(db.clone(), authorize_peer))
     };
+    let routes = if db
+        .database_name()
+        .is_some_and(|n| n.primitive == crate::cluster::Primitive::Kv)
+    {
+        routes
+    } else {
+        Router::new().nest("/cluster/v1", routes)
+    };
     routes
         .route(
             "/ready",
@@ -60,9 +68,7 @@ pub(crate) fn database_routes(db: Cluster, standalone_token: Option<Arc<String>>
         )
         .route(
             "/ready/local",
-            get(
-                |State(db): State<Cluster>| async move { readiness(db.local_position().is_some()) },
-            ),
+            get(|State(db): State<Cluster>| async move { readiness(db.local_read_ready()) }),
         )
         .with_state(db)
 }
@@ -98,7 +104,7 @@ async fn backup(
             let request = db
                 .sql_client()
                 .post(
-                    url.join("cluster/v1/backup")
+                    db.control_url(&url, "backup")
                         .expect("validated database URL"),
                 )
                 .header(ARCHIVE_PROOF, proof)

@@ -1,7 +1,7 @@
 mod discovery;
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     io::ErrorKind,
     sync::{
         Arc, RwLock,
@@ -14,8 +14,9 @@ use axum::{
     Router,
     extract::{Request, State},
     http::{Method, StatusCode},
+    middleware,
     response::{IntoResponse, Response},
-    routing::get,
+    routing::{any, get},
 };
 use tokio::sync::OnceCell;
 use tower_service::Service;
@@ -23,12 +24,14 @@ use tower_service::Service;
 use super::{Limebase, LimebaseConfig, MountedSql};
 use crate::{
     Database,
-    cluster::{Cluster, DatabaseName, REPLICA_SUFFIX},
+    cluster::{Cluster, DatabaseName, Primitive, REPLICA_SUFFIX},
     http::{authorized, unauthorized},
 };
 
 struct Catalog {
     root: Database,
+    primitive: Primitive,
+    allowed: HashSet<String>,
     config: LimebaseConfig,
     epoch: uuid::Uuid,
     names: tokio::sync::watch::Sender<Vec<String>>,
@@ -44,10 +47,41 @@ struct Opened {
 impl Limebase {
     /// Open isolated named databases on first use from a shared storage handle.
     /// The node's role, peer list, credentials and storage apply to every generated mount.
-    pub async fn on_demand_router(
+    pub async fn on_demand_router(config: LimebaseConfig, root: Database) -> Result<Router> {
+        let catalog = Catalog::open(config, root, Primitive::Sql, Vec::new()).await?;
+        Ok(discovery::routes(&catalog)
+            .route("/ready", get(|| async { StatusCode::NO_CONTENT }))
+            .fallback(dispatch)
+            .with_state(catalog))
+    }
+
+    /// Serve private disk-backed KV mounts, including installed replica reads.
+    pub async fn kv_router(
+        config: LimebaseConfig,
+        root: Database,
+        allowed: Vec<DatabaseName>,
+    ) -> Result<Router> {
+        ensure!(
+            root.native_catalog_directory.is_some() || config.cluster.is_some(),
+            "KV requires a native disk catalog or a cluster with a local replica directory"
+        );
+        let catalog = Catalog::open(config, root, Primitive::Kv, allowed).await?;
+        Ok(discovery::routes(&catalog)
+            .route("/kv/{name}", any(dispatch))
+            .route("/kv/{name}/", any(dispatch))
+            .route("/kv/{name}/{*path}", any(dispatch))
+            .route("/cluster/v1/kv/{name}/{*path}", any(dispatch))
+            .with_state(catalog))
+    }
+}
+
+impl Catalog {
+    async fn open(
         mut config: LimebaseConfig,
         mut root: Database,
-    ) -> Result<Router> {
+        primitive: Primitive,
+        allowed: Vec<DatabaseName>,
+    ) -> Result<Arc<Self>> {
         ensure!(
             config.databases.is_empty(),
             "on-demand routing requires an empty database list"
@@ -77,33 +111,34 @@ impl Limebase {
         let catalog = Arc::new(Catalog {
             root,
             config,
+            primitive,
+            allowed: allowed
+                .into_iter()
+                .map(|name| name.as_str().to_owned())
+                .collect(),
             epoch: uuid::Uuid::new_v4(),
             names: tokio::sync::watch::Sender::new(Vec::new()),
             mounts: RwLock::default(),
         });
         catalog.resume().await?;
-        Ok(discovery::routes(&catalog)
-            .route("/ready", get(|| async { StatusCode::NO_CONTENT }))
-            .fallback(dispatch)
-            .with_state(catalog))
+        Ok(catalog)
     }
-}
 
-impl Catalog {
+    fn allows(&self, name: &str) -> bool {
+        self.allowed.is_empty() || self.allowed.contains(name)
+    }
+
     async fn resume(&self) -> Result<()> {
         let Some(cluster) = &self.config.cluster else {
             return Ok(());
         };
         // Writers may still owe an asynchronous backup after a restart, even if no client returns.
-        let entries = match std::fs::read_dir(
-            cluster
-                .replica_directory
-                .join(crate::storage_owner::NAMED_DATABASES),
-        ) {
-            Ok(entries) => entries,
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(e.into()),
-        };
+        let entries =
+            match std::fs::read_dir(cluster.replica_directory.join(self.primitive.segment())) {
+                Ok(entries) => entries,
+                Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+                Err(e) => return Err(e.into()),
+            };
         for entry in entries {
             let entry = entry?;
             if entry.file_type()?.is_dir()
@@ -113,7 +148,8 @@ impl Catalog {
                 && let Some(name) = entry
                     .file_name()
                     .to_str()
-                    .and_then(|n| n.parse::<DatabaseName>().ok())
+                    .filter(|n| self.allows(n))
+                    .and_then(|n| self.primitive.name(n).ok())
                 && let Err(error) = self.mount(&name).await
             {
                 self.log_failure(&name, &error);
@@ -122,20 +158,41 @@ impl Catalog {
         Ok(())
     }
 
-    fn creation_token(&self, method: &Method, path: &str, replica: bool) -> Option<&str> {
-        match (method, path, replica) {
-            (
-                &Method::POST,
-                "v1/pipeline" | "v2/pipeline" | "v1/cursor" | "v3/pipeline" | "v3/cursor",
-                _,
-            ) => Some(&self.config.client_token),
-            (&Method::GET, "cluster/v1/status", false)
-            | (&Method::POST, "cluster/v1/stream", false) => match &self.config.cluster {
-                Some(cluster) if !cluster.single_node => Some(&cluster.replication_token),
+    fn creation_token(
+        &self,
+        method: &Method,
+        path: &str,
+        control: Option<&str>,
+        replica: bool,
+    ) -> Option<&str> {
+        if let Some(action) = control {
+            return match (method, action, replica) {
+                (&Method::GET, "status", false) | (&Method::POST, "stream", false) => self
+                    .config
+                    .cluster
+                    .as_ref()
+                    .filter(|c| !c.single_node)
+                    .map(|c| c.replication_token.as_str()),
                 _ => None,
-            },
-            _ => None,
+            };
         }
+        let client = match self.primitive {
+            Primitive::Sql => {
+                method == Method::POST
+                    && matches!(
+                        path,
+                        "v1/pipeline" | "v2/pipeline" | "v1/cursor" | "v3/pipeline" | "v3/cursor"
+                    )
+            }
+            Primitive::Kv => {
+                !path.is_empty()
+                    && matches!(
+                        *method,
+                        Method::GET | Method::HEAD | Method::PUT | Method::DELETE
+                    )
+            }
+        };
+        client.then_some(&self.config.client_token)
     }
 
     fn log_failure(&self, name: &DatabaseName, error: &anyhow::Error) {
@@ -176,27 +233,63 @@ impl Catalog {
             .clone();
         let router = cell
             .get_or_try_init(|| async {
-                let mounted = if let Some(root) = &self.root.native_catalog_directory {
-                    let db = self.root.open_native_named(root, name).await?;
-                    MountedSql::standalone(self.config.prepare(&db))
+                let db = if let Some(root) = &self.root.native_catalog_directory {
+                    self.config
+                        .prepare(&self.root.open_native_named(root, name).await?)
                 } else {
-                    let db = self.database(name);
-                    if let Some(config) = &self.config.cluster {
-                        MountedSql::cluster(Cluster::open_database(db, config, Some(name))?)
-                    } else {
+                    self.database(name)
+                };
+                let member = if let Some(config) = &self.config.cluster {
+                    Some(Cluster::open_database(db.clone(), config, Some(name))?)
+                } else {
+                    if self.root.native_catalog_directory.is_none() {
                         db.claim_direct_storage().await?;
-                        MountedSql::standalone(db)
+                    }
+                    None
+                };
+                let token = self.config.client_token.clone();
+                let router = match self.primitive {
+                    Primitive::Sql => {
+                        let mounted = match &member {
+                            Some(member) => MountedSql::cluster(member.clone()),
+                            None => MountedSql::standalone(db),
+                        };
+                        mounted.named_router(name, token)?
+                    }
+                    Primitive::Kv => {
+                        let control = match &member {
+                            Some(member) => crate::http::peers::database_routes(
+                                member.clone(),
+                                member.single_node().then(|| Arc::new(token.clone())),
+                            ),
+                            None => crate::http::direct_control_routes(db.clone()).route_layer(
+                                middleware::from_fn_with_state(
+                                    Arc::new(token.clone()),
+                                    crate::http::authorize,
+                                ),
+                            ),
+                        };
+                        let (primary, replica) = crate::http::kv::routers(db, member.clone());
+                        let auth =
+                            middleware::from_fn_with_state(Arc::new(token), crate::http::authorize);
+                        let mount = name.mount_path();
+                        Router::new()
+                            .nest(&mount, primary.route_layer(auth.clone()))
+                            .nest(
+                                &format!("{mount}{REPLICA_SUFFIX}"),
+                                replica.route_layer(auth),
+                            )
+                            .nest(&format!("/cluster/v1/kv/{}", name.as_str()), control)
                     }
                 };
-                let router = mounted.named_router(name, self.config.client_token.clone())?;
                 if self.config.cluster.as_ref().is_some_and(|c| !c.single_node) {
                     self.names
                         .send_modify(|names| names.push(name.as_str().to_owned()));
                 }
                 Ok::<_, anyhow::Error>(Arc::new(Opened {
                     router,
-                    started: AtomicBool::new(mounted.source.cluster().is_none()),
-                    member: mounted.source.cluster().cloned(),
+                    started: AtomicBool::new(member.is_none()),
+                    member,
                 }))
             })
             .await?;
@@ -205,17 +298,51 @@ impl Catalog {
 }
 
 async fn dispatch(State(catalog): State<Arc<Catalog>>, req: Request) -> Response {
-    let Some((name, path)) = req
-        .uri()
-        .path()
-        .strip_prefix('/')
-        .and_then(|p| p.split_once('/'))
-    else {
+    let uri = req.uri().path();
+    let kv_control = catalog.primitive == Primitive::Kv && uri.starts_with("/cluster/v1/kv/");
+    let prefix = match (catalog.primitive, kv_control) {
+        (Primitive::Sql, _) => "/sql/",
+        (Primitive::Kv, true) => "/cluster/v1/kv/",
+        (Primitive::Kv, false) => "/kv/",
+    };
+    let Some(rest) = uri.strip_prefix(prefix) else {
         return StatusCode::NOT_FOUND.into_response();
+    };
+    let (name, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let control = match catalog.primitive {
+        Primitive::Sql => path.strip_prefix("cluster/v1/"),
+        Primitive::Kv => kv_control.then_some(path),
     };
     let replica_name = name.strip_suffix(REPLICA_SUFFIX);
     let replica = replica_name.is_some();
     let name = replica_name.unwrap_or(name);
+    if replica && control.is_some() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if !catalog.allows(name) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if catalog.primitive == Primitive::Kv && control.is_none() {
+        // Reject namespace operations and replica mutations before opening the store.
+        let key_tail = path.rsplit('/').next().unwrap_or_default();
+        let namespace =
+            key_tail.is_empty() || key_tail == ":" || key_tail.eq_ignore_ascii_case("%3a");
+        let replica_write = replica && matches!(*req.method(), Method::PUT | Method::DELETE);
+        if namespace || replica_write {
+            if !authorized(req.headers(), &catalog.config.client_token) {
+                return unauthorized();
+            }
+            return if replica_write {
+                (
+                    StatusCode::METHOD_NOT_ALLOWED,
+                    [(axum::http::header::ALLOW, "GET, HEAD")],
+                )
+                    .into_response()
+            } else {
+                StatusCode::METHOD_NOT_ALLOWED.into_response()
+            };
+        }
+    }
     let cached = catalog
         .mounts
         .read()
@@ -226,17 +353,17 @@ async fn dispatch(State(catalog): State<Arc<Catalog>>, req: Request) -> Response
     let opened = if let Some(opened) = cached {
         opened
     } else {
-        let Ok(name) = name.parse::<DatabaseName>() else {
+        let Ok(name) = catalog.primitive.name(name) else {
             return StatusCode::BAD_REQUEST.into_response();
         };
-        if let Some(token) = catalog.creation_token(req.method(), path, replica) {
+        if let Some(token) = catalog.creation_token(req.method(), path, control, replica) {
             if !authorized(req.headers(), token) {
                 return unauthorized();
             }
         } else if !replica
             && matches!(
-                (req.method(), path),
-                (&Method::GET, "cluster/v1/diagnostics") | (&Method::POST, "cluster/v1/backup")
+                (req.method(), control),
+                (&Method::GET, Some("diagnostics")) | (&Method::POST, Some("backup"))
             )
         {
             let token = catalog
@@ -273,7 +400,7 @@ async fn dispatch(State(catalog): State<Arc<Catalog>>, req: Request) -> Response
     if !opened.started.load(Ordering::Relaxed)
         && let Some(member) = &opened.member
         && catalog
-            .creation_token(req.method(), path, replica)
+            .creation_token(req.method(), path, control, replica)
             .is_some_and(|t| authorized(req.headers(), t))
         && member.wait_for_startup().await
     {

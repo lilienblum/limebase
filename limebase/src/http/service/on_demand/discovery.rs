@@ -21,7 +21,6 @@ use uuid::Uuid;
 use super::Catalog;
 use crate::cluster::{DatabaseRole, read_control_body};
 
-const ROUTE: &str = "/cluster/v1/databases";
 const PAGE_SIZE: usize = 32;
 const LONG_POLL: Duration = Duration::from_secs(25);
 
@@ -48,7 +47,7 @@ pub(super) fn routes(catalog: &Arc<Catalog>) -> Router<Arc<Catalog>> {
         url.path_segments_mut()
             .expect("validated peer URL")
             .pop_if_empty()
-            .extend(["cluster", "v1", "databases"]);
+            .extend(["cluster", "v1", catalog.primitive.segment()]);
         let client = config
             .transport
             .as_ref()
@@ -65,7 +64,10 @@ pub(super) fn routes(catalog: &Arc<Catalog>) -> Router<Arc<Catalog>> {
         });
     }
     Router::new()
-        .route(ROUTE, get(list))
+        .route(
+            &format!("/cluster/v1/{}", catalog.primitive.segment()),
+            get(list),
+        )
         .route_layer(middleware::from_fn_with_state(
             token,
             crate::http::authorize,
@@ -142,7 +144,12 @@ async fn follow(
                 let Some(catalog) = catalog.upgrade() else {
                     return;
                 };
-                pending.extend(page.names.into_iter().filter_map(|n| n.parse().ok()));
+                pending.extend(
+                    page.names
+                        .into_iter()
+                        .filter(|n| catalog.allows(n))
+                        .filter_map(|n| catalog.primitive.name(&n).ok()),
+                );
                 for name in std::mem::take(&mut pending) {
                     if let Err(error) = catalog.mount(&name).await {
                         catalog.log_failure(&name, &error);

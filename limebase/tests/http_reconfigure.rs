@@ -94,8 +94,8 @@ async fn one_mounted_router_rotates_tokens_preserves_transactions_and_reopens_un
         axum::serve(listener, Router::new().nest("/host", service.router())).into_future(),
     );
     let client = Client::new();
-    let a = host.join("orders/")?;
-    let b = host.join("ledger/")?;
+    let a = host.join("sql/orders/")?;
+    let b = host.join("sql/ledger/")?;
     for url in [&a, &b] {
         wait_for(&client, url, "write_ready", json!(true)).await?;
         let response = query(

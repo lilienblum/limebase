@@ -82,26 +82,11 @@ fn unavailable() -> Failure {
 }
 
 impl ClusterSql {
-    async fn forwarding_proof(&self) -> Result<&str, Failure> {
-        if let Some(proof) = self.cluster.cached_archive_proof() {
-            return Ok(proof);
-        }
-        if let Ok(_bind) = self.bind_session.try_lock() {
-            self.cluster.primary_ready().await;
-        } else {
-            // Concurrent requests share the outcome of the current cold probe,
-            // including failure while the writer is offline.
-            drop(self.bind_session.lock().await);
-        }
-        self.cluster.cached_archive_proof().ok_or_else(unavailable)
-    }
-
     async fn destination(
         &self,
         mode: SqlEndpoint,
         baton: Option<&str>,
         minimum: Option<u64>,
-        forwarded: bool,
     ) -> Result<Destination, Failure> {
         let owner = if let Some(baton) = baton {
             let mut fields = baton.splitn(3, '.');
@@ -119,7 +104,7 @@ impl ClusterSql {
                 if self.cluster.replica_baton_prefix().is_none() {
                     // A load balancer may route an existing session to a newly
                     // started replica before its first stream has connected.
-                    self.forwarding_proof().await?;
+                    forwarding_proof(&self.cluster, &self.bind_session).await?;
                 }
                 let node = self
                     .cluster
@@ -136,26 +121,8 @@ impl ClusterSql {
                 ));
             }
             if let Some(baton) = baton
-                && let Some((revision, db)) = self.local.pinned_snapshot(baton, minimum)?
+                && let Some((_, db)) = self.local.pinned_snapshot(baton, minimum)?
             {
-                // A pipeline can end this transaction and read again. Use the live
-                // journal for those reads once it has caught up to the pinned source.
-                let db = if self
-                    .cluster
-                    .local_position()
-                    .is_some_and(|p| p.revision >= revision)
-                {
-                    self.cluster.local_database()
-                } else if db.pending_replica_history() {
-                    // The existing transaction owns its snapshot. After COMMIT,
-                    // a second statement in the pipeline must open a verified source.
-                    self.cluster
-                        .open_replica_read(minimum)
-                        .await
-                        .map_or(db, |(db, _)| db)
-                } else {
-                    db
-                };
                 return Ok(Destination::Here(
                     self.local.replica_request(
                         db,
@@ -166,9 +133,21 @@ impl ClusterSql {
                     ),
                 ));
             }
-            return self
-                .replica_destination(minimum, !forwarded && baton.is_none())
-                .await;
+            let (db, tx) = self.cluster.installed_read(minimum).await.map_err(|_| {
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "requested revision is not installed".into(),
+                )
+            })?;
+            return Ok(Destination::Here(
+                self.local.replica_request(
+                    db,
+                    Some(tx),
+                    self.cluster
+                        .replica_baton_prefix()
+                        .ok_or_else(unavailable)?,
+                ),
+            ));
         }
         if minimum.is_some() {
             return Err((
@@ -207,49 +186,6 @@ impl ClusterSql {
         }
     }
 
-    async fn replica_destination(
-        &self,
-        minimum: u64,
-        may_proxy: bool,
-    ) -> Result<Destination, Failure> {
-        let local = async {
-            let (db, tx) = self.cluster.open_replica_read(minimum).await.ok()?;
-            Some(Destination::Here(self.local.replica_request(
-                db,
-                Some(tx),
-                self.cluster.replica_baton_prefix()?,
-            )))
-        };
-        let writer = async {
-            self.cluster
-                .verified_read_peer(minimum)
-                .await
-                .map(Destination::Peer)
-        };
-        let destination = if may_proxy && self.cluster.replica_needs_remote_read(minimum) {
-            // Either source may be offline. Only resolve the destination here;
-            // the winning transaction or peer executes the request exactly once.
-            tokio::pin!(local, writer);
-            tokio::select! {
-                Some(ready) = &mut local => Some(ready),
-                Some(ready) = &mut writer => Some(ready),
-                else => None,
-            }
-        } else if let Some(ready) = local.await {
-            Some(ready)
-        } else if may_proxy {
-            writer.await
-        } else {
-            None
-        };
-        destination.ok_or_else(|| {
-            (
-                StatusCode::SERVICE_UNAVAILABLE,
-                "no readable snapshot at the requested revision".into(),
-            )
-        })
-    }
-
     async fn forward(
         &self,
         peer: Url,
@@ -258,11 +194,8 @@ impl ClusterSql {
         headers: &HeaderMap,
         body: Bytes,
     ) -> Result<Response, Failure> {
-        if self.cluster.single_node() || headers.contains_key(FORWARDED) {
-            return Err(unavailable());
-        }
         // Axum strips nested mounts. Rebuild the peer URL for the same connection profile.
-        let mut endpoint = peer.clone();
+        let mut endpoint = peer;
         {
             let mut segments = endpoint.path_segments_mut().expect("HTTP base URL");
             segments.pop_if_empty();
@@ -272,48 +205,89 @@ impl ClusterSql {
             }
             segments.extend(path.trim_start_matches('/').split('/'));
         }
-        let mut request = self
-            .cluster
-            .sql_client()
-            .post(endpoint)
-            .header(FORWARDED, "1")
-            .header(EXPECTED_ARCHIVE, self.forwarding_proof().await?)
-            .body(body);
-        for name in [
-            header::AUTHORIZATION.as_str(),
-            header::CONTENT_TYPE.as_str(),
-            MIN_REVISION,
-        ] {
-            if let Some(value) = headers.get(name) {
-                request = request.header(name, value);
-            }
-        }
-        let unconfirmed = || {
-            (
-                StatusCode::BAD_GATEWAY,
-                "peer request failed; write outcome may be unknown".into(),
-            )
-        };
-        let upstream = request.send().await.map_err(|_| unconfirmed())?;
-        let status = upstream.status();
-        let content_type = upstream.headers().get(header::CONTENT_TYPE).cloned();
-        let revision = upstream.headers().get(COMMIT_REVISION).cloned();
-        let id = upstream.headers().get(http::COMMIT_ID).cloned();
-        let mut response = Response::new(Body::new(reqwest::Body::from(upstream)));
-        *response.status_mut() = status;
-        if let Some(content_type) = content_type {
-            response
-                .headers_mut()
-                .insert(header::CONTENT_TYPE, content_type);
-        }
-        if let Some(revision) = revision {
-            response.headers_mut().insert(COMMIT_REVISION, revision);
-        }
-        if let Some(id) = id {
-            response.headers_mut().insert(http::COMMIT_ID, id);
-        }
-        Ok(response)
+
+        forward(
+            &self.cluster,
+            &self.bind_session,
+            axum::http::Method::POST,
+            endpoint,
+            headers,
+            body,
+        )
+        .await
     }
+}
+
+async fn forwarding_proof<'a>(
+    cluster: &'a Cluster,
+    bind: &tokio::sync::Mutex<()>,
+) -> Result<&'a str, Failure> {
+    if let Some(proof) = cluster.cached_archive_proof() {
+        return Ok(proof);
+    }
+    if let Ok(_bind) = bind.try_lock() {
+        cluster.primary_ready().await;
+    } else {
+        // Concurrent requests share the outcome of the current cold probe,
+        // including failure while the writer is offline.
+        drop(bind.lock().await);
+    }
+    cluster.cached_archive_proof().ok_or_else(unavailable)
+}
+
+pub(super) async fn forward(
+    cluster: &Cluster,
+    bind: &tokio::sync::Mutex<()>,
+    method: axum::http::Method,
+    endpoint: Url,
+    headers: &HeaderMap,
+    body: Bytes,
+) -> Result<Response, Failure> {
+    if cluster.single_node() || headers.contains_key(FORWARDED) {
+        return Err(unavailable());
+    }
+    let mut request = cluster
+        .sql_client()
+        .request(method, endpoint)
+        .header(FORWARDED, "1")
+        .header(EXPECTED_ARCHIVE, forwarding_proof(cluster, bind).await?)
+        .body(body);
+    for name in [
+        header::AUTHORIZATION.as_str(),
+        header::CONTENT_TYPE.as_str(),
+        MIN_REVISION,
+        header::ACCEPT.as_str(),
+        "x-ttl",
+    ] {
+        if let Some(value) = headers.get(name) {
+            request = request.header(name, value);
+        }
+    }
+    let unconfirmed = || {
+        (
+            StatusCode::BAD_GATEWAY,
+            "peer request failed; write outcome may be unknown".into(),
+        )
+    };
+    let upstream = request.send().await.map_err(|_| unconfirmed())?;
+    let status = upstream.status();
+    let mut response_headers = HeaderMap::new();
+    for name in [
+        header::CONTENT_TYPE.as_str(),
+        header::CONTENT_LENGTH.as_str(),
+        header::CACHE_CONTROL.as_str(),
+        COMMIT_REVISION,
+        http::COMMIT_ID,
+        "x-ttl",
+    ] {
+        if let Some(value) = upstream.headers().get(name) {
+            response_headers.insert(name, value.clone());
+        }
+    }
+    let mut response = Response::new(Body::new(reqwest::Body::from(upstream)));
+    *response.status_mut() = status;
+    *response.headers_mut() = response_headers;
+    Ok(response)
 }
 
 async fn route_query(
@@ -343,15 +317,7 @@ async fn route_query(
         ));
     }
     let minimum = minimum_revision(&parts.headers)?;
-    match sql
-        .destination(
-            mode,
-            baton.as_deref(),
-            minimum,
-            parts.headers.contains_key(FORWARDED),
-        )
-        .await?
-    {
+    match sql.destination(mode, baton.as_deref(), minimum).await? {
         Destination::Peer(url) => {
             sql.forward(url, mode, parts.uri.path(), &parts.headers, body)
                 .await

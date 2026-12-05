@@ -169,7 +169,7 @@ describe("Database management", () => {
         const replica = await room.startNode(b, { writerUrl: a });
         const writerCli = management(a, "orders");
         const replicaCli = management(b, "orders");
-        const mount = "/orders";
+        const mount = "/sql/orders";
         const aOrders = a + mount + "/";
         const orders = await eventually(() =>
           execute(a + mount, "CREATE TABLE orders(id INTEGER PRIMARY KEY)"),
