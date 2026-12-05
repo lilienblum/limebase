@@ -166,6 +166,21 @@ let service = Limebase::open(config).await?;
 let app: axum::Router = axum::Router::new().nest("/db", service.router());
 ```
 
+## Prepare a release
+
+Install the release tool once with `cargo install --locked release-plz --version 0.5.0`. From a clean checkout, create a branch from the current `master` and generate the shared workspace version and changelog locally:
+
+```sh
+git fetch origin master --tags
+git switch -c release/next origin/master
+release-plz update
+git status --short
+```
+
+Review the changes to `Cargo.toml`, `Cargo.lock`, and `CHANGELOG.md`. Commit the generated changes and open a PR against `master` with a title such as `chore: release v0.2.2`. Merge after the required checks pass.
+
+To publish, dispatch **Release server** and **Publish Rust library** from `master` at the same release commit. Both workflows require matching package versions and successful CI on that commit. The server workflow signs the CI-built archives and creates the version tag used by the next `release-plz update`.
+
 ## License
 
 MIT. See [LICENSE](LICENSE).
