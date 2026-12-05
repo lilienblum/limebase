@@ -65,6 +65,8 @@ async fn snapshots_pin_revision_and_expiry_across_atomic_replacement() -> crate:
         (entry.key.as_str(), entry.expires_at_ms),
         ("a:b", Some(1250))
     );
+    assert_eq!(snapshot.stats().await?.keys, 2);
+    assert_eq!(snapshot.get_item("a:b").await?, Some(vec![0, 255]));
     assert!(entries.next().await?.is_some());
     assert!(entries.next().await?.is_none());
     drop(entries);
@@ -105,5 +107,41 @@ async fn a_write_reclaims_expired_rows_and_preserves_overwritten_items() -> crat
         .await?
         .unwrap();
     assert_eq!((head.length, head.ttl), (1, None));
+    Ok(())
+}
+
+#[tokio::test]
+async fn open_rejects_unrelated_sql_tables_without_changing_them() -> crate::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = crate::Database::open_native_local(dir.path(), KEY).await?;
+    let tx = db.begin().await?;
+    tx.execute("CREATE TABLE kv (message TEXT)", ()).await?;
+    tx.execute("INSERT INTO kv VALUES ('keep')", ()).await?;
+    tx.commit().await?;
+    drop(db);
+    assert!(matches!(
+        Kv::open(dir.path(), KEY).await,
+        Err(crate::Error::Invalid(_))
+    ));
+    let db = crate::Database::open_native_local(dir.path(), KEY).await?;
+    let mut rows = db.query("SELECT message FROM kv", ()).await?;
+    assert_eq!(rows.next().await?.unwrap().get::<String>(0)?, "keep");
+    Ok(())
+}
+
+#[tokio::test]
+async fn open_rejects_a_kv_schema_shared_with_an_application() -> crate::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let kv = Kv::open(dir.path(), KEY).await?;
+    kv.set_item("existing", vec![42], None).await?;
+    drop(kv);
+    let db = crate::Database::open_native_local(dir.path(), KEY).await?;
+    db.execute("CREATE TABLE users (id INTEGER PRIMARY KEY)", ())
+        .await?;
+    drop(db);
+    assert!(matches!(
+        Kv::open(dir.path(), KEY).await,
+        Err(crate::Error::Invalid(_))
+    ));
     Ok(())
 }

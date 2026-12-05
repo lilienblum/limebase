@@ -12,10 +12,8 @@ use turso_parser::ast::{Cmd, Stmt, TransactionType};
 pub mod hrana;
 mod ordered;
 mod statement;
-pub(crate) use statement::ResultRows;
-use statement::{
-    foreign_keys_assignment, parameters, parse_one, run_statement, slots, statement_access,
-};
+pub(crate) use statement::{ResultRows, parse_one};
+use statement::{foreign_keys_assignment, parameters, run_statement, slots, statement_access};
 
 #[cfg(test)]
 mod tests;

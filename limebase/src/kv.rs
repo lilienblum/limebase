@@ -8,6 +8,9 @@ use tokio::sync::{Mutex, OwnedMutexGuard};
 
 use crate::{Database, Transaction, params};
 
+const CREATE_TABLE: &str = "CREATE TABLE kv (key TEXT PRIMARY KEY NOT NULL, value BLOB NOT NULL, expires INTEGER NOT NULL)";
+const CREATE_INDEX: &str = "CREATE INDEX kv_expiry ON kv(expires) WHERE expires>0";
+
 pub(crate) struct Item {
     pub(crate) value: Option<Vec<u8>>,
     #[cfg_attr(not(feature = "http"), allow(dead_code))]
@@ -39,8 +42,8 @@ pub(crate) async fn read(
     } else {
         "SELECT expires, length(value) FROM kv WHERE key=? AND (expires=0 OR expires>?)"
     };
-    let result = tx.run(sql, params![key, now]).await?;
-    let Some(row) = result.rows().first() else {
+    let mut rows = tx.query(sql, params![key, now]).await?;
+    let Some(row) = rows.next().await? else {
         return Ok(None);
     };
     let expires = row.get::<i64>(0)?;
@@ -56,6 +59,36 @@ pub(crate) async fn read(
     Ok(Some(Item { value, length, ttl }))
 }
 
+// Older KV stores have no separate type marker. Recognize their entire
+// application schema before allowing destructive operations such as clear().
+async fn validate_schema(tx: &Transaction) -> crate::Result<()> {
+    let invalid =
+        || crate::Error::Invalid("directory does not contain a dedicated KV store".into());
+    let mut rows = tx
+        .query(
+            "SELECT name, sql FROM main.sqlite_schema
+         WHERE name != '__turso_internal_mvcc_meta'
+           AND NOT (type='index' AND sql IS NULL AND name GLOB 'sqlite_autoindex_*')
+         ORDER BY name",
+            (),
+        )
+        .await?;
+    for (name, ddl) in [("kv", CREATE_TABLE), ("kv_expiry", CREATE_INDEX)] {
+        let row = rows.next().await?.ok_or_else(invalid)?;
+        let sql = row.get::<String>(1)?;
+        if row.get::<String>(0)? != name
+            || crate::sql::parse_one(&sql).map_err(|_| invalid())?
+                != crate::sql::parse_one(ddl).expect("valid KV schema")
+        {
+            return Err(invalid());
+        }
+    }
+    if rows.next().await?.is_some() {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
 /// An encrypted, embedded byte store. Clones share the same engine and writer.
 #[derive(Clone)]
 pub struct Kv {
@@ -67,7 +100,13 @@ impl Kv {
     /// Open a dedicated KV directory, creating the store if necessary.
     pub async fn open(directory: impl AsRef<Path>, key: [u8; 32]) -> crate::Result<Self> {
         let database = Database::open_native_local(directory, key).await?;
-        Ok(Self::new(database, Arc::default()))
+        let kv = Self::new(database, Arc::default());
+        let tx = kv.begin_read().await?;
+        if tx.receipt().revision != 1 {
+            validate_schema(&tx).await?;
+        }
+        tx.finish_primary_read(false).await?;
+        Ok(kv)
     }
 
     pub(crate) fn new(database: Database, writer: Arc<Mutex<()>>) -> Self {
@@ -76,15 +115,12 @@ impl Kv {
 
     /// Fetch a live value. Missing and expired keys return `None`.
     pub async fn get_item(&self, key: &str) -> crate::Result<Option<Vec<u8>>> {
-        self.get_item_at(key, now_ms()?).await
+        self.snapshot().await?.read_and_finish(key).await
     }
 
     /// Fetch a value, evaluating its expiry at the supplied Unix time in milliseconds.
     pub async fn get_item_at(&self, key: &str, now_ms: i64) -> crate::Result<Option<Vec<u8>>> {
-        let snapshot = self.snapshot_at(now_ms).await?;
-        let item = snapshot.get_item(key).await?;
-        snapshot.finish().await?;
-        Ok(item)
+        self.snapshot_at(now_ms).await?.read_and_finish(key).await
     }
 
     /// Durably replace a value and its optional TTL. Omitting the TTL clears any previous expiry.
@@ -109,17 +145,25 @@ impl Kv {
 
     /// Pin one committed revision and one expiration cutoff for all reads.
     pub async fn snapshot(&self) -> crate::Result<KvSnapshot> {
-        self.snapshot_at(now_ms()?).await
+        let tx = self.begin_read().await?;
+        Ok(KvSnapshot {
+            tx,
+            now_ms: now_ms()?,
+        })
     }
 
     /// Read the current revision, evaluating TTLs at the supplied Unix time in milliseconds.
     pub async fn snapshot_at(&self, now_ms: i64) -> crate::Result<KvSnapshot> {
-        let mut reader = self.database.clone();
-        reader.read_only = true;
         Ok(KvSnapshot {
-            tx: reader.begin().await?,
+            tx: self.begin_read().await?,
             now_ms,
         })
+    }
+
+    async fn begin_read(&self) -> crate::Result<Transaction> {
+        let mut reader = self.database.clone();
+        reader.read_only = true;
+        reader.begin().await
     }
 
     /// Begin an atomic batch. Dropping it before commit discards the batch.
@@ -164,6 +208,12 @@ pub struct KvWrite {
 }
 
 impl KvSnapshot {
+    async fn read_and_finish(self, key: &str) -> crate::Result<Option<Vec<u8>>> {
+        let value = self.get_item(key).await?;
+        self.finish().await?;
+        Ok(value)
+    }
+
     /// The committed revision visible to this snapshot. Zero denotes an empty history.
     pub fn revision(&self) -> u64 {
         self.tx.receipt().revision - 1
@@ -191,8 +241,8 @@ impl KvSnapshot {
         if self.revision() == 0 {
             return Ok(KvStats::default());
         }
-        let result = self.tx.run("SELECT count(*), count(NULLIF(expires,0)), coalesce(sum(length(CAST(key AS BLOB))+length(value)),0) FROM kv WHERE expires=0 OR expires>?", [self.now_ms]).await?;
-        let row = &result.rows()[0];
+        let mut rows = self.tx.query("SELECT count(*), count(NULLIF(expires,0)), coalesce(sum(length(CAST(key AS BLOB))+length(value)),0) FROM kv WHERE expires=0 OR expires>?", [self.now_ms]).await?;
+        let row = rows.next().await?.expect("aggregate returns one row");
         Ok(KvStats {
             keys: row.get::<i64>(0)? as u64,
             expiring: row.get::<i64>(1)? as u64,
@@ -274,10 +324,8 @@ impl KvWrite {
             ));
         }
         if !self.initialized {
-            self.tx.execute("CREATE TABLE kv (key TEXT PRIMARY KEY NOT NULL, value BLOB NOT NULL, expires INTEGER NOT NULL)", ()).await?;
-            self.tx
-                .execute("CREATE INDEX kv_expiry ON kv(expires) WHERE expires>0", ())
-                .await?;
+            self.tx.execute(CREATE_TABLE, ()).await?;
+            self.tx.execute(CREATE_INDEX, ()).await?;
             self.initialized = true;
         }
         self.tx.execute("INSERT INTO kv(key,value,expires) VALUES (?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,expires=excluded.expires", params![key, value, expires_at_ms.unwrap_or(0)]).await?;

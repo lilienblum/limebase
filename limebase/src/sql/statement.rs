@@ -15,7 +15,7 @@ use turso_parser::{
 use super::Access;
 use crate::Transaction;
 
-pub(super) fn parse_one(sql: &str) -> Result<Cmd> {
+pub(crate) fn parse_one(sql: &str) -> Result<Cmd> {
     let mut parser = Parser::new(sql.as_bytes());
     let cmd = parser
         .next_cmd()?
