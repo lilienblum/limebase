@@ -41,23 +41,19 @@ limebase --listen :8080 --bucket --dir /mnt/limebase \
   --primary-url http://db.internal:8080
 ```
 
-Connect your app to Limebase the same way you’d connect it to Turso Cloud.
+Connect your app to Limebase the same way you'd connect it to Turso Cloud.
 
 ```ts
 import { connect } from "@tursodatabase/serverless";
 
-const db = connect({
-  url: process.env.LIMEBASE_URL,
-  authToken: process.env.LIMEBASE_AUTH_TOKEN,
-});
+const url = `${process.env.LIMEBASE_URL}/sql/main`;
+const authToken = process.env.LIMEBASE_AUTH_TOKEN;
 
-const dbReplica = connect({
-  url: process.env.LIMEBASE_URL_REPLICA,
-  authToken: process.env.LIMEBASE_AUTH_TOKEN,
-});
+const db = connect({ url, authToken });
+const dbReplica = connect({ url: `${url}-replica`, authToken });
 ```
 
-Set `LIMEBASE_URL` to the server URL ending in `/sql/main/` and `LIMEBASE_URL_REPLICA` to the replica server URL ending in `/sql/main-replica/`. Every database has a name. Use `/sql/<name>/` for primary access and `/sql/<name>-replica/` for read-only queries that can lag. Database names cannot end in `-replica`.
+Set `LIMEBASE_URL` to a server URL without a trailing slash, such as `http://db.internal:8080`. Every database has a name. Use `/sql/<name>/` for primary access and `/sql/<name>-replica/` for read-only queries that can lag. Database names cannot end in `-replica`. Point `LIMEBASE_URL` at a replica host to read from its local copy; a replica forwards requests to `/sql/<name>/` to the configured primary.
 
 Install `unstorage` and use its HTTP driver to write a session with a 60-second TTL. Use `/kv/sessions-replica/` for read-only access on a replica. [KV API](docs/kv.md)
 
@@ -65,19 +61,23 @@ Install `unstorage` and use its HTTP driver to write a session with a 60-second 
 import { createStorage } from "unstorage";
 import httpDriver from "unstorage/drivers/http";
 
-const sessions = createStorage({
-  driver: httpDriver({
-    base: "http://localhost:8080/kv/sessions/",
-    headers: { authorization: `Bearer ${process.env.LIMEBASE_AUTH_TOKEN}` },
-  }),
+const base = `${process.env.LIMEBASE_URL}/kv/sessions`;
+const headers = { authorization: `Bearer ${process.env.LIMEBASE_AUTH_TOKEN}` };
+
+const kvSessions = createStorage({
+  driver: httpDriver({ base, headers }),
 });
-await sessions.setItem("session:42", { user: "alice" }, { ttl: 60 });
-console.log(await sessions.getItem("session:42"));
+// Read-only; values may lag behind the primary.
+const kvSessionsReplica = createStorage({
+  driver: httpDriver({ base: `${base}-replica`, headers }),
+});
+await kvSessions.setItem("session:42", { user: "alice" }, { ttl: 60 });
+console.log(await kvSessions.getItem("session:42"));
 ```
 
 ## What happens when a server goes down?
 
-A successful write to `/sql/<name>/` has reached the primary’s persistent disk. Replication and backup run asynchronously. Each database has one operator-selected primary.
+A successful write to `/sql/<name>/` has reached the primary's persistent disk. Replication and backup run asynchronously. Each database has one operator-selected primary.
 
 | Scenario                             | Writes                                                                                                 | Reads at `/sql/<name>-replica/`                                                                                                    |
 | ------------------------------------ | ------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------- |
@@ -86,11 +86,11 @@ A successful write to `/sql/<name>/` has reached the primary’s persistent disk
 | Bucket goes offline                  | An activated primary keeps writing. A connected replica can still fetch new commits directly.          | An installed replica serves locally. A new replica can seed from the reachable primary.                                            |
 | Primary disk is lost                 | Fence the old primary, then explicitly restore a replacement. Writes resume at the recovered position. | A surviving replica can serve its installed position. While the bucket is also offline, its stopped disk can seed the replacement. |
 
-Writes newer than both the surviving replica and the last confirmed backup can be lost with the primary disk. A replica that receives a request at `/sql/<name>/` forwards it to the database’s configured primary. [Recovery procedure](#recover-the-writer)
+Writes newer than both the surviving replica and the last confirmed backup can be lost with the primary disk. A replica that receives a request at `/sql/<name>/` forwards it to the database's configured primary. [Recovery procedure](#recover-the-writer)
 
 ## Performance
 
-Eight concurrent clients connected to the Limebase release server over loopback HTTP with a live replica and background filesystem backup. The read and write tests ran separately.
+The benchmark used eight concurrent clients connected to the Limebase release server over loopback HTTP, with a live replica and a background filesystem backup. Read and write tests ran separately.
 
 **Hot reads.** Each query fetched one customer's 16 latest orders. Read p95 includes receiving and checking all 16 rows.
 
@@ -121,11 +121,11 @@ Using the same libSQL client, Limebase served 5.3× as many hot read rows/s as l
 
 Each figure is the median of three trials on one Apple M1 Pro with 16 GiB of RAM. Each trial started with 16,384 orders across 1,024 customers. The read test warmed up with 2,048 queries, then timed 65,536 primary queries rotating through all customers. The client checked every returned row and its order. Embedded Turso reused one prepared query per connection.
 
-The write test warmed up with 512 transactions, then timed 4,096 transactions. Each transaction contained two eight-row inserts. Latency includes the wait for commit acknowledgment. Every write trial verified all 90,112 orders, including on each server’s replica.
+The write test warmed up with 512 transactions, then timed 4,096 transactions. Each transaction contained two eight-row inserts. Latency includes the wait for commit acknowledgment. Every write trial verified all 90,112 orders, including on each server's replica.
 
-The HTTP client versions were `@libsql/client` 0.18.0 and `@tursodatabase/serverless` 1.4.1. Both stock Turso SDK methods ran against the same seeded Limebase primary, using eight connections and alternating which method ran first. The libSQL server was sqld 0.24.32. PostgreSQL 18.7 used its native protocol over loopback TCP. All three servers acknowledged writes after a local flush and replicated asynchronously. Embedded Turso used eight persistent Rust connections to the same Turso 0.8.4 fork as Limebase, with native MVCC group commit enabled. Limebase groups ready transactions before flushing the engine log.
+The HTTP client versions were `@libsql/client` 0.18.0 and `@tursodatabase/serverless` 1.4.1. Both stock Turso SDK read methods ran against the same seeded Limebase primary, using eight connections and alternating which method ran first. The libSQL server was sqld 0.24.32. PostgreSQL 18.7 used its native protocol over loopback TCP. All three servers acknowledged writes after a local flush and replicated asynchronously. Embedded Turso used eight persistent Rust connections to the same Turso 0.8.4 fork as Limebase, with native MVCC group commit enabled. Limebase groups ready transactions before flushing the engine log.
 
-Limebase and embedded Turso used database encryption and full device flushes. PostgreSQL used `synchronous_commit=on` and `wal_sync_method=fsync_writethrough`. libSQL used strong WAL durability with `synchronous=FULL` and the server’s default `fullfsync=0`. The libSQL and PostgreSQL databases were unencrypted at the engine level.
+Limebase and embedded Turso used database encryption and full device flushes. PostgreSQL used `synchronous_commit=on` and `wal_sync_method=fsync_writethrough`. libSQL used strong WAL durability with `synchronous=FULL` and the server's default `fullfsync=0`. The libSQL and PostgreSQL databases were unencrypted at the engine level.
 
 After the final Limebase write acknowledgment, the replica exposed the verified commit in 223–264 ms and the filesystem backup confirmed it in 2.75–2.82 s.
 
@@ -135,7 +135,7 @@ bun e2e/bench/server-write-controls.ts /path/to/sqld /path/to/postgres/bin
 bun e2e/bench/reads.ts /path/to/sqld /path/to/postgres/bin
 ```
 
-Rerun all three Limebase read rows with `bun e2e/bench/reads.ts --limebase`. [Cursor profile](docs/benchmarks/cursor-reads.md) · [Hot-read trials](docs/benchmarks/hot-reads.csv) · [Turso SDK read trials](docs/benchmarks/limebase-turso-sdk-reads.csv) · [Limebase and Turso writes](docs/benchmarks/native-cluster-write-paths.csv) · [libSQL and PostgreSQL writes](docs/benchmarks/server-write-controls.csv)
+Rerun all three Limebase read benchmarks with `bun e2e/bench/reads.ts --limebase`. [Cursor profile](docs/benchmarks/cursor-reads.md) · [Hot-read trials](docs/benchmarks/hot-reads.csv) · [Turso SDK read trials](docs/benchmarks/limebase-turso-sdk-reads.csv) · [Limebase and Turso writes](docs/benchmarks/native-cluster-write-paths.csv) · [libSQL and PostgreSQL writes](docs/benchmarks/server-write-controls.csv)
 
 </details>
 
@@ -147,7 +147,7 @@ Fence the old primary first. If its disk survived, attach it to the replacement 
 limebase recover --database main --dir /mnt/new-writer
 ```
 
-For a filesystem archive, pass its original `--archive-dir` to `recover`. Use the original `--storage-prefix` and `--database` if set. Add `--from-replica-dir` if a stopped replica may have newer commits. When the bucket is unavailable, add `--offline` to explicitly recover only what the replica installed. Once the replacement is ready, repoint the primary DNS name or update each replica's `--primary-url`. [Storage format](docs/storage-format.md#commits-and-recovery)
+For a filesystem archive, pass its original `--archive-dir` to `recover`. Use the original `--storage-prefix` and `--database` if they were set. Add `--from-replica-dir` if a stopped replica may have newer commits. When the bucket is unavailable, add `--offline` to explicitly recover only what the replica installed. Once the replacement is ready, repoint the primary DNS name or update each replica's `--primary-url`. [Storage format](docs/storage-format.md#commits-and-recovery)
 
 ## Embed Limebase in Rust
 
