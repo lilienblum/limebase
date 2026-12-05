@@ -25,7 +25,48 @@ jobs:
 
   build:
     needs: verify
-    uses: ./.github/workflows/package-server.yml
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            platform: linux-x86_64-gnu
+          - runner: ubuntu-22.04-arm
+            platform: linux-aarch64-gnu
+          - runner: macos-15
+            platform: darwin-aarch64
+          - runner: macos-15-intel
+            platform: darwin-x86_64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: jdx/mise-action@v5
+        with:
+          install: false
+      - name: Install Rust
+        run: mise install rust
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-bin: false
+      - name: Build and package server
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          mise exec rust -- cargo build --locked --release -p limebase-server --bin limebase
+          mkdir -p dist package
+          cp target/release/limebase LICENSE package/
+          test "$(package/limebase --version)" = "limebase $RELEASE_VERSION"
+          tar -czf "dist/limebase-$RELEASE_VERSION-$PLATFORM.tar.gz" -C package limebase LICENSE
+      - uses: actions/upload-artifact@v7
+        with:
+          name: server-${{ matrix.platform }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+          overwrite: true
 
   sign:
     needs: build
