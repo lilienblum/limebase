@@ -16,3 +16,18 @@ PUT commits the value and its absolute expiration together. Omitting `x-ttl` cle
 Use `/kv/<name>-replica/<key>` for GET or HEAD at the node’s installed revision. A lagging replica may still hold an older value. PUT and DELETE on this URL return HTTP 405. Requests on the primary URL received by a follower are forwarded to the configured primary.
 
 Check backup and replication progress with `limebase status --kv <name> --url <server-url>`. Force and wait for backup with `limebase backup --kv <name> --url <server-url>`. After fencing the writer, use `limebase recover --kv <name> --dir <new-writer-dir>` to recover a lost disk from the archive or a stopped replica. [Storage and recovery](storage-format.md#commits-and-recovery)
+
+## Embed KV in Rust
+
+Open a dedicated native database directory and reuse its handle. A write transaction can update several keys atomically. The optional expiry and the clock supplied to reads and commits are Unix timestamps in milliseconds. A read snapshot can stream live entries and their original expiration timestamps while newer writes commit.
+
+```rust
+let db = limebase::Database::open_native_local(directory, encryption_key).await?;
+let mut write = db.kv_write().await?;
+write.put("session:42", b"active".to_vec(), Some(now_ms + 250)).await?;
+write.commit(now_ms).await?;
+
+let snapshot = db.kv_read().await?;
+let value = snapshot.get("session:42", now_ms).await?;
+snapshot.finish().await?;
+```
