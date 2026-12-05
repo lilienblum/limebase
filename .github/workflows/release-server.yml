@@ -2,17 +2,9 @@ name: Release server
 
 on:
   workflow_dispatch:
-    inputs:
-      version:
-        description: Version already in Cargo.toml, without the leading v
-        required: true
-        type: string
 
 permissions:
   contents: read
-
-concurrency:
-  group: release-server-${{ inputs.version }}
 
 jobs:
   verify:
@@ -20,85 +12,56 @@ jobs:
     permissions:
       actions: read
       contents: read
-    with:
-      version: ${{ inputs.version }}
-
-  build:
-    needs: verify
-    strategy:
-      matrix:
-        include:
-          - runner: ubuntu-22.04
-            platform: linux-x86_64-gnu
-          - runner: ubuntu-22.04-arm
-            platform: linux-aarch64-gnu
-          - runner: macos-15
-            platform: darwin-aarch64
-          - runner: macos-15-intel
-            platform: darwin-x86_64
-    runs-on: ${{ matrix.runner }}
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-      - uses: jdx/mise-action@v5
-        with:
-          install: false
-      - name: Install Rust
-        run: mise install rust
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          cache-bin: false
-      - name: Build and package server
-        env:
-          RELEASE_VERSION: ${{ inputs.version }}
-          PLATFORM: ${{ matrix.platform }}
-        run: |
-          set -euo pipefail
-          mise exec rust -- cargo build --locked --release -p limebase-server --bin limebase
-          mkdir -p dist package
-          cp target/release/limebase LICENSE package/
-          test "$(package/limebase --version)" = "limebase $RELEASE_VERSION"
-          tar -czf "dist/limebase-$RELEASE_VERSION-$PLATFORM.tar.gz" -C package limebase LICENSE
-      - uses: actions/upload-artifact@v7
-        with:
-          name: server-${{ matrix.platform }}
-          path: dist/*.tar.gz
-          if-no-files-found: error
-          overwrite: true
 
   sign:
-    needs: build
+    needs: verify
     runs-on: ubuntu-latest
     permissions:
+      actions: read
       contents: read
       id-token: write
       attestations: write
     steps:
       - uses: actions/download-artifact@v8
         with:
+          github-token: ${{ github.token }}
+          run-id: ${{ needs.verify.outputs.ci-run-id }}
           pattern: server-*
           path: dist
           merge-multiple: true
+      - name: Check the release archives
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p checksums
+          for platform in linux-x86_64-gnu linux-aarch64-gnu darwin-aarch64 darwin-x86_64; do
+            test -s "dist/limebase-$VERSION-$platform.tar.gz"
+          done
+          sha256sum dist/*.tar.gz > checksums/sha256sums.txt
       - uses: jdx/packslip@85105b1b987eb6f1e7c90e8a7bb84ac204370749 # v1.11.6
         with:
           artifacts: dist/*.tar.gz
           bin: limebase
-          tag: v${{ inputs.version }}
-          version: ${{ inputs.version }}
+          tag: v${{ needs.verify.outputs.version }}
+          version: ${{ needs.verify.outputs.version }}
           upload: false
       - uses: actions/upload-artifact@v7
         with:
           name: packslip-bundle
-          path: packslip/packslip.sigstore.json
+          path: |
+            packslip/packslip.sigstore.json
+            checksums/sha256sums.txt
           if-no-files-found: error
           overwrite: true
 
   publish:
-    needs: sign
+    needs: [verify, sign]
     runs-on: ubuntu-latest
+    concurrency:
+      group: release-server-${{ needs.verify.outputs.version }}
     permissions:
+      actions: read
       contents: write
     steps:
       - uses: actions/checkout@v7
@@ -107,19 +70,23 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@v8
         with:
+          github-token: ${{ github.token }}
+          run-id: ${{ needs.verify.outputs.ci-run-id }}
           pattern: server-*
           path: dist
           merge-multiple: true
       - uses: actions/download-artifact@v8
         with:
           name: packslip-bundle
-          path: dist
+          path: signed
       - name: Tag and publish the signed server release
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: v${{ inputs.version }}
+          TAG: v${{ needs.verify.outputs.version }}
         run: |
           set -euo pipefail
+          sha256sum dist/*.tar.gz | diff signed/checksums/sha256sums.txt -
+          cp signed/packslip/packslip.sigstore.json dist/
           test -s dist/packslip.sigstore.json
           sh scripts/package-installer.sh "${TAG#v}" dist
 
