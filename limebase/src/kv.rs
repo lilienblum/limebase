@@ -288,7 +288,9 @@ mod embedded_tests {
     #[tokio::test]
     async fn snapshot_and_atomic_replacement_share_the_http_schema() -> crate::Result<()> {
         let dir = tempfile::tempdir()?;
-        let db = Database::open_native_local(dir.path(), [17; 32]).await?;
+        let mut key = [0; 32];
+        getrandom::fill(&mut key).expect("operating system entropy");
+        let db = Database::open_native_local(dir.path(), key).await?;
         assert_eq!(db.kv_read().await?.revision(), 0);
         let mut write = db.kv_write().await?;
         write.put("a:b", vec![0, 255], Some(1250)).await?;
