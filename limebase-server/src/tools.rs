@@ -13,16 +13,20 @@ pub(super) async fn query(
 ) -> Result<()> {
     let result = match url {
         Some(url) => {
-            let url = sql_url(url, target.database.as_ref())?;
+            let url = match &target.database {
+                Some(name) => name.member_url(&url)?,
+                None => url,
+            };
             remote_query(url, sql).await?
         }
         None => {
             let connection = target.connect()?;
+            let prefix = target.path()?;
             match &connection.backend {
                 crate::Backend::Local(_) => {
                     limebase::sql::query_once(
                         connection
-                            .database(target.local_path(), Some(&target.name()))
+                            .database(prefix, target.database.as_ref())
                             .await?,
                         sql,
                     )
@@ -32,7 +36,7 @@ pub(super) async fn query(
                 crate::Backend::Bucket { .. } => {
                     let temporary = tempfile::tempdir()?;
                     let replica = connection
-                        .open(target.archive_path()?)
+                        .open(prefix)
                         .open_archive_replica(temporary.path())
                         .await?;
                     let snapshot = replica
@@ -68,17 +72,6 @@ pub(super) async fn query(
     )?;
     writeln!(out)?;
     Ok(())
-}
-
-pub(crate) fn sql_url(
-    url: reqwest::Url,
-    name: Option<&limebase::cluster::DatabaseName>,
-) -> Result<reqwest::Url> {
-    match name {
-        Some(name) => name.member_url(&url),
-        None if url.path() == "/" => limebase::cluster::DatabaseName::default().member_url(&url),
-        None => Ok(url),
-    }
 }
 
 pub(crate) fn endpoint(mut url: reqwest::Url, path: &[&str]) -> Result<reqwest::Url> {

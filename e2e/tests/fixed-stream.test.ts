@@ -199,7 +199,8 @@ describe("Replication streams", () => {
           join(
             room.nodeDir(replicaUrl),
             "replica",
-            "sql",
+            room.prefix,
+            ".limebase-databases",
             "main",
             "data",
             "current",
@@ -264,7 +265,8 @@ describe("Replication streams", () => {
         const data = join(
           room.nodeDir(primaryUrl),
           "replica",
-          "sql",
+          room.prefix,
+          ".limebase-databases",
           "main",
           "data",
         );

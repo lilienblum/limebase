@@ -29,7 +29,6 @@ base64.workspace = true
 clap = { version = "4", features = ["derive"] }
 limebase = { path = "../limebase", default-features = false, features = [
   "http",
-  "kv",
 ] }
 hmac = "0.13"
 sha2.workspace = true
@@ -47,7 +46,7 @@ tokio = { workspace = true, features = [
 ] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"], optional = true }
+rustls = { version = "0.23", default-features = false, features = ["ring"], optional = true }
 rustls-platform-verifier = { version = "0.7", optional = true }
 
 [dev-dependencies]

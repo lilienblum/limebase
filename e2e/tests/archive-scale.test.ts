@@ -21,7 +21,7 @@ describe("Archiving multiple databases", () => {
         const [url] = nodeAddresses(1);
         const service = await hosts.startNode(url);
         try {
-          const mounts = names.map((name) => url + "/sql/" + name);
+          const mounts = names.map((name) => url + "/" + name);
           await Promise.all(
             mounts.map((mount) =>
               eventually(async () => {
@@ -56,7 +56,8 @@ describe("Archiving multiple databases", () => {
               await waitForArchive(mount, Number(schema.revision));
             }),
           );
-          access.blockedPrefix = hosts.prefix + "/sql/" + names[0] + "/";
+          access.blockedPrefix =
+            hosts.prefix + "/.limebase-databases/" + names[0] + "/";
           for (let id = 1; id <= 48; id++) {
             await execute(delayed, "INSERT INTO ledger VALUES (" + id + ")");
           }

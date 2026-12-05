@@ -113,11 +113,10 @@ async function httpReads(
     await verify(primary, seeded);
     await eventually(() => verify(replica, seeded), 120_000);
     if (engine === "limebase") {
-      const database = url.replace(/\/$/, "");
-      const revision = await appliedRevision(database);
+      const revision = await appliedRevision(url);
       assert(revision && revision > 0);
       await eventually(async () => {
-        const response = await fetch(database + "/cluster/v1/status", {
+        const response = await fetch(url + "/cluster/v1/status", {
           headers: { authorization: "Bearer " + token },
           signal: AbortSignal.timeout(3000),
         });

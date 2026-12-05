@@ -104,22 +104,15 @@ describe("100-node replication", () => {
     };
     const { startNode } = await clusterWorkspace(
       "stream-scale",
-      ["main"],
+      [],
       env,
       "",
       join(binaryDir!, "limebase"),
     );
-    const urls = nodeAddresses(memberCount, "main");
+    const urls = nodeAddresses(memberCount);
     const [writer, ...followers] = urls;
-    let holdSlow = false;
-    let holdBroken = false;
-    const slow = await streamRelay(writer, { holdStream: () => holdSlow });
-    const broken = await streamRelay(writer, { holdStream: () => holdBroken });
-    const healthy = await streamRelay(writer);
-    const relays = [slow, broken, healthy];
-    onTestFinished(async () => {
-      await Promise.all(relays.map((relay) => relay.close()));
-    });
+    const relay = await streamRelay(writer);
+    onTestFinished(() => relay.close());
     const startWriter = () => startNode(writer);
     const waitForWriter = () =>
       eventually(async () =>
@@ -173,23 +166,28 @@ describe("100-node replication", () => {
       });
     };
 
-    await inBatches(followers, (url) => {
-      const relay =
-        url === followers[0] ? slow : url === followers[1] ? broken : healthy;
-      return startNode(url, {
-        writerUrl: writer,
-        env: { ...env, ...relay.env },
-      });
-    });
+    await inBatches(followers, (url) =>
+      startNode(url, { writerUrl: writer, env: { ...env, ...relay.env } }),
+    );
     expect(await advertisedPrimary(followers[0])).toBe(writer);
+    await eventually(
+      () => expect(relay.streams.size).toBe(memberCount - 1),
+      90_000,
+    );
     const baselineReceipt = await insert(followers[0], "before slow readers");
     const baseline = baselineReceipt.revision;
     await inBatches(urls, checkLocal);
-    console.log(`${elapsed()} all 100 SQL copies at revision ${baseline}`);
-    // Hold the next native transfer response for two specific followers.
-    // Caught-up followers long-poll for their next suffix.
-    holdSlow = true;
-    holdBroken = true;
+    console.log(
+      `${elapsed()} 100 local SQL copies ready, 99 open stream responses`,
+    );
+    const live = Array.from(relay.streams);
+    expect(live).toHaveLength(memberCount - 1);
+    const subscriptions = relay.cursors.length;
+    const [[slowBody, slowPeer], [brokenBody, brokenPeer]] = live;
+    slowBody.unpipe(slowPeer);
+    brokenBody.unpipe(brokenPeer);
+    slowBody.pause();
+    brokenBody.pause();
     archive.access.available = false;
     let latest = baseline;
     for (let i = 1; i <= 3; i++) {
@@ -204,31 +202,34 @@ describe("100-node replication", () => {
       expect(behind).toHaveLength(2);
       return behind;
     }, 90_000);
-    // Even after backup catches up, a paused replica can only serve its installed revision.
+    // A ready but lagging node serves its own copy unless the client asks for
+    // a newer revision. Its stream remains paused throughout both reads.
     const count = "SELECT count(*) FROM notes";
     const local = await execute(lagging[0], count, { read: "replica" });
     archive.access.available = true;
     await waitForArchive(writer, latest);
+    const fresh = await execute(lagging[0], count, {
+      read: "replica",
+      minimum: String(latest),
+    });
     expect(Number(local.result.rows[0][0].value)).toBe(expected.length - 3);
-    await expect(
-      execute(lagging[0], count, { read: "replica", minimum: String(latest) }),
-    ).rejects.toThrow(/HTTP 503/);
+    expect(Number(fresh.result.rows[0][0].value)).toBe(expected.length);
     expect(await appliedRevision(lagging[0])).toBe(baseline);
-    expect(lagging).toEqual(followers.slice(0, 2));
-    const [[slowBody, slowPeer]] = Array.from(slow.streams);
-    const [[brokenBody, brokenPeer]] = Array.from(broken.streams);
+    // The other 97 followers received three separate writes on their original
+    // HTTP responses. A per-commit polling implementation fails this check.
+    expect(relay.cursors.slice(subscriptions)).toEqual([]);
+    expect(live.every(([body]) => relay.streams.has(body))).toBe(true);
     archive.access.available = false;
-    // A paused relay may receive only the first TCP chunk. Its buffer stays
-    // bounded while independent followers consume the multi-megabyte workload.
+    // The paused relay readers fill their user-space receive buffers while
+    // independent followers continue consuming the multi-megabyte workload.
     const buffered = [slowBody, brokenBody].map((body) => body.readableLength);
-    for (const bytes of buffered) {
-      expect(bytes).toBeGreaterThan(0);
-      expect(bytes).toBeLessThan(3 * blobBytes);
+    for (const [i, body] of [slowBody, brokenBody].entries()) {
+      expect(buffered[i]).toBeGreaterThanOrEqual(body.readableHighWaterMark);
+      expect(buffered[i]).toBeLessThan(3 * blobBytes);
     }
     console.log(
       `${elapsed()} 98 local copies at revision ${latest} after three 1 MiB blob writes, two held at ${baseline} with ${buffered.join("/")} bytes buffered`,
     );
-    holdSlow = false;
     slowBody.pipe(slowPeer);
     await eventually(async () => {
       const revisions = await Promise.all(
@@ -246,12 +247,11 @@ describe("100-node replication", () => {
     await new Promise<void>((resolve, reject) =>
       brokenPeer.write(byte, (error) => (error ? reject(error) : resolve())),
     );
-    const beforeBreak = broken.cursors.length;
-    holdBroken = false;
+    const beforeBreak = relay.cursors.length;
     brokenPeer.destroy();
     brokenBody.destroy();
     await eventually(() =>
-      expect(broken.cursors[beforeBreak]).toEqual(baselineReceipt),
+      expect(relay.cursors.slice(beforeBreak)).toEqual([baselineReceipt]),
     );
     await inBatches(urls, checkLocal);
     const hashes = await blobHashes(writer);
@@ -259,7 +259,8 @@ describe("100-node replication", () => {
     const beforeCrash = await insert(writer, "acknowledged before crash");
     await inBatches(followers, checkLocal);
     await incumbent.stop("SIGKILL");
-    const beforeRestart = relays.map((relay) => relay.cursors.length);
+    await eventually(() => expect(relay.streams.size).toBe(0));
+    const beforeRestart = relay.cursors.length;
     await expect(
       execute(followers[0], "INSERT INTO notes(body) VALUES ('paused')"),
     ).rejects.toThrow();
@@ -269,13 +270,14 @@ describe("100-node replication", () => {
     });
     await startWriter();
     await waitForWriter();
-    await eventually(() => execute(followers[0], "SELECT 1"));
+    await eventually(() => {
+      expect(relay.streams.size).toBe(followers.length);
+      expect(relay.cursors.slice(beforeRestart)).toEqual(
+        Array(followers.length).fill(beforeCrash),
+      );
+    }, 90_000);
     await insert(followers[0], "after writer restart");
     await inBatches(urls, checkLocal);
-    const resumed = relays.flatMap((relay, i) =>
-      relay.cursors.slice(beforeRestart[i]),
-    );
-    expect(resumed).toEqual(Array(followers.length).fill(beforeCrash));
     archive.access.available = true;
     await waitForArchive(writer, committed!.revision);
     console.log(

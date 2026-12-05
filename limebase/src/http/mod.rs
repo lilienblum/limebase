@@ -183,7 +183,7 @@ impl MountedSql {
         let (sql, replica) = self.authenticated_routes(token)?;
         Ok(Router::new()
             .nest(&name.mount_path(), sql)
-            .nest(&format!("/sql/{}", name.replica_segment()), replica))
+            .nest(&format!("/{}", name.replica_segment()), replica))
     }
 
     fn authenticated_routes(&self, token: String) -> Result<(Router, Router)> {
@@ -214,8 +214,7 @@ pub(crate) fn sql_routes() -> Router {
         .route("/v3/cursor", post(cursor::cursor))
 }
 
-/// Require the configured Limebase bearer token before dispatch.
-pub async fn authorize(
+pub(crate) async fn authorize(
     State(token): State<Arc<String>>,
     headers: HeaderMap,
     req: Request,

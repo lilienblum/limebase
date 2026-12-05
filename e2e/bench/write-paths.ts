@@ -163,7 +163,7 @@ async function http(
     url = url.trim();
     assert.match(url, /^http:\/\/127\.0\.0\.1:\d+$/);
     const db = createClient({
-      url: url + "/sql/shop/",
+      url: url + "/shop/",
       authToken: "shopping-test-only",
       concurrency: 8,
       fetch: (request: Request) =>

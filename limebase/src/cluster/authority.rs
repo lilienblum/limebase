@@ -21,7 +21,6 @@ pub(super) struct AuthorityState {
 
 #[derive(Serialize, Deserialize)]
 struct Marker {
-    archive_prefix: String,
     // An authenticated response at the configured URL identified another archive.
     #[serde(default)]
     rejected_primary: bool,
@@ -42,9 +41,11 @@ pub(super) struct Authority {
     pub(super) replica_readiness: Arc<crate::replica::ReplicaReadiness>,
 }
 
-fn marker_mac(key: &[u8; 32], name: Option<&DatabaseName>) -> Hmac<Sha256> {
-    let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("database key");
+fn marker_mac(db: &Database, name: Option<&DatabaseName>) -> Hmac<Sha256> {
+    let mut mac = Hmac::<Sha256>::new_from_slice(&db.key).expect("database key");
     mac.update(b"limebase/writer-authority\0");
+    mac.update(db.prefix.as_ref().as_bytes());
+    mac.update(&[0]);
     mac.update(name.map_or("", DatabaseName::as_str).as_bytes());
     mac
 }
@@ -70,14 +71,13 @@ pub(super) fn open(
     control: Option<&Control>,
 ) -> Result<(bool, Option<Authority>)> {
     // The caller holds the exclusive disk lock throughout loading and mutation.
-    let key = marker_mac(&db.key, name);
+    let key = marker_mac(db, name);
     let loaded = load(directory, &key, writer)?;
     let fresh = loaded.is_none();
     let marker = match loaded {
         Some(marker) => marker,
         None => {
             let marker = Marker {
-                archive_prefix: db.prefix.to_string(),
                 rejected_primary: false,
                 native_format: 1,
                 disk_id: Uuid::new_v4(),
@@ -88,9 +88,7 @@ pub(super) fn open(
         }
     };
     ensure!(
-        writer == marker.created_as_writer
-            && marker.native_format == 1
-            && marker.archive_prefix == db.prefix.as_ref(),
+        writer == marker.created_as_writer && marker.native_format == 1,
         "database directory role, name, key or storage prefix differs"
     );
     let quarantined = directory.join("native-conflict").try_exists()?;
@@ -122,24 +120,6 @@ pub(super) fn open(
             }
         }),
     ))
-}
-
-#[cfg(feature = "http")]
-impl super::Cluster {
-    /// Read the authenticated archive binding from a stopped node's database directory.
-    /// Standalone databases have no archive binding.
-    pub fn retained_archive_path(
-        key: [u8; 32],
-        name: Option<&DatabaseName>,
-        directory: &Path,
-    ) -> Result<Option<object_store::path::Path>> {
-        if !DatabaseName::retained(directory)? {
-            return Ok(None);
-        }
-        load(directory, &marker_mac(&key, name), true)?
-            .map(|marker| Ok(object_store::path::Path::parse(marker.archive_prefix)?))
-            .transpose()
-    }
 }
 
 fn load(directory: &Path, key: &Hmac<Sha256>, writer: bool) -> Result<Option<Marker>> {
@@ -253,7 +233,6 @@ impl Authority {
     fn save(&self, marker: &mut Marker, rejected_primary: bool) -> Result<()> {
         let next = Marker {
             rejected_primary,
-            archive_prefix: marker.archive_prefix.clone(),
             ..*marker
         };
         if let Err(error) = persist(&self.directory, &self.mac, &next) {
@@ -306,7 +285,7 @@ mod tests {
             });
             body[field] = serde_json::json!({});
             let body = serde_json::to_vec(&body)?;
-            let mut mac = marker_mac(&db.key, None);
+            let mut mac = marker_mac(&db, None);
             mac.update(&body);
             let tag = mac.finalize().into_bytes();
             let signed = [&tag[..], body.as_slice()].concat();
