@@ -113,9 +113,17 @@ describe("100-node replication", () => {
     const [writer, ...followers] = urls;
     let holdSlow = false;
     let holdBroken = false;
-    const slow = await streamRelay(writer, { holdStream: () => holdSlow });
-    const broken = await streamRelay(writer, { holdStream: () => holdBroken });
-    const healthy = await streamRelay(writer);
+    const slow = await streamRelay(writer, {
+      holdStream: () => holdSlow,
+      storageEndpoint: archive.endpoint,
+    });
+    const broken = await streamRelay(writer, {
+      holdStream: () => holdBroken,
+      storageEndpoint: archive.endpoint,
+    });
+    const healthy = await streamRelay(writer, {
+      storageEndpoint: archive.endpoint,
+    });
     const relays = [slow, broken, healthy];
     onTestFinished(async () => {
       await Promise.all(relays.map((relay) => relay.close()));

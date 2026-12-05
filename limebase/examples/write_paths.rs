@@ -17,7 +17,6 @@ use std::{
 use tokio::{sync::Barrier, task::JoinSet};
 use turso::{Builder, Connection, EncryptionOpts};
 
-const KEY: [u8; 32] = [37; 32];
 const WRITERS: usize = 8;
 const BATCH: usize = 16;
 const SEEDED: usize = 1_024 * BATCH;
@@ -49,10 +48,10 @@ async fn engine_connection(db: &turso::Database) -> Result<Connection> {
     Ok(c)
 }
 impl Backend {
-    async fn open(mode: &str, dir: &Path) -> Result<Self> {
+    async fn open(mode: &str, dir: &Path, key: [u8; 32]) -> Result<Self> {
         if mode == "embedded" {
             return Ok(Self::Limebase(Arc::new(
-                Database::open_native_local(dir, KEY).await?,
+                Database::open_native_local(dir, key).await?,
             )));
         }
         ensure!(mode == "turso", "unknown mode");
@@ -61,7 +60,7 @@ impl Backend {
             .experimental_encryption(true)
             .with_encryption(EncryptionOpts {
                 cipher: "aes256gcm".into(),
-                hexkey: hex::encode(KEY),
+                hexkey: hex::encode(key),
             })
             .build()
             .await?;
@@ -233,32 +232,35 @@ async fn main() -> Result<()> {
         }
         _ => bail!("usage: write_paths MODE DIRECTORY [local|rustfs]"),
     };
+    let key = ring::rand::generate::<[u8; 32]>(&ring::rand::SystemRandom::new())
+        .map_err(|_| anyhow::anyhow!("generate benchmark encryption key"))?
+        .expose();
     if mode == "http" || storage.is_some() {
         let data = if storage.is_some() {
             dir.join("primary")
         } else {
             dir.to_owned()
         };
-        let db = Database::open_native_local(data, KEY).await?;
+        let db = Database::open_native_local(data, key).await?;
         let mut config = LimebaseConfig::new().with_client_token("shopping-test-only");
         config.set_databases([DatabaseConfig::primary("shop", db.clone())])?;
         let service = Limebase::open(config).await?;
         let mut router = service.router();
         if let Some(storage) = storage {
-            router = router.merge(archive::routes(db, dir, storage, mode == "reader").await?);
+            router = router.merge(archive::routes(db, dir, storage, mode == "reader", key).await?);
         }
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         println!("http://{}", listener.local_addr()?);
         axum::serve(listener, router).await?;
     } else if mode == "turso-read" {
-        let db = Backend::open("turso", dir).await?;
+        let db = Backend::open("turso", dir, key).await?;
         db.seed().await?;
         let Backend::Engine(engine) = db else {
             unreachable!("turso mode opens the engine directly")
         };
         reads::run(&engine).await?;
     } else {
-        let db = Backend::open(mode, dir).await?;
+        let db = Backend::open(mode, dir, key).await?;
         db.seed().await?;
         stage(db.clone(), SEEDED, WARMUP, mode, "warmup").await?;
         stage(db, SEEDED + WARMUP * BATCH, TIMED, mode, "timed").await?;
