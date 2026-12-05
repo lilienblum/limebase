@@ -1,0 +1,13 @@
+[workspace]
+# The signed server release supplies the common baseline for both packages.
+git_only = true
+git_tag_name = "v{{ version }}"
+
+[[package]]
+name = "limebase"
+changelog_path = "CHANGELOG.md"
+changelog_include = ["limebase-server"]
+
+[[package]]
+name = "limebase-server"
+changelog_update = false

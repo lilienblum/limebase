@@ -22,6 +22,9 @@ jobs:
       id-token: write
       attestations: write
     steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v8
         with:
           github-token: ${{ github.token }}
@@ -29,16 +32,15 @@ jobs:
           pattern: server-*
           path: dist
           merge-multiple: true
-      - name: Check the release archives
+      - name: Check the archives and package the installer
         env:
           VERSION: ${{ needs.verify.outputs.version }}
         run: |
           set -euo pipefail
-          mkdir -p checksums
           for platform in linux-x86_64-gnu linux-aarch64-gnu darwin-aarch64 darwin-x86_64; do
             test -s "dist/limebase-$VERSION-$platform.tar.gz"
           done
-          sha256sum dist/*.tar.gz > checksums/sha256sums.txt
+          sh scripts/package-installer.sh "$VERSION" dist
       - uses: jdx/packslip@85105b1b987eb6f1e7c90e8a7bb84ac204370749 # v1.11.6
         with:
           artifacts: dist/*.tar.gz
@@ -46,12 +48,15 @@ jobs:
           tag: v${{ needs.verify.outputs.version }}
           version: ${{ needs.verify.outputs.version }}
           upload: false
+      - run: |
+          test -s packslip/packslip.sigstore.json
+          cp packslip/packslip.sigstore.json dist/
       - uses: actions/upload-artifact@v7
         with:
-          name: packslip-bundle
-          path: |
-            packslip/packslip.sigstore.json
-            checksums/sha256sums.txt
+          name: signed-server-release
+          path: dist/
+          compression-level: 0
+          retention-days: 7
           if-no-files-found: error
           overwrite: true
 
@@ -64,32 +69,16 @@ jobs:
       actions: read
       contents: write
     steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
       - uses: actions/download-artifact@v8
         with:
-          github-token: ${{ github.token }}
-          run-id: ${{ needs.verify.outputs.ci-run-id }}
-          pattern: server-*
+          name: signed-server-release
           path: dist
-          merge-multiple: true
-      - uses: actions/download-artifact@v8
-        with:
-          name: packslip-bundle
-          path: signed
       - name: Tag and publish the signed server release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: v${{ needs.verify.outputs.version }}
         run: |
           set -euo pipefail
-          sha256sum dist/*.tar.gz | diff signed/checksums/sha256sums.txt -
-          cp signed/packslip/packslip.sigstore.json dist/
-          test -s dist/packslip.sigstore.json
-          sh scripts/package-installer.sh "${TAG#v}" dist
-
           refs=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$TAG")
           tag_sha=$(jq -r --arg ref "refs/tags/$TAG" '.[] | select(.ref == $ref) | .object.sha' <<< "$refs")
           if [[ -z "$tag_sha" ]]; then
