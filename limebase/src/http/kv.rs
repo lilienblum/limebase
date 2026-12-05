@@ -13,7 +13,7 @@ use serde::Deserialize;
 use tokio::sync::Mutex;
 
 use crate::{
-    Database, Transaction,
+    Database, Kv, Transaction,
     cluster::{Cluster, Route},
     kv,
 };
@@ -27,7 +27,7 @@ use super::{
 struct Store {
     database: Database,
     member: Option<Cluster>,
-    writer: Mutex<()>,
+    writer: Arc<Mutex<()>>,
     bind: Mutex<()>,
 }
 
@@ -36,7 +36,7 @@ pub(super) fn routers(database: Database, member: Option<Cluster>) -> (Router, R
     let store = Arc::new(Store {
         database,
         member,
-        writer: Mutex::new(()),
+        writer: Arc::default(),
         bind: Mutex::new(()),
     });
     let routes = |replica| {
@@ -144,9 +144,10 @@ async fn item(
             .map_err(unavailable);
     }
 
-    let _writer = store.writer.lock().await;
+    let kv = Kv::new(db, store.writer.clone());
+    let mut write = kv.begin_write().await.map_err(|e| unavailable(e.into()))?;
     if method == Method::PUT {
-        let now = kv::now_ms().map_err(unavailable)?;
+        let now = write.now_ms;
         let expires = match headers.get("x-ttl") {
             None => 0,
             Some(value) => value
@@ -163,14 +164,17 @@ async fn item(
                     )
                 })?,
         };
-        kv::put(&db, &key, body.to_vec(), expires, now)
+        write
+            .set_item_until(&key, body.to_vec(), (expires != 0).then_some(expires))
             .await
             .map_err(|e| unavailable(e.into()))?;
     } else {
-        kv::remove(&db, &key)
+        write
+            .remove_item(&key)
             .await
             .map_err(|e| unavailable(e.into()))?;
     }
+    write.commit().await.map_err(|e| unavailable(e.into()))?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 

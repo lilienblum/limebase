@@ -1623,7 +1623,6 @@ dependencies = [
  "digest-io",
  "futures-timer",
  "futures-util",
- "getrandom 0.4.3",
  "hex",
  "hmac",
  "hyper",

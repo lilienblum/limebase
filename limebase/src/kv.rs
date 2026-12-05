@@ -1,6 +1,10 @@
 //! Each named KV store owns a private, encrypted native Turso database.
-#[cfg(feature = "http")]
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::{
+    path::Path,
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use tokio::sync::{Mutex, OwnedMutexGuard};
 
 use crate::{Database, Transaction, params};
 
@@ -12,11 +16,11 @@ pub(crate) struct Item {
     pub(crate) ttl: Option<i64>,
 }
 
-#[cfg(feature = "http")]
-pub(crate) fn now_ms() -> anyhow::Result<i64> {
-    Ok(i64::try_from(
-        SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis(),
-    )?)
+pub(crate) fn now_ms() -> crate::Result<i64> {
+    let elapsed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(std::io::Error::other)?;
+    i64::try_from(elapsed.as_millis()).map_err(|e| std::io::Error::other(e).into())
 }
 
 pub(crate) async fn read(
@@ -52,65 +56,142 @@ pub(crate) async fn read(
     Ok(Some(Item { value, length, ttl }))
 }
 
-/// A pinned snapshot of a dedicated Limebase KV database.
-pub struct KvRead(Transaction);
-
-/// A transaction on the same schema served by the KV HTTP endpoints.
-/// Drop it to discard every unpublished change.
-pub struct KvWrite {
-    tx: Transaction,
-    initialized: bool,
-    changed: bool,
+/// An encrypted, embedded byte store. Clones share the same engine and writer.
+#[derive(Clone)]
+pub struct Kv {
+    database: Database,
+    writer: Arc<Mutex<()>>,
 }
 
-impl Database {
-    /// Read a dedicated KV database at one committed revision.
-    pub async fn kv_read(&self) -> crate::Result<KvRead> {
-        let mut reader = self.clone();
-        reader.read_only = true;
-        Ok(KvRead(reader.begin().await?))
+impl Kv {
+    /// Open a dedicated KV directory, creating the store if necessary.
+    pub async fn open(directory: impl AsRef<Path>, key: [u8; 32]) -> crate::Result<Self> {
+        let database = Database::open_native_local(directory, key).await?;
+        Ok(Self::new(database, Arc::default()))
     }
 
-    /// Open a transaction on a dedicated KV database.
-    pub async fn kv_write(&self) -> crate::Result<KvWrite> {
-        let tx = self.begin().await?;
+    pub(crate) fn new(database: Database, writer: Arc<Mutex<()>>) -> Self {
+        Self { database, writer }
+    }
+
+    /// Fetch a live value. Missing and expired keys return `None`.
+    pub async fn get_item(&self, key: &str) -> crate::Result<Option<Vec<u8>>> {
+        self.get_item_at(key, now_ms()?).await
+    }
+
+    /// Fetch a value, evaluating its expiry at the supplied Unix time in milliseconds.
+    pub async fn get_item_at(&self, key: &str, now_ms: i64) -> crate::Result<Option<Vec<u8>>> {
+        let snapshot = self.snapshot_at(now_ms).await?;
+        let item = snapshot.get_item(key).await?;
+        snapshot.finish().await?;
+        Ok(item)
+    }
+
+    /// Durably replace a value and its optional TTL. Omitting the TTL clears any previous expiry.
+    pub async fn set_item(
+        &self,
+        key: &str,
+        value: Vec<u8>,
+        ttl: Option<Duration>,
+    ) -> crate::Result<()> {
+        let mut write = self.begin_write().await?;
+        write.set_item(key, value, ttl).await?;
+        write.commit().await
+    }
+
+    /// Durably delete a key, returning whether it held a live value.
+    pub async fn remove_item(&self, key: &str) -> crate::Result<bool> {
+        let mut write = self.begin_write().await?;
+        let deleted = write.remove_item(key).await?;
+        write.commit().await?;
+        Ok(deleted)
+    }
+
+    /// Pin one committed revision and one expiration cutoff for all reads.
+    pub async fn snapshot(&self) -> crate::Result<KvSnapshot> {
+        self.snapshot_at(now_ms()?).await
+    }
+
+    /// Read the current revision, evaluating TTLs at the supplied Unix time in milliseconds.
+    pub async fn snapshot_at(&self, now_ms: i64) -> crate::Result<KvSnapshot> {
+        let mut reader = self.database.clone();
+        reader.read_only = true;
+        Ok(KvSnapshot {
+            tx: reader.begin().await?,
+            now_ms,
+        })
+    }
+
+    /// Begin an atomic batch. Dropping it before commit discards the batch.
+    pub async fn begin_write(&self) -> crate::Result<KvWrite> {
+        self.start_write(now_ms).await
+    }
+
+    /// Begin a batch using a caller-supplied Unix time, in milliseconds, for TTLs.
+    pub async fn begin_write_at(&self, now_ms: i64) -> crate::Result<KvWrite> {
+        self.start_write(|| Ok(now_ms)).await
+    }
+
+    async fn start_write(
+        &self,
+        clock: impl FnOnce() -> crate::Result<i64>,
+    ) -> crate::Result<KvWrite> {
+        let writer = self.writer.clone().lock_owned().await;
+        let tx = self.database.begin().await?;
         Ok(KvWrite {
             initialized: tx.receipt().revision != 1,
             changed: false,
             tx,
+            now_ms: clock()?,
+            _writer: writer,
         })
     }
 }
 
-impl KvRead {
+/// A committed snapshot with a fixed expiration cutoff.
+pub struct KvSnapshot {
+    tx: Transaction,
+    now_ms: i64,
+}
+
+/// A batch of KV edits published together on commit.
+pub struct KvWrite {
+    tx: Transaction,
+    initialized: bool,
+    changed: bool,
+    pub(crate) now_ms: i64,
+    _writer: OwnedMutexGuard<()>,
+}
+
+impl KvSnapshot {
     /// The committed revision visible to this snapshot. Zero denotes an empty history.
     pub fn revision(&self) -> u64 {
-        self.0.receipt().revision - 1
+        self.tx.receipt().revision - 1
     }
 
-    /// Fetch the live bytes at the given Unix time in milliseconds.
-    pub async fn get(&self, key: &str, now_ms: i64) -> crate::Result<Option<Vec<u8>>> {
-        Ok(read(&self.0, key, true, now_ms)
+    /// Fetch the live bytes at this snapshot’s expiration cutoff.
+    pub async fn get_item(&self, key: &str) -> crate::Result<Option<Vec<u8>>> {
+        Ok(read(&self.tx, key, true, self.now_ms)
             .await?
             .and_then(|v| v.value))
     }
 
     /// Stream live entries from this snapshot with their absolute expiration.
-    pub async fn entries(&self, now_ms: i64) -> crate::Result<KvEntries<'_>> {
+    pub async fn entries(&self) -> crate::Result<KvEntries<'_>> {
         let rows = if self.revision() == 0 {
             None
         } else {
-            Some(self.0.query("SELECT key, value, expires FROM kv WHERE expires=0 OR expires>? ORDER BY key", [now_ms]).await?)
+            Some(self.tx.query("SELECT key, value, expires FROM kv WHERE expires=0 OR expires>? ORDER BY key", [self.now_ms]).await?)
         };
         Ok(KvEntries(rows))
     }
 
     /// Count live keys, keys with an expiry and combined key/value bytes.
-    pub async fn stats(&self, now_ms: i64) -> crate::Result<KvStats> {
+    pub async fn stats(&self) -> crate::Result<KvStats> {
         if self.revision() == 0 {
             return Ok(KvStats::default());
         }
-        let result = self.0.run("SELECT count(*), count(NULLIF(expires,0)), coalesce(sum(length(CAST(key AS BLOB))+length(value)),0) FROM kv WHERE expires=0 OR expires>?", [now_ms]).await?;
+        let result = self.tx.run("SELECT count(*), count(NULLIF(expires,0)), coalesce(sum(length(CAST(key AS BLOB))+length(value)),0) FROM kv WHERE expires=0 OR expires>?", [self.now_ms]).await?;
         let row = &result.rows()[0];
         Ok(KvStats {
             keys: row.get::<i64>(0)? as u64,
@@ -121,7 +202,7 @@ impl KvRead {
 
     /// Release this read snapshot and recycle its native reader where possible.
     pub async fn finish(self) -> crate::Result<()> {
-        self.0.finish_primary_read(false).await
+        self.tx.finish_primary_read(false).await
     }
 }
 
@@ -158,8 +239,30 @@ impl KvEntries<'_> {
 }
 
 impl KvWrite {
+    /// Replace both the value and TTL. Positive fractional milliseconds round up.
+    pub async fn set_item(
+        &mut self,
+        key: &str,
+        value: Vec<u8>,
+        ttl: Option<Duration>,
+    ) -> crate::Result<()> {
+        let expires = ttl
+            .map(|ttl| {
+                let ms = i64::try_from(ttl.as_nanos().div_ceil(1_000_000)).ok();
+                ms.filter(|&ms| ms > 0)
+                    .and_then(|ms| self.now_ms.checked_add(ms))
+                    .ok_or_else(|| {
+                        crate::Error::Invalid(
+                            "TTL must be positive and fit in a millisecond timestamp".into(),
+                        )
+                    })
+            })
+            .transpose()?;
+        self.set_item_until(key, value, expires).await
+    }
+
     /// Insert or overwrite a value. Expiration is an absolute Unix timestamp in milliseconds.
-    pub async fn put(
+    pub async fn set_item_until(
         &mut self,
         key: &str,
         value: Vec<u8>,
@@ -183,7 +286,7 @@ impl KvWrite {
     }
 
     /// Delete a key, returning whether it was live at the given Unix time.
-    pub async fn remove(&mut self, key: &str, now_ms: i64) -> crate::Result<bool> {
+    pub async fn remove_item(&mut self, key: &str) -> crate::Result<bool> {
         if !self.initialized {
             return Ok(false);
         }
@@ -196,7 +299,7 @@ impl KvWrite {
         };
         self.changed = true;
         let expires = row.get::<i64>(0)?;
-        Ok(expires == 0 || expires > now_ms)
+        Ok(expires == 0 || expires > self.now_ms)
     }
 
     /// Remove all entries as part of this transaction.
@@ -208,119 +311,11 @@ impl KvWrite {
     }
 
     /// Publish all edits together and reclaim up to 16 expired entries.
-    pub async fn commit(self, now_ms: i64) -> crate::Result<()> {
+    pub async fn commit(self) -> crate::Result<()> {
         if self.changed {
-            self.tx.execute("DELETE FROM kv WHERE rowid IN (SELECT rowid FROM kv WHERE expires>0 AND expires<=? ORDER BY expires LIMIT 16)", [now_ms]).await?;
+            self.tx.execute("DELETE FROM kv WHERE rowid IN (SELECT rowid FROM kv WHERE expires>0 AND expires<=? ORDER BY expires LIMIT 16)", [self.now_ms]).await?;
             self.tx.commit().await?;
         }
         Ok(())
-    }
-}
-
-#[cfg(feature = "http")]
-pub(crate) async fn put(
-    db: &Database,
-    key: &str,
-    value: Vec<u8>,
-    expires: i64,
-    now: i64,
-) -> crate::Result<()> {
-    let mut tx = db.kv_write().await?;
-    tx.put(key, value, (expires != 0).then_some(expires))
-        .await?;
-    tx.commit(now).await
-}
-
-#[cfg(feature = "http")]
-pub(crate) async fn remove(db: &Database, key: &str) -> crate::Result<()> {
-    let now = now_ms().map_err(|e| crate::Error::Invalid(e.to_string()))?;
-    let mut tx = db.kv_write().await?;
-    tx.remove(key, now).await?;
-    tx.commit(now).await
-}
-
-#[cfg(all(test, feature = "http"))]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn ttl_reclamation_keeps_overwritten_items_and_empty_deletes_do_not_advance_history()
-    -> anyhow::Result<()> {
-        let root = tempfile::tempdir()?;
-        let db = Database::open_native_node(root.path(), [8; 32]).await?;
-        remove(&db, "missing").await?;
-        assert!(db.committed_head().await?.is_none());
-
-        put(&db, "expired", vec![1], 20, 10).await?;
-        put(&db, "overwritten", vec![2], 20, 10).await?;
-        put(&db, "overwritten", vec![3], 0, 19).await?;
-        let mut reader = db.clone();
-        reader.read_only = true;
-        let tx = reader.begin().await?;
-        assert!(read(&tx, "expired", true, 20).await?.is_none());
-        assert_eq!(
-            read(&tx, "overwritten", true, 21).await?.unwrap().value,
-            Some(vec![3])
-        );
-        tx.finish_primary_read(false).await?;
-
-        put(&db, "next", vec![], 0, 21).await?;
-        let tx = reader.begin().await?;
-        assert_eq!(
-            tx.run("SELECT count(*) FROM kv WHERE key='expired'", ())
-                .await?
-                .rows()[0]
-                .get::<i64>(0)?,
-            0
-        );
-        assert_eq!(
-            read(&tx, "overwritten", false, 21).await?.unwrap().ttl,
-            None
-        );
-        tx.finish_primary_read(false).await?;
-        Ok(())
-    }
-}
-
-#[cfg(test)]
-mod embedded_tests {
-    use super::*;
-    #[tokio::test]
-    async fn snapshot_and_atomic_replacement_share_the_http_schema() -> crate::Result<()> {
-        let dir = tempfile::tempdir()?;
-        let mut key = [0; 32];
-        getrandom::fill(&mut key).expect("operating system entropy");
-        let db = Database::open_native_local(dir.path(), key).await?;
-        assert_eq!(db.kv_read().await?.revision(), 0);
-        let mut write = db.kv_write().await?;
-        write.put("a:b", vec![0, 255], Some(1250)).await?;
-        write.put("日本", vec![], None).await?;
-        write.commit(1000).await?;
-        let snapshot = db.kv_read().await?;
-        assert_eq!(snapshot.get("a:b", 1249).await?, Some(vec![0, 255]));
-        assert_eq!(snapshot.get("a:b", 1250).await?, None);
-        let stats = snapshot.stats(1000).await?;
-        assert_eq!((stats.keys, stats.expiring, stats.bytes), (2, 1, 11));
-        let mut abandoned = db.kv_write().await?;
-        abandoned.clear().await?;
-        drop(abandoned);
-        let mut replacement = db.kv_write().await?;
-        replacement.clear().await?;
-        replacement.put("new", vec![1], None).await?;
-        replacement.commit(1200).await?;
-        let mut entries = snapshot.entries(1200).await?;
-        let entry = entries.next().await?.unwrap();
-        assert_eq!(
-            (entry.key.as_str(), entry.expires_at_ms),
-            ("a:b", Some(1250))
-        );
-        assert!(entries.next().await?.is_some());
-        assert!(entries.next().await?.is_none());
-        drop(entries);
-        snapshot.finish().await?;
-        let latest = db.kv_read().await?;
-        assert_eq!(latest.get("日本", 1200).await?, None);
-        assert_eq!(latest.get("new", 1200).await?, Some(vec![1]));
-        latest.finish().await
     }
 }

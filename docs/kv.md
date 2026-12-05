@@ -19,15 +19,16 @@ Check backup and replication progress with `limebase status --kv <name> --url <s
 
 ## Embed KV in Rust
 
-Open a dedicated native database directory and reuse its handle. A write transaction can update several keys atomically. The optional expiry and the clock supplied to reads and commits are Unix timestamps in milliseconds. A read snapshot can stream live entries and their original expiration timestamps while newer writes commit.
+Open a dedicated directory with `limebase::Kv`. Clone the handle to share the store between tasks. Each successful write is committed locally.
 
 ```rust
-let db = limebase::Database::open_native_local(directory, encryption_key).await?;
-let mut write = db.kv_write().await?;
-write.put("session:42", b"active".to_vec(), Some(now_ms + 250)).await?;
-write.commit(now_ms).await?;
+use std::time::Duration;
+use limebase::Kv;
 
-let snapshot = db.kv_read().await?;
-let value = snapshot.get("session:42", now_ms).await?;
-snapshot.finish().await?;
+let kv = Kv::open(directory, encryption_key).await?;
+kv.set_item("session:42", b"active".to_vec(), Some(Duration::from_millis(250))).await?;
+let value = kv.get_item("session:42").await?;
+let removed = kv.remove_item("session:42").await?;
 ```
+
+For a consistent export, `kv.snapshot()` pins both the committed revision and the time used to evaluate expiry. Its `entries()` cursor returns live keys with their original expiration timestamps. For an atomic import, use `kv.begin_write()`, call `set_item_until` with the absolute Unix expiration in milliseconds, then call `commit()`. Dropping an uncommitted batch discards its changes.
