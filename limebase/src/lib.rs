@@ -34,8 +34,10 @@ pub use cluster::ClusterConfig;
 pub mod http;
 #[cfg(all(feature = "http", not(target_arch = "wasm32")))]
 pub use http::{DatabaseConfig, Limebase, LimebaseConfig};
-#[cfg(all(feature = "http", not(target_arch = "wasm32")))]
-mod kv;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod kv;
+#[cfg(not(target_arch = "wasm32"))]
+pub use kv::Kv;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod sql;
 

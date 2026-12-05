@@ -1,4 +1,6 @@
 #[cfg(not(target_arch = "wasm32"))]
+mod kv;
+#[cfg(not(target_arch = "wasm32"))]
 mod paged;
 mod recovery;
 #[cfg(feature = "s3")]

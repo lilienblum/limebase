@@ -70,6 +70,33 @@ async fn parked_concurrent_writer_pins_its_snapshot_without_delaying_other_commi
 }
 
 #[tokio::test]
+async fn kv_live_reads_evaluate_expiry_after_snapshot_admission() -> anyhow::Result<()> {
+    let dir = tempdir()?;
+    let db = Database::open_native_local(dir.path(), KEY).await?;
+    let kv = crate::Kv::new(db.clone(), Arc::default());
+    let expires = crate::kv::now_ms()? + 100;
+    let mut write = kv.begin_write_at(0).await?;
+    write
+        .set_item_until("session", vec![1], Some(expires))
+        .await?;
+    write.commit().await?;
+
+    let gate = db.native_primary.as_ref().unwrap().state.write().await;
+    let mut read = Box::pin(kv.get_item("session"));
+    let mut snapshot = Box::pin(kv.snapshot());
+    assert!(futures_util::poll!(&mut read).is_pending());
+    assert!(futures_util::poll!(&mut snapshot).is_pending());
+    let remaining = (expires - crate::kv::now_ms()?).max(0) as u64;
+    tokio::time::sleep(Duration::from_millis(remaining + 1)).await;
+    drop(gate);
+    let (value, pinned) = tokio::join!(read, snapshot);
+    assert_eq!(value?, None);
+    assert_eq!(pinned?.get_item("session").await?, None);
+    assert_eq!(kv.get_item_at("session", expires - 1).await?, Some(vec![1]));
+    Ok(())
+}
+
+#[tokio::test]
 async fn canceling_a_waiting_admission_leaves_checkpoint_and_writes_available() -> anyhow::Result<()>
 {
     let dir = tempdir()?;

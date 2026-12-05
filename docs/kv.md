@@ -16,3 +16,19 @@ PUT commits the value and its absolute expiration together. Omitting `x-ttl` cle
 Use `/kv/<name>-replica/<key>` for GET or HEAD at the node’s installed revision. A lagging replica may still hold an older value. PUT and DELETE on this URL return HTTP 405. Requests on the primary URL received by a follower are forwarded to the configured primary.
 
 Check backup and replication progress with `limebase status --kv <name> --url <server-url>`. Force and wait for backup with `limebase backup --kv <name> --url <server-url>`. After fencing the writer, use `limebase recover --kv <name> --dir <new-writer-dir>` to recover a lost disk from the archive or a stopped replica. [Storage and recovery](storage-format.md#commits-and-recovery)
+
+## Embed KV in Rust
+
+Open a dedicated directory with `limebase::Kv`. Clone the handle to share the store between tasks. Each successful write is committed locally.
+
+```rust
+use std::time::Duration;
+use limebase::Kv;
+
+let kv = Kv::open(directory, encryption_key).await?;
+kv.set_item("session:42", b"active".to_vec(), Some(Duration::from_millis(250))).await?;
+let value = kv.get_item("session:42").await?;
+let removed = kv.remove_item("session:42").await?;
+```
+
+For a consistent export, `kv.snapshot()` pins both the committed revision and the time used to evaluate expiry. Its `entries()` cursor returns live keys with their original expiration timestamps. For an atomic import, use `kv.begin_write()`, call `set_item_until` with the absolute Unix expiration in milliseconds, then call `commit()`. Dropping an uncommitted batch discards its changes.
