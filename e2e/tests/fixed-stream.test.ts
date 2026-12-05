@@ -137,7 +137,10 @@ describe("Replication streams", () => {
         const [writerUrl, replicaUrl] = nodeAddresses(2, "main");
         const room = await clusterWorkspace("group-restart", ["main"], env);
         let hold = false;
-        const relay = await streamRelay(writerUrl, { holdStream: () => hold });
+        const relay = await streamRelay(writerUrl, {
+          holdStream: () => hold,
+          storageEndpoint: archive.endpoint,
+        });
         onTestFinished(() => relay.close());
         const writer = await room.startNode(writerUrl);
         const startReplica = () =>

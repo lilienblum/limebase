@@ -144,13 +144,14 @@ pub(super) async fn routes(
     dir: &Path,
     storage: &str,
     live_reader: bool,
+    key: [u8; 32],
 ) -> Result<Router> {
     let prefix = Key::from(uuid::Uuid::new_v4().to_string());
     let (archive, store): (_, Arc<dyn ObjectStore>) = match storage {
         "local" => {
             let store = Arc::new(open_local_store(dir.join("archive"))?);
             (
-                Database::new_local(store.clone(), prefix.clone(), super::KEY),
+                Database::new_local(store.clone(), prefix.clone(), key),
                 store,
             )
         }
@@ -174,10 +175,7 @@ pub(super) async fn routes(
                     )?)
                     .build()?,
             );
-            (
-                Database::new(store.clone(), prefix.clone(), super::KEY),
-                store,
-            )
+            (Database::new(store.clone(), prefix.clone(), key), store)
         }
         _ => return Err(anyhow!("unknown archive backend {storage}")),
     };

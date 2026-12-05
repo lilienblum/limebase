@@ -16,11 +16,18 @@ type RequestInfo = {
 // Hold either a request before RustFS receives it, or a successful reply before
 // the CLI receives it. Both windows are deterministic even on a fast machine.
 async function transferProxy(endpoint: string) {
+  const destination = new URL(endpoint);
+  if (destination.protocol !== "http:")
+    throw new Error("expected an HTTP transfer destination");
   const seen: RequestInfo[] = [];
   let pause:
     ((event: RequestInfo, after: boolean) => Promise<boolean>) | undefined;
   const proxy = createServer(async (req, res) => {
-    const url = new URL(req.url!, endpoint);
+    const url = URL.parse(req.url ?? "", destination);
+    if (!url || url.origin !== destination.origin) {
+      res.writeHead(403).end();
+      return;
+    }
     const event = {
       method: req.method!,
       path: url.pathname,
@@ -31,8 +38,13 @@ async function transferProxy(endpoint: string) {
       return;
     }
     const upstream = request(
-      url,
-      { method: req.method, headers: req.headers },
+      {
+        hostname: destination.hostname,
+        port: destination.port,
+        path: url.pathname + url.search,
+        method: req.method,
+        headers: req.headers,
+      },
       async (reply) => {
         const status = reply.statusCode!;
         if (status >= 200 && status < 300 && (await pause?.(event, true))) {

@@ -370,10 +370,11 @@ impl Batch {
     // the full Hrana interpreter before the caller can observe a result.
     pub(super) fn groupable_commit(&self) -> Option<usize> {
         let steps = &self.0.steps;
-        if !(3..=64).contains(&steps.len()) || steps[0].condition.is_some() {
+        const MAX_GROUP_STEPS: usize = 64;
+        if !(3..=MAX_GROUP_STEPS).contains(&steps.len()) || steps[0].condition.is_some() {
             return None;
         }
-        let mut outcomes = Vec::with_capacity(steps.len());
+        let mut outcomes = [None; MAX_GROUP_STEPS];
         let mut commit = None;
         for (i, step) in steps.iter().enumerate() {
             let stmt = &step.stmt;
@@ -384,7 +385,7 @@ impl Batch {
             let enabled = step
                 .condition
                 .as_ref()
-                .is_none_or(|c| condition(c, &outcomes, i == 0 || commit.is_some()));
+                .is_none_or(|c| condition(c, &outcomes[..i], i == 0 || commit.is_some()));
             match cmd {
                 Cmd::Stmt(Stmt::Begin {
                     typ: Some(TransactionType::Immediate | TransactionType::Exclusive),
@@ -413,7 +414,7 @@ impl Batch {
                     && stmt.named_args.is_empty() => {}
                 _ => return None,
             }
-            outcomes.push(enabled.then_some(true));
+            outcomes[i] = enabled.then_some(true);
         }
         commit
     }

@@ -241,7 +241,7 @@ impl Batch {
 
     fn steps(self, admission: BatchAdmission<'_>) -> BatchSteps<'_> {
         BatchSteps {
-            outcomes: Vec::with_capacity(self.0.steps.len()),
+            outcomes: Vec::new(),
             steps: self.0.steps.into_iter().enumerate(),
             admission,
         }

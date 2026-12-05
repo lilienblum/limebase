@@ -20,15 +20,25 @@ export async function streamRelay(
     ) => void | Promise<void>;
     dropResponse?: (path: string, status: number) => boolean;
     holdStream?: () => boolean;
+    storageEndpoint?: string;
   } = {},
 ) {
-  const writerOrigin = new URL(origin).origin;
+  const writerEndpoint = new URL(origin);
+  const endpoints = [writerEndpoint];
+  if (hooks.storageEndpoint) endpoints.push(new URL(hooks.storageEndpoint));
+  if (endpoints.some((endpoint) => endpoint.protocol !== "http:"))
+    throw new Error("expected HTTP relay destinations");
   const agent = new Agent({ keepAlive: true, maxSockets: 512 });
   const streams = new Map<IncomingMessage, ServerResponse>();
   const cursors: (Receipt | null)[] = [];
   const proxy = createServer(async (incoming, outgoing) => {
-    const target = new URL(incoming.url!, writerOrigin);
-    const writer = target.origin === writerOrigin;
+    const target = URL.parse(incoming.url ?? "", writerEndpoint);
+    const endpoint = endpoints.find(({ origin }) => origin === target?.origin);
+    if (!target || !endpoint) {
+      outgoing.writeHead(403).end();
+      return;
+    }
+    const writer = endpoint === writerEndpoint;
     const path = target.pathname;
     try {
       if (writer) await hooks.beforeForward?.(path, incoming.headers);
@@ -37,7 +47,10 @@ export async function streamRelay(
       return;
     }
     let cursor: Receipt | null = null;
-    const upstream = request(target, {
+    const upstream = request({
+      hostname: endpoint.hostname,
+      port: endpoint.port,
+      path: path + target.search,
       method: incoming.method,
       headers: incoming.headers,
       agent,

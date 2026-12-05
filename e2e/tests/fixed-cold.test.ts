@@ -284,16 +284,6 @@ describe("Cold replica reads", () => {
         const [writerUrl, replicaUrl] = nodeAddresses(2, "main");
         const room = await clusterWorkspace("cold-proxy", ["main"], env);
         let forwardedReads = 0;
-        const relay = await streamRelay(writerUrl, {
-          beforeForward(path) {
-            if (path.endsWith("/stream")) throw new Error("stream unavailable");
-            if (path.startsWith("/sql/main-replica/")) forwardedReads++;
-          },
-        });
-        onTestFinished(() => relay.close());
-        const writer = await room.startNode(writerUrl);
-        await eventually(() => execute(writer.url, "SELECT 1"));
-        const catalog = await execute(writer.url, createCatalog);
         const unavailable = Bun.serve({
           hostname: "127.0.0.1",
           port: 0,
@@ -303,6 +293,17 @@ describe("Cold replica reads", () => {
           },
         });
         onTestFinished(() => unavailable.stop(true));
+        const relay = await streamRelay(writerUrl, {
+          storageEndpoint: unavailable.url.origin,
+          beforeForward(path) {
+            if (path.endsWith("/stream")) throw new Error("stream unavailable");
+            if (path.startsWith("/sql/main-replica/")) forwardedReads++;
+          },
+        });
+        onTestFinished(() => relay.close());
+        const writer = await room.startNode(writerUrl);
+        await eventually(() => execute(writer.url, "SELECT 1"));
+        const catalog = await execute(writer.url, createCatalog);
         const replica = await room.startNode(replicaUrl, {
           writerUrl: writer.url,
           env: {
