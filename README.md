@@ -2,7 +2,7 @@
 
 # Limebase
 
-Limebase is a self-hosted SQL database built on top of [Turso](https://turso.com). Each database has a single primary that commits writes to a persistent volume. Read replicas follow the primary, while Limebase continuously backs up committed history to your S3-compatible bucket.
+Limebase is a self-hosted SQL database built on top of [Turso](https://github.com/tursodatabase/turso). Each database has a single primary that commits writes to a persistent volume. Read replicas follow the primary, while Limebase continuously backs up committed history to your S3-compatible bucket.
 
 ## Goals
 
