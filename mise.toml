@@ -5,6 +5,10 @@ hk = "2.15.0"
 sqlite = "3.55.0"
 rust = { version = "1.100.1", profile = "minimal", components = "rustfmt,clippy" }
 
+[plugins]
+# Build SQLite from upstream source so the pin does not depend on Conda's release schedule.
+sqlite = "https://github.com/mise-plugins/mise-sqlite.git#d20ab234c85569738df889148b42d19941dab02c"
+
 [tasks.test]
 description = "Run formatting, lint, type, and test checks, including RustFS"
 run = [
