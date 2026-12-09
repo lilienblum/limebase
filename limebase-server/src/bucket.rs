@@ -56,10 +56,8 @@ pub(super) fn from_env() -> Result<Backend> {
         .with_disable_bulk_delete(true)
         .with_bucket_name(&bucket)
         .with_region(&region);
-    let mut address_endpoint = String::new();
     if let Some(url) = endpoint {
-        address_endpoint = url.as_str().trim_end_matches('/').to_owned();
-        builder = builder.with_endpoint(&address_endpoint);
+        builder = builder.with_endpoint(url.as_str().trim_end_matches('/'));
     }
     for (name, key) in [
         (
@@ -118,11 +116,7 @@ pub(super) fn from_env() -> Result<Backend> {
             "set both LIMEBASE_STORAGE_ACCESS_KEY_ID and LIMEBASE_STORAGE_SECRET_ACCESS_KEY to use explicit credentials"
         ),
     }
-    let virtual_host = builder
-        .get_config_value(&Key::VirtualHostedStyleRequest)
-        .unwrap_or_else(|| "false".into());
     Ok(Backend::Bucket {
         store: Arc::new(builder.build()?),
-        address: [bucket, address_endpoint, region, virtual_host],
     })
 }

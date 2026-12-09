@@ -586,3 +586,42 @@ async fn inline_tail_confirms_one_object_and_large_tail_requires_verified_extern
     assert_eq!(row.get::<i64>(0)?, 8192 + 524288);
     Ok(())
 }
+
+#[tokio::test]
+async fn import_native_snapshot_restores_a_directory_into_an_empty_archive() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let source = Database::open_native_local(root.path().join("prod"), KEY).await?;
+    source.execute("CREATE TABLE notes(body TEXT)", ()).await?;
+    source
+        .execute("INSERT INTO notes VALUES('kept')", ())
+        .await?;
+    let snapshot = root.path().join("snapshot");
+    std::fs::create_dir(&snapshot)?;
+    let dumped = source.dump_native_snapshot(&snapshot).await?;
+    let readable = Database::open_native_local(&snapshot, KEY).await?;
+    assert_eq!(readable.latest_receipt().await?, Some(dumped));
+
+    let destination = Database::new(Arc::new(InMemory::new()), "dev".into(), KEY);
+    let disk = root.path().join("dev-disk");
+    let receipt =
+        crate::cluster::Cluster::import_native_snapshot(&destination, None, &disk, &snapshot)
+            .await?;
+    assert_eq!(receipt, dumped);
+
+    let clone = Database::open_native_local(disk.join("data"), KEY).await?;
+    let mut rows = clone.query("SELECT body FROM notes", ()).await?;
+    assert_eq!(rows.next().await?.unwrap().get::<String>(0)?, "kept");
+    assert_eq!(clone.latest_receipt().await?, Some(receipt));
+
+    assert!(
+        crate::cluster::Cluster::import_native_snapshot(
+            &destination,
+            None,
+            &disk.join("second"),
+            &snapshot,
+        )
+        .await
+        .is_err()
+    );
+    Ok(())
+}

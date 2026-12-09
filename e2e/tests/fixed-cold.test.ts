@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { rm } from "node:fs/promises";
 import { join, dirname } from "node:path";
-import { Database as SQLite } from "bun:sqlite";
+
 import { describe, onTestFinished, test } from "bun:test";
 
 import { execute, nodeAddresses } from "../helpers/cluster-scenarios";
@@ -372,17 +372,16 @@ describe("Cold replica reads", () => {
           "SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE '__turso_%' ORDER BY name";
         const queried = await cli("query", schema);
         assert.deepEqual(JSON.parse(queried.text()).rows, [["anchor"]]);
-        const file = join(dirname(pair.writerDisk), "confirmed.sqlite");
+        const file = join(dirname(pair.writerDisk), "confirmed-snapshot");
         await cli("dump", file);
-        const dump = new SQLite(file, { readonly: true });
-        try {
-          assert.deepEqual(dump.query(schema).values(), [["anchor"]]);
-          assert.deepEqual(dump.query("PRAGMA integrity_check").values(), [
-            ["ok"],
-          ]);
-        } finally {
-          dump.close();
-        }
+        const restored = join(dirname(pair.writerDisk), "confirmed-restored");
+        const local = (...args: string[]) =>
+          Bun.$`${binary} ${args} --dir ${restored} --database main`
+            .env({ ...gate.env, LIMEBASE_ENCRYPTION_KEY: encryptionKey })
+            .quiet();
+        await local("import", file);
+        const dumped = await local("query", schema);
+        assert.deepEqual(JSON.parse(dumped.text()).rows, [["anchor"]]);
         gate.block();
         assert.notEqual((await pair.recoverArchive().nothrow()).exitCode, 0);
         assert(gate.counts.blocked > 0);

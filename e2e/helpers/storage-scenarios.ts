@@ -1,7 +1,6 @@
 import { expect, onTestFinished } from "bun:test";
 import type { S3Client } from "@aws-sdk/client-s3";
 import { repo } from "./fixtures";
-import { verifySqliteTransfer } from "./sqlite-transfer";
 import type { storageScope } from "./storage";
 
 type Fixture = {
@@ -87,11 +86,6 @@ async function verifyStorageRecovery(fixture: Fixture) {
 }
 
 export const storageCases = [
-  {
-    name: "SQLite import, direct SQL, and standalone dump preserve the committed database",
-    run: verifySqliteTransfer,
-    timeout: 120_000,
-  },
   {
     name: "embedded members use only the host's database and peer settings",
     run: verifyEmbeddedStorage,

@@ -341,6 +341,7 @@ impl PagedFile {
 
     /// Assemble a bounded dump chunk, including SQLite pages larger than a patch page.
     /// Keep streamed bytes out of MemoryIO.
+    #[cfg(test)]
     pub(crate) async fn export_chunk(
         &self,
         image: &WorkingImage,
@@ -395,6 +396,7 @@ impl PagedFile {
     // Coalesce adjacent pages from an immutable object. A checkpoint GET can
     // start before the first requested page and end after the last so that each
     // complete 64 KiB block is verifiable even beside a patched or truncated page.
+    #[cfg(test)]
     async fn export_contiguous(&self, index: u64, end: u64) -> Result<Option<bytes::Bytes>> {
         let mut ranges: Vec<SourceRange> = Vec::new();
         let mut length = 0usize;

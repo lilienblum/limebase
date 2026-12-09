@@ -1,0 +1,138 @@
+import { describe, expect, test } from "bun:test";
+import { Database as SQLite } from "bun:sqlite";
+import { join } from "node:path";
+import { execute } from "../helpers/cluster-scenarios";
+import {
+  binary,
+  buildTestServer,
+  encryptionKey,
+  workspace,
+} from "../helpers/fixtures";
+import { tursodbBinary } from "../helpers/tursodb";
+
+const env = { ...Bun.env, LIMEBASE_ENCRYPTION_KEY: encryptionKey };
+
+describe("database transfer", () => {
+  buildTestServer();
+
+  test("dump and import clone a point-in-time native database", async () => {
+    const { root, start } = await workspace("native-snapshot", null);
+    const prod = join(root, "prod");
+    const dev = join(root, "dev");
+    const server = await start(["--dir", prod]);
+    await execute(server.url, "CREATE TABLE notes(body TEXT)");
+    await execute(server.url, "INSERT INTO notes VALUES ('one')");
+    await server.stop();
+
+    const snapshot = join(root, "snapshot");
+    const cli = (...args: string[]) =>
+      Bun.$`${binary} ${args}`.env(env).quiet();
+    await cli("dump", "--database", "main", "--dir", prod, snapshot);
+
+    // A write after the dump must not reach the snapshot.
+    const writer = await start(["--dir", prod]);
+    await execute(writer.url, "INSERT INTO notes VALUES ('after snapshot')");
+    await writer.stop();
+
+    const tursodb = await tursodbBinary();
+    const hexkey = Buffer.from(encryptionKey, "base64").toString("hex");
+    const opened =
+      await Bun.$`${tursodb} --experimental-encryption "file:${snapshot}/main.db?cipher=aes256gcm&hexkey=${hexkey}" "SELECT body FROM notes ORDER BY rowid"`.quiet();
+    expect(opened.text()).toContain("one");
+    expect(opened.text()).not.toContain("after snapshot");
+
+    await cli("import", "--database", "main", "--dir", dev, snapshot);
+    const retry =
+      await Bun.$`${binary} import --database main --dir ${dev} ${snapshot}`
+        .env(env)
+        .quiet()
+        .nothrow();
+    expect(retry.exitCode).not.toBe(0);
+    expect(retry.stderr.toString()).toContain("empty destination database");
+
+    const { url } = await start(["--dir", dev]);
+    expect(
+      (await execute(url, "SELECT body FROM notes ORDER BY rowid")).result.rows,
+    ).toEqual([[{ type: "text", value: "one" }]]);
+
+    // The clone is writable and independent of the source.
+    await execute(url, "INSERT INTO notes VALUES ('dev only')");
+    expect(
+      (await execute(url, "SELECT body FROM notes ORDER BY rowid")).result.rows,
+    ).toEqual([
+      [{ type: "text", value: "one" }],
+      [{ type: "text", value: "dev only" }],
+    ]);
+  }, 60_000);
+
+  test("import copies a SQLite database file", async () => {
+    const { root, start } = await workspace("sqlite-import", null);
+    const source = join(root, "source.sqlite");
+    const db = new SQLite(source, { create: true });
+    try {
+      db.exec(`
+        PRAGMA journal_mode=WAL;
+        CREATE TABLE ids(id INTEGER PRIMARY KEY AUTOINCREMENT, v TEXT);
+        CREATE TABLE plain(a TEXT);
+        INSERT INTO ids(v) VALUES ('one'), ('two'), ('removed');
+        DELETE FROM ids WHERE id=3;
+        INSERT INTO plain VALUES ('x');
+        CREATE INDEX by_v ON ids(v);
+        CREATE VIEW labels AS SELECT id, v FROM ids;
+        CREATE TRIGGER log_plain AFTER INSERT ON plain
+          BEGIN INSERT INTO ids(v) VALUES(new.a); END;
+      `);
+    } finally {
+      db.close();
+    }
+
+    const node = join(root, "node");
+    await Bun.$`${binary} import ${source} --dir ${node}`.env(env).quiet();
+
+    const { url } = await start(["--dir", node]);
+    expect(
+      (await execute(url, "SELECT id, v FROM ids ORDER BY id")).result.rows,
+    ).toEqual([
+      [
+        { type: "integer", value: "1" },
+        { type: "text", value: "one" },
+      ],
+      [
+        { type: "integer", value: "2" },
+        { type: "text", value: "two" },
+      ],
+    ]);
+    expect(
+      (await execute(url, "SELECT * FROM labels ORDER BY id")).result.rows,
+    ).toEqual([
+      [
+        { type: "integer", value: "1" },
+        { type: "text", value: "one" },
+      ],
+      [
+        { type: "integer", value: "2" },
+        { type: "text", value: "two" },
+      ],
+    ]);
+    expect(
+      (await execute(url, "SELECT name FROM sqlite_schema WHERE name='by_v'"))
+        .result.rows,
+    ).toEqual([[{ type: "text", value: "by_v" }]]);
+
+    // The deleted row leaves the sequence at 3, so the next id is 4.
+    expect(
+      (await execute(url, "INSERT INTO ids(v) VALUES('three') RETURNING id"))
+        .result.rows,
+    ).toEqual([[{ type: "integer", value: "4" }]]);
+    // The trigger was installed after the copy and now fires.
+    await execute(url, "INSERT INTO plain VALUES('triggered')");
+    expect((await execute(url, "SELECT max(id) FROM ids")).result.rows).toEqual(
+      [[{ type: "integer", value: "5" }]],
+    );
+    // Writes after the import stick.
+    await execute(url, "UPDATE ids SET v='updated' WHERE id=1");
+    expect(
+      (await execute(url, "SELECT v FROM ids WHERE id=1")).result.rows,
+    ).toEqual([[{ type: "text", value: "updated" }]]);
+  }, 60_000);
+});

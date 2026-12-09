@@ -56,15 +56,17 @@ enum Command {
         #[cfg_attr(feature = "s3", arg(conflicts_with = "bucket"))]
         url: Option<reqwest::Url>,
     },
-    /// Save one committed snapshot to a new plaintext SQLite file. Rerun to resume.
+    /// Write a native snapshot directory that the Turso shell can open.
     #[cfg_attr(feature = "s3", command(group(clap::ArgGroup::new("storage-source").args(["dir", "bucket"]))))]
     Dump {
+        /// Snapshot directory.
         file: PathBuf,
         #[command(flatten)]
         target: DatabaseTarget,
     },
-    /// Initialize an empty Limebase database from a local SQLite file. Rerun to resume.
+    /// Restore a native snapshot directory or import a SQLite database file.
     Import {
+        /// Native snapshot directory or SQLite database file.
         file: PathBuf,
         #[command(flatten)]
         target: DatabaseTarget,
@@ -449,7 +451,6 @@ enum Backend {
     #[cfg(feature = "s3")]
     Bucket {
         store: Arc<object_store::aws::AmazonS3>,
-        address: [String; 4],
     },
 }
 

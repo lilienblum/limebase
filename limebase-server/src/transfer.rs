@@ -1,12 +1,11 @@
-//! Bind a resumable SQLite file operation to the CLI's configured storage.
+//! Native snapshot exchange for the CLI.
 use crate::{Backend, Connection, DatabaseTarget};
-use anyhow::{Context, Result};
-use hmac::{Hmac, KeyInit, Mac};
-use sha2::Sha256;
+use anyhow::{Context, Result, bail, ensure};
+use limebase::Database;
+use std::fs;
 use std::path::{Path, PathBuf};
 
-// Canonicalize the parent only. A resume must work before the output appears
-// and after a snapshotted input has been moved away.
+// Canonicalize the parent only. A snapshot must work before the output appears.
 fn transfer_path(path: &Path) -> Result<PathBuf> {
     let parent = path
         .parent()
@@ -14,7 +13,7 @@ fn transfer_path(path: &Path) -> Result<PathBuf> {
         .unwrap_or(Path::new("."));
     Ok(parent
         .canonicalize()?
-        .join(path.file_name().context("expected a SQLite file path")?))
+        .join(path.file_name().context("expected a snapshot directory")?))
 }
 
 impl Connection {
@@ -25,86 +24,120 @@ impl Connection {
             Backend::Bucket { .. } => target.archive_path(),
         }
     }
-
-    // Bind local state to the actual target without persisting credentials.
-    fn transfer_id(
-        &self,
-        operation: &str,
-        file: &Path,
-        prefix: &object_store::path::Path,
-    ) -> Result<[u8; 32]> {
-        let mut mac = Hmac::<Sha256>::new_from_slice(&self.key).expect("32-byte key");
-        let mut field = |value: &[u8]| {
-            mac.update(&(value.len() as u64).to_be_bytes());
-            mac.update(value);
-        };
-        field(b"limebase/cli-transfer/v1");
-        field(operation.as_bytes());
-        field(file.as_os_str().as_encoded_bytes());
-        field(prefix.as_ref().as_bytes());
-        match &self.backend {
-            Backend::Local(store) => {
-                field(b"local");
-                field(
-                    store
-                        .path_to_filesystem(&prefix.clone().join("data"))?
-                        .as_os_str()
-                        .as_encoded_bytes(),
-                );
-            }
-            #[cfg(feature = "s3")]
-            Backend::Bucket { address, .. } => {
-                field(b"s3");
-                for part in address {
-                    field(part.as_bytes());
-                }
-            }
-        }
-        Ok(mac.finalize().into_bytes().into())
-    }
 }
 
 pub(super) async fn dump(path: &Path, target: DatabaseTarget) -> Result<()> {
     let path = transfer_path(path)?;
-    let connection = target.connect()?;
-    let prefix = connection.transfer_target(&target)?;
-    let id = connection.transfer_id("dump", &path, &prefix)?;
-    #[cfg(feature = "s3")]
-    let staging;
-    let db = match &connection.backend {
-        Backend::Local(_) => connection.database(prefix, Some(&target.name())).await?,
-        #[cfg(feature = "s3")]
-        Backend::Bucket { .. } => {
-            staging = tempfile::tempdir()?;
-            connection
-                .open(prefix)
-                .restore_native_local(&staging.path().join("snapshot"))
-                .await?
+    match fs::create_dir(&path) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            bail!("destination already exists: {}", path.display());
         }
-    };
-    match db.dump_sqlite_file(&path, &id).await? {
-        Some(receipt) => eprintln!("Dumped revision {} to {}", receipt.revision, path.display()),
-        None => eprintln!("Dump already completed at {}", path.display()),
+        Err(err) => return Err(err.into()),
     }
-    Ok(())
+    let written: Result<limebase::Receipt> = async {
+        let connection = target.connect()?;
+        let prefix = connection.transfer_target(&target)?;
+        #[cfg(feature = "s3")]
+        let staging;
+        let db = match &connection.backend {
+            Backend::Local(_) => connection.database(prefix, Some(&target.name())).await?,
+            #[cfg(feature = "s3")]
+            Backend::Bucket { .. } => {
+                staging = tempfile::tempdir()?;
+                connection
+                    .open(prefix)
+                    .restore_native_local(&staging.path().join("snapshot"))
+                    .await?
+            }
+        };
+        db.dump_native_snapshot(&path)
+            .await
+            .map_err(anyhow::Error::from)
+    }
+    .await;
+    match written {
+        Ok(receipt) => {
+            eprintln!("Dumped revision {} to {}", receipt.revision, path.display());
+            Ok(())
+        }
+        Err(err) => {
+            let _ = fs::remove_dir_all(&path);
+            Err(err)
+        }
+    }
 }
 
 pub(super) async fn import(path: &Path, target: DatabaseTarget) -> Result<()> {
     let path = transfer_path(path)?;
+    if path.is_dir() {
+        return import_native(path, target).await;
+    }
+    import_sqlite(path, target).await
+}
+
+async fn import_native(path: PathBuf, target: DatabaseTarget) -> Result<()> {
     let connection = target.connect()?;
     let prefix = connection.transfer_target(&target)?;
-    let id = connection.transfer_id("import", &path, &prefix)?;
     let receipt = match &connection.backend {
-        Backend::Local(_) => {
-            let db = connection.database(prefix, Some(&target.name())).await?;
-            db.import_sqlite_file(&path, &id, None).await?
+        Backend::Local(store) => {
+            let directory = store.path_to_filesystem(&prefix)?;
+            fs::create_dir_all(&directory)?;
+            let data = directory.join("data");
+            ensure!(
+                !data.try_exists()?,
+                "import requires an empty destination database"
+            );
+            fs::create_dir(&data)?;
+            if let Err(error) = Database::copy_native_snapshot(&path, &data) {
+                let _ = fs::remove_dir_all(&data);
+                return Err(error.into());
+            }
+            let db = Database::open_native_local(&data, connection.key).await?;
+            db.latest_receipt()
+                .await?
+                .context("native snapshot has no committed revision")?
         }
         #[cfg(feature = "s3")]
         Backend::Bucket { .. } => {
             use limebase::cluster::Cluster;
             let root = target.dir.as_deref().unwrap_or(Path::new("replica"));
-            let name = Some(&target.name());
-            Cluster::import_sqlite_archive(&connection.open(prefix), name, root, &path, &id).await?
+            Cluster::import_native_snapshot(
+                &connection.open(prefix),
+                Some(&target.name()),
+                root,
+                &path,
+            )
+            .await?
+        }
+    };
+    eprintln!(
+        "Imported {} at revision {}",
+        path.display(),
+        receipt.revision
+    );
+    Ok(())
+}
+
+async fn import_sqlite(path: PathBuf, target: DatabaseTarget) -> Result<()> {
+    let connection = target.connect()?;
+    let prefix = connection.transfer_target(&target)?;
+    let receipt = match &connection.backend {
+        Backend::Local(_) => {
+            let db = connection.database(prefix, Some(&target.name())).await?;
+            db.import_sqlite_file(&path).await?
+        }
+        #[cfg(feature = "s3")]
+        Backend::Bucket { .. } => {
+            use limebase::cluster::Cluster;
+            let root = target.dir.as_deref().unwrap_or(Path::new("replica"));
+            Cluster::import_sqlite_archive(
+                &connection.open(prefix),
+                Some(&target.name()),
+                root,
+                &path,
+            )
+            .await?
         }
     };
     eprintln!(
