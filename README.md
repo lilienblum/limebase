@@ -166,6 +166,35 @@ let service = Limebase::open(config).await?;
 let app: axum::Router = axum::Router::new().nest("/db", service.router());
 ```
 
+## FAQ
+
+**Does a write wait for the bucket?**
+No. The primary acknowledges a write after the local device flush, so normal SQL latency does not include object storage. A background worker uploads the committed log and publishes a signed confirmation. During a bucket outage the primary keeps writing and the worker retries. Writes newer than the last confirmed backup and any surviving replica can be lost if the primary disk also fails. Run `limebase backup` (or `Cluster::backup()` in Rust) to wait for a confirmation covering the current committed position; it times out after 120 seconds, and the archive keeps running.
+
+**How do replicas receive new commits?**
+Each replica opens a stream to the primary. The primary sends new log entries as it commits, and the replica verifies, flushes and applies them locally. A replica that disconnects reconnects from its last installed position; when the primary is unreachable it can follow confirmed backups instead. Reads on `-replica` endpoints may lag, so use `/sql/<name>/` when you need read-your-writes.
+
+**How do I create a database? Can I run many?**
+The first request to `/sql/<name>/` mounts that database on demand, so there is no separate provisioning service or control plane. Pass `--database <name>` to serve an explicit allowlist instead. Each database has its own primary state, replicas and archive prefix, so one server can host as many as you need; tenancy, quotas and per-database tokens belong in your app.
+
+**How do I check whether backups are caught up?**
+`limebase status` prints the current writer, the last revision confirmed by the archive, each member's applied revision, and the oldest observed unarchived work. When the confirmed revision matches the writer's committed revision, the archive has caught up. Use `--json` for scripts or monitoring.
+
+**Can I use my existing Turso or libSQL client?**
+Yes. Limebase serves Turso's HTTP API, so `@tursodatabase/serverless`, `@libsql/client`, and ORMs built on those drivers connect unchanged. Point the client at `/sql/<name>/`; no Turso account or cloud project is involved.
+
+**Do I need S3?**
+No. Any S3-compatible bucket works, and `--archive-dir` gives a replicated deployment a filesystem archive instead. Without either, Limebase runs standalone and keeps data only on local disk, with no off-host backup. A replica needs the primary's URL, auth token and encryption key, and can keep following the primary during a bucket outage.
+
+**Is my data encrypted?**
+Yes. Database files, commit logs and archive objects are encrypted with `LIMEBASE_ENCRYPTION_KEY`, and uploaded parts carry authentication tags. The key stays on your hosts and must match on every primary and replica; without it the data cannot be recovered.
+
+**Can I import or export a plain SQLite file?**
+Yes. `limebase import ./file.sqlite` loads an existing SQLite database, `limebase dump ./file.sqlite` writes a committed snapshot back out as plaintext SQLite, and `limebase query 'select ...'` runs a statement against a local disk, a bucket, or a server URL.
+
+**Why not Raft or another decentralized strategy?**
+Multi-writer consensus is slow: every commit waits for a quorum round trip instead of one local flush, and that cost sits directly on the write path. It also conflicts with the recovery model. Limebase keeps one ordered commit history per database; replicas and backups verify signed receipts against a single predecessor chain, and recovery refuses divergent histories. Conflict-free replication avoids consensus but does not preserve general SQL transaction semantics. One primary keeps commits local; replicas apply the same ordered log asynchronously.
+
 ## License
 
 MIT. See [LICENSE](LICENSE).
