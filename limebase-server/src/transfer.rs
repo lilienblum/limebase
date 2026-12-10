@@ -1,6 +1,6 @@
 //! Native snapshot exchange for the CLI.
 use crate::{Backend, Connection, DatabaseTarget};
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use limebase::Database;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -29,6 +29,11 @@ impl Connection {
 
 pub(super) async fn dump(path: &Path, target: DatabaseTarget) -> Result<()> {
     let path = transfer_path(path)?;
+    match fs::symlink_metadata(&path) {
+        Ok(_) => bail!("destination already exists: {}", path.display()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
     let connection = target.connect()?;
     let prefix = connection.transfer_target(&target)?;
     #[cfg(feature = "s3")]

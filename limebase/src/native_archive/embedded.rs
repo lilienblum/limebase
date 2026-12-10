@@ -267,9 +267,10 @@ pub(crate) fn parent_directory(path: &Path) -> &Path {
 pub(crate) fn install_staged(staged: tempfile::TempDir, destination: &Path) -> io::Result<()> {
     use crate::local_publication::open_directory;
 
+    let parent = open_directory(parent_directory(destination))?;
     open_directory(staged.path())?.sync_all()?;
     install_directory(staged.path(), destination)?;
-    open_directory(parent_directory(destination))?.sync_all()
+    parent.sync_all()
 }
 
 /// Atomically claim the destination. A concurrent creator of even an empty
@@ -351,6 +352,26 @@ fn covers(tip: &NativeTip, target: Option<Receipt>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn install_leaves_destination_absent_when_parent_cannot_be_opened() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let parent = tempfile::tempdir()?;
+        let staged = tempfile::tempdir_in(parent.path())?;
+        let destination = parent.path().join("destination");
+        let permissions = fs::metadata(parent.path())?.permissions();
+        fs::set_permissions(parent.path(), fs::Permissions::from_mode(0o300))?;
+        let can_open_parent = crate::local_publication::open_directory(parent.path()).is_ok();
+        let result = install_staged(staged, &destination);
+        fs::set_permissions(parent.path(), permissions)?;
+        if !can_open_parent {
+            assert!(result.is_err());
+            assert!(!destination.exists());
+        }
+        Ok(())
+    }
 
     #[test]
     fn concurrent_empty_destination_survives_restore_installation() -> io::Result<()> {

@@ -45,17 +45,23 @@ jobs:
               exit 1
             }
 
-          run_id=$(gh run list --workflow ci.yml --branch master --event push \
-            --commit "$GITHUB_SHA" --limit 1 --json databaseId --jq '.[0].databaseId // empty')
-          if [[ -z "$run_id" ]]; then
-            echo "No CI run was found for $GITHUB_SHA." >&2
-            exit 1
-          fi
+          while true; do
+            if ! run_id=$(gh run list --workflow ci.yml --branch master --event push \
+              --commit "$GITHUB_SHA" --limit 1 --json databaseId --jq '.[0].databaseId // empty'); then
+              echo "Could not look up CI for $GITHUB_SHA. Retrying in 15 seconds." >&2
+            elif [[ -n "$run_id" ]]; then
+              break
+            else
+              echo "Waiting for GitHub Actions to list the CI run for $GITHUB_SHA."
+            fi
+            sleep 15
+          done
 
           echo "Waiting for CI run $run_id on $GITHUB_SHA."
           while true; do
-            run=$(gh run view "$run_id" --json status,conclusion)
-            if jq -e '.status == "completed"' <<< "$run" >/dev/null; then
+            if ! run=$(gh run view "$run_id" --json status,conclusion); then
+              echo "Could not check CI run $run_id. Retrying in 15 seconds." >&2
+            elif jq -e '.status == "completed"' <<< "$run" >/dev/null; then
               jq -e '.conclusion == "success"' <<< "$run" >/dev/null || {
                 echo "CI finished with conclusion $(jq -r '.conclusion' <<< "$run")." >&2
                 exit 1

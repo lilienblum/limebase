@@ -1,7 +1,7 @@
 //! Import a stock SQLite file into an empty native primary.
-use std::path::Path;
+use std::{collections::HashMap, path::Path};
 
-use turso::{Builder, Connection, Value, params};
+use turso::{Builder, Connection, IntoParams, Value, params};
 
 use crate::{Database, Error, Receipt, Result};
 
@@ -22,7 +22,8 @@ impl Database {
     ///
     /// Tables, ordinary indexes, views, triggers, hidden rowids and
     /// `sqlite_sequence` are preserved. Virtual tables, generated columns and
-    /// WITHOUT ROWID tables are rejected before the transaction commits.
+    /// WITHOUT ROWID tables are rejected before the transaction commits, as
+    /// are AUTOINCREMENT sequences that the native engine cannot preserve.
     pub async fn import_sqlite_file(&self, path: &Path) -> Result<Receipt> {
         self.check_import_destination().await?;
         if !path.is_file() {
@@ -56,13 +57,14 @@ impl Database {
         }
 
         let (tables, objects) = catalog(&source).await?;
+        validate_tables(&source, &tables).await?;
         let mut plans = Vec::with_capacity(tables.len());
         for (name, _) in &tables {
             plans.push(plan(&source, name).await?);
         }
         let sequences = sequences(&source).await?;
-        let user_version = number(&source, "PRAGMA user_version").await?;
-        let application_id = number(&source, "PRAGMA application_id").await?;
+        let user_version = number(&source, "PRAGMA user_version", ()).await?;
+        let application_id = number(&source, "PRAGMA application_id", ()).await?;
 
         let mut tx = self.begin().await?;
         if tx.parent.is_some() {
@@ -154,30 +156,33 @@ async fn catalog(source: &Connection) -> Result<(Vec<(String, String)>, Vec<Stri
     Ok((tables, objects))
 }
 
-async fn plan(source: &Connection, name: &str) -> Result<Table> {
+async fn validate_tables(source: &Connection, tables: &[(String, String)]) -> Result<()> {
     let mut list = source.query("PRAGMA table_list", ()).await?;
-    let mut without_rowid = None;
+    let mut metadata = HashMap::new();
     while let Some(row) = list.next().await? {
         let schema: String = row.get(0)?;
-        let table: String = row.get(1)?;
-        let kind: String = row.get(2)?;
-        let wr: i64 = row.get(4)?;
-        if schema.eq_ignore_ascii_case("main") && table.eq_ignore_ascii_case(name) {
-            without_rowid = Some((kind, wr));
-            break;
+        if schema.eq_ignore_ascii_case("main") {
+            let table: String = row.get(1)?;
+            let kind: String = row.get(2)?;
+            let without_rowid: i64 = row.get(4)?;
+            metadata.insert(table.to_ascii_lowercase(), (kind, without_rowid));
         }
     }
-    drop(list);
-    match without_rowid {
-        Some((kind, 0)) if kind == "table" => {}
-        Some((kind, _)) => {
-            return Err(Error::Invalid(format!(
-                "unsupported {kind} or WITHOUT ROWID table {name}"
-            )));
+    for (name, _) in tables {
+        match metadata.get(&name.to_ascii_lowercase()) {
+            Some((kind, 0)) if kind == "table" => {}
+            Some((kind, _)) => {
+                return Err(Error::Invalid(format!(
+                    "unsupported {kind} or WITHOUT ROWID table {name}"
+                )));
+            }
+            None => return Err(Error::Invalid(format!("missing SQLite table {name}"))),
         }
-        None => return Err(Error::Invalid(format!("missing SQLite table {name}"))),
     }
+    Ok(())
+}
 
+async fn plan(source: &Connection, name: &str) -> Result<Table> {
     let mut columns = Vec::new();
     let mut ipk = None;
     let mut info = source
@@ -208,16 +213,15 @@ async fn plan(source: &Connection, name: &str) -> Result<Table> {
         )));
     }
 
-    let has_pk_index = number(
-        source,
-        &format!(
-            "SELECT EXISTS(SELECT 1 FROM pragma_index_list('{}') WHERE origin='pk')",
-            name.replace('\'', "''")
-        ),
-    )
-    .await
-    .unwrap_or(0);
-    let rowid = if let Some(alias) = ipk.filter(|_| has_pk_index == 0) {
+    let rowid = if let Some(alias) = ipk
+        && number(
+            source,
+            "SELECT EXISTS(SELECT 1 FROM pragma_index_list(?1) WHERE origin='pk')",
+            params![name],
+        )
+        .await?
+            == 0
+    {
         alias
     } else {
         let alias = ["rowid", "_rowid_", "oid"]
@@ -258,11 +262,12 @@ async fn copy_rows(
     plan: &Table,
 ) -> Result<()> {
     let mut rows = source.query(&plan.select, ()).await?;
+    let mut insert = destination.prepare(&plan.insert).await?;
     while let Some(row) = rows.next().await? {
         let values = (0..plan.width)
             .map(|i| row.get_value(i))
             .collect::<std::result::Result<Vec<Value>, _>>()?;
-        if destination.execute(&plan.insert, values).await? != 1 {
+        if insert.execute(values).await? != 1 {
             return Err(Error::Invalid(format!("row in {name} was not inserted")));
         }
     }
@@ -273,6 +278,7 @@ async fn sequences(source: &Connection) -> Result<Vec<(String, i64)>> {
     let has_sequence = number(
         source,
         "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE name='sqlite_sequence')",
+        (),
     )
     .await?;
     if has_sequence == 0 {
@@ -314,6 +320,11 @@ async fn restore_sequences(
         if !backing.contains(&owner) {
             continue;
         }
+        if owner.contains('.') {
+            return Err(Error::Invalid(format!(
+                "unsupported AUTOINCREMENT table name {name}: the native engine treats dots as schema separators"
+            )));
+        }
         let largest = number(
             destination,
             &format!(
@@ -321,6 +332,7 @@ async fn restore_sequences(
                 ident(&plan.rowid),
                 ident(name)
             ),
+            (),
         )
         .await?;
         let seq = sequence
@@ -332,18 +344,20 @@ async fn restore_sequences(
         if seq == 0 {
             continue;
         }
-        let sql = format!(
-            "SELECT setval('main.__turso_internal_autoincrement_{}', ?1)",
-            sql_quote(&owner)
-        );
-        let mut rows = destination.query(&sql, params![seq]).await?;
-        let mut returned = false;
-        while rows.next().await?.is_some() {
-            returned = true;
-        }
-        drop(rows);
-        if !returned {
-            return Err(Error::Invalid(format!("failed to restore {name} sequence")));
+        // Copying an explicit rowid advances the native watermark. Only a
+        // source watermark above the largest surviving row needs setval.
+        if seq > largest {
+            if owner.contains('\'') {
+                return Err(Error::Invalid(format!(
+                    "cannot restore the AUTOINCREMENT watermark for {name}: the native engine cannot set a sequence with an apostrophe in its name"
+                )));
+            }
+            let sql = format!("SELECT setval('main.__turso_internal_autoincrement_{owner}', ?1)");
+            let mut rows = destination.query(&sql, params![seq]).await?;
+            if rows.next().await?.is_none() {
+                return Err(Error::Invalid(format!("failed to restore {name} sequence")));
+            }
+            while rows.next().await?.is_some() {}
         }
         restored.push((owner, seq));
     }
@@ -364,10 +378,6 @@ async fn restore_sequences(
     Ok(())
 }
 
-fn sql_quote(value: &str) -> String {
-    value.replace('\'', "''")
-}
-
 async fn text(source: &Connection, sql: &str) -> Result<String> {
     let mut rows = source.query(sql, ()).await?;
     Ok(rows
@@ -377,8 +387,8 @@ async fn text(source: &Connection, sql: &str) -> Result<String> {
         .get(0)?)
 }
 
-async fn number(source: &Connection, sql: &str) -> Result<i64> {
-    let mut rows = source.query(sql, ()).await?;
+async fn number(source: &Connection, sql: &str, params: impl IntoParams) -> Result<i64> {
+    let mut rows = source.query(sql, params).await?;
     Ok(rows
         .next()
         .await?

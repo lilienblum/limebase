@@ -4,44 +4,19 @@ use super::{Cluster, DatabaseName, check_storage_paths, databases::physical_path
 use crate::{
     Database, Receipt,
     native_archive::{NativeArchive, install_staged, parent_directory},
-    native_snapshot::{self, ImportSource},
+    native_snapshot::ImportSource,
 };
 use anyhow::{Context, Result, ensure};
-use digest_io::IoWrapper;
 use hmac::Mac;
-use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
-    io::{self, Read},
+    io::Read,
     path::Path,
 };
 
 const IMPORT_MARKER: &str = ".limebase-archive-import";
 
 impl ImportSource<'_> {
-    fn fingerprint(&self) -> Result<[u8; 32]> {
-        let mut hash = Sha256::new();
-        match self {
-            Self::Sqlite(source) => {
-                hash_import_file(&mut hash, source, true)?;
-                for suffix in ["-wal", "-journal"] {
-                    let mut sidecar = source.as_os_str().to_owned();
-                    sidecar.push(suffix);
-                    hash_import_file(&mut hash, Path::new(&sidecar), false)?;
-                }
-            }
-            Self::Native(snapshot) => {
-                for name in native_snapshot::FILES
-                    .into_iter()
-                    .chain([native_snapshot::MANIFEST])
-                {
-                    hash_import_file(&mut hash, &snapshot.join(name), name == "main.db")?;
-                }
-            }
-        }
-        Ok(hash.finalize().into())
-    }
-
     fn signature(
         &self,
         metadata: &Database,
@@ -60,30 +35,6 @@ impl ImportSource<'_> {
         mac.update(path.as_os_str().as_encoded_bytes());
         Ok(mac.finalize().into_bytes().into())
     }
-}
-
-fn hash_import_file(hash: &mut Sha256, path: &Path, required: bool) -> Result<()> {
-    let mut file = match File::open(path) {
-        Ok(file) => file,
-        Err(error) if !required && error.kind() == io::ErrorKind::NotFound => {
-            hash.update([0]);
-            return Ok(());
-        }
-        Err(error) => {
-            return Err(error).with_context(|| format!("open import source {}", path.display()));
-        }
-    };
-    ensure!(
-        file.metadata()?.is_file(),
-        "expected an import file at {}",
-        path.display()
-    );
-    let mut digest = IoWrapper(Sha256::new());
-    io::copy(&mut file, &mut digest)
-        .with_context(|| format!("read import source {}", path.display()))?;
-    hash.update([1]);
-    hash.update(digest.0.finalize());
-    Ok(())
 }
 
 impl Cluster {

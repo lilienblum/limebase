@@ -1,4 +1,5 @@
 use super::*;
+#[cfg(feature = "http")]
 use object_store::ObjectStoreExt;
 
 fn archive(prefix: &str) -> Database {

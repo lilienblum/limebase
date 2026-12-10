@@ -1,20 +1,23 @@
 //! Copy portable native snapshots and validate their receipt before installation.
 use std::{
-    fs::{File, OpenOptions},
+    fs::File,
     io::{self, Read, Write},
     path::Path,
 };
 
+use anyhow::{Context, ensure};
+use digest_io::IoWrapper;
 use hmac::{Hmac, KeyInit, Mac};
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 
 use crate::{
     Database, Error, Receipt, Result, Uuid,
     native_archive::{install_staged, parent_directory},
+    native_file::{clone_or_copy, create_private},
 };
 
-pub(crate) const MANIFEST: &str = ".limebase-snapshot";
-pub(crate) const FILES: [&str; 5] = [
+const MANIFEST: &str = ".limebase-snapshot";
+const FILES: [&str; 5] = [
     "main.db",
     "main.db-wal",
     "main.db-log",
@@ -42,6 +45,26 @@ impl<'a> ImportSource<'a> {
         }
     }
 
+    pub(crate) fn fingerprint(&self) -> anyhow::Result<[u8; 32]> {
+        let mut hash = Sha256::new();
+        match self {
+            Self::Sqlite(source) => {
+                hash_import_file(&mut hash, source, true)?;
+                for suffix in ["-wal", "-journal"] {
+                    let mut sidecar = source.as_os_str().to_owned();
+                    sidecar.push(suffix);
+                    hash_import_file(&mut hash, Path::new(&sidecar), false)?;
+                }
+            }
+            Self::Native(snapshot) => {
+                for name in FILES.into_iter().chain([MANIFEST]) {
+                    hash_import_file(&mut hash, &snapshot.join(name), name == "main.db")?;
+                }
+            }
+        }
+        Ok(hash.finalize().into())
+    }
+
     pub(crate) async fn stage(
         &self,
         parent: &Path,
@@ -59,6 +82,30 @@ impl<'a> ImportSource<'a> {
     }
 }
 
+fn hash_import_file(hash: &mut Sha256, path: &Path, required: bool) -> anyhow::Result<()> {
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if !required && error.kind() == io::ErrorKind::NotFound => {
+            hash.update([0]);
+            return Ok(());
+        }
+        Err(error) => {
+            return Err(error).with_context(|| format!("open import source {}", path.display()));
+        }
+    };
+    ensure!(
+        file.metadata()?.is_file(),
+        "expected an import file at {}",
+        path.display()
+    );
+    let mut digest = IoWrapper(Sha256::new());
+    io::copy(&mut file, &mut digest)
+        .with_context(|| format!("read import source {}", path.display()))?;
+    hash.update([1]);
+    hash.update(digest.0.finalize());
+    Ok(())
+}
+
 impl Database {
     /// Copy native database files into an existing empty directory.
     /// Use [`Database::import`] to validate and install a dump.
@@ -71,21 +118,14 @@ impl Database {
             )));
         }
         for name in FILES {
-            let mut input = match File::open(source.join(name)) {
+            let input = match File::open(source.join(name)) {
                 Ok(file) => file,
                 Err(error) if name != "main.db" && error.kind() == io::ErrorKind::NotFound => {
                     continue;
                 }
                 Err(error) => return Err(error.into()),
             };
-            let target = destination.join(name);
-            if crate::native_file::clone_open(&input, &target)? {
-                OpenOptions::new().write(true).open(target)?.sync_all()?;
-            } else {
-                let mut output = new_file(&target)?;
-                io::copy(&mut input, &mut output)?;
-                output.sync_all()?;
-            }
+            clone_or_copy(input, &destination.join(name))?.sync_all()?;
         }
         Ok(())
     }
@@ -127,14 +167,6 @@ async fn restore(snapshot: &Path, staged: &Path, key: [u8; 32]) -> Result<Receip
     Ok(receipt)
 }
 
-fn new_file(path: &Path) -> io::Result<File> {
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    options.open(path)
-}
-
 fn manifest_mac(key: &[u8; 32], payload: &[u8]) -> Hmac<Sha256> {
     let mut mac = Hmac::new_from_slice(key).expect("32-byte database key");
     mac.update(b"limebase/native-snapshot/v1\0");
@@ -146,7 +178,7 @@ pub(crate) fn write_receipt(path: &Path, key: &[u8; 32], receipt: Receipt) -> Re
     let mut payload = [0; 24];
     payload[..8].copy_from_slice(&receipt.revision.to_le_bytes());
     payload[8..].copy_from_slice(receipt.id.as_bytes());
-    let mut file = new_file(&path.join(MANIFEST))?;
+    let mut file = create_private(&path.join(MANIFEST))?;
     file.write_all(&payload)?;
     file.write_all(&manifest_mac(key, &payload).finalize().into_bytes())?;
     file.sync_all()?;

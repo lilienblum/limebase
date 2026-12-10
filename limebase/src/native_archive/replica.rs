@@ -266,12 +266,10 @@ impl NativeReplica {
             let source = installed_generation(&receiver.directory, &tip);
             check_generation_paths(&source)?;
             let staged = tempfile::tempdir_in(parent)?;
-            let image = source.join(DATABASE_FILE);
-            let staged_image = staged.path().join(DATABASE_FILE);
-            if !crate::native_file::clone_open(&File::open(&image)?, &staged_image)? {
-                fs::copy(&image, &staged_image)?;
-            }
-            let mut image = File::options().read(true).write(true).open(staged_image)?;
+            let mut image = crate::native_file::clone_or_copy(
+                File::open(source.join(DATABASE_FILE))?,
+                &staged.path().join(DATABASE_FILE),
+            )?;
             let mut digest = IoWrapper(Sha256::new());
             std::io::copy(&mut image, &mut digest)?;
             ensure!(
