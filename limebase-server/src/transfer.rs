@@ -1,6 +1,6 @@
 //! Native snapshot exchange for the CLI.
 use crate::{Backend, Connection, DatabaseTarget};
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, bail};
 use limebase::Database;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -83,20 +83,7 @@ async fn import_native(path: PathBuf, target: DatabaseTarget) -> Result<()> {
         Backend::Local(store) => {
             let directory = store.path_to_filesystem(&prefix)?;
             fs::create_dir_all(&directory)?;
-            let data = directory.join("data");
-            ensure!(
-                !data.try_exists()?,
-                "import requires an empty destination database"
-            );
-            fs::create_dir(&data)?;
-            if let Err(error) = Database::copy_native_snapshot(&path, &data) {
-                let _ = fs::remove_dir_all(&data);
-                return Err(error.into());
-            }
-            let db = Database::open_native_local(&data, connection.key).await?;
-            db.latest_receipt()
-                .await?
-                .context("native snapshot has no committed revision")?
+            Database::import_native_snapshot(&path, &directory.join("data"), connection.key).await?
         }
         #[cfg(feature = "s3")]
         Backend::Bucket { .. } => {

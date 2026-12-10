@@ -8,6 +8,7 @@ use crate::{Database, Error, Receipt, Result};
 struct Table {
     select: String,
     insert: String,
+    rowid: String,
     width: usize,
 }
 
@@ -55,7 +56,6 @@ impl Database {
             plans.push(plan(&source, name).await?);
         }
         let sequences = sequences(&source).await?;
-        let watermarks = watermarks(&source).await?;
         let user_version = number(&source, "PRAGMA user_version").await?;
         let application_id = number(&source, "PRAGMA application_id").await?;
 
@@ -75,7 +75,7 @@ impl Database {
             for sql in &objects {
                 conn.execute(sql, ()).await?;
             }
-            restore_sequences(&conn, &tables, &sequences, &watermarks).await?;
+            restore_sequences(&conn, &tables, &plans, &sequences).await?;
             conn.execute(format!("PRAGMA user_version={user_version}"), ())
                 .await?;
             conn.execute(format!("PRAGMA application_id={application_id}"), ())
@@ -122,10 +122,13 @@ async fn catalog(source: &Connection) -> Result<(Vec<(String, String)>, Vec<Stri
         let kind: String = row.get(0)?;
         let name: String = row.get(1)?;
         let sql: String = row.get(2)?;
-        if name.to_ascii_lowercase().starts_with("sqlite_")
-            || name.starts_with("__turso_internal_")
-            || sql.is_empty()
-        {
+        let lower = name.to_ascii_lowercase();
+        if lower.starts_with("__turso_internal_") {
+            return Err(Error::Invalid(format!(
+                "unsupported internal schema object {name}"
+            )));
+        }
+        if lower.starts_with("sqlite_") || sql.is_empty() {
             continue;
         }
         match kind.as_str() {
@@ -238,6 +241,7 @@ async fn plan(source: &Connection, name: &str) -> Result<Table> {
             "INSERT OR ABORT INTO main.{}({quoted}) VALUES({vars})",
             ident(name)
         ),
+        rowid,
         width: columns.len(),
     })
 }
@@ -281,44 +285,11 @@ async fn sequences(source: &Connection) -> Result<Vec<(String, i64)>> {
 
 const BACKING: &str = "__turso_internal_seq___turso_internal_autoincrement_";
 
-async fn watermarks(source: &Connection) -> Result<std::collections::BTreeMap<String, i64>> {
-    let mut found = std::collections::BTreeMap::new();
-    let mut names = Vec::new();
-    let mut rows = source.query("PRAGMA table_list", ()).await?;
-    while let Some(row) = rows.next().await? {
-        let schema: String = row.get(0)?;
-        let name: String = row.get(1)?;
-        if schema.eq_ignore_ascii_case("main")
-            && let Some(owner) = name.strip_prefix(BACKING)
-        {
-            names.push(owner.to_owned());
-        }
-    }
-    drop(rows);
-    for owner in names {
-        let mut rows = source
-            .query(
-                &format!(
-                    "SELECT value,is_called FROM main.{} ORDER BY value DESC LIMIT 1",
-                    ident(&format!("{BACKING}{owner}"))
-                ),
-                (),
-            )
-            .await?;
-        if let Some(row) = rows.next().await? {
-            let value: i64 = row.get(0)?;
-            let called: i64 = row.get(1)?;
-            found.insert(owner, if called == 0 { 0 } else { value });
-        }
-    }
-    Ok(found)
-}
-
 async fn restore_sequences(
     destination: &Connection,
     tables: &[(String, String)],
+    plans: &[Table],
     sequence: &[(String, i64)],
-    watermark: &std::collections::BTreeMap<String, i64>,
 ) -> Result<()> {
     let mut backing = std::collections::BTreeSet::new();
     let mut rows = destination.query("PRAGMA table_list", ()).await?;
@@ -333,16 +304,26 @@ async fn restore_sequences(
     }
     drop(rows);
     let mut restored = Vec::new();
-    for (name, _) in tables {
+    for ((name, _), plan) in tables.iter().zip(plans) {
         let owner = name.to_ascii_lowercase();
         if !backing.contains(&owner) {
             continue;
         }
+        let largest = number(
+            destination,
+            &format!(
+                "SELECT coalesce(max({}), 0) FROM main.{}",
+                ident(&plan.rowid),
+                ident(name)
+            ),
+        )
+        .await?;
         let seq = sequence
             .iter()
             .find(|(other, _)| other.eq_ignore_ascii_case(name))
             .map_or(0, |(_, seq)| *seq)
-            .max(watermark.get(&owner).copied().unwrap_or(0));
+            .max(largest)
+            .max(0);
         if seq == 0 {
             continue;
         }
@@ -416,14 +397,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn imports_schema_rows_sequences_and_objects() -> anyhow::Result<()> {
+    async fn imports_schema_rows_and_objects() -> anyhow::Result<()> {
         let root = tempfile::tempdir()?;
         let source = root.path().join("source.sqlite");
         {
             let db = Builder::new_local(source.to_str().unwrap()).build().await?;
             let conn = db.connect()?;
             for sql in [
-                "CREATE TABLE ids(id INTEGER PRIMARY KEY AUTOINCREMENT, v TEXT)",
+                "CREATE TABLE ids(id INTEGER PRIMARY KEY, v TEXT)",
                 "CREATE TABLE plain(a TEXT, b INTEGER)",
                 "INSERT INTO ids(v) VALUES('a'),('b'),('removed')",
                 "DELETE FROM ids WHERE id=3",
@@ -474,14 +455,13 @@ mod tests {
         };
         assert_eq!(version, 31);
 
-        // The deleted row leaves the sequence at 3.
         dest.execute("INSERT INTO ids(v) VALUES('next')", ())
             .await?;
         let next: i64 = {
             let mut rows = dest.query("SELECT max(id) FROM ids", ()).await?;
             rows.next().await?.unwrap().get(0)?
         };
-        assert_eq!(next, 4);
+        assert_eq!(next, 3);
 
         // The trigger was installed after the copy and now fires.
         dest.execute("INSERT INTO plain VALUES('z',3)", ()).await?;
@@ -489,7 +469,7 @@ mod tests {
             let mut rows = dest.query("SELECT max(id) FROM ids", ()).await?;
             rows.next().await?.unwrap().get(0)?
         };
-        assert_eq!(after, 5);
+        assert_eq!(after, 4);
         Ok(())
     }
 }

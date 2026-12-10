@@ -625,3 +625,58 @@ async fn import_native_snapshot_restores_a_directory_into_an_empty_archive() -> 
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn an_incomplete_snapshot_does_not_install_or_activate_an_archive() -> Result<()> {
+    use crate::cluster::Cluster;
+
+    let root = tempfile::tempdir()?;
+    let source = Database::open_native_local(root.path().join("source"), KEY).await?;
+    source.execute("CREATE TABLE events(v)", ()).await?;
+    let archive = Database::new(Arc::new(InMemory::new()), "source".into(), KEY);
+    source.backup_native(&archive).await?;
+    let expected = source.execute("INSERT INTO events VALUES(42)", ()).await?;
+    let snapshot = root.path().join("snapshot");
+    std::fs::create_dir(&snapshot)?;
+    assert_eq!(source.dump_native_snapshot(&snapshot).await?, expected);
+
+    let log = snapshot.join("main.db-log");
+    let saved_log = root.path().join("saved-log");
+    std::fs::rename(&log, &saved_log)?;
+    let destination = Database::new(Arc::new(InMemory::new()), "destination".into(), KEY);
+    let disk = root.path().join("disk");
+    let standalone = root.path().join("standalone");
+    let empty = root.path().join("empty");
+    drop(Database::open_native_local(&empty, KEY).await?);
+    assert!(
+        Cluster::import_native_snapshot(&destination, None, &disk, &empty)
+            .await
+            .is_err()
+    );
+    assert!(
+        Database::import_native_snapshot(&snapshot, &standalone, KEY)
+            .await
+            .is_err()
+    );
+    assert!(!standalone.exists());
+    assert!(
+        Cluster::import_native_snapshot(&destination, None, &disk, &snapshot)
+            .await
+            .is_err()
+    );
+    assert!(!disk.join("data").exists());
+    assert_eq!(destination.read_owner().await?, None);
+
+    std::fs::rename(saved_log, &log)?;
+    assert_eq!(
+        Cluster::import_native_snapshot(&destination, None, &disk, &snapshot).await?,
+        expected
+    );
+
+    std::fs::remove_file(snapshot.join(".limebase-snapshot"))?;
+    assert_eq!(
+        Database::import_native_snapshot(&snapshot, &standalone, KEY).await?,
+        expected
+    );
+    Ok(())
+}

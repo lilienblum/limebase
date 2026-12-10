@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { Database as SQLite } from "bun:sqlite";
+import { chmod, readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { execute } from "../helpers/cluster-scenarios";
 import {
@@ -41,6 +42,18 @@ describe("database transfer", () => {
     expect(opened.text()).toContain("one");
     expect(opened.text()).not.toContain("after snapshot");
 
+    const wrongKey = Buffer.from(
+      crypto.getRandomValues(new Uint8Array(32)),
+    ).toString("base64");
+    const denied =
+      await Bun.$`${binary} import --database main --dir ${dev} ${snapshot}`
+        .env({ ...env, LIMEBASE_ENCRYPTION_KEY: wrongKey })
+        .quiet()
+        .nothrow();
+    expect(denied.exitCode).not.toBe(0);
+    for (const file of await readdir(snapshot)) {
+      await chmod(join(snapshot, file), 0o444);
+    }
     await cli("import", "--database", "main", "--dir", dev, snapshot);
     const retry =
       await Bun.$`${binary} import --database main --dir ${dev} ${snapshot}`
@@ -76,6 +89,9 @@ describe("database transfer", () => {
         CREATE TABLE plain(a TEXT);
         INSERT INTO ids(v) VALUES ('one'), ('two'), ('removed');
         DELETE FROM ids WHERE id=3;
+        CREATE TABLE stale(id INTEGER PRIMARY KEY AUTOINCREMENT);
+        INSERT INTO stale VALUES (100);
+        UPDATE sqlite_sequence SET seq=2 WHERE name='stale';
         INSERT INTO plain VALUES ('x');
         CREATE INDEX by_v ON ids(v);
         CREATE VIEW labels AS SELECT id, v FROM ids;
@@ -129,10 +145,34 @@ describe("database transfer", () => {
     expect((await execute(url, "SELECT max(id) FROM ids")).result.rows).toEqual(
       [[{ type: "integer", value: "5" }]],
     );
+    expect(
+      (await execute(url, "INSERT INTO stale DEFAULT VALUES RETURNING id"))
+        .result.rows,
+    ).toEqual([[{ type: "integer", value: "101" }]]);
     // Writes after the import stick.
     await execute(url, "UPDATE ids SET v='updated' WHERE id=1");
     expect(
       (await execute(url, "SELECT v FROM ids WHERE id=1")).result.rows,
     ).toEqual([[{ type: "text", value: "updated" }]]);
   }, 60_000);
+
+  test("import rejects stock SQLite tables with internal Turso names", async () => {
+    const { root } = await workspace("sqlite-internal-name", null);
+    const source = join(root, "source.sqlite");
+    {
+      using db = new SQLite(source, { create: true });
+      db.exec(
+        "CREATE TABLE __turso_internal_custom(v); INSERT INTO __turso_internal_custom VALUES (91)",
+      );
+    }
+    const result =
+      await Bun.$`${binary} import ${source} --dir ${join(root, "node")}`
+        .env(env)
+        .quiet()
+        .nothrow();
+    expect(result.exitCode).not.toBe(0);
+    expect(result.stderr.toString()).toContain(
+      "unsupported internal schema object __turso_internal_custom",
+    );
+  });
 });

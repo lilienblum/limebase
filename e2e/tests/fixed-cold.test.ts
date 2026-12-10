@@ -3,6 +3,7 @@ import { rm } from "node:fs/promises";
 import { join, dirname } from "node:path";
 
 import { describe, onTestFinished, test } from "bun:test";
+import { Database as SQLite } from "bun:sqlite";
 
 import { execute, nodeAddresses } from "../helpers/cluster-scenarios";
 import {
@@ -12,6 +13,7 @@ import {
   buildTestServer,
   encryptionKey,
   eventually,
+  workspace,
 } from "../helpers/fixtures";
 import { fixedFixture } from "../helpers/fixed-fixture";
 import { waitForArchive, withArchive } from "../helpers/archive-fixture";
@@ -19,6 +21,59 @@ import { streamRelay } from "../helpers/stream-relay";
 
 describe("Cold replica reads", () => {
   buildTestServer();
+
+  test(
+    "bucket import resumes the same revision after archive confirmation fails",
+    () =>
+      withArchive(async (env, archive) => {
+        const { root } = await workspace("archive-import-retry", null);
+        const sqlite = join(root, "source.sqlite");
+        const snapshot = join(root, "snapshot");
+        const standalone = join(root, "local");
+        {
+          using db = new SQLite(sqlite, { create: true });
+          db.exec("CREATE TABLE events(v); INSERT INTO events VALUES (42)");
+        }
+        const cli = (...args: string[]) =>
+          Bun.$`${binary} ${args}`
+            .env({ ...env, LIMEBASE_ENCRYPTION_KEY: encryptionKey })
+            .quiet();
+        await cli("import", sqlite, "--dir", standalone);
+        await cli("dump", snapshot, "--dir", standalone);
+
+        for (const [prefix, source] of [
+          ["sqlite", sqlite],
+          ["native", snapshot],
+        ] as const) {
+          const disk = join(root, prefix);
+          const args = [
+            "import",
+            source,
+            "--bucket",
+            "--storage-prefix",
+            prefix,
+            "--dir",
+            disk,
+          ];
+          const denied = archive.access.deniedPrefixRequests;
+          archive.access.blockedPrefix =
+            prefix + "/sql/main/archive/native-v1/through/";
+          assert.notEqual((await cli(...args).nothrow()).exitCode, 0);
+          assert(archive.access.deniedPrefixRequests > denied);
+          archive.access.blockedPrefix = "";
+          assert.match((await cli(...args)).stderr.toString(), /at revision 1/);
+          const result = await cli(
+            "query",
+            "SELECT v FROM events",
+            "--bucket",
+            "--storage-prefix",
+            prefix,
+          );
+          assert.deepEqual(result.json().rows, [[42]]);
+        }
+      }),
+    90_000,
+  );
 
   function gatedPayloads(env: NodeJS.ProcessEnv) {
     const endpoint = env.LIMEBASE_STORAGE_ENDPOINT!;
