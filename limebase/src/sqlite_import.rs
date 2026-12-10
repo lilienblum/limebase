@@ -5,6 +5,11 @@ use turso::{Builder, Connection, Value, params};
 
 use crate::{Database, Error, Receipt, Result};
 
+/// Identifies a first receipt created by importing a stock SQLite file.
+pub(crate) fn is_native_import_id(id: uuid::Uuid) -> bool {
+    id.get_version_num() == 8
+}
+
 struct Table {
     select: String,
     insert: String,

@@ -289,9 +289,9 @@ impl Database {
             // A native import preserves the input file's application_id. Its
             // first receipt carries an import-specific UUID version.
             if has_metadata
-                && flush
-                    .mvcc_commit_receipt(1)?
-                    .is_some_and(|id| crate::sqlite_file::is_native_import_id(Uuid::from_bytes(id)))
+                && flush.mvcc_commit_receipt(1)?.is_some_and(|id| {
+                    crate::sqlite_import::is_native_import_id(Uuid::from_bytes(id))
+                })
             {
                 initialize = false;
             } else if application_id != 0
@@ -580,7 +580,7 @@ impl NativePrimary {
             };
             // An import initializes revision one. Check the serialized head
             // again in case another publication won since the import began.
-            if crate::sqlite_file::is_native_import_id(request.id) && revision != 1 {
+            if crate::sqlite_import::is_native_import_id(request.id) && revision != 1 {
                 replies.push((request.done, Err(Error::Conflict(1))));
                 continue;
             }
@@ -778,13 +778,30 @@ async fn stage_and_commit(
 
 #[cfg(feature = "cluster")]
 impl Database {
-    /// Copy this primary's native files into an existing empty directory.
-    /// The snapshot records the receipt so an import can detect an incomplete copy.
-    pub async fn dump_native_snapshot(&self, destination: &Path) -> Result<Receipt> {
+    /// Write this primary's native files and receipt into a new snapshot directory.
+    /// The destination's parent must exist.
+    pub async fn dump(&self, destination: &Path) -> Result<Receipt> {
+        use crate::{
+            native_archive::{install_staged, parent_directory},
+            native_snapshot::write_receipt,
+        };
+
+        if destination.try_exists()? {
+            return Err(Error::Invalid(format!(
+                "destination already exists: {}",
+                destination.display()
+            )));
+        }
         let primary = self
             .native_primary
             .as_ref()
             .ok_or_else(|| Error::Invalid("expected a native primary".into()))?;
+        let parent = parent_directory(destination).canonicalize()?;
+        if parent.starts_with(primary.directory()) {
+            return Err(Error::Invalid(
+                "dump destination is inside the native database".into(),
+            ));
+        }
         let state = primary.state.read().await;
         if !state.available {
             return Err(unavailable());
@@ -792,9 +809,11 @@ impl Database {
         let receipt = state
             .head
             .ok_or_else(|| Error::Invalid("native database has no committed revision".into()))?;
-        crate::native_snapshot::write_receipt(destination, &self.key, receipt)?;
-        Self::copy_native_snapshot(primary.directory(), destination)?;
-        crate::local_publication::open_directory(destination)?.sync_all()?;
+        let staged = tempfile::tempdir_in(parent)?;
+        write_receipt(staged.path(), &self.key, receipt)?;
+        Self::copy_native_snapshot(primary.directory(), staged.path())?;
+        drop(state);
+        install_staged(staged, destination)?;
         Ok(receipt)
     }
 }

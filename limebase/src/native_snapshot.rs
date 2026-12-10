@@ -8,7 +8,10 @@ use std::{
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 
-use crate::{Database, Error, Receipt, Result, Uuid};
+use crate::{
+    Database, Error, Receipt, Result, Uuid,
+    native_archive::{install_staged, parent_directory},
+};
 
 pub(crate) const MANIFEST: &str = ".limebase-snapshot";
 pub(crate) const FILES: [&str; 5] = [
@@ -19,9 +22,46 @@ pub(crate) const FILES: [&str; 5] = [
     ".limebase-native-source",
 ];
 
+pub(crate) enum ImportSource<'a> {
+    Sqlite(&'a Path),
+    Native(&'a Path),
+}
+
+impl<'a> ImportSource<'a> {
+    pub(crate) fn from_path(path: &'a Path) -> Result<Self> {
+        let metadata = path.metadata()?;
+        if metadata.is_dir() {
+            Ok(Self::Native(path))
+        } else if metadata.is_file() {
+            Ok(Self::Sqlite(path))
+        } else {
+            Err(Error::Invalid(format!(
+                "expected a snapshot directory or SQLite file at {}",
+                path.display()
+            )))
+        }
+    }
+
+    pub(crate) async fn stage(
+        &self,
+        parent: &Path,
+        key: [u8; 32],
+    ) -> Result<(tempfile::TempDir, Receipt)> {
+        let staged = tempfile::tempdir_in(parent)?;
+        let receipt = match self {
+            Self::Sqlite(source) => {
+                let db = Database::open_native_local(staged.path(), key).await?;
+                db.import_sqlite_file(source).await?
+            }
+            Self::Native(snapshot) => restore(snapshot, staged.path(), key).await?,
+        };
+        Ok((staged, receipt))
+    }
+}
+
 impl Database {
     /// Copy native database files into an existing empty directory.
-    /// Use [`Database::import_native_snapshot`] to validate and install a dump.
+    /// Use [`Database::import`] to validate and install a dump.
     pub fn copy_native_snapshot(source: &Path, destination: &Path) -> Result<()> {
         let image = source.join("main.db");
         if !image.is_file() {
@@ -50,42 +90,30 @@ impl Database {
         Ok(())
     }
 
-    /// Validate a snapshot and install it in a new native database directory.
+    /// Import a snapshot directory or SQLite file into a new native database directory.
     /// The destination's parent must exist.
-    pub async fn import_native_snapshot(
-        snapshot: &Path,
-        destination: &Path,
-        key: [u8; 32],
-    ) -> Result<Receipt> {
-        let parent = destination
-            .parent()
-            .filter(|path| !path.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
+    pub async fn import(source: &Path, destination: &Path, key: [u8; 32]) -> Result<Receipt> {
         if destination.try_exists()? {
             return Err(Error::Invalid(
                 "import requires an empty destination database".into(),
             ));
         }
-        let (staged, receipt) = stage(snapshot, parent, key).await?;
-        install(staged, destination)?;
+        let source = ImportSource::from_path(source)?;
+        let (staged, receipt) = source.stage(parent_directory(destination), key).await?;
+        install_staged(staged, destination)?;
         Ok(receipt)
     }
 }
 
-pub(crate) async fn stage(
-    snapshot: &Path,
-    parent: &Path,
-    key: [u8; 32],
-) -> Result<(tempfile::TempDir, Receipt)> {
+async fn restore(snapshot: &Path, staged: &Path, key: [u8; 32]) -> Result<Receipt> {
     let expected = read_receipt(snapshot, &key)?;
-    let staged = tempfile::tempdir_in(parent)?;
-    Database::copy_native_snapshot(snapshot, staged.path())?;
-    if expected.is_none() && !staged.path().join("main.db-log").is_file() {
+    Database::copy_native_snapshot(snapshot, staged)?;
+    if expected.is_none() && !staged.join("main.db-log").is_file() {
         return Err(Error::Invalid(
             "native snapshot is missing its manifest and native log".into(),
         ));
     }
-    let db = Database::open_native_local(staged.path(), key).await?;
+    let db = Database::open_native_local(staged, key).await?;
     let receipt = db
         .latest_receipt()
         .await?
@@ -96,18 +124,7 @@ pub(crate) async fn stage(
             receipt.revision
         )));
     }
-    drop(db);
-    Ok((staged, receipt))
-}
-
-pub(crate) fn install(staged: tempfile::TempDir, destination: &Path) -> Result<()> {
-    crate::native_archive::install_directory(staged.path(), destination)?;
-    let parent = destination
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    crate::local_publication::open_directory(parent)?.sync_all()?;
-    Ok(())
+    Ok(receipt)
 }
 
 fn new_file(path: &Path) -> io::Result<File> {
@@ -133,7 +150,6 @@ pub(crate) fn write_receipt(path: &Path, key: &[u8; 32], receipt: Receipt) -> Re
     file.write_all(&payload)?;
     file.write_all(&manifest_mac(key, &payload).finalize().into_bytes())?;
     file.sync_all()?;
-    crate::local_publication::open_directory(path)?.sync_all()?;
     Ok(())
 }
 
@@ -156,4 +172,34 @@ fn read_receipt(path: &Path, key: &[u8; 32]) -> Result<Option<Receipt>> {
         revision: u64::from_le_bytes(payload[..8].try_into().expect("revision length")),
         id: Uuid::from_bytes(payload[8..].try_into().expect("receipt UUID length")),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn imports_a_sqlite_file_into_a_new_directory() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let source = root.path().join("source.sqlite");
+        {
+            let database = turso::Builder::new_local(source.to_str().unwrap())
+                .build()
+                .await?;
+            database
+                .connect()?
+                .execute("CREATE TABLE notes AS SELECT 42 AS value", ())
+                .await?;
+        }
+
+        let key_parts = [Uuid::new_v4().into_bytes(), Uuid::new_v4().into_bytes()];
+        let key = key_parts.as_flattened().try_into()?;
+        let destination = root.path().join("database");
+        let receipt = Database::import(&source, &destination, key).await?;
+        let database = Database::open_native_local(&destination, key).await?;
+        assert_eq!(database.latest_receipt().await?, Some(receipt));
+        let mut rows = database.query("SELECT value FROM notes", ()).await?;
+        assert_eq!(rows.next().await?.unwrap().get::<i64>(0)?, 42);
+        Ok(())
+    }
 }

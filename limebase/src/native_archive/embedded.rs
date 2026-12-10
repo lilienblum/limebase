@@ -219,10 +219,7 @@ impl Database {
 }
 
 pub(super) fn restore_destination(archive: &Database, path: &Path) -> Result<PathBuf> {
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
+    let parent = parent_directory(path);
     let name = path
         .file_name()
         .context("invalid native restore destination")?;
@@ -257,19 +254,28 @@ pub(super) async fn install_primary(
             "native restore source mismatch"
         );
     }
-    install_directory(staged.path(), destination)?;
-    sync_directory(
-        destination
-            .parent()
-            .context("invalid native restore destination")?,
-    )?;
+    install_staged(staged, destination)?;
     Ok(Database::open_native_local(destination, key).await?)
+}
+
+pub(crate) fn parent_directory(path: &Path) -> &Path {
+    path.parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
+
+pub(crate) fn install_staged(staged: tempfile::TempDir, destination: &Path) -> io::Result<()> {
+    use crate::local_publication::open_directory;
+
+    open_directory(staged.path())?.sync_all()?;
+    install_directory(staged.path(), destination)?;
+    open_directory(parent_directory(destination))?.sync_all()
 }
 
 /// Atomically claim the destination. A concurrent creator of even an empty
 /// directory retains it, including in the interval after the initial check.
 #[cfg(any(target_os = "linux", target_vendor = "apple"))]
-pub(crate) fn install_directory(source: &Path, destination: &Path) -> io::Result<()> {
+fn install_directory(source: &Path, destination: &Path) -> io::Result<()> {
     use std::{ffi::CString, os::unix::ffi::OsStrExt};
     let source = CString::new(source.as_os_str().as_bytes())?;
     let destination = CString::new(destination.as_os_str().as_bytes())?;
@@ -303,7 +309,7 @@ pub(crate) fn install_directory(source: &Path, destination: &Path) -> io::Result
 }
 
 #[cfg(windows)]
-pub(crate) fn install_directory(source: &Path, destination: &Path) -> io::Result<()> {
+fn install_directory(source: &Path, destination: &Path) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     #[link(name = "kernel32")]
     unsafe extern "system" {

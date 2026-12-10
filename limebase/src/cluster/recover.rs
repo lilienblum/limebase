@@ -3,8 +3,8 @@
 use super::{Cluster, DatabaseName, check_storage_paths, databases::physical_path, fixed};
 use crate::{
     Database, Receipt,
-    native_archive::{NativeArchive, install_directory},
-    native_snapshot,
+    native_archive::{NativeArchive, install_staged, parent_directory},
+    native_snapshot::{self, ImportSource},
 };
 use anyhow::{Context, Result, ensure};
 use digest_io::IoWrapper;
@@ -17,11 +17,6 @@ use std::{
 };
 
 const IMPORT_MARKER: &str = ".limebase-archive-import";
-
-enum ImportSource<'a> {
-    Sqlite(&'a Path),
-    Native(&'a Path),
-}
 
 impl ImportSource<'_> {
     fn fingerprint(&self) -> Result<[u8; 32]> {
@@ -64,18 +59,6 @@ impl ImportSource<'_> {
         mac.update(fingerprint);
         mac.update(path.as_os_str().as_encoded_bytes());
         Ok(mac.finalize().into_bytes().into())
-    }
-
-    async fn stage(&self, parent: &Path, key: [u8; 32]) -> Result<(tempfile::TempDir, Receipt)> {
-        match self {
-            Self::Sqlite(source) => {
-                let staged = tempfile::tempdir_in(parent)?;
-                let db = Database::open_native_local(staged.path(), key).await?;
-                let receipt = db.import_sqlite_file(source).await?;
-                Ok((staged, receipt))
-            }
-            Self::Native(snapshot) => Ok(native_snapshot::stage(snapshot, parent, key).await?),
-        }
     }
 }
 
@@ -132,34 +115,15 @@ impl Cluster {
         Ok(db)
     }
 
-    /// Import a stock SQLite file into an empty native primary and confirm it
-    /// in the archive while holding the configured writer lock.
-    pub async fn import_sqlite_archive(
+    /// Import a snapshot directory or SQLite file and confirm it in the archive.
+    /// A retry with the same source can resume confirmation under the writer lock.
+    pub async fn import(
         archive: &Database,
         name: Option<&DatabaseName>,
         root: &Path,
         source: &Path,
     ) -> Result<Receipt> {
-        Self::import_into_archive(archive, name, root, ImportSource::Sqlite(source)).await
-    }
-
-    /// Restore a native snapshot directory into an empty native primary and
-    /// confirm it in the archive while holding the configured writer lock.
-    pub async fn import_native_snapshot(
-        archive: &Database,
-        name: Option<&DatabaseName>,
-        root: &Path,
-        snapshot: &Path,
-    ) -> Result<Receipt> {
-        Self::import_into_archive(archive, name, root, ImportSource::Native(snapshot)).await
-    }
-
-    async fn import_into_archive(
-        archive: &Database,
-        name: Option<&DatabaseName>,
-        root: &Path,
-        source: ImportSource<'_>,
-    ) -> Result<Receipt> {
+        let source = ImportSource::from_path(source)?;
         check_storage_paths(root, [(name, archive)])?;
         let directory = name.map_or_else(|| root.to_owned(), |n| n.replica_directory(root));
         let (_lock, metadata) = fixed::open_disk(&directory, archive, name, true)?;
@@ -182,8 +146,7 @@ impl Cluster {
             let marker = staged.path().join(IMPORT_MARKER);
             fs::write(&marker, source.signature(&metadata, receipt, &fingerprint)?)?;
             File::open(&marker)?.sync_all()?;
-            crate::local_publication::open_directory(staged.path())?.sync_all()?;
-            native_snapshot::install(staged, &data)?;
+            install_staged(staged, &data)?;
         }
 
         let marker = File::open(data.join(IMPORT_MARKER))
@@ -262,10 +225,7 @@ impl Cluster {
             fs::symlink_metadata(&target).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
             "recovery requires a new writer directory"
         );
-        let parent = target
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
+        let parent = parent_directory(&target);
         let source = replica_root.map(directory);
         if let Some(source) = &source {
             check_storage_paths(replica_root.expect("source root"), [(name, archive)])?;
@@ -336,9 +296,7 @@ impl Cluster {
         fixed::activate_restored(&metadata, name, owner).await?;
         drop(metadata);
         drop(lock);
-        crate::local_publication::open_directory(staging.path())?.sync_all()?;
-        install_directory(staging.path(), &target)?;
-        crate::local_publication::open_directory(parent)?.sync_all()?;
+        install_staged(staging, &target)?;
         Ok(position)
     }
 }
