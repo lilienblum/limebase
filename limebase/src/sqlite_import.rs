@@ -438,10 +438,11 @@ mod tests {
             drain(&conn, "PRAGMA journal_mode=DELETE").await?;
         }
 
-        let mut key = [0; 32];
-        for half in key.as_chunks_mut::<16>().0 {
-            half.copy_from_slice(uuid::Uuid::new_v4().as_bytes());
-        }
+        let key_parts = [
+            uuid::Uuid::new_v4().into_bytes(),
+            uuid::Uuid::new_v4().into_bytes(),
+        ];
+        let key = key_parts.as_flattened().try_into()?;
         let dest = Database::open_native_local(root.path().join("dest"), key).await?;
         let receipt = dest.import_sqlite_file(&source).await?;
         assert_eq!(receipt.revision, 1);
