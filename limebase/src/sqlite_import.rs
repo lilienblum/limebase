@@ -439,7 +439,7 @@ mod tests {
         }
 
         let mut key = [0; 32];
-        for half in key.chunks_exact_mut(16) {
+        for half in key.as_chunks_mut::<16>().0 {
             half.copy_from_slice(uuid::Uuid::new_v4().as_bytes());
         }
         let dest = Database::open_native_local(root.path().join("dest"), key).await?;
