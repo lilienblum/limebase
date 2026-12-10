@@ -30,8 +30,17 @@ export LIMEBASE_STORAGE_REGION=us-east-1
 export LIMEBASE_AUTH_TOKEN="$(openssl rand -base64 32)"
 export LIMEBASE_ENCRYPTION_KEY="$(openssl rand -base64 32)"
 
-# Import an existing SQLite database
+# Import an existing SQLite database, or restore a native snapshot
 limebase import ./existing.sqlite --database main --bucket --dir /mnt/limebase
+limebase import ./snapshot --database main --dir ./dev
+
+# Dump the primary to a native snapshot for another environment
+limebase dump ./snapshot --database main --bucket
+
+# Open the same snapshot with the Turso shell
+HEX=$(printf %s "$LIMEBASE_ENCRYPTION_KEY" | openssl base64 -d -A | xxd -p -c 32)
+tursodb --experimental-encryption \
+  "file:./snapshot/main.db?cipher=aes256gcm&hexkey=$HEX"
 
 # Primary server
 limebase --listen :8080 --bucket --dir /mnt/limebase

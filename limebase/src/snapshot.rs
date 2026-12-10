@@ -146,6 +146,12 @@ impl Database {
         Ok(head)
     }
 
+    /// The latest committed receipt, if the database has one.
+    #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
+    pub async fn latest_receipt(&self) -> Result<Option<Receipt>> {
+        self.committed_head().await
+    }
+
     #[cfg(all(any(feature = "http", test), not(target_arch = "wasm32")))]
     pub(crate) async fn begin_cached_read(&self, cache: &ReadCache) -> Result<Transaction> {
         self.open_with_cache(Some(cache), false).await

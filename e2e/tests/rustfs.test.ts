@@ -21,7 +21,6 @@ import {
   type StorageSettings,
 } from "../helpers/storage";
 import { storageCases } from "../helpers/storage-scenarios";
-import { verifyTransferResume } from "../helpers/transfer-resume";
 
 describe.serial("RustFS", () => {
   buildTestServer();
@@ -140,9 +139,4 @@ describe.serial("RustFS", () => {
   for (const { name, run, timeout } of storageCases) {
     test(name, () => run({ client: s3, env, bucket, scope }), timeout);
   }
-  test(
-    "SIGKILL resumes native import backup and verified SQLite export",
-    () => verifyTransferResume({ s3, env, bucket, parentPrefix: scope.prefix }),
-    180_000,
-  );
 });

@@ -37,14 +37,13 @@ impl Cluster {
         Ok(db)
     }
 
-    /// Import into a stopped native primary while holding its configured writer
-    /// lock through archive confirmation. A retry resumes the same source file.
+    /// Import a stock SQLite file into an empty native primary and confirm it
+    /// in the archive while holding the configured writer lock.
     pub async fn import_sqlite_archive(
         archive: &Database,
         name: Option<&DatabaseName>,
         root: &Path,
-        path: &Path,
-        id: &[u8; 32],
+        source: &Path,
     ) -> Result<Receipt> {
         check_storage_paths(root, [(name, archive)])?;
         let directory = name.map_or_else(|| root.to_owned(), |n| n.replica_directory(root));
@@ -52,42 +51,65 @@ impl Cluster {
         let bound =
             super::archive::fixed_archive_id(&metadata, name.map(DatabaseName::as_str)).await?;
         ensure!(
-            bound.is_none() || directory.join("data/main.db").is_file(),
-            "activated writer is missing its native database"
+            bound.is_none(),
+            "import requires an empty destination database"
         );
-        let db = Database::open_native_local(directory.join("data"), archive.key).await?;
-        let source = db.native_source_id()?;
+        let data = directory.join("data");
         ensure!(
-            bound.is_none_or(|id| source == id),
-            "writer disk differs from its activated native source"
+            !data.try_exists()?,
+            "import requires an empty destination database"
         );
-        if bound.is_some() {
-            ensure!(
-                archive.read_owner().await? == Some(source),
-                "archive belongs to another writer"
-            );
-        } else {
-            fixed::bind_primary_archive(&metadata, archive, source, name.map(DatabaseName::as_str))
-                .await?;
+        let db = Database::open_native_local(&data, archive.key).await?;
+        let receipt = match db.import_sqlite_file(source).await {
+            Ok(receipt) => receipt,
+            Err(error) => {
+                drop(db);
+                let _ = fs::remove_dir_all(&data);
+                return Err(error.into());
+            }
+        };
+        fixed::activate_primary(&metadata, archive, &db, name).await?;
+        Ok(receipt)
+    }
+
+    /// Restore a native snapshot directory into an empty native primary and
+    /// confirm it in the archive while holding the configured writer lock.
+    pub async fn import_native_snapshot(
+        archive: &Database,
+        name: Option<&DatabaseName>,
+        root: &Path,
+        snapshot: &Path,
+    ) -> Result<Receipt> {
+        check_storage_paths(root, [(name, archive)])?;
+        let directory = name.map_or_else(|| root.to_owned(), |n| n.replica_directory(root));
+        let (_lock, metadata) = fixed::open_disk(&directory, archive, name, true)?;
+        let bound =
+            super::archive::fixed_archive_id(&metadata, name.map(DatabaseName::as_str)).await?;
+        ensure!(
+            bound.is_none(),
+            "import requires an empty destination database"
+        );
+        let data = directory.join("data");
+        ensure!(
+            !data.try_exists()?,
+            "import requires an empty destination database"
+        );
+        fs::create_dir(&data)?;
+        if let Err(error) = Database::copy_native_snapshot(snapshot, &data) {
+            let _ = fs::remove_dir_all(&data);
+            return Err(error.into());
         }
-        let db = &db;
-        db.import_sqlite_file_then(path, id, None, |receipt| async move {
-            fixed::activate_primary(&metadata, archive, db, name).await?;
-            ensure!(
-                db.receipt_at(receipt.revision).await? == Some(receipt),
-                "import receipt differs from native history"
-            );
-            let confirmed = db
-                .backup_native(archive)
-                .await?
-                .context("import backup has no confirmed receipt")?;
-            ensure!(
-                confirmed.revision >= receipt.revision,
-                "archive is behind the imported receipt"
-            );
-            Ok(())
-        })
-        .await
+        let db = match Database::open_native_local(&data, archive.key).await {
+            Ok(db) => db,
+            Err(error) => {
+                let _ = fs::remove_dir_all(&data);
+                return Err(error.into());
+            }
+        };
+        fixed::activate_primary(&metadata, archive, &db, name).await?;
+        db.committed_head()
+            .await?
+            .context("native snapshot has no committed revision")
     }
 
     /// Restore the latest confirmed archive to an absent writer directory after fencing the old writer.

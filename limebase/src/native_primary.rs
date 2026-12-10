@@ -774,5 +774,60 @@ async fn stage_and_commit(
     Err(Rejected(rejected.into()))
 }
 
+#[cfg(feature = "cluster")]
+const SNAPSHOT_FILES: [&str; 5] = [
+    "main.db",
+    "main.db-wal",
+    "main.db-log",
+    "storage-owner",
+    ".limebase-native-source",
+];
+
+#[cfg(feature = "cluster")]
+impl Database {
+    /// Copy a native database directory into an existing empty directory.
+    /// The result opens with [`Database::open_native_local`] and with the Turso
+    /// shell using the same cipher and key.
+    pub fn copy_native_snapshot(source: &Path, destination: &Path) -> Result<()> {
+        let image = source.join("main.db");
+        if !image.is_file() {
+            return Err(Error::Invalid(format!(
+                "expected a native database at {}",
+                image.display()
+            )));
+        }
+        for name in SNAPSHOT_FILES {
+            let from = source.join(name);
+            if !from.try_exists()? {
+                continue;
+            }
+            let to = destination.join(name);
+            if !crate::native_file::clone_open(&File::open(&from)?, &to)? {
+                std::fs::copy(&from, &to)?;
+            }
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&to)?
+                .sync_all()?;
+        }
+        Ok(())
+    }
+
+    /// Copy this primary's native files into an existing empty directory.
+    /// The caller must hold the exclusive native lock, so this is intended for
+    /// a stopped primary or a freshly restored archive snapshot.
+    pub async fn dump_native_snapshot(&self, destination: &Path) -> Result<Receipt> {
+        let primary = self
+            .native_primary
+            .as_ref()
+            .ok_or_else(|| Error::Invalid("expected a native primary".into()))?;
+        Self::copy_native_snapshot(primary.directory(), destination)?;
+        self.latest_receipt()
+            .await?
+            .ok_or_else(|| Error::Invalid("native database has no committed revision".into()))
+    }
+}
+
 #[cfg(test)]
 mod tests;

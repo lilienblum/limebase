@@ -45,25 +45,6 @@ impl Database {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) async fn ensure_import_intent(&self, record: &Record) -> Result<()> {
-        match self.track_upload(record).await {
-            Err(Error::Storage(
-                object_store::Error::AlreadyExists { .. }
-                | object_store::Error::Precondition { .. },
-            )) => {
-                let path = self.intent_path(record.receipt, record.payload_directory());
-                if self.valid_import_intent(&path).await? {
-                    self.confirm_local_object(&path).await?;
-                    Ok(())
-                } else {
-                    Err(Error::Invalid("invalid import intent".into()))
-                }
-            }
-            result => result,
-        }
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
     async fn valid_import_intent(&self, path: &Path) -> Result<bool> {
         let object = match self.store.get(path).await {
             Err(object_store::Error::NotFound { .. }) => return Ok(false),
