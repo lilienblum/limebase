@@ -4,9 +4,104 @@ use super::{Cluster, DatabaseName, check_storage_paths, databases::physical_path
 use crate::{
     Database, Receipt,
     native_archive::{NativeArchive, install_directory},
+    native_snapshot,
 };
 use anyhow::{Context, Result, ensure};
-use std::{fs, path::Path};
+use digest_io::IoWrapper;
+use hmac::Mac;
+use sha2::{Digest, Sha256};
+use std::{
+    fs::{self, File},
+    io::{self, Read},
+    path::Path,
+};
+
+const IMPORT_MARKER: &str = ".limebase-archive-import";
+
+enum ImportSource<'a> {
+    Sqlite(&'a Path),
+    Native(&'a Path),
+}
+
+impl ImportSource<'_> {
+    fn fingerprint(&self) -> Result<[u8; 32]> {
+        let mut hash = Sha256::new();
+        match self {
+            Self::Sqlite(source) => {
+                hash_import_file(&mut hash, source, true)?;
+                for suffix in ["-wal", "-journal"] {
+                    let mut sidecar = source.as_os_str().to_owned();
+                    sidecar.push(suffix);
+                    hash_import_file(&mut hash, Path::new(&sidecar), false)?;
+                }
+            }
+            Self::Native(snapshot) => {
+                for name in native_snapshot::FILES
+                    .into_iter()
+                    .chain([native_snapshot::MANIFEST])
+                {
+                    hash_import_file(&mut hash, &snapshot.join(name), name == "main.db")?;
+                }
+            }
+        }
+        Ok(hash.finalize().into())
+    }
+
+    fn signature(
+        &self,
+        metadata: &Database,
+        receipt: Receipt,
+        fingerprint: &[u8; 32],
+    ) -> Result<[u8; 32]> {
+        let (kind, path) = match self {
+            Self::Sqlite(path) => (b"sqlite".as_slice(), path),
+            Self::Native(path) => (b"native".as_slice(), path),
+        };
+        let path = std::path::absolute(path)?;
+        let mut mac = crate::archive_reader::signature_mac(metadata, b"archive-import-v2", kind);
+        mac.update(&receipt.revision.to_le_bytes());
+        mac.update(receipt.id.as_bytes());
+        mac.update(fingerprint);
+        mac.update(path.as_os_str().as_encoded_bytes());
+        Ok(mac.finalize().into_bytes().into())
+    }
+
+    async fn stage(&self, parent: &Path, key: [u8; 32]) -> Result<(tempfile::TempDir, Receipt)> {
+        match self {
+            Self::Sqlite(source) => {
+                let staged = tempfile::tempdir_in(parent)?;
+                let db = Database::open_native_local(staged.path(), key).await?;
+                let receipt = db.import_sqlite_file(source).await?;
+                Ok((staged, receipt))
+            }
+            Self::Native(snapshot) => Ok(native_snapshot::stage(snapshot, parent, key).await?),
+        }
+    }
+}
+
+fn hash_import_file(hash: &mut Sha256, path: &Path, required: bool) -> Result<()> {
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if !required && error.kind() == io::ErrorKind::NotFound => {
+            hash.update([0]);
+            return Ok(());
+        }
+        Err(error) => {
+            return Err(error).with_context(|| format!("open import source {}", path.display()));
+        }
+    };
+    ensure!(
+        file.metadata()?.is_file(),
+        "expected an import file at {}",
+        path.display()
+    );
+    let mut digest = IoWrapper(Sha256::new());
+    io::copy(&mut file, &mut digest)
+        .with_context(|| format!("read import source {}", path.display()))?;
+    hash.update([1]);
+    hash.update(digest.0.finalize());
+    Ok(())
+}
 
 impl Cluster {
     /// Open a stopped primary for local SQL or file export. Configured nodes must
@@ -45,31 +140,7 @@ impl Cluster {
         root: &Path,
         source: &Path,
     ) -> Result<Receipt> {
-        check_storage_paths(root, [(name, archive)])?;
-        let directory = name.map_or_else(|| root.to_owned(), |n| n.replica_directory(root));
-        let (_lock, metadata) = fixed::open_disk(&directory, archive, name, true)?;
-        let bound =
-            super::archive::fixed_archive_id(&metadata, name.map(DatabaseName::as_str)).await?;
-        ensure!(
-            bound.is_none(),
-            "import requires an empty destination database"
-        );
-        let data = directory.join("data");
-        ensure!(
-            !data.try_exists()?,
-            "import requires an empty destination database"
-        );
-        let db = Database::open_native_local(&data, archive.key).await?;
-        let receipt = match db.import_sqlite_file(source).await {
-            Ok(receipt) => receipt,
-            Err(error) => {
-                drop(db);
-                let _ = fs::remove_dir_all(&data);
-                return Err(error.into());
-            }
-        };
-        fixed::activate_primary(&metadata, archive, &db, name).await?;
-        Ok(receipt)
+        Self::import_into_archive(archive, name, root, ImportSource::Sqlite(source)).await
     }
 
     /// Restore a native snapshot directory into an empty native primary and
@@ -80,36 +151,63 @@ impl Cluster {
         root: &Path,
         snapshot: &Path,
     ) -> Result<Receipt> {
+        Self::import_into_archive(archive, name, root, ImportSource::Native(snapshot)).await
+    }
+
+    async fn import_into_archive(
+        archive: &Database,
+        name: Option<&DatabaseName>,
+        root: &Path,
+        source: ImportSource<'_>,
+    ) -> Result<Receipt> {
         check_storage_paths(root, [(name, archive)])?;
         let directory = name.map_or_else(|| root.to_owned(), |n| n.replica_directory(root));
         let (_lock, metadata) = fixed::open_disk(&directory, archive, name, true)?;
         let bound =
             super::archive::fixed_archive_id(&metadata, name.map(DatabaseName::as_str)).await?;
-        ensure!(
-            bound.is_none(),
-            "import requires an empty destination database"
-        );
         let data = directory.join("data");
-        ensure!(
-            !data.try_exists()?,
-            "import requires an empty destination database"
-        );
-        fs::create_dir(&data)?;
-        if let Err(error) = Database::copy_native_snapshot(snapshot, &data) {
-            let _ = fs::remove_dir_all(&data);
-            return Err(error.into());
+        let fingerprint = source.fingerprint()?;
+        if !data.try_exists()? {
+            ensure!(
+                bound.is_none(),
+                "import requires an empty destination database"
+            );
+            let (staged, receipt) = source.stage(&directory, archive.key).await?;
+            ensure!(
+                source.fingerprint()? == fingerprint,
+                "archive import source has changed while staging"
+            );
+            // Publish the validated data and the retry marker together. A failure
+            // in archive confirmation can then resume with the same receipt.
+            let marker = staged.path().join(IMPORT_MARKER);
+            fs::write(&marker, source.signature(&metadata, receipt, &fingerprint)?)?;
+            File::open(&marker)?.sync_all()?;
+            crate::local_publication::open_directory(staged.path())?.sync_all()?;
+            native_snapshot::install(staged, &data)?;
         }
-        let db = match Database::open_native_local(&data, archive.key).await {
-            Ok(db) => db,
-            Err(error) => {
-                let _ = fs::remove_dir_all(&data);
-                return Err(error.into());
-            }
-        };
-        fixed::activate_primary(&metadata, archive, &db, name).await?;
-        db.committed_head()
+
+        let marker = File::open(data.join(IMPORT_MARKER))
+            .context("import requires an empty destination or the same unfinished import")?;
+        let mut signature = Vec::new();
+        marker.take(33).read_to_end(&mut signature)?;
+        let db = Database::open_native_local(&data, archive.key).await?;
+        let receipt = db
+            .committed_head()
             .await?
-            .context("native snapshot has no committed revision")
+            .context("missing import receipt")?;
+        ensure!(
+            signature == source.signature(&metadata, receipt, &fingerprint)?,
+            "archive import source has changed or the destination contains a different import"
+        );
+        if bound.is_some() {
+            let (owner, archived) = super::archive::verified_tip(archive).await?;
+            ensure!(
+                Some(owner) == bound && archived == Some(receipt),
+                "archive does not match the completed import"
+            );
+        }
+        fixed::activate_primary(&metadata, archive, &db, name).await?;
+        Ok(receipt)
     }
 
     /// Restore the latest confirmed archive to an absent writer directory after fencing the old writer.

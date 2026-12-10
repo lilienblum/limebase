@@ -46,6 +46,8 @@ mod archive_reader;
 #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
 mod native_archive;
 #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
+mod native_snapshot;
+#[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
 pub use native_archive::{ArchiveReplica, ArchiveRows, ArchiveSnapshot};
 mod checkpoint_blocks;
 mod checkpoint_index;
