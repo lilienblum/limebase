@@ -10,8 +10,8 @@ use sha2::Sha256;
 
 use crate::{Database, Error, Receipt, Result, Uuid};
 
-const MANIFEST: &str = ".limebase-snapshot";
-const FILES: [&str; 5] = [
+pub(crate) const MANIFEST: &str = ".limebase-snapshot";
+pub(crate) const FILES: [&str; 5] = [
     "main.db",
     "main.db-wal",
     "main.db-log",

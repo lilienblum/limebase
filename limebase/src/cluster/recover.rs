@@ -7,10 +7,12 @@ use crate::{
     native_snapshot,
 };
 use anyhow::{Context, Result, ensure};
+use digest_io::IoWrapper;
 use hmac::Mac;
+use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
-    io::Read,
+    io::{self, Read},
     path::Path,
 };
 
@@ -22,15 +24,44 @@ enum ImportSource<'a> {
 }
 
 impl ImportSource<'_> {
-    fn signature(&self, metadata: &Database, receipt: Receipt) -> Result<[u8; 32]> {
+    fn fingerprint(&self) -> Result<[u8; 32]> {
+        let mut hash = Sha256::new();
+        match self {
+            Self::Sqlite(source) => {
+                hash_import_file(&mut hash, source, true)?;
+                for suffix in ["-wal", "-journal"] {
+                    let mut sidecar = source.as_os_str().to_owned();
+                    sidecar.push(suffix);
+                    hash_import_file(&mut hash, Path::new(&sidecar), false)?;
+                }
+            }
+            Self::Native(snapshot) => {
+                for name in native_snapshot::FILES
+                    .into_iter()
+                    .chain([native_snapshot::MANIFEST])
+                {
+                    hash_import_file(&mut hash, &snapshot.join(name), name == "main.db")?;
+                }
+            }
+        }
+        Ok(hash.finalize().into())
+    }
+
+    fn signature(
+        &self,
+        metadata: &Database,
+        receipt: Receipt,
+        fingerprint: &[u8; 32],
+    ) -> Result<[u8; 32]> {
         let (kind, path) = match self {
             Self::Sqlite(path) => (b"sqlite".as_slice(), path),
             Self::Native(path) => (b"native".as_slice(), path),
         };
         let path = std::path::absolute(path)?;
-        let mut mac = crate::archive_reader::signature_mac(metadata, b"archive-import", kind);
+        let mut mac = crate::archive_reader::signature_mac(metadata, b"archive-import-v2", kind);
         mac.update(&receipt.revision.to_le_bytes());
         mac.update(receipt.id.as_bytes());
+        mac.update(fingerprint);
         mac.update(path.as_os_str().as_encoded_bytes());
         Ok(mac.finalize().into_bytes().into())
     }
@@ -46,6 +77,30 @@ impl ImportSource<'_> {
             Self::Native(snapshot) => Ok(native_snapshot::stage(snapshot, parent, key).await?),
         }
     }
+}
+
+fn hash_import_file(hash: &mut Sha256, path: &Path, required: bool) -> Result<()> {
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if !required && error.kind() == io::ErrorKind::NotFound => {
+            hash.update([0]);
+            return Ok(());
+        }
+        Err(error) => {
+            return Err(error).with_context(|| format!("open import source {}", path.display()));
+        }
+    };
+    ensure!(
+        file.metadata()?.is_file(),
+        "expected an import file at {}",
+        path.display()
+    );
+    let mut digest = IoWrapper(Sha256::new());
+    io::copy(&mut file, &mut digest)
+        .with_context(|| format!("read import source {}", path.display()))?;
+    hash.update([1]);
+    hash.update(digest.0.finalize());
+    Ok(())
 }
 
 impl Cluster {
@@ -111,16 +166,21 @@ impl Cluster {
         let bound =
             super::archive::fixed_archive_id(&metadata, name.map(DatabaseName::as_str)).await?;
         let data = directory.join("data");
+        let fingerprint = source.fingerprint()?;
         if !data.try_exists()? {
             ensure!(
                 bound.is_none(),
                 "import requires an empty destination database"
             );
             let (staged, receipt) = source.stage(&directory, archive.key).await?;
+            ensure!(
+                source.fingerprint()? == fingerprint,
+                "archive import source has changed while staging"
+            );
             // Publish the validated data and the retry marker together. A failure
             // in archive confirmation can then resume with the same receipt.
             let marker = staged.path().join(IMPORT_MARKER);
-            fs::write(&marker, source.signature(&metadata, receipt)?)?;
+            fs::write(&marker, source.signature(&metadata, receipt, &fingerprint)?)?;
             File::open(&marker)?.sync_all()?;
             crate::local_publication::open_directory(staged.path())?.sync_all()?;
             native_snapshot::install(staged, &data)?;
@@ -136,8 +196,8 @@ impl Cluster {
             .await?
             .context("missing import receipt")?;
         ensure!(
-            signature == source.signature(&metadata, receipt)?,
-            "import requires an empty destination or the same unfinished import"
+            signature == source.signature(&metadata, receipt, &fingerprint)?,
+            "archive import source has changed or the destination contains a different import"
         );
         if bound.is_some() {
             let (owner, archived) = super::archive::verified_tip(archive).await?;
