@@ -1,7 +1,6 @@
 // Fetch the pinned Turso shell so the snapshot test always exercises a real CLI.
 import { createHash } from "node:crypto";
 import { chmod, mkdir, mkdtemp, rename, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 const VERSION = "0.8.4";
@@ -31,13 +30,11 @@ export function tursodbBinary(): Promise<string> {
 async function install(): Promise<string> {
   const triple = target();
   const root = join(import.meta.dir, "..", "node_modules", ".cache", "tursodb");
-  const binary = join(root, `${VERSION}-${triple}`, "tursodb");
+  const directory = join(root, `${VERSION}-${triple}`);
+  const binary = join(directory, "tursodb");
   if (await Bun.file(binary).exists()) return binary;
 
-  const system = Bun.which("tursodb");
-  if (system) return system;
-
-  await mkdir(join(root, `${VERSION}-${triple}`), { recursive: true });
+  await mkdir(directory, { recursive: true });
   const asset = `turso_cli-${triple}.tar.xz`;
   const [response, checksums] = await Promise.all([
     fetch(`${RELEASE}/${asset}`),
@@ -51,13 +48,14 @@ async function install(): Promise<string> {
   if (actual !== expected)
     throw new Error(`tursodb checksum mismatch: ${actual} != ${expected}`);
 
-  const staging = await mkdtemp(join(tmpdir(), "limebase-tursodb-"));
+  const staging = await mkdtemp(join(directory, ".download-"));
   try {
     const archive = join(staging, asset);
     await writeFile(archive, bytes);
     await Bun.$`tar -xJf ${archive} -C ${staging}`.quiet();
-    await rename(join(staging, `turso_cli-${triple}`, "tursodb"), binary);
-    await chmod(binary, 0o755);
+    const extracted = join(staging, `turso_cli-${triple}`, "tursodb");
+    await chmod(extracted, 0o755);
+    await rename(extracted, binary);
   } finally {
     await rm(staging, { recursive: true, force: true });
   }
