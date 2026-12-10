@@ -409,8 +409,6 @@ mod tests {
     use super::*;
     use turso::Builder;
 
-    const KEY: [u8; 32] = [0x19; 32];
-
     async fn drain(conn: &Connection, sql: &str) -> Result<()> {
         let mut rows = conn.query(sql, ()).await?;
         while rows.next().await?.is_some() {}
@@ -440,7 +438,11 @@ mod tests {
             drain(&conn, "PRAGMA journal_mode=DELETE").await?;
         }
 
-        let dest = Database::open_native_local(root.path().join("dest"), KEY).await?;
+        let mut key = [0; 32];
+        for half in key.chunks_exact_mut(16) {
+            half.copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+        }
+        let dest = Database::open_native_local(root.path().join("dest"), key).await?;
         let receipt = dest.import_sqlite_file(&source).await?;
         assert_eq!(receipt.revision, 1);
 
