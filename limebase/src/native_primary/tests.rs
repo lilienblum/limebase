@@ -2,14 +2,23 @@ use super::*;
 use std::process::Command;
 use tempfile::tempdir;
 
-const KEY: [u8; 32] = [0x42; 32];
+/// Per-test encryption key. Generating it at runtime keeps real key material out
+/// of the repository; the crash test passes it to its child through the
+/// environment.
+fn test_key() -> [u8; 32] {
+    let mut key = Vec::with_capacity(32);
+    key.extend_from_slice(Uuid::new_v4().as_bytes());
+    key.extend_from_slice(Uuid::new_v4().as_bytes());
+    key.try_into().expect("two UUIDs make a 32-byte test key")
+}
 
 #[test]
 fn native_writes_survive_replacement_of_the_opening_runtime() -> anyhow::Result<()> {
+    let key = test_key();
     let dir = tempdir()?;
     let first = tokio::runtime::Builder::new_current_thread().build()?;
     let db = first.block_on(async {
-        let db = Database::open_native_local(dir.path(), KEY).await?;
+        let db = Database::open_native_local(dir.path(), key).await?;
         db.execute("CREATE TABLE ledger(id INTEGER PRIMARY KEY)", ())
             .await?;
         Ok::<_, crate::Error>(db)
@@ -28,42 +37,46 @@ fn native_writes_survive_replacement_of_the_opening_runtime() -> anyhow::Result<
 #[tokio::test]
 async fn native_root_opens_beside_named_catalogs_but_rejects_unknown_directories()
 -> anyhow::Result<()> {
+    let key = test_key();
     let root = tempdir()?;
     for catalog in ["sql", "kv"] {
         std::fs::create_dir_all(root.path().join(catalog).join("shop"))?;
     }
-    let db = Database::open_native_local(root.path(), KEY).await?;
+    let db = Database::open_native_local(root.path(), key).await?;
     drop(db);
     std::fs::create_dir(root.path().join("unexpected"))?;
-    assert!(Database::open_native_local(root.path(), KEY).await.is_err());
+    assert!(Database::open_native_local(root.path(), key).await.is_err());
     Ok(())
 }
 
 #[tokio::test]
 async fn backup_staging_is_only_reclaimed_by_its_authenticated_owner() -> anyhow::Result<()> {
+    let key = test_key();
     let directory = tempdir()?;
     let scratch = directory.path().join(".limebase-native-backup");
     std::fs::create_dir(&scratch)?;
     let file = scratch.join("in-use");
     std::fs::write(&file, b"preserve")?;
     assert!(
-        Database::open_native_local(directory.path(), KEY)
+        Database::open_native_local(directory.path(), key)
             .await
             .is_err()
     );
     assert_eq!(std::fs::read(&file)?, b"preserve");
     std::fs::remove_file(&file)?;
     std::fs::remove_dir(&scratch)?;
-    drop(Database::open_native_local(directory.path(), KEY).await?);
+    drop(Database::open_native_local(directory.path(), key).await?);
     std::fs::create_dir(&scratch)?;
     std::fs::write(&file, b"abandoned")?;
+    let mut wrong = key;
+    wrong[0] ^= 0xff;
     assert!(
-        Database::open_native_local(directory.path(), [0; 32])
+        Database::open_native_local(directory.path(), wrong)
             .await
             .is_err()
     );
     assert!(file.exists());
-    drop(Database::open_native_local(directory.path(), KEY).await?);
+    drop(Database::open_native_local(directory.path(), key).await?);
     assert!(!scratch.exists());
     Ok(())
 }
@@ -71,8 +84,9 @@ async fn backup_staging_is_only_reclaimed_by_its_authenticated_owner() -> anyhow
 #[tokio::test]
 async fn parked_concurrent_writer_pins_its_snapshot_without_delaying_other_commits()
 -> anyhow::Result<()> {
+    let key = test_key();
     let dir = tempdir()?;
-    let db = Database::open_native_local(dir.path(), KEY).await?;
+    let db = Database::open_native_local(dir.path(), key).await?;
     db.execute("CREATE TABLE ledger(id INTEGER PRIMARY KEY)", ())
         .await?;
     let parked = db.begin_concurrent().await?;
@@ -92,8 +106,9 @@ async fn parked_concurrent_writer_pins_its_snapshot_without_delaying_other_commi
 
 #[tokio::test]
 async fn kv_live_reads_evaluate_expiry_after_snapshot_admission() -> anyhow::Result<()> {
+    let key = test_key();
     let dir = tempdir()?;
-    let db = Database::open_native_local(dir.path(), KEY).await?;
+    let db = Database::open_native_local(dir.path(), key).await?;
     let kv = crate::Kv::new(db.clone(), Arc::default());
     let expires = crate::kv::now_ms()? + 100;
     let mut write = kv.begin_write_at(0).await?;
@@ -120,8 +135,9 @@ async fn kv_live_reads_evaluate_expiry_after_snapshot_admission() -> anyhow::Res
 #[tokio::test]
 async fn canceling_a_waiting_admission_leaves_checkpoint_and_writes_available() -> anyhow::Result<()>
 {
+    let key = test_key();
     let dir = tempdir()?;
-    let db = Database::open_native_local(dir.path(), KEY).await?;
+    let db = Database::open_native_local(dir.path(), key).await?;
     db.execute("CREATE TABLE ledger(id INTEGER PRIMARY KEY)", ())
         .await?;
     let primary = db.native_primary.as_ref().unwrap();
@@ -138,8 +154,9 @@ async fn canceling_a_waiting_admission_leaves_checkpoint_and_writes_available() 
 
 #[tokio::test]
 async fn admission_queued_behind_ddl_and_checkpoint_pins_the_new_schema() -> anyhow::Result<()> {
+    let key = test_key();
     let dir = tempdir()?;
-    let db = Database::open_native_local(dir.path(), KEY).await?;
+    let db = Database::open_native_local(dir.path(), key).await?;
     db.execute("CREATE TABLE ledger(id INTEGER PRIMARY KEY)", ())
         .await?;
     db.execute("INSERT INTO ledger VALUES(7)", ()).await?;
@@ -198,9 +215,10 @@ async fn ledger(db: &Database) -> Result<Vec<i64>> {
 
 #[tokio::test]
 async fn native_commits_preserve_receipts_and_pin_readers() -> anyhow::Result<()> {
+    let key = test_key();
     let dir = tempdir()?;
-    let db = Database::open_native_local(dir.path(), KEY).await?;
-    assert!(Database::open_native_local(dir.path(), KEY).await.is_err());
+    let db = Database::open_native_local(dir.path(), key).await?;
+    assert!(Database::open_native_local(dir.path(), key).await.is_err());
     let ddl = db
         .execute("CREATE TABLE ledger(id INTEGER PRIMARY KEY)", ())
         .await?;
@@ -228,7 +246,7 @@ async fn native_commits_preserve_receipts_and_pin_readers() -> anyhow::Result<()
             .is_err()
     );
     drop(db);
-    let db = Database::open_native_local(dir.path(), KEY).await?;
+    let db = Database::open_native_local(dir.path(), key).await?;
     assert_eq!(ledger(&db).await?, [11, 22]);
     for r in receipts {
         assert_eq!(db.receipt_at(r.revision).await?, Some(r));
@@ -237,10 +255,20 @@ async fn native_commits_preserve_receipts_and_pin_readers() -> anyhow::Result<()
 }
 
 const CHILD_DIR: &str = "LIMEBASE_NATIVE_CRASH_TEST_DIR";
+const CHILD_KEY: &str = "LIMEBASE_NATIVE_CRASH_TEST_KEY";
+
+fn key_from_hex(encoded: &str) -> anyhow::Result<[u8; 32]> {
+    let bytes = hex::decode(encoded)?;
+    bytes
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("test key must be 32 bytes"))
+}
+
 #[tokio::test]
 async fn native_process_crash_keeps_success_and_excludes_open_transaction() -> anyhow::Result<()> {
     if let Some(path) = std::env::var_os(CHILD_DIR) {
-        let db = Database::open_native_local(&path, KEY).await?;
+        let key = key_from_hex(&std::env::var(CHILD_KEY)?)?;
+        let db = Database::open_native_local(&path, key).await?;
         db.execute("CREATE TABLE ledger(id INTEGER PRIMARY KEY)", ())
             .await?;
         let receipt = db.execute("INSERT INTO ledger VALUES (99)", ()).await?;
@@ -252,10 +280,13 @@ async fn native_process_crash_keeps_success_and_excludes_open_transaction() -> a
         // Bypass all Rust destructors, SQLite close hooks, and Tokio shutdown.
         std::process::exit(71);
     }
+    let key = test_key();
     let dir = tempdir()?;
     let out = Command::new(std::env::current_exe()?)
         .args(["--exact","native_primary::tests::native_process_crash_keeps_success_and_excludes_open_transaction","--nocapture"])
-        .env(CHILD_DIR,dir.path()).output()?;
+        .env(CHILD_DIR, dir.path())
+        .env(CHILD_KEY, hex::encode(key))
+        .output()?;
     anyhow::ensure!(
         out.status.code() == Some(71),
         "child failed: {} {}",
@@ -272,7 +303,7 @@ async fn native_process_crash_keeps_success_and_excludes_open_transaction() -> a
         revision: fields.next().unwrap().parse()?,
         id: fields.next().unwrap().parse()?,
     };
-    let db = Database::open_native_local(dir.path(), KEY).await?;
+    let db = Database::open_native_local(dir.path(), key).await?;
     assert_eq!(db.receipt_at(receipt.revision).await?, Some(receipt));
     assert_eq!(db.receipt_at(receipt.revision + 1).await?, None);
     assert_eq!(ledger(&db).await?, [99]);
@@ -281,15 +312,16 @@ async fn native_process_crash_keeps_success_and_excludes_open_transaction() -> a
 
 #[tokio::test]
 async fn journal_and_native_openers_cannot_claim_the_same_directory() -> anyhow::Result<()> {
+    let key = test_key();
     let dir = tempdir()?;
     let journal = Database::new_local(
         Arc::new(crate::open_local_store(dir.path())?),
         Default::default(),
-        KEY,
+        key,
     );
     let (journal, native) = tokio::join!(
         journal.execute("CREATE TABLE orders(id)", ()),
-        Database::open_native_local(dir.path(), KEY)
+        Database::open_native_local(dir.path(), key)
     );
     assert_ne!(journal.is_ok(), native.is_ok());
     if let Ok(native) = native {
@@ -297,19 +329,19 @@ async fn journal_and_native_openers_cannot_claim_the_same_directory() -> anyhow:
         let journal = Database::new_local(
             Arc::new(crate::open_local_store(dir.path())?),
             Default::default(),
-            KEY,
+            key,
         );
         assert!(journal.execute("CREATE TABLE wrong(id)", ()).await.is_err());
     }
     Ok(())
 }
 
-async fn open_engine_file(dir: &Path) -> anyhow::Result<turso::Database> {
+async fn open_engine_file(dir: &Path, key: [u8; 32]) -> anyhow::Result<turso::Database> {
     Ok(Builder::new_local(dir.join("main.db").to_str().unwrap())
         .experimental_encryption(true)
         .with_encryption(EncryptionOpts {
             cipher: "aes256gcm".into(),
-            hexkey: hex::encode(KEY),
+            hexkey: hex::encode(key),
         })
         .build()
         .await?)
@@ -317,32 +349,34 @@ async fn open_engine_file(dir: &Path) -> anyhow::Result<turso::Database> {
 
 #[tokio::test]
 async fn interrupted_native_initialization_can_resume() -> anyhow::Result<()> {
+    let key = test_key();
     let dir = tempdir()?;
     {
-        let engine = open_engine_file(dir.path()).await?;
+        let engine = open_engine_file(dir.path(), key).await?;
         let conn = engine.connect()?;
         pragma(&conn, "PRAGMA journal_mode=mvcc").await?;
     }
-    let db = Database::open_native_local(dir.path(), KEY).await?;
+    let db = Database::open_native_local(dir.path(), key).await?;
     let first = db.execute("CREATE TABLE ledger(id)", ()).await?;
     assert_eq!(first.revision, 1);
     drop(db);
-    let reopened = Database::open_native_local(dir.path(), KEY).await?;
+    let reopened = Database::open_native_local(dir.path(), key).await?;
     assert_eq!(reopened.receipt_at(1).await?, Some(first));
     Ok(())
 }
 
 #[tokio::test]
 async fn rejected_existing_schema_keeps_its_journal_mode() -> anyhow::Result<()> {
+    let key = test_key();
     let dir = tempdir()?;
     {
-        let engine = open_engine_file(dir.path()).await?;
+        let engine = open_engine_file(dir.path(), key).await?;
         let conn = engine.connect()?;
         pragma(&conn, "PRAGMA journal_mode=wal").await?;
         conn.execute("CREATE TABLE existing(data)", ()).await?;
     }
-    assert!(Database::open_native_local(dir.path(), KEY).await.is_err());
-    let engine = open_engine_file(dir.path()).await?;
+    assert!(Database::open_native_local(dir.path(), key).await.is_err());
+    let engine = open_engine_file(dir.path(), key).await?;
     let conn = engine.connect()?;
     let mode = conn
         .query("PRAGMA journal_mode", ())
@@ -364,8 +398,9 @@ async fn rejected_existing_schema_keeps_its_journal_mode() -> anyhow::Result<()>
 
 #[tokio::test]
 async fn failed_group_flush_hides_writes_until_recovery() -> anyhow::Result<()> {
+    let key = test_key();
     let dir = tempdir()?;
-    let db = Database::open_native_local(dir.path(), KEY).await?;
+    let db = Database::open_native_local(dir.path(), key).await?;
     let seed = db
         .execute("CREATE TABLE ledger(id INTEGER PRIMARY KEY)", ())
         .await?;
@@ -396,7 +431,7 @@ async fn failed_group_flush_hides_writes_until_recovery() -> anyhow::Result<()> 
     assert!(db.query("SELECT id FROM ledger", ()).await.is_err());
     assert!(db.receipt_at(seed.revision).await.is_err());
     drop((old, db));
-    let reopened = Database::open_native_local(dir.path(), KEY).await?;
+    let reopened = Database::open_native_local(dir.path(), key).await?;
     assert_eq!(reopened.receipt_at(seed.revision).await?, Some(seed));
     let rows = ledger(&reopened).await?;
     assert_eq!(rows, [10, 20][..rows.len()]);
@@ -419,8 +454,9 @@ async fn native_sql_sessions_repair_deferred_constraints_and_reject_unsafe_sql()
     use crate::sql::{Engine, Session};
     use libsql_hrana::proto::Stmt;
 
+    let key = test_key();
     let dir = tempdir()?;
-    let db = Database::open_native_local(dir.path(), KEY).await?;
+    let db = Database::open_native_local(dir.path(), key).await?;
     let engine = Engine::new(db.clone());
     let stmt = |text: &str| Stmt::new(text, true);
     let mut writer = Session::default();
@@ -500,8 +536,9 @@ async fn native_sql_sessions_repair_deferred_constraints_and_reject_unsafe_sql()
 
 #[tokio::test]
 async fn rejected_native_write_conflict_leaves_the_primary_available() -> anyhow::Result<()> {
+    let key = test_key();
     let dir = tempdir()?;
-    let db = Database::open_native_local(dir.path(), KEY).await?;
+    let db = Database::open_native_local(dir.path(), key).await?;
     db.execute("CREATE TABLE ledger(id INTEGER PRIMARY KEY)", ())
         .await?;
     let first = db.begin_concurrent().await?;
@@ -523,8 +560,9 @@ async fn rejected_native_write_conflict_leaves_the_primary_available() -> anyhow
 #[tokio::test]
 async fn completed_reads_release_snapshots_but_incomplete_reads_discard_the_connection()
 -> anyhow::Result<()> {
+    let key = test_key();
     let dir = tempdir()?;
-    let db = Database::open_native_local(dir.path(), KEY).await?;
+    let db = Database::open_native_local(dir.path(), key).await?;
     let primary = db.native_primary.as_ref().unwrap();
     let pool = &primary.readers;
     db.execute("CREATE TABLE ledger(id INTEGER PRIMARY KEY)", ())
@@ -555,7 +593,7 @@ async fn completed_reads_release_snapshots_but_incomplete_reads_discard_the_conn
     }
     assert_eq!(pool.len(), read_pool::MAX_IDLE);
     drop(db);
-    drop(Database::open_native_local(dir.path(), KEY).await?);
+    drop(Database::open_native_local(dir.path(), key).await?);
     Ok(())
 }
 
@@ -563,8 +601,9 @@ async fn completed_reads_release_snapshots_but_incomplete_reads_discard_the_conn
 async fn session_settings_and_explicit_transactions_stay_private() -> anyhow::Result<()> {
     use crate::sql::{Engine, Session};
     use libsql_hrana::proto::{Stmt, Value};
+    let key = test_key();
     let dir = tempdir()?;
-    let db = Database::open_native_local(dir.path(), KEY).await?;
+    let db = Database::open_native_local(dir.path(), key).await?;
     let engine = Engine::new(db.clone());
     let mut first = Session::default();
     let mut other = Session::default();
@@ -607,8 +646,9 @@ async fn final_commit_notification_releases_the_writer_for_immediate_reopen() ->
         }
     }
 
+    let key = test_key();
     let directory = tempdir()?;
-    let db = Database::open_native_local(directory.path(), KEY).await?;
+    let db = Database::open_native_local(directory.path(), key).await?;
     let tx = db.begin().await?;
     tx.execute("CREATE TABLE ledger(id INTEGER PRIMARY KEY)", ())
         .await?;
@@ -639,7 +679,7 @@ async fn final_commit_notification_releases_the_writer_for_immediate_reopen() ->
         .await?
         .expect("commit notification channel closed")?;
     let receipt = response.await??;
-    let reopened = Database::open_native_local(directory.path(), KEY).await?;
+    let reopened = Database::open_native_local(directory.path(), key).await?;
     assert_eq!(reopened.receipt_at(receipt.revision).await?, Some(receipt));
     Ok(())
 }
