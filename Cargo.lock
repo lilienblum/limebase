@@ -782,7 +782,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1641,7 +1641,7 @@ dependencies = [
 [[package]]
 name = "limebase-turso"
 version = "0.8.4-limebase.2"
-source = "git+https://github.com/lilienblum/turso.git?rev=1cc63a2f4d5b91046c442eec0d724c1e3e1d7173#1cc63a2f4d5b91046c442eec0d724c1e3e1d7173"
+source = "git+https://github.com/lilienblum/turso.git?rev=5c91051ed02de7842b496a6de6b5216205d7b80d#5c91051ed02de7842b496a6de6b5216205d7b80d"
 dependencies = [
  "limebase-turso-core",
  "limebase-turso-sdk-kit",
@@ -1654,7 +1654,7 @@ dependencies = [
 [[package]]
 name = "limebase-turso-core"
 version = "0.8.4-limebase.2"
-source = "git+https://github.com/lilienblum/turso.git?rev=1cc63a2f4d5b91046c442eec0d724c1e3e1d7173#1cc63a2f4d5b91046c442eec0d724c1e3e1d7173"
+source = "git+https://github.com/lilienblum/turso.git?rev=5c91051ed02de7842b496a6de6b5216205d7b80d#5c91051ed02de7842b496a6de6b5216205d7b80d"
 dependencies = [
  "aegis",
  "aes",
@@ -1715,8 +1715,8 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "turso_ext",
- "turso_macros 0.8.4 (git+https://github.com/lilienblum/turso.git?rev=1cc63a2f4d5b91046c442eec0d724c1e3e1d7173)",
- "turso_parser 0.8.4 (git+https://github.com/lilienblum/turso.git?rev=1cc63a2f4d5b91046c442eec0d724c1e3e1d7173)",
+ "turso_macros 0.8.4 (git+https://github.com/lilienblum/turso.git?rev=5c91051ed02de7842b496a6de6b5216205d7b80d)",
+ "turso_parser 0.8.4 (git+https://github.com/lilienblum/turso.git?rev=5c91051ed02de7842b496a6de6b5216205d7b80d)",
  "twox-hash",
  "uncased",
  "uuid",
@@ -1726,7 +1726,7 @@ dependencies = [
 [[package]]
 name = "limebase-turso-sdk-kit"
 version = "0.8.4-limebase.2"
-source = "git+https://github.com/lilienblum/turso.git?rev=1cc63a2f4d5b91046c442eec0d724c1e3e1d7173#1cc63a2f4d5b91046c442eec0d724c1e3e1d7173"
+source = "git+https://github.com/lilienblum/turso.git?rev=5c91051ed02de7842b496a6de6b5216205d7b80d#5c91051ed02de7842b496a6de6b5216205d7b80d"
 dependencies = [
  "bindgen",
  "env_logger",
@@ -1742,7 +1742,7 @@ dependencies = [
 [[package]]
 name = "limebase-turso-sync-engine"
 version = "0.8.4-limebase.2"
-source = "git+https://github.com/lilienblum/turso.git?rev=1cc63a2f4d5b91046c442eec0d724c1e3e1d7173#1cc63a2f4d5b91046c442eec0d724c1e3e1d7173"
+source = "git+https://github.com/lilienblum/turso.git?rev=5c91051ed02de7842b496a6de6b5216205d7b80d#5c91051ed02de7842b496a6de6b5216205d7b80d"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -1757,14 +1757,14 @@ dependencies = [
  "serde_json",
  "thiserror",
  "tracing",
- "turso_parser 0.8.4 (git+https://github.com/lilienblum/turso.git?rev=1cc63a2f4d5b91046c442eec0d724c1e3e1d7173)",
+ "turso_parser 0.8.4 (git+https://github.com/lilienblum/turso.git?rev=5c91051ed02de7842b496a6de6b5216205d7b80d)",
  "uuid",
 ]
 
 [[package]]
 name = "limebase-turso-sync-sdk-kit"
 version = "0.8.4-limebase.2"
-source = "git+https://github.com/lilienblum/turso.git?rev=1cc63a2f4d5b91046c442eec0d724c1e3e1d7173#1cc63a2f4d5b91046c442eec0d724c1e3e1d7173"
+source = "git+https://github.com/lilienblum/turso.git?rev=5c91051ed02de7842b496a6de6b5216205d7b80d#5c91051ed02de7842b496a6de6b5216205d7b80d"
 dependencies = [
  "bindgen",
  "env_logger",
@@ -2310,7 +2310,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2601,7 +2601,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2658,7 +2658,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3053,7 +3053,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix 1.1.6",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3313,11 +3313,11 @@ checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
 [[package]]
 name = "turso_ext"
 version = "0.8.4"
-source = "git+https://github.com/lilienblum/turso.git?rev=1cc63a2f4d5b91046c442eec0d724c1e3e1d7173#1cc63a2f4d5b91046c442eec0d724c1e3e1d7173"
+source = "git+https://github.com/lilienblum/turso.git?rev=5c91051ed02de7842b496a6de6b5216205d7b80d#5c91051ed02de7842b496a6de6b5216205d7b80d"
 dependencies = [
  "chrono",
  "getrandom 0.4.3",
- "turso_macros 0.8.4 (git+https://github.com/lilienblum/turso.git?rev=1cc63a2f4d5b91046c442eec0d724c1e3e1d7173)",
+ "turso_macros 0.8.4 (git+https://github.com/lilienblum/turso.git?rev=5c91051ed02de7842b496a6de6b5216205d7b80d)",
 ]
 
 [[package]]
@@ -3334,7 +3334,7 @@ dependencies = [
 [[package]]
 name = "turso_macros"
 version = "0.8.4"
-source = "git+https://github.com/lilienblum/turso.git?rev=1cc63a2f4d5b91046c442eec0d724c1e3e1d7173#1cc63a2f4d5b91046c442eec0d724c1e3e1d7173"
+source = "git+https://github.com/lilienblum/turso.git?rev=5c91051ed02de7842b496a6de6b5216205d7b80d#5c91051ed02de7842b496a6de6b5216205d7b80d"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3359,7 +3359,7 @@ dependencies = [
 [[package]]
 name = "turso_parser"
 version = "0.8.4"
-source = "git+https://github.com/lilienblum/turso.git?rev=1cc63a2f4d5b91046c442eec0d724c1e3e1d7173#1cc63a2f4d5b91046c442eec0d724c1e3e1d7173"
+source = "git+https://github.com/lilienblum/turso.git?rev=5c91051ed02de7842b496a6de6b5216205d7b80d#5c91051ed02de7842b496a6de6b5216205d7b80d"
 dependencies = [
  "bitflags",
  "memchr",
@@ -3367,13 +3367,13 @@ dependencies = [
  "strum",
  "strum_macros",
  "thiserror",
- "turso_macros 0.8.4 (git+https://github.com/lilienblum/turso.git?rev=1cc63a2f4d5b91046c442eec0d724c1e3e1d7173)",
+ "turso_macros 0.8.4 (git+https://github.com/lilienblum/turso.git?rev=5c91051ed02de7842b496a6de6b5216205d7b80d)",
 ]
 
 [[package]]
 name = "turso_sdk_kit_macros"
 version = "0.8.4"
-source = "git+https://github.com/lilienblum/turso.git?rev=1cc63a2f4d5b91046c442eec0d724c1e3e1d7173#1cc63a2f4d5b91046c442eec0d724c1e3e1d7173"
+source = "git+https://github.com/lilienblum/turso.git?rev=5c91051ed02de7842b496a6de6b5216205d7b80d#5c91051ed02de7842b496a6de6b5216205d7b80d"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3649,7 +3649,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
