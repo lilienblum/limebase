@@ -53,6 +53,10 @@ impl ReplicaBase {
         db.prefix.clone().join("replica-seed-v1")
     }
 
+    pub(crate) fn marker(db: &Database) -> Path {
+        Self::root(db).join("base")
+    }
+
     pub fn slot_path(db: &Database, revision: u64) -> Path {
         Self::root(db)
             .join("commits")
@@ -115,7 +119,7 @@ impl ReplicaBase {
     }
 
     pub async fn load(db: &Database) -> Result<Option<Self>> {
-        let object = match db.store.get(&Self::root(db).join("base")).await {
+        let object = match db.store.get(&Self::marker(db)).await {
             Ok(object) => object,
             Err(object_store::Error::NotFound { .. }) => return Ok(None),
             Err(err) => return Err(err.into()),
@@ -239,6 +243,11 @@ impl Database {
     }
 }
 
+enum SeedPosition {
+    Installed(Receipt),
+    Resumed(Receipt),
+}
+
 impl ReadReplica {
     /// Seed an empty local store from the authority's latest checkpoint and
     /// its contiguous patch tail. Later publications follow with `change_after`.
@@ -246,17 +255,25 @@ impl ReadReplica {
     /// current position after verifying it against the authority.
     pub async fn seed_from(&mut self, authority: &Database) -> Result<Option<Receipt>> {
         let authority = &*authority.offline_snapshot().await?;
-        self.seed_from_view(authority).await
+        Ok(self
+            .seed_from_view(authority)
+            .await?
+            .map(|seed| match seed {
+                SeedPosition::Installed(receipt) | SeedPosition::Resumed(receipt) => receipt,
+            }))
     }
 
-    async fn seed_from_view(&mut self, authority: &Database) -> Result<Option<Receipt>> {
+    async fn seed_from_view(&mut self, authority: &Database) -> Result<Option<SeedPosition>> {
         if self.db.prefix != authority.prefix || self.db.key != authority.key {
             return Err(Error::Invalid(
                 "replica authority prefix or key mismatch".into(),
             ));
         }
         if self.position().is_some() {
-            return self.verified_position(authority).await;
+            return Ok(self
+                .verified_position(authority)
+                .await?
+                .map(SeedPosition::Resumed));
         }
         // A cancelled task or lost PUT reply may already have installed a
         // different, still valid snapshot before newer source commits arrived.
@@ -264,7 +281,7 @@ impl ReadReplica {
             let recovered = Self::open(self.db.clone()).await?;
             recovered.verified_position(authority).await?;
             self.install_base(base, recovered.history);
-            return Ok(self.position());
+            return Ok(self.position().map(SeedPosition::Resumed));
         }
 
         // Use the same bounded metadata walk and parent checks as recovery.
@@ -309,10 +326,9 @@ impl ReadReplica {
             slots.extend([base_slot, tip_slot]);
             candidate = crate::patch::RecoveryIndex::decode(bytes.clone(), authority)?
                 .into_history(last, first.clone(), authority)?;
-            self.db
-                .store
-                .put(&base.index_path(&self.db), bytes.into())
-                .await?;
+            let path = base.index_path(&self.db);
+            self.db.store.put(&path, bytes.into()).await?;
+            self.db.confirm_local_object(&path).await?;
         } else if sparse && checkpoint == tip {
             let only = history.checkpoint_record().unwrap();
             slots.push(authority.ranged_seed_slot(only).await?);
@@ -343,18 +359,14 @@ impl ReadReplica {
         // A previous crash may have left damaged staging metadata. Each
         // revision has one canonical byte string in this authority's log.
         for (revision, slot) in slots {
-            self.db
-                .store
-                .put(&ReplicaBase::slot_path(&self.db, revision), slot.into())
-                .await?;
+            let path = ReplicaBase::slot_path(&self.db, revision);
+            self.db.store.put(&path, slot.into()).await?;
+            self.db.confirm_local_object(&path).await?;
         }
-        self.put_immutable(
-            &ReplicaBase::root(&self.db).join("base"),
-            base.encode(&self.db)?,
-        )
-        .await?;
+        self.put_immutable(&ReplicaBase::marker(&self.db), base.encode(&self.db)?)
+            .await?;
         self.install_base(base, candidate);
-        Ok(Some(tip))
+        Ok(Some(SeedPosition::Installed(tip)))
     }
 
     /// Recover missed publications directly from storage. Pin a finite target
@@ -362,27 +374,26 @@ impl ReadReplica {
     /// Every successfully installed revision is a durable restart point.
     pub async fn catch_up_from(&mut self, authority: &Database) -> Result<Option<Receipt>> {
         let authority = &*authority.offline_snapshot().await?;
-        let resumed = self.position().is_some();
-        let Some(mut position) = self.seed_from_view(authority).await? else {
-            return Ok(None);
+        let mut position = match self.seed_from_view(authority).await? {
+            None => return Ok(None),
+            Some(SeedPosition::Installed(tip)) => return Ok(Some(tip)),
+            Some(SeedPosition::Resumed(position)) => position,
         };
-        if resumed {
-            let target = match authority.pinned_history.as_deref() {
-                Some(history) => history.revision(),
-                None => authority.published_tip_after(position.revision).await?,
-            };
-            while position.revision < target {
-                let change = authority
-                    .change_after(Some(position))
-                    .await?
-                    .ok_or_else(|| {
-                        Error::Invalid(format!(
-                            "missing committed revision {}",
-                            position.revision + 1
-                        ))
-                    })?;
-                position = self.apply_change(change).await?;
-            }
+        let target = match authority.pinned_history.as_deref() {
+            Some(history) => history.revision(),
+            None => authority.published_tip_after(position.revision).await?,
+        };
+        while position.revision < target {
+            let change = authority
+                .change_after(Some(position))
+                .await?
+                .ok_or_else(|| {
+                    Error::Invalid(format!(
+                        "missing committed revision {}",
+                        position.revision + 1
+                    ))
+                })?;
+            position = self.apply_change(change).await?;
         }
         Ok(Some(position))
     }
@@ -404,6 +415,7 @@ impl ReadReplica {
                     hash.update(chunk);
                 }
                 if hash.finalize()[..] == record.sha256 {
+                    self.db.confirm_local_object(&path).await?;
                     return Ok(());
                 }
                 true
@@ -450,7 +462,10 @@ impl ReadReplica {
         };
         self.db.store.delete(&staging).await?;
         match copied {
-            Ok(()) | Err(object_store::Error::AlreadyExists { .. }) => Ok(()),
+            Ok(()) | Err(object_store::Error::AlreadyExists { .. }) => {
+                self.db.confirm_local_object(&path).await?;
+                Ok(())
+            }
             Err(err) => Err(err.into()),
         }
     }

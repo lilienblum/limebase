@@ -51,14 +51,7 @@ fn open_disk_with_control(
         );
     }
     crate::open_local_store(directory)?;
-    let lock = File::options()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(directory.join(".limebase-fixed-lock"))?;
-    lock.try_lock()
-        .context("fixed database directory is already in use")?;
+    let lock = lock_disk(directory)?;
     Database::check_node_directory(directory)?;
     let (fresh, authority) = authority::open(directory, archive, name, writer, control)?;
     // The control store is already rooted at this database. Its fixed records
@@ -72,6 +65,18 @@ fn open_disk_with_control(
     db.logger.clone_from(&archive.logger);
     db.read_only = true;
     Ok((lock, db, fresh, authority))
+}
+
+pub(super) fn lock_disk(directory: &Path) -> Result<File> {
+    let lock = File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(directory.join(".limebase-fixed-lock"))?;
+    lock.try_lock()
+        .context("fixed database directory is already in use")?;
+    Ok(lock)
 }
 
 pub(super) async fn activate_restored(

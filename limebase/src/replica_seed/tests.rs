@@ -478,6 +478,66 @@ async fn cold_seed_skips_obsolete_payloads_and_recovers_its_patch_tail() -> Resu
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn catch_up_advances_past_a_previously_installed_seed() -> Result<()> {
+    let source = authority();
+    let initial = source
+        .execute("CREATE TABLE counter AS SELECT 1 AS n", ())
+        .await?;
+    let local = Arc::new(InMemory::new());
+    let mut installer = ReadReplica::open_for(&source, local.clone()).await?;
+    let mut interrupted = ReadReplica::open_for(&source, local).await?;
+    assert_eq!(installer.seed_from(&source).await?, Some(initial));
+
+    let next = source.execute("UPDATE counter SET n=2", ()).await?;
+    assert_eq!(interrupted.catch_up_from(&source).await?, Some(next));
+    assert_eq!(count(interrupted.database()).await?, 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn local_seed_requires_durable_payload_slots_and_marker() -> Result<()> {
+    let source = authority();
+    let receipt = source
+        .execute("CREATE TABLE counter AS SELECT 1 AS n", ())
+        .await?;
+    let record = source.record(receipt.revision).await?.unwrap();
+    for failed_key in [
+        record.path(&source.prefix),
+        ReplicaBase::slot_path(&source, 1),
+        ReplicaBase::root(&source),
+    ] {
+        let root = tempfile::tempdir()?;
+        let store = Arc::new(crate::open_local_store(root.path())?);
+        let db = Database::new_local(store.clone(), source.prefix.clone(), source.key);
+        let mut replica = ReadReplica::open(db.clone()).await?;
+        let marker = ReplicaBase::root(&db).join("base");
+        let marker_path = store.path_to_filesystem(&marker)?;
+        let fail_marker = failed_key == ReplicaBase::root(&db);
+        let failed_path = store.path_to_filesystem(&failed_key)?;
+        *db.publications.local_sync_probe.lock().unwrap() = Some(Arc::new(move |path, _| {
+            if path == failed_path && (!fail_marker || marker_path.is_file()) {
+                return Err(std::io::Error::other("seed sync failed"));
+            }
+            Ok(())
+        }));
+
+        assert!(replica.seed_from(&source).await.is_err(), "{failed_key}");
+        assert_eq!(replica.position(), None);
+        assert_eq!(store.head(&marker).await.is_ok(), fail_marker);
+        assert!(
+            replica.seed_from(&source).await.is_err(),
+            "retry {failed_key}"
+        );
+        assert_eq!(replica.position(), None);
+
+        *db.publications.local_sync_probe.lock().unwrap() = None;
+        assert_eq!(replica.seed_from(&source).await?, Some(receipt));
+        assert_eq!(count(replica.database()).await?, 1);
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn empty_authority_and_invalid_tail_do_not_publish_partial_snapshots() -> Result<()> {
     let source = authority().with_paged_checkpoints();
     let local = Arc::new(InMemory::new());

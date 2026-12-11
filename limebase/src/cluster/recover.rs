@@ -38,6 +38,21 @@ impl ImportSource<'_> {
 }
 
 impl Cluster {
+    /// Import a snapshot directory or SQLite file into an empty standalone node.
+    /// Use recovery to restore a configured writer from its archive or a stopped replica.
+    #[cfg(feature = "http")]
+    pub async fn import_standalone(
+        source: &Path,
+        directory: &Path,
+        key: [u8; 32],
+    ) -> Result<Receipt> {
+        Database::check_standalone_node_directory(directory)?;
+        crate::open_local_store(directory)?;
+        let _lock = fixed::lock_disk(directory)?;
+        Database::check_standalone_node_directory(directory)?;
+        Ok(Database::import(source, &directory.join("data"), key).await?)
+    }
+
     /// Open a stopped primary for local SQL or file export. Configured nodes must
     /// present the same role, namespace and activated native source as when served.
     #[cfg(feature = "http")]
