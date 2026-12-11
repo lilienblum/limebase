@@ -6,10 +6,10 @@ use tempfile::tempdir;
 /// of the repository; the crash test passes it to its child through the
 /// environment.
 fn test_key() -> [u8; 32] {
-    let mut key = [0u8; 32];
-    key[..16].copy_from_slice(Uuid::new_v4().as_bytes());
-    key[16..].copy_from_slice(Uuid::new_v4().as_bytes());
-    key
+    let mut key = Vec::with_capacity(32);
+    key.extend_from_slice(Uuid::new_v4().as_bytes());
+    key.extend_from_slice(Uuid::new_v4().as_bytes());
+    key.try_into().expect("two UUIDs make a 32-byte test key")
 }
 
 #[test]
