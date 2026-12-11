@@ -5,7 +5,7 @@ use anyhow::{Result, ensure};
 use bytes::Bytes;
 use digest_io::IoWrapper;
 use sha2::{Digest, Sha256};
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{self, Write};
 use std::path::Path;
 use std::sync::Arc;
@@ -114,18 +114,9 @@ pub(crate) fn capture_checkpoint(
     let directory = tempfile::tempdir_in(scratch)?;
     let target = directory.path().join(CAPTURE_FILE);
     let end = conn.with_mvcc_replication_snapshot(|cursor| {
-        let capture = || -> io::Result<()> {
-            let mut source = File::open(database_path)?;
-            if !crate::native_file::clone_open(&source, &target)? {
-                let mut destination = OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&target)?;
-                io::copy(&mut source, &mut destination)?;
-            }
-            Ok(())
-        };
-        capture().map_err(|err| turso::core::LimboError::InternalError(err.to_string()))?;
+        File::open(database_path)
+            .and_then(|source| crate::native_file::clone_or_copy(source, &target))
+            .map_err(|err| turso::core::LimboError::InternalError(err.to_string()))?;
         Ok(cursor.clone())
     })?;
     Ok(Capture {

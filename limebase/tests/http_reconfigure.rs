@@ -224,3 +224,30 @@ async fn one_mounted_router_rotates_tokens_preserves_transactions_and_reopens_un
     server.abort();
     Ok(())
 }
+
+#[tokio::test]
+async fn changing_peer_mode_requires_unmounting() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let archive = Database::new(Arc::new(InMemory::new()), "orders".into(), [6; 32]);
+    let config = |cluster, mounted: bool| -> Result<LimebaseConfig> {
+        let mut config = LimebaseConfig::new()
+            .with_client_token("client")
+            .with_cluster(cluster);
+        config
+            .set_databases(mounted.then(|| DatabaseConfig::primary("orders", archive.clone())))?;
+        Ok(config)
+    };
+    let fixed = ClusterConfig::fixed(root.path(), "peers")?;
+    let advertised = ClusterConfig::new(fixed.node_url.clone(), root.path(), "peers");
+    let service = Limebase::open(config(advertised, true)?).await?;
+
+    let error = service
+        .reconfigure(config(fixed.clone(), true)?)
+        .await
+        .expect_err("the mounted database still uses the advertised peer mode");
+    assert!(error.to_string().contains("unmount the database"));
+
+    service.reconfigure(config(fixed.clone(), false)?).await?;
+    service.reconfigure(config(fixed, true)?).await?;
+    Ok(())
+}

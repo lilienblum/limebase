@@ -352,6 +352,7 @@ fn can_reuse(before: &LimebaseConfig, after: &LimebaseConfig, old: &Mount, new: 
                 && a.replica_directory == b.replica_directory
                 && a.role == b.role
                 && a.single_node == b.single_node
+                && a.configured_only == b.configured_only
                 && match (&a.transport, &b.transport) {
                     (None, None) => true,
                     (Some(a), Some(b)) => a.same_pool(b),

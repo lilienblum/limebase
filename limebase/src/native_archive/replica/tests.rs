@@ -88,7 +88,7 @@ async fn offline_replica_restores_only_its_signed_prefix_and_continues_the_sourc
     assert!(reader.restore_native_local(&destination).await.is_err());
     assert!(!destination.exists());
     *bytes.last_mut().unwrap() ^= 1;
-    fs::write(image, bytes)?;
+    fs::write(&image, bytes)?;
 
     let log = fs::read(&log_file)?;
     fs::write(&log_file, &log[..tip.manifest.end.offset as usize - 1])?;
@@ -101,6 +101,8 @@ async fn offline_replica_restores_only_its_signed_prefix_and_continues_the_sourc
     assert!(reader.restore_native_local(&destination).await.is_err());
     assert!(!destination.exists());
     fs::write(&log_file, &log)?;
+    #[cfg(unix)]
+    fs::set_permissions(&image, std::os::unix::fs::PermissionsExt::from_mode(0o400))?;
     let recovered = reader.restore_native_local(&destination).await?;
     assert_eq!(recovered.committed_head().await?, Some(two));
     assert_eq!(recovered.receipt_at(schema.revision).await?, Some(schema));

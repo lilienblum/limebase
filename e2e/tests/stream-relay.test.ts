@@ -1,4 +1,6 @@
 import { expect, test } from "bun:test";
+import { get, type IncomingMessage } from "node:http";
+import { text } from "node:stream/consumers";
 import { streamRelay } from "../helpers/stream-relay";
 
 test("the stream relay only forwards to its configured destinations", async () => {
@@ -17,17 +19,31 @@ test("the stream relay only forwards to its configured destinations", async () =
   const relay = await streamRelay(writer.url.origin, {
     storageEndpoint: storage.url.origin,
   });
-  const proxy = relay.env.HTTP_PROXY;
+  const proxy = new URL(relay.env.HTTP_PROXY);
+  // Connect directly to the relay so NO_PROXY cannot bypass it.
+  const request = (target: URL) =>
+    new Promise<IncomingMessage>((resolve, reject) => {
+      get(
+        {
+          hostname: proxy.hostname,
+          port: proxy.port,
+          path: target.href,
+          headers: { host: target.host },
+          agent: false,
+        },
+        resolve,
+      ).on("error", reject);
+    });
   try {
-    const writerResponse = await fetch(writer.url.origin + "/sql?test=1", {
-      proxy,
-    });
-    expect(await writerResponse.text()).toBe("writer/sql?test=1");
-    const storageResponse = await fetch(storage.url.origin + "/bucket?test=2", {
-      proxy,
-    });
-    expect(await storageResponse.text()).toBe("storage/bucket?test=2");
-    expect((await fetch(other.url, { proxy })).status).toBe(403);
+    const writerResponse = await request(new URL("/sql?test=1", writer.url));
+    expect(await text(writerResponse)).toBe("writer/sql?test=1");
+    const storageResponse = await request(
+      new URL("/bucket?test=2", storage.url),
+    );
+    expect(await text(storageResponse)).toBe("storage/bucket?test=2");
+    const otherResponse = await request(other.url);
+    expect(otherResponse.statusCode).toBe(403);
+    await text(otherResponse);
   } finally {
     await relay.close();
   }

@@ -29,6 +29,12 @@ describe("database transfer", () => {
     const cli = (...args: string[]) =>
       Bun.$`${binary} ${args}`.env(env).quiet();
     await cli("dump", "--database", "main", "--dir", prod, snapshot);
+    const occupied = await Bun.$`${binary} dump --dir ${prod} ${snapshot}`
+      .env({ ...env, LIMEBASE_ENCRYPTION_KEY: "invalid" })
+      .quiet()
+      .nothrow();
+    expect(occupied.exitCode).not.toBe(0);
+    expect(occupied.stderr.toString()).toContain("destination already exists");
 
     // A write after the dump must not reach the snapshot.
     const writer = await start(["--dir", prod]);
@@ -92,6 +98,10 @@ describe("database transfer", () => {
         CREATE TABLE stale(id INTEGER PRIMARY KEY AUTOINCREMENT);
         INSERT INTO stale VALUES (100);
         UPDATE sqlite_sequence SET seq=2 WHERE name='stale';
+        CREATE TABLE "wasn't deleted"(id INTEGER PRIMARY KEY AUTOINCREMENT);
+        INSERT INTO "wasn't deleted" VALUES (200);
+        CREATE TABLE "table's pk"(id INTEGER PRIMARY KEY DESC);
+        INSERT INTO "table's pk"(rowid, id) VALUES (30, 1);
         INSERT INTO plain VALUES ('x');
         CREATE INDEX by_v ON ids(v);
         CREATE VIEW labels AS SELECT id, v FROM ids;
@@ -149,12 +159,66 @@ describe("database transfer", () => {
       (await execute(url, "INSERT INTO stale DEFAULT VALUES RETURNING id"))
         .result.rows,
     ).toEqual([[{ type: "integer", value: "101" }]]);
+    expect(
+      (
+        await execute(
+          url,
+          `INSERT INTO "wasn't deleted" DEFAULT VALUES RETURNING id`,
+        )
+      ).result.rows,
+    ).toEqual([[{ type: "integer", value: "201" }]]);
+    expect(
+      (await execute(url, `SELECT rowid, id FROM "table's pk"`)).result.rows,
+    ).toEqual([
+      [
+        { type: "integer", value: "30" },
+        { type: "integer", value: "1" },
+      ],
+    ]);
     // Writes after the import stick.
     await execute(url, "UPDATE ids SET v='updated' WHERE id=1");
     expect(
       (await execute(url, "SELECT v FROM ids WHERE id=1")).result.rows,
     ).toEqual([[{ type: "text", value: "updated" }]]);
   }, 60_000);
+
+  test.each([
+    ["has.dot", "", "unsupported AUTOINCREMENT table name has.dot"],
+    [
+      "wasn't kept",
+      `INSERT INTO "wasn't kept" VALUES (200); DELETE FROM "wasn't kept";`,
+      "cannot restore the AUTOINCREMENT watermark for wasn't kept",
+    ],
+  ])(
+    "import rejects unsupported AUTOINCREMENT table %s",
+    async (name, rows, error) => {
+      const { root, start } = await workspace("sqlite-sequence-name", null);
+      const source = join(root, "source.sqlite");
+      const node = join(root, "node");
+      {
+        using db = new SQLite(source, { create: true });
+        db.exec(
+          `CREATE TABLE "${name}"(id INTEGER PRIMARY KEY AUTOINCREMENT); ${rows}`,
+        );
+      }
+      const result = await Bun.$`${binary} import ${source} --dir ${node}`
+        .env(env)
+        .quiet()
+        .nothrow();
+      expect(result.exitCode).not.toBe(0);
+      expect(result.stderr.toString()).toContain(error);
+
+      const { url } = await start(["--dir", node]);
+      expect(
+        (
+          await execute(
+            url,
+            "SELECT name FROM sqlite_schema WHERE type='table' AND name NOT GLOB '__turso_internal_*'",
+          )
+        ).result.rows,
+      ).toEqual([]);
+    },
+  );
 
   test("import rejects stock SQLite tables with internal Turso names", async () => {
     const { root } = await workspace("sqlite-internal-name", null);

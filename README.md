@@ -30,12 +30,12 @@ export LIMEBASE_STORAGE_REGION=us-east-1
 export LIMEBASE_AUTH_TOKEN="$(openssl rand -base64 32)"
 export LIMEBASE_ENCRYPTION_KEY="$(openssl rand -base64 32)"
 
-# Import an existing SQLite database, or restore a native snapshot
+# Import an existing SQLite database
 limebase import ./existing.sqlite --database main --bucket --dir /mnt/limebase
-limebase import ./snapshot --database main --dir ./dev
 
 # Dump the primary to a native snapshot for another environment
 limebase dump ./snapshot --database main --bucket
+limebase import ./snapshot --database main --dir ./dev
 
 # Open the same snapshot with the Turso shell
 HEX=$(printf %s "$LIMEBASE_ENCRYPTION_KEY" | openssl base64 -d -A | xxd -p -c 32)
@@ -198,8 +198,8 @@ No. Any S3-compatible bucket works, and `--archive-dir` gives a replicated deplo
 **Is my data encrypted?**
 Yes. Database files, commit logs and archive objects are encrypted with `LIMEBASE_ENCRYPTION_KEY`, and uploaded parts carry authentication tags. The key stays on your hosts and must match on every primary and replica; without it the data cannot be recovered.
 
-**Can I import or export a plain SQLite file?**
-Yes. `limebase import ./file.sqlite` loads an existing SQLite database, `limebase dump ./file.sqlite` writes a committed snapshot back out as plaintext SQLite, and `limebase query 'select ...'` runs a statement against a local disk, a bucket, or a server URL.
+**How do I import or export a database?**
+`limebase import ./file.sqlite` loads an existing SQLite database. `limebase dump ./snapshot` writes a committed snapshot as an encrypted native directory, which you can restore with `limebase import ./snapshot`. `limebase query 'select ...'` runs a statement against a local disk, a bucket, or a server URL.
 
 **Why not Raft or another decentralized strategy?**
 Multi-writer consensus is slow: every commit waits for a quorum round trip instead of one local flush, and that cost sits directly on the write path. It also conflicts with the recovery model. Limebase keeps one ordered commit history per database; replicas and backups verify signed receipts against a single predecessor chain, and recovery refuses divergent histories. Conflict-free replication avoids consensus but does not preserve general SQL transaction semantics. One primary keeps commits local; replicas apply the same ordered log asynchronously.

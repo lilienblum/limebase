@@ -1,5 +1,28 @@
-//! Clone a pinned encrypted image without allocating a second copy of its data.
+//! Clone or copy encrypted database files into private destinations.
 use std::{fs::File, io, path::Path};
+
+#[cfg(feature = "cluster")]
+pub(crate) fn create_private(path: &Path) -> io::Result<File> {
+    let mut options = File::options();
+    options.read(true).write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path)
+}
+
+/// Copy when cloning is unavailable. Return a writable file positioned at the start.
+#[cfg(feature = "cluster")]
+pub(crate) fn clone_or_copy(mut source: File, destination: &Path) -> io::Result<File> {
+    use std::io::Seek;
+
+    if clone_open(&source, destination)? {
+        return File::options().read(true).write(true).open(destination);
+    }
+    let mut output = create_private(destination)?;
+    io::copy(&mut source, &mut output)?;
+    output.rewind()?;
+    Ok(output)
+}
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn unsupported(error: &io::Error) -> bool {

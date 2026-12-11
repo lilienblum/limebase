@@ -26,7 +26,7 @@ mod capture;
 mod cleanup;
 mod cold;
 mod embedded;
-pub(crate) use embedded::install_directory;
+pub(crate) use embedded::{install_staged, parent_directory};
 pub(crate) mod peer;
 pub(crate) use cold::snapshot as cold_snapshot;
 pub(crate) use reader::cold_sql;

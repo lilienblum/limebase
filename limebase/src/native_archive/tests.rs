@@ -588,7 +588,7 @@ async fn inline_tail_confirms_one_object_and_large_tail_requires_verified_extern
 }
 
 #[tokio::test]
-async fn import_native_snapshot_restores_a_directory_into_an_empty_archive() -> Result<()> {
+async fn import_restores_a_snapshot_into_an_empty_archive() -> Result<()> {
     let root = tempfile::tempdir()?;
     let source = Database::open_native_local(root.path().join("prod"), KEY).await?;
     source.execute("CREATE TABLE notes(body TEXT)", ()).await?;
@@ -596,16 +596,15 @@ async fn import_native_snapshot_restores_a_directory_into_an_empty_archive() -> 
         .execute("INSERT INTO notes VALUES('kept')", ())
         .await?;
     let snapshot = root.path().join("snapshot");
-    std::fs::create_dir(&snapshot)?;
-    let dumped = source.dump_native_snapshot(&snapshot).await?;
+    let dumped = source.dump(&snapshot).await?;
+    assert!(source.dump(&snapshot).await.is_err());
+    assert!(source.dump(&root.path().join("prod/nested")).await.is_err());
     let readable = Database::open_native_local(&snapshot, KEY).await?;
     assert_eq!(readable.latest_receipt().await?, Some(dumped));
 
     let destination = Database::new(Arc::new(InMemory::new()), "dev".into(), KEY);
     let disk = root.path().join("dev-disk");
-    let receipt =
-        crate::cluster::Cluster::import_native_snapshot(&destination, None, &disk, &snapshot)
-            .await?;
+    let receipt = crate::cluster::Cluster::import(&destination, None, &disk, &snapshot).await?;
     assert_eq!(receipt, dumped);
 
     let clone = Database::open_native_local(disk.join("data"), KEY).await?;
@@ -614,14 +613,9 @@ async fn import_native_snapshot_restores_a_directory_into_an_empty_archive() -> 
     assert_eq!(clone.latest_receipt().await?, Some(receipt));
 
     assert!(
-        crate::cluster::Cluster::import_native_snapshot(
-            &destination,
-            None,
-            &disk.join("second"),
-            &snapshot,
-        )
-        .await
-        .is_err()
+        crate::cluster::Cluster::import(&destination, None, &disk.join("second"), &snapshot)
+            .await
+            .is_err()
     );
     Ok(())
 }
@@ -637,8 +631,7 @@ async fn an_incomplete_snapshot_does_not_install_or_activate_an_archive() -> Res
     source.backup_native(&archive).await?;
     let expected = source.execute("INSERT INTO events VALUES(42)", ()).await?;
     let snapshot = root.path().join("snapshot");
-    std::fs::create_dir(&snapshot)?;
-    assert_eq!(source.dump_native_snapshot(&snapshot).await?, expected);
+    assert_eq!(source.dump(&snapshot).await?, expected);
 
     let log = snapshot.join("main.db-log");
     let saved_log = root.path().join("saved-log");
@@ -647,20 +640,20 @@ async fn an_incomplete_snapshot_does_not_install_or_activate_an_archive() -> Res
     let disk = root.path().join("disk");
     let standalone = root.path().join("standalone");
     let empty = root.path().join("empty");
-    drop(Database::open_native_local(&empty, KEY).await?);
+    let empty_db = Database::open_native_local(&empty, KEY).await?;
+    let empty_dump = root.path().join("empty-dump");
+    assert!(empty_db.dump(&empty_dump).await.is_err());
+    assert!(!empty_dump.exists());
+    drop(empty_db);
     assert!(
-        Cluster::import_native_snapshot(&destination, None, &disk, &empty)
+        Cluster::import(&destination, None, &disk, &empty)
             .await
             .is_err()
     );
-    assert!(
-        Database::import_native_snapshot(&snapshot, &standalone, KEY)
-            .await
-            .is_err()
-    );
+    assert!(Database::import(&snapshot, &standalone, KEY).await.is_err());
     assert!(!standalone.exists());
     assert!(
-        Cluster::import_native_snapshot(&destination, None, &disk, &snapshot)
+        Cluster::import(&destination, None, &disk, &snapshot)
             .await
             .is_err()
     );
@@ -669,13 +662,13 @@ async fn an_incomplete_snapshot_does_not_install_or_activate_an_archive() -> Res
 
     std::fs::rename(saved_log, &log)?;
     assert_eq!(
-        Cluster::import_native_snapshot(&destination, None, &disk, &snapshot).await?,
+        Cluster::import(&destination, None, &disk, &snapshot).await?,
         expected
     );
 
     std::fs::remove_file(snapshot.join(".limebase-snapshot"))?;
     assert_eq!(
-        Database::import_native_snapshot(&snapshot, &standalone, KEY).await?,
+        Database::import(&snapshot, &standalone, KEY).await?,
         expected
     );
     Ok(())
