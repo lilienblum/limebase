@@ -108,7 +108,12 @@ async fn native_foreign_key_inspection_keeps_the_transaction_enforcing_constrain
     use tower_service::Service as TowerService;
 
     let disk = tempfile::tempdir()?;
-    let db = Database::open_native_local(disk.path(), [42; 32]).await?;
+    let key_parts = [
+        uuid::Uuid::new_v4().into_bytes(),
+        uuid::Uuid::new_v4().into_bytes(),
+    ];
+    let key = key_parts.as_flattened().try_into()?;
+    let db = Database::open_native_local(disk.path(), key).await?;
     let mut config = LimebaseConfig::new().with_client_token("client");
     config.set_databases([DatabaseConfig::primary("main", db.clone())])?;
     let service = Limebase::open(config).await?;
