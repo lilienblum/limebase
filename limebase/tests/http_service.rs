@@ -101,6 +101,65 @@ async fn on_demand_native_databases_are_isolated_and_reopen() -> anyhow::Result<
     Ok(())
 }
 
+#[tokio::test]
+async fn native_foreign_key_inspection_keeps_the_transaction_enforcing_constraints()
+-> anyhow::Result<()> {
+    use axum::body::{Body, to_bytes};
+    use tower_service::Service as TowerService;
+
+    let disk = tempfile::tempdir()?;
+    let key_parts = [
+        uuid::Uuid::new_v4().into_bytes(),
+        uuid::Uuid::new_v4().into_bytes(),
+    ];
+    let key = key_parts.as_flattened().try_into()?;
+    let db = Database::open_native_local(disk.path(), key).await?;
+    let mut config = LimebaseConfig::new().with_client_token("client");
+    config.set_databases([DatabaseConfig::primary("main", db.clone())])?;
+    let service = Limebase::open(config).await?;
+    let execute = |sql: &str| json!({"type":"execute","stmt":{"sql":sql}});
+    let request = Request::post("/sql/main/v3/pipeline")
+        .header("authorization", "Bearer client")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({"requests":[
+                execute("CREATE TABLE parent(id INTEGER PRIMARY KEY)"),
+                execute("CREATE TABLE child(parent_id REFERENCES parent(id))"),
+                execute("PRAGMA foreign_keys=ON"),
+                execute("BEGIN IMMEDIATE"),
+                json!({"type":"describe", "sql":"PRAGMA main.foreign_keys(OFF)"}),
+                execute("EXPLAIN PRAGMA foreign_keys=OFF"),
+                execute("EXPLAIN PRAGMA synchronous=OFF"),
+                execute("INSERT INTO child VALUES (99)"),
+                execute("ROLLBACK"),
+                json!({"type":"close"}),
+            ]})
+            .to_string(),
+        ))?;
+
+    let response = TowerService::call(&mut service.router(), request).await?;
+    assert_eq!(response.status(), 200);
+    let body: Value = serde_json::from_slice(&to_bytes(response.into_body(), 16_384).await?)?;
+    let results = body["results"].as_array().unwrap();
+    for index in [0, 1, 2, 3, 4, 5, 8, 9] {
+        assert_eq!(results[index]["type"], "ok", "{}", results[index]);
+    }
+    assert_eq!(results[4]["response"]["result"]["cols"], json!([]));
+    assert!(
+        !results[5]["response"]["result"]["rows"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(results[6]["type"], "error");
+    assert_eq!(results[7]["error"]["code"], "SQLITE_CONSTRAINT");
+
+    let tx = db.begin().await?;
+    assert!(tx.columns("PRAGMA foreign_keys=OFF").await.is_err());
+    assert!(tx.run("EXPLAIN PRAGMA foreign_keys=OFF", ()).await.is_err());
+    Ok(())
+}
+
 struct Capture(mpsc::UnboundedSender<String>);
 impl log::Log for Capture {
     fn enabled(&self, meta: &log::Metadata<'_>) -> bool {
