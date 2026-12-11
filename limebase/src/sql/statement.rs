@@ -251,11 +251,6 @@ pub(super) async fn run_statement(
     want_rows: bool,
     output: &mut impl ResultRows,
 ) -> Result<p::StmtResult> {
-    // A successful insert can have rowid zero or repeat the previous table's rowid.
-    let last_insert_rowid = |affected: u64| {
-        (affected > 0 && matches!(cmd, Cmd::Stmt(Stmt::Insert { .. })))
-            .then(|| tx.connection.last_insert_rowid())
-    };
     let returning = match cmd {
         Cmd::Stmt(Stmt::Insert { returning, .. } | Stmt::Delete { returning, .. }) => {
             !returning.is_empty()
@@ -276,7 +271,7 @@ pub(super) async fn run_statement(
         return Ok(p::StmtResult {
             cols: columns(result.columns()),
             affected_row_count: affected,
-            last_insert_rowid: last_insert_rowid(affected),
+            last_insert_rowid: result.last_insert_rowid(),
             ..Default::default()
         });
     }
@@ -305,6 +300,7 @@ pub(super) async fn run_statement(
             tokio::task::consume_budget().await;
             next = rows.next().await?;
         }
+        let last_insert_rowid = rows.last_insert_rowid();
         drop(rows);
         statement_finished = true;
         encoded?;
@@ -322,7 +318,7 @@ pub(super) async fn run_statement(
         Ok(p::StmtResult {
             cols,
             affected_row_count,
-            last_insert_rowid: last_insert_rowid(affected_row_count),
+            last_insert_rowid,
             ..Default::default()
         })
     }

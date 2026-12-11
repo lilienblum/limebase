@@ -294,6 +294,14 @@ impl Rows<'_> {
         self.inner.columns()
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn last_insert_rowid(&self) -> Option<i64> {
+        match &self.inner {
+            SqlRows::Local(rows) => rows.last_insert_rowid(),
+            _ => None,
+        }
+    }
+
     pub async fn next(&mut self) -> Result<Option<Row>> {
         self.inner.next().await.inspect_err(|err| {
             if let Error::Sql(err) = err {
