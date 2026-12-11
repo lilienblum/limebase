@@ -675,3 +675,123 @@ async fn native_transactions_use_the_named_primary_and_read_only_replica() -> an
     replica_server.abort();
     Ok(())
 }
+
+#[tokio::test]
+async fn pipeline_upserts_report_only_inserted_rowids() -> anyhow::Result<()> {
+    check_upsert_rowids("pipeline").await
+}
+
+#[tokio::test]
+async fn cursor_upserts_report_only_inserted_rowids() -> anyhow::Result<()> {
+    check_upsert_rowids("cursor").await
+}
+
+async fn check_upsert_rowids(endpoint: &str) -> anyhow::Result<()> {
+    use axum::body::{Body, to_bytes};
+    use tower_service::Service as TowerService;
+
+    let statements = [
+        (
+            "CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT)",
+            0,
+            None,
+        ),
+        ("BEGIN IMMEDIATE", 0, None),
+        ("INSERT INTO notes VALUES (0, 'zero')", 1, Some("0")),
+        (
+            "INSERT OR REPLACE INTO notes VALUES (0, 'still zero') RETURNING id",
+            1,
+            Some("0"),
+        ),
+        ("INSERT INTO notes VALUES (7, 'initial')", 1, Some("7")),
+        (
+            "INSERT INTO notes VALUES (7, 'updated') ON CONFLICT(id) DO UPDATE SET body=excluded.body",
+            1,
+            None,
+        ),
+        (
+            "INSERT INTO notes VALUES (11, 'new'), (7, 'mixed') ON CONFLICT(id) DO UPDATE SET body=excluded.body",
+            2,
+            Some("11"),
+        ),
+        (
+            "INSERT INTO notes VALUES (7, 'returned') ON CONFLICT(id) DO UPDATE SET body=excluded.body RETURNING id",
+            1,
+            None,
+        ),
+        (
+            "INSERT INTO notes VALUES (12, 'new'), (7, 'mixed') ON CONFLICT(id) DO UPDATE SET body=excluded.body RETURNING id",
+            2,
+            Some("12"),
+        ),
+        ("COMMIT", 0, None),
+    ];
+    let disk = tempfile::tempdir()?;
+    let key_parts = [
+        uuid::Uuid::new_v4().into_bytes(),
+        uuid::Uuid::new_v4().into_bytes(),
+    ];
+    let key = key_parts.as_flattened().try_into()?;
+    let db = Database::open_native_local(disk.path(), key).await?;
+    let mut config = LimebaseConfig::new().with_client_token("client");
+    config.set_databases([DatabaseConfig::primary("notes", db)])?;
+    let mut router = Limebase::open(config).await?.router();
+    let body = if endpoint == "pipeline" {
+        let requests: Vec<_> = statements
+            .iter()
+            .map(|(sql, _, _)| json!({"type":"execute","stmt":{"sql":sql}}))
+            .collect();
+        json!({"requests":requests})
+    } else {
+        let steps: Vec<_> = statements
+            .iter()
+            .map(|(sql, _, _)| json!({"stmt":{"sql":sql}}))
+            .collect();
+        json!({"batch":{"steps":steps}})
+    };
+    let request = Request::post(format!("/sql/notes/v1/{endpoint}"))
+        .header("authorization", "Bearer client")
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))?;
+    let response = TowerService::call(&mut router, request).await?;
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), 8192).await?;
+    assert_eq!(
+        status,
+        200,
+        "{endpoint}: {}",
+        String::from_utf8_lossy(&bytes)
+    );
+
+    let results = if endpoint == "pipeline" {
+        let mut body: Value = serde_json::from_slice(&bytes)?;
+        std::mem::take(body["results"].as_array_mut().unwrap())
+            .into_iter()
+            .map(|mut entry| {
+                assert_eq!(entry["type"], "ok", "{entry}");
+                entry["response"]["result"].take()
+            })
+            .collect::<Vec<_>>()
+    } else {
+        let entries = serde_json::Deserializer::from_slice(&bytes).into_iter::<Value>();
+        let mut results = Vec::new();
+        for entry in entries {
+            let entry = entry?;
+            assert_ne!(entry["type"], "step_error", "{entry}");
+            if entry["type"] == "step_end" {
+                results.push(entry);
+            }
+        }
+        results
+    };
+    assert_eq!(results.len(), statements.len(), "{endpoint}");
+    for (result, (sql, count, rowid)) in results.iter().zip(statements) {
+        assert_eq!(result["affected_row_count"], count, "{endpoint}: {sql}");
+        assert_eq!(
+            result["last_insert_rowid"],
+            json!(rowid),
+            "{endpoint}: {sql}"
+        );
+    }
+    Ok(())
+}

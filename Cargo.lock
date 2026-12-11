@@ -782,7 +782,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1610,7 +1610,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tower-service",
- "turso_parser",
+ "turso_parser 0.8.4 (registry+https://github.com/rust-lang/crates.io-index)",
  "url",
  "uuid",
  "webpki-root-certs",
@@ -1640,9 +1640,8 @@ dependencies = [
 
 [[package]]
 name = "limebase-turso"
-version = "0.8.4-limebase.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "04ac51e2887dc42a957d61e5e2dab0c96f056e19f157e31628d70e0a68f5cc13"
+version = "0.8.4-limebase.2"
+source = "git+https://github.com/lilienblum/turso.git?rev=3e2822b0dd342b6730f6646565f6deaa2d81462c#3e2822b0dd342b6730f6646565f6deaa2d81462c"
 dependencies = [
  "limebase-turso-core",
  "limebase-turso-sdk-kit",
@@ -1654,9 +1653,8 @@ dependencies = [
 
 [[package]]
 name = "limebase-turso-core"
-version = "0.8.4-limebase.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3fe8b5dbbf81ba0f28e94627a4ea6e0e15c58712a33e6669a218ff3a20759948"
+version = "0.8.4-limebase.2"
+source = "git+https://github.com/lilienblum/turso.git?rev=3e2822b0dd342b6730f6646565f6deaa2d81462c#3e2822b0dd342b6730f6646565f6deaa2d81462c"
 dependencies = [
  "aegis",
  "aes",
@@ -1717,8 +1715,8 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "turso_ext",
- "turso_macros",
- "turso_parser",
+ "turso_macros 0.8.4 (git+https://github.com/lilienblum/turso.git?rev=3e2822b0dd342b6730f6646565f6deaa2d81462c)",
+ "turso_parser 0.8.4 (git+https://github.com/lilienblum/turso.git?rev=3e2822b0dd342b6730f6646565f6deaa2d81462c)",
  "twox-hash",
  "uncased",
  "uuid",
@@ -1727,9 +1725,8 @@ dependencies = [
 
 [[package]]
 name = "limebase-turso-sdk-kit"
-version = "0.8.4-limebase.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "37a11e0acd15fb476042fd9e68a8534e35c5b6cb05b8a51b9978c2dfa45c8692"
+version = "0.8.4-limebase.2"
+source = "git+https://github.com/lilienblum/turso.git?rev=3e2822b0dd342b6730f6646565f6deaa2d81462c#3e2822b0dd342b6730f6646565f6deaa2d81462c"
 dependencies = [
  "bindgen",
  "env_logger",
@@ -1744,9 +1741,8 @@ dependencies = [
 
 [[package]]
 name = "limebase-turso-sync-engine"
-version = "0.8.4-limebase.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b17222e4a3d2daa40b58f58b2f348a4ff42edddfdee3d764385d9fc33308164a"
+version = "0.8.4-limebase.2"
+source = "git+https://github.com/lilienblum/turso.git?rev=3e2822b0dd342b6730f6646565f6deaa2d81462c#3e2822b0dd342b6730f6646565f6deaa2d81462c"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -1761,15 +1757,14 @@ dependencies = [
  "serde_json",
  "thiserror",
  "tracing",
- "turso_parser",
+ "turso_parser 0.8.4 (git+https://github.com/lilienblum/turso.git?rev=3e2822b0dd342b6730f6646565f6deaa2d81462c)",
  "uuid",
 ]
 
 [[package]]
 name = "limebase-turso-sync-sdk-kit"
-version = "0.8.4-limebase.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f07d00dfb66e336fe2bec0565a38ecb79b31776675a505efbca0ebf494eb4ddd"
+version = "0.8.4-limebase.2"
+source = "git+https://github.com/lilienblum/turso.git?rev=3e2822b0dd342b6730f6646565f6deaa2d81462c#3e2822b0dd342b6730f6646565f6deaa2d81462c"
 dependencies = [
  "bindgen",
  "env_logger",
@@ -1969,7 +1964,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2315,7 +2310,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2593,7 +2588,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.4.15",
- "windows-sys 0.59.0",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -2606,7 +2601,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2663,7 +2658,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3058,7 +3053,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix 1.1.6",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3318,12 +3313,11 @@ checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
 [[package]]
 name = "turso_ext"
 version = "0.8.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8f2365cdf9792e6587fb2a555374a5690dd2f0cd0b3dca63352002722917978e"
+source = "git+https://github.com/lilienblum/turso.git?rev=3e2822b0dd342b6730f6646565f6deaa2d81462c#3e2822b0dd342b6730f6646565f6deaa2d81462c"
 dependencies = [
  "chrono",
  "getrandom 0.4.3",
- "turso_macros",
+ "turso_macros 0.8.4 (git+https://github.com/lilienblum/turso.git?rev=3e2822b0dd342b6730f6646565f6deaa2d81462c)",
 ]
 
 [[package]]
@@ -3331,6 +3325,16 @@ name = "turso_macros"
 version = "0.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1f68286413cd9988629ec370a9bcc5bd4ba2acdd4f6862b1f6d4184a9ab7cb3e"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "turso_macros"
+version = "0.8.4"
+source = "git+https://github.com/lilienblum/turso.git?rev=3e2822b0dd342b6730f6646565f6deaa2d81462c#3e2822b0dd342b6730f6646565f6deaa2d81462c"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3349,14 +3353,27 @@ dependencies = [
  "strum",
  "strum_macros",
  "thiserror",
- "turso_macros",
+ "turso_macros 0.8.4 (registry+https://github.com/rust-lang/crates.io-index)",
+]
+
+[[package]]
+name = "turso_parser"
+version = "0.8.4"
+source = "git+https://github.com/lilienblum/turso.git?rev=3e2822b0dd342b6730f6646565f6deaa2d81462c#3e2822b0dd342b6730f6646565f6deaa2d81462c"
+dependencies = [
+ "bitflags",
+ "memchr",
+ "miette",
+ "strum",
+ "strum_macros",
+ "thiserror",
+ "turso_macros 0.8.4 (git+https://github.com/lilienblum/turso.git?rev=3e2822b0dd342b6730f6646565f6deaa2d81462c)",
 ]
 
 [[package]]
 name = "turso_sdk_kit_macros"
 version = "0.8.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "573463dc41251ac587bf1f54eb927df1460a96f13deede059dc3741766223873"
+source = "git+https://github.com/lilienblum/turso.git?rev=3e2822b0dd342b6730f6646565f6deaa2d81462c#3e2822b0dd342b6730f6646565f6deaa2d81462c"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3632,7 +3649,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3758,15 +3775,6 @@ name = "windows-sys"
 version = "0.52.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "282be5f36a8ce781fad8c8ae18fa3f9beff57ec1b52cb3de0789201425d9a33d"
-dependencies = [
- "windows-targets",
-]
-
-[[package]]
-name = "windows-sys"
-version = "0.59.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1e38bc4d79ed67fd075bcc251a1c39b32a1776bbe92e5bef1f0bf1f8c531853b"
 dependencies = [
  "windows-targets",
 ]
