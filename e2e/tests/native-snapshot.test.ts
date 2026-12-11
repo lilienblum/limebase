@@ -1,12 +1,13 @@
 import { describe, expect, test } from "bun:test";
 import { Database as SQLite } from "bun:sqlite";
-import { chmod, readdir } from "node:fs/promises";
+import { chmod, readdir, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { execute } from "../helpers/cluster-scenarios";
 import {
   binary,
   buildTestServer,
   encryptionKey,
+  eventually,
   workspace,
 } from "../helpers/fixtures";
 import { tursodbBinary } from "../helpers/tursodb";
@@ -83,6 +84,29 @@ describe("database transfer", () => {
       [{ type: "text", value: "dev only" }],
     ]);
   }, 60_000);
+
+  test("local snapshot import refuses a configured writer with missing data", async () => {
+    const { root, start } = await workspace("native-import-configured", null);
+    const node = join(root, "node");
+    const archive = join(root, "archive");
+    const snapshot = join(root, "snapshot");
+    const data = join(node, "sql", "main", "data");
+    const writer = await start(["--dir", node, "--archive-dir", archive]);
+    await eventually(() =>
+      execute(writer.url, "CREATE TABLE notes(body TEXT)"),
+    );
+    await writer.stop();
+    await Bun.$`${binary} dump ${snapshot} --dir ${node}`.env(env).quiet();
+    await rm(data, { recursive: true });
+
+    const result = await Bun.$`${binary} import ${snapshot} --dir ${node}`
+      .env(env)
+      .quiet()
+      .nothrow();
+    expect(result.exitCode).not.toBe(0);
+    expect(result.stderr.toString()).toContain("configured node");
+    expect(await Bun.file(join(data, "main.db")).exists()).toBe(false);
+  });
 
   test("import copies a SQLite database file", async () => {
     const { root, start } = await workspace("sqlite-import", null);

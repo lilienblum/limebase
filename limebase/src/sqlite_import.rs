@@ -26,22 +26,7 @@ impl Database {
     /// are AUTOINCREMENT sequences that the native engine cannot preserve.
     pub async fn import_sqlite_file(&self, path: &Path) -> Result<Receipt> {
         self.check_import_destination().await?;
-        if !path.is_file() {
-            return Err(Error::Invalid(format!(
-                "expected a SQLite database at {}",
-                path.display()
-            )));
-        }
-        reject_native_image(path)?;
-        let path = path
-            .to_str()
-            .ok_or_else(|| Error::Invalid("invalid SQLite database path".into()))?;
-        let source = Builder::new_local(path)
-            .read_only(true)
-            .build()
-            .await
-            .map_err(|error| Error::Invalid(format!("open SQLite source: {error}")))?
-            .connect()?;
+        let source = open_source(path).await?;
 
         let integrity: String = text(&source, "PRAGMA integrity_check").await?;
         if !integrity.eq_ignore_ascii_case("ok") {
@@ -90,6 +75,7 @@ impl Database {
             Ok(())
         }
         .await;
+        drop(source);
         if let Err(error) = copied {
             tx.rollback().await?;
             return Err(error);
@@ -102,6 +88,28 @@ impl Database {
         };
         tx.commit().await
     }
+}
+
+async fn open_source(path: &Path) -> Result<Connection> {
+    if !path.is_file() {
+        return Err(Error::Invalid(format!(
+            "expected a SQLite database at {}",
+            path.display()
+        )));
+    }
+    reject_native_image(path)?;
+    let path = path
+        .to_str()
+        .ok_or_else(|| Error::Invalid("invalid SQLite database path".into()))?;
+    let source = Builder::new_local(path)
+        .read_only(true)
+        .build()
+        .await
+        .map_err(|error| Error::Invalid(format!("open SQLite source: {error}")))?
+        .connect()?;
+    // Read the schema, metadata, and every table from one SQLite snapshot.
+    source.execute("BEGIN", ()).await?;
+    Ok(source)
 }
 
 fn reject_native_image(path: &Path) -> Result<()> {
@@ -408,6 +416,34 @@ mod tests {
     async fn drain(conn: &Connection, sql: &str) -> Result<()> {
         let mut rows = conn.query(sql, ()).await?;
         while rows.next().await?.is_some() {}
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn import_source_reads_one_snapshot_across_a_concurrent_commit() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("source.sqlite");
+        let db = Builder::new_local(path.to_str().unwrap()).build().await?;
+        let writer = db.connect()?;
+        drain(&writer, "PRAGMA journal_mode=WAL").await?;
+        for sql in [
+            "CREATE TABLE first(n INTEGER)",
+            "CREATE TABLE second(n INTEGER)",
+            "INSERT INTO first VALUES (1)",
+            "INSERT INTO second VALUES (1)",
+        ] {
+            writer.execute(sql, ()).await?;
+        }
+
+        let reader = open_source(&path).await?;
+        assert_eq!(number(&reader, "SELECT n FROM first", ()).await?, 1);
+        writer.execute("BEGIN", ()).await?;
+        writer.execute("UPDATE first SET n = 2", ()).await?;
+        writer.execute("UPDATE second SET n = 2", ()).await?;
+        writer.execute("COMMIT", ()).await?;
+
+        assert_eq!(number(&writer, "SELECT n FROM second", ()).await?, 2);
+        assert_eq!(number(&reader, "SELECT n FROM second", ()).await?, 1);
         Ok(())
     }
 

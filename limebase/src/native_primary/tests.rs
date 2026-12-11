@@ -4,6 +4,27 @@ use tempfile::tempdir;
 
 const KEY: [u8; 32] = [0x42; 32];
 
+#[test]
+fn native_writes_survive_replacement_of_the_opening_runtime() -> anyhow::Result<()> {
+    let dir = tempdir()?;
+    let first = tokio::runtime::Builder::new_current_thread().build()?;
+    let db = first.block_on(async {
+        let db = Database::open_native_local(dir.path(), KEY).await?;
+        db.execute("CREATE TABLE ledger(id INTEGER PRIMARY KEY)", ())
+            .await?;
+        Ok::<_, crate::Error>(db)
+    })?;
+    drop(first);
+
+    let second = tokio::runtime::Builder::new_current_thread().build()?;
+    second.block_on(async {
+        let receipt = db.execute("INSERT INTO ledger VALUES (7)", ()).await?;
+        assert_eq!(receipt.revision, 2);
+        assert_eq!(ledger(&db).await?, [7]);
+        Ok(())
+    })
+}
+
 #[tokio::test]
 async fn native_root_opens_beside_named_catalogs_but_rejects_unknown_directories()
 -> anyhow::Result<()> {
@@ -604,7 +625,7 @@ async fn final_commit_notification_releases_the_writer_for_immediate_reopen() ->
             .is_pending()
     );
     primary
-        .commits
+        .commit_sender()?
         .try_send(Request {
             db: tx.db,
             conn: tx.connection,

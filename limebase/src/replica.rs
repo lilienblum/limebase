@@ -306,12 +306,17 @@ impl ReadReplica {
         db.read_cache = Default::default();
         db.embedded_reads = Some(Default::default());
         db.head_cache = Default::default();
-        if let Some(base) = crate::ReplicaBase::load(&db).await? {
+        let base = crate::ReplicaBase::load(&db).await?;
+        if let Some(base) = base {
             db.replica_base = std::sync::Arc::new(std::sync::OnceLock::from(base));
         }
         let (_, mut history) = db.scan_history(&db.read_cache).await?;
         if history.last().is_some() {
             db.verify_replica_snapshot(&mut history).await?;
+        }
+        if base.is_some() {
+            db.confirm_local_object(&crate::ReplicaBase::marker(&db))
+                .await?;
         }
         Ok(Self { db, history })
     }

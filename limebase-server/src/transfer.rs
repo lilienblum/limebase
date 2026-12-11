@@ -1,7 +1,7 @@
 //! Native snapshot exchange for the CLI.
 use crate::{Backend, Connection, DatabaseTarget};
 use anyhow::{Context, Result, bail};
-use limebase::Database;
+use limebase::cluster::Cluster;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -61,8 +61,7 @@ pub(super) async fn import(path: &Path, target: DatabaseTarget) -> Result<()> {
     let receipt = match &connection.backend {
         Backend::Local(store) if path.is_dir() => {
             let directory = store.path_to_filesystem(&prefix)?;
-            fs::create_dir_all(&directory)?;
-            Database::import(&path, &directory.join("data"), connection.key).await?
+            Cluster::import_standalone(&path, &directory, connection.key).await?
         }
         Backend::Local(_) => {
             let db = connection.database(prefix, Some(&target.name())).await?;
@@ -70,7 +69,6 @@ pub(super) async fn import(path: &Path, target: DatabaseTarget) -> Result<()> {
         }
         #[cfg(feature = "s3")]
         Backend::Bucket { .. } => {
-            use limebase::cluster::Cluster;
             let root = target.dir.as_deref().unwrap_or(Path::new("replica"));
             Cluster::import(&connection.open(prefix), Some(&target.name()), root, &path).await?
         }

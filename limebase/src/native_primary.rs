@@ -7,12 +7,15 @@ use std::{
     fs::{File, OpenOptions},
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
-use tokio::sync::{RwLock, mpsc, oneshot};
+use tokio::{
+    runtime::Handle,
+    sync::{RwLock, mpsc, oneshot},
+};
 use turso::{Builder, Connection, EncryptionOpts};
 use uuid::Uuid;
 
@@ -44,7 +47,7 @@ pub(super) struct NativePrimary {
     readers: ReadPool,
     state: RwLock<State>,
     writer_starts: AtomicUsize,
-    commits: mpsc::Sender<Request>,
+    commits: Mutex<mpsc::Sender<Request>>,
     directory: PathBuf,
     #[cfg(feature = "cluster")]
     pub(super) backup_source: std::sync::OnceLock<Uuid>,
@@ -129,19 +132,25 @@ impl Database {
     pub async fn open_native_node(directory: impl AsRef<Path>, key: [u8; 32]) -> Result<Self> {
         crate::open_local_store(&directory)?;
         let directory = directory.as_ref().canonicalize()?;
-        Self::check_node_directory(&directory)?;
-        if directory.join("control").try_exists()? || directory.join("archive").try_exists()? {
-            return Err(Error::Invalid(
-                "configured node control directory requires its role marker".into(),
-            ));
-        }
-        if crate::cluster::DatabaseName::retained(&directory)? {
+        Self::check_standalone_node_directory(&directory)?;
+        Self::open_native_local(directory.join("data"), key).await
+    }
+
+    #[cfg(feature = "http")]
+    pub(crate) fn check_standalone_node_directory(directory: &Path) -> Result<()> {
+        Self::check_node_directory(directory)?;
+        if crate::cluster::DatabaseName::retained(directory)? {
             return Err(Error::Invalid(
                 "this disk belongs to a configured node; use its primary and archive settings"
                     .into(),
             ));
         }
-        Self::open_native_local(directory.join("data"), key).await
+        if directory.join("control").try_exists()? || directory.join("archive").try_exists()? {
+            return Err(Error::Invalid(
+                "configured node control or archive directory requires its role marker".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Open the local storage for on-demand databases without opening a SQL database.
@@ -320,7 +329,6 @@ impl Database {
             std::fs::remove_dir_all(stale)?;
         }
         crate::local_publication::open_directory(&directory)?.sync_all()?;
-        let (commits, mut queue) = mpsc::channel::<Request>(64);
         let primary = Arc::new(NativePrimary {
             engine,
             flush,
@@ -332,7 +340,7 @@ impl Database {
                 available: true,
             }),
             writer_starts: AtomicUsize::new(0),
-            commits,
+            commits: Mutex::new(NativePrimary::start_commit_worker(&Handle::current())),
             directory,
             #[cfg(feature = "cluster")]
             backup_source: Default::default(),
@@ -340,7 +348,18 @@ impl Database {
             #[cfg(test)]
             fail_next_group_flush: AtomicBool::new(false),
         });
-        tokio::spawn(async move {
+        self.publications
+            .attempted_revision
+            .store(head.map_or(0, |r| r.revision), Ordering::Release);
+        self.native_primary = Some(primary);
+        Ok(self)
+    }
+}
+
+impl NativePrimary {
+    fn start_commit_worker(runtime: &Handle) -> mpsc::Sender<Request> {
+        let (commits, mut queue) = mpsc::channel::<Request>(64);
+        runtime.spawn(async move {
             let mut previous_wave = None::<(Instant, usize)>;
             let mut replies = Vec::new();
             while let Some(first) = queue.recv().await {
@@ -384,11 +403,16 @@ impl Database {
                 }
             }
         });
-        self.publications
-            .attempted_revision
-            .store(head.map_or(0, |r| r.revision), Ordering::Release);
-        self.native_primary = Some(primary);
-        Ok(self)
+        commits
+    }
+
+    fn commit_sender(&self) -> Result<mpsc::Sender<Request>> {
+        let mut commits = self.commits.lock().unwrap();
+        if commits.is_closed() {
+            let runtime = Handle::try_current().map_err(|_| unavailable())?;
+            *commits = Self::start_commit_worker(&runtime);
+        }
+        Ok(commits.clone())
     }
 }
 
@@ -526,16 +550,20 @@ impl NativePrimary {
         }
         let (done, response) = oneshot::channel();
         let revision = Arc::new(AtomicU64::new(0));
-        self.commits
-            .send(Request {
-                db: tx.db.clone(),
-                conn: tx.connection.clone(),
-                id: tx.receipt.id,
-                revision: revision.clone(),
-                done,
-            })
-            .await
-            .map_err(|_| unavailable())?;
+        let request = Request {
+            db: tx.db.clone(),
+            conn: tx.connection.clone(),
+            id: tx.receipt.id,
+            revision: revision.clone(),
+            done,
+        };
+        if let Err(unsent) = self.commit_sender()?.send(request).await {
+            // Only a send rejected by a stopped worker can be submitted again.
+            self.commit_sender()?
+                .send(unsent.0)
+                .await
+                .map_err(|_| unavailable())?;
+        }
         response.await.unwrap_or_else(|e| {
             let revision = revision.load(Ordering::Acquire);
             if revision == 0 {
@@ -618,7 +646,6 @@ impl NativePrimary {
             }
             return;
         }
-        state.available = true;
         if let Some((request, receipt)) = pending.last() {
             state.head = Some(*receipt);
             request
@@ -639,9 +666,10 @@ impl NativePrimary {
             // on the next operation instead of extending an uncertain history.
             match self.checkpoint().await {
                 Ok(_) | Err(Error::Sql(turso::Error::Busy(_) | turso::Error::BusySnapshot(_))) => {}
-                Err(_) => state.available = false,
+                Err(_) => return,
             }
         }
+        state.available = true;
     }
 
     fn flush_group(&self) -> Result<()> {
