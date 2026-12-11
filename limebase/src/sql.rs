@@ -330,15 +330,58 @@ impl Engine {
     }
 }
 
+struct PragmaInspection<'sql> {
+    tx: Transaction,
+    foreign_keys_sql: Option<&'sql str>,
+}
+
+impl PragmaInspection<'_> {
+    async fn native_foreign_keys(
+        &self,
+        want_rows: bool,
+    ) -> crate::Result<Option<(Vec<turso::Column>, Vec<turso::Row>)>> {
+        let Some(sql) = self.foreign_keys_sql else {
+            return Ok(None);
+        };
+        // Preparation can change foreign_keys on this connection. Only a
+        // validated assignment reaches this path, on the inspection snapshot.
+        let connection = self.tx.connection.clone();
+        let sql = sql.to_owned();
+        let inspect = async move {
+            let mut statement = connection.prepare(sql).await?;
+            let columns = statement.columns();
+            let mut rows = Vec::new();
+            if want_rows {
+                let mut cursor = statement.query(()).await?;
+                while let Some(row) = cursor.next().await? {
+                    rows.push(row);
+                }
+            }
+            Ok(Some((columns, rows)))
+        };
+        #[cfg(feature = "cluster")]
+        let inspect = self.tx.db.read_sql(inspect);
+        inspect.await
+    }
+}
+
 impl Session {
-    // A fresh engine also isolates database-wide settings from cached readers.
-    async fn pragma_inspection(&self, engine: &Engine, cmd: &Cmd) -> Result<Option<Transaction>> {
+    // A fresh connection isolates prepare-time changes from the live transaction.
+    async fn pragma_inspection<'sql>(
+        &self,
+        engine: &Engine,
+        sql: &'sql str,
+        cmd: &Cmd,
+    ) -> Result<Option<PragmaInspection<'sql>>> {
         if !statement::pragma_sets_value(cmd) {
             return Ok(None);
         }
-        foreign_keys_assignment(cmd)?;
+        let assigns_foreign_keys = foreign_keys_assignment(cmd)?.is_some();
         let db = self.transaction.as_ref().map_or(&engine.db, |tx| &tx.db);
-        Ok(Some(db.open_with_cache(None, self.foreign_keys).await?))
+        Ok(Some(PragmaInspection {
+            tx: db.open_with_cache(None, self.foreign_keys).await?,
+            foreign_keys_sql: (db.is_native() && assigns_foreign_keys).then_some(sql),
+        }))
     }
 
     async fn commit_dirty(&mut self, tx: Transaction, permit: Option<WriterPermit>) -> Result<()> {
@@ -510,9 +553,20 @@ impl Session {
 
         let want_rows = stmt.want_rows.unwrap_or(true);
         if cmd.is_explain()
-            && let Some(tx) = self.pragma_inspection(engine, &cmd).await?
+            && let Some(inspection) = self.pragma_inspection(engine, &sql, &cmd).await?
         {
-            return run_statement(&tx, &sql, &cmd, params, want_rows, output).await;
+            if let Some((columns, rows)) = inspection.native_foreign_keys(want_rows).await? {
+                let cols = statement::columns(&columns);
+                output.begin(&cols);
+                for row in rows {
+                    output.row(statement::encode_row(row)?).await?;
+                }
+                return Ok(p::StmtResult {
+                    cols,
+                    ..Default::default()
+                });
+            }
+            return run_statement(&inspection.tx, &sql, &cmd, params, want_rows, output).await;
         }
         if let Some(enabled) = foreign_keys_assignment(&cmd)? {
             // SQLite only changes enforcement between transactions.
@@ -575,8 +629,12 @@ impl Session {
         let is_readonly = statement_access(&cmd)
             .map_or_else(|_| cmd.readonly(), |access| access == Access::Snapshot);
         let owned;
-        let inspection = self.pragma_inspection(engine, &cmd).await?;
-        let tx = if let Some(tx) = inspection.as_ref().or(self.transaction.as_ref()) {
+        let inspection = self.pragma_inspection(engine, &sql, &cmd).await?;
+        let tx = if let Some(tx) = inspection
+            .as_ref()
+            .map(|inspection| &inspection.tx)
+            .or(self.transaction.as_ref())
+        {
             tx
         } else {
             // Turso enforces query_only during preparation. Inspect writes
@@ -591,9 +649,14 @@ impl Session {
             };
             &owned
         };
-        let cols = tx
-            .columns(&sql)
-            .await?
+        let columns = if let Some(inspection) = &inspection
+            && let Some((columns, _)) = inspection.native_foreign_keys(false).await?
+        {
+            columns
+        } else {
+            tx.columns(&sql).await?
+        };
+        let cols = columns
             .iter()
             .map(|col| p::DescribeCol {
                 name: col.name().into(),
