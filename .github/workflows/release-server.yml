@@ -93,10 +93,7 @@ jobs:
           repo_api="repos/$GITHUB_REPOSITORY"
           refs=$(gh api "$repo_api/git/matching-refs/tags/$TAG")
           tag_sha=$(jq -r --arg ref "refs/tags/$TAG" '.[] | select(.ref == $ref) | .object.sha' <<< "$refs")
-          if [[ -z "$tag_sha" ]]; then
-            gh api --method POST "$repo_api/git/refs" \
-              -f "ref=refs/tags/$TAG" -f "sha=$GITHUB_SHA" >/dev/null
-          elif [[ "$tag_sha" != "$GITHUB_SHA" ]]; then
+          if [[ -n "$tag_sha" && "$tag_sha" != "$GITHUB_SHA" ]]; then
             echo "$TAG already points to a different commit." >&2
             exit 1
           fi
@@ -114,10 +111,19 @@ jobs:
             if [[ "${TAG%%+*}" == *-* ]]; then
               prerelease=(--prerelease)
             fi
+            # Let the release create the tag when it does not exist yet. A
+            # refs API call moments earlier can be invisible to the release
+            # backend, which then registers the draft under a pending tag that
+            # tag lookups cannot resolve until the release is published.
+            if [[ -n "$tag_sha" ]]; then
+              tag_args=(--verify-tag)
+            else
+              tag_args=(--target "$GITHUB_SHA")
+            fi
             # Passing the assets to `gh release create` uploads them to the
             # release it just created and publishes it afterwards, so no
             # tag-based lookup is needed.
-            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" "${tag_args[@]}" \
               --generate-notes "${prerelease[@]}" \
               dist/*.tar.gz dist/install.sh dist/packslip.sigstore.json
             exit 0
