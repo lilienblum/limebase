@@ -292,3 +292,30 @@ async fn failed_watermark_flush_discards_spooled_returning_rows() -> Result<()> 
     assert_eq!(entries[6]["row"][0]["value"], "after");
     Ok(())
 }
+
+#[tokio::test]
+async fn live_cursor_releases_each_rows_budget() -> Result<()> {
+    let db = Database::new(Arc::new(InMemory::new()), "live".into(), [42; 32]).with_query_limits(
+        crate::sql::QueryLimits {
+            max_result_bytes: 1024,
+            ..Default::default()
+        },
+    );
+    let app = Server::new(db, String::new());
+    let response = request(app, json!([{"stmt":{"sql":
+        "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<100) SELECT zeroblob(512) FROM n"
+    }}])).await;
+    let mut chunks = response.into_body().into_data_stream();
+    let mut count = 0;
+    while let Some(chunk) = chunks.next().await {
+        let chunk = chunk?;
+        assert!(chunk.len() < CHUNK_BYTES + 1024);
+        for entry in serde_json::Deserializer::from_slice(&chunk).into_iter::<Value>() {
+            let entry = entry?;
+            assert_ne!(entry["type"], "step_error");
+            count += usize::from(entry["type"] == "row");
+        }
+    }
+    assert_eq!(count, 100);
+    Ok(())
+}

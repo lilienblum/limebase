@@ -32,6 +32,7 @@ pub struct DatabaseConfig {
 
 #[derive(Clone)]
 struct Mount {
+    client_token: Option<String>,
     db: Database,
     role: DatabaseRole,
     peers: Vec<Url>,
@@ -42,6 +43,7 @@ impl DatabaseConfig {
         Self {
             name: name.into(),
             mount: Mount {
+                client_token: None,
                 db: database,
                 role: DatabaseRole::Writer,
                 peers: Vec::new(),
@@ -53,11 +55,25 @@ impl DatabaseConfig {
         Self {
             name: name.into(),
             mount: Mount {
+                client_token: None,
                 db: database,
                 role: DatabaseRole::Replica(primary),
                 peers: Vec::new(),
             },
         }
+    }
+
+    /// Require this credential on both endpoints of the mount. A configured
+    /// service-wide token cannot access this mount unless the tokens match.
+    pub fn with_client_token(mut self, token: impl Into<String>) -> Self {
+        self.mount.client_token = Some(token.into());
+        self
+    }
+
+    /// Set the SQL resource policy for this mount.
+    pub fn with_query_limits(mut self, limits: crate::sql::QueryLimits) -> Self {
+        self.mount.db = self.mount.db.with_query_limits(limits);
+        self
     }
 
     pub fn with_peers(mut self, peers: impl IntoIterator<Item = Url>) -> Self {
@@ -71,6 +87,7 @@ impl DatabaseConfig {
 pub struct LimebaseConfig {
     databases: BTreeMap<DatabaseName, Mount>,
     client_token: String,
+    query_limits: Option<crate::sql::QueryLimits>,
     logger: Option<Arc<dyn log::Log>>,
     pub cluster: Option<ClusterConfig>,
     pub checkpoint_index: Option<PathBuf>,
@@ -83,6 +100,12 @@ impl LimebaseConfig {
 
     pub fn with_client_token(mut self, token: impl Into<String>) -> Self {
         self.client_token = token.into();
+        self
+    }
+
+    /// Override SQL limits on every mount, including on-demand databases.
+    pub fn with_query_limits(mut self, limits: crate::sql::QueryLimits) -> Self {
+        self.query_limits = Some(limits);
         self
     }
 
@@ -116,7 +139,10 @@ impl LimebaseConfig {
     }
 
     fn validate(&self) -> Result<()> {
-        if !self.databases.is_empty() || !self.client_token.is_empty() {
+        for mount in self.databases.values() {
+            validate_token(mount.client_token.as_ref().unwrap_or(&self.client_token))?;
+        }
+        if !self.client_token.is_empty() {
             validate_token(&self.client_token)?;
         }
         let mounts = &self.databases;
@@ -154,6 +180,9 @@ impl LimebaseConfig {
 
     fn prepare(&self, db: &Database) -> Database {
         let mut db = db.clone().with_paged_checkpoints().with_cleanup_tracking();
+        if let Some(limits) = self.query_limits {
+            db = db.with_query_limits(limits);
+        }
         if let Some(logger) = &self.logger {
             db.logger = Some(logger.clone());
         }
@@ -257,7 +286,11 @@ impl Limebase {
         }
         let mut routes = Router::new();
         for (name, mounted) in &next {
-            routes = routes.merge(mounted.named_router(name, config.client_token.clone())?);
+            let token = config.databases[name]
+                .client_token
+                .as_ref()
+                .unwrap_or(&config.client_token);
+            routes = routes.merge(mounted.named_router(name, token.clone())?);
         }
         let routes = with_readiness(
             routes,
@@ -367,6 +400,8 @@ fn can_reuse(before: &LimebaseConfig, after: &LimebaseConfig, old: &Mount, new: 
         && old.db.prefix == new.db.prefix
         && old.db.key == new.db.key
         && old.db.read_only == new.db.read_only
+        && before.query_limits.unwrap_or(old.db.query_limits)
+            == after.query_limits.unwrap_or(new.db.query_limits)
         && old.db.read_cache_bytes == new.db.read_cache_bytes
         && same_arc(&old.db.replica_ready, &new.db.replica_ready)
         && same_arc(&old.db.pinned_history, &new.db.pinned_history)

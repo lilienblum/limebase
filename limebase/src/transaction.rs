@@ -104,10 +104,11 @@ impl SqlRows {
             Self::Finished(_) => Ok(None),
             Self::Local(rows) => Ok(rows.next().await?),
             #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
-            Self::Cold(rows) => rows
-                .next()
-                .await
-                .map_err(|err| Error::Invalid(err.to_string())),
+            Self::Cold(rows) => rows.next().await.map_err(|err| {
+                err.downcast::<turso::Error>()
+                    .map(Error::Sql)
+                    .unwrap_or_else(|err| Error::Invalid(err.to_string()))
+            }),
         }
     }
 }

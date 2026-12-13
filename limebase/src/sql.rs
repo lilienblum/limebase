@@ -6,13 +6,18 @@ use std::{
 use crate::{Database, Transaction};
 use anyhow::{Result, anyhow, bail, ensure};
 use libsql_hrana::proto as p;
+pub use libsql_hrana::proto;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use turso_parser::ast::{Cmd, Stmt, TransactionType};
 
 pub mod hrana;
+mod limits;
+pub(crate) use limits::Budget;
+pub use limits::{QueryError, QueryLimits};
 mod ordered;
 mod statement;
-pub(crate) use statement::{ResultRows, parse_one};
+pub use statement::ResultRows;
+pub(crate) use statement::parse_one;
 use statement::{foreign_keys_assignment, parameters, run_statement, slots, statement_access};
 
 #[cfg(test)]
@@ -166,13 +171,17 @@ pub struct Engine {
 /// Execute one read-only statement against a pinned archive snapshot.
 #[cfg(feature = "cluster")]
 pub async fn query_archive(snapshot: &crate::ArchiveSnapshot, sql: &str) -> Result<p::StmtResult> {
-    let mut cursor = snapshot.query(sql, ()).await?;
+    let mut budget = Budget::new(snapshot.limits);
+    let mut cursor = snapshot.query(sql, ()).await.map_err(limits::classify)?;
     let mut result = p::StmtResult {
         cols: statement::columns(&cursor.columns()),
         ..Default::default()
     };
-    while let Some(row) = cursor.next().await? {
-        result.rows.push(statement::encode_row(row)?);
+    budget.json(&result.cols)?;
+    while let Some(row) = cursor.next().await.map_err(limits::classify)? {
+        let row = statement::encode_row(row)?;
+        budget.row(&row)?;
+        result.rows.push(row);
     }
     Ok(result)
 }
@@ -304,7 +313,15 @@ impl Engine {
         // spanning client requests can hold a snapshot indefinitely and must
         // never occupy a slot needed by another client to make progress.
         if finishes_in_request && access == Access::Concurrent {
-            writer.request_slot = Some(self.request_writers.clone().acquire_owned().await?);
+            let acquire = self.request_writers.clone().acquire_owned();
+            let timeout = self.query_limits().statement_timeout;
+            writer.request_slot = Some(if timeout.is_zero() {
+                acquire.await?
+            } else {
+                tokio::time::timeout(timeout, acquire)
+                    .await
+                    .map_err(|_| QueryError::Timeout)??
+            });
         }
         let tx = if access == Access::Concurrent {
             self.db.begin_concurrent().await?
@@ -475,18 +492,59 @@ impl Session {
     }
 
     pub async fn execute(&mut self, engine: &Engine, stmt: p::Stmt) -> Result<p::StmtResult> {
+        self.collect(engine, stmt, &mut Budget::new(engine.query_limits()))
+            .await
+    }
+
+    async fn collect(
+        &mut self,
+        engine: &Engine,
+        stmt: p::Stmt,
+        budget: &mut Budget,
+    ) -> Result<p::StmtResult> {
         let mut rows = Vec::new();
-        let mut result = self.execute_to(engine, stmt, &mut rows).await?;
+        let mut result = self.stream(engine, stmt, &mut rows, budget).await?;
         result.rows = rows;
         Ok(result)
     }
 
-    pub(crate) async fn execute_to(
+    /// Stream one statement with backpressure. The returned result contains
+    /// metadata only. Treat rows as provisional until this call succeeds.
+    pub async fn execute_to(
         &mut self,
         engine: &Engine,
         stmt: p::Stmt,
         output: &mut impl ResultRows,
     ) -> Result<p::StmtResult> {
+        self.stream(
+            engine,
+            stmt,
+            output,
+            &mut Budget::new(engine.query_limits()),
+        )
+        .await
+    }
+
+    pub(crate) async fn stream(
+        &mut self,
+        engine: &Engine,
+        stmt: p::Stmt,
+        sink: &mut impl ResultRows,
+        budget: &mut Budget,
+    ) -> Result<p::StmtResult> {
+        let output = &mut limits::Output { budget, sink };
+        self.execute_inner(engine, stmt, output)
+            .await
+            .map_err(limits::classify)
+    }
+
+    async fn execute_inner(
+        &mut self,
+        engine: &Engine,
+        stmt: p::Stmt,
+        output: &mut limits::Output<'_, impl ResultRows>,
+    ) -> Result<p::StmtResult> {
+        output.budget.limits.check_args(&stmt)?;
         let sql = self.sql(stmt.sql, stmt.sql_id)?;
         let cmd = parse_one(&sql)?;
         let bind = || parameters(&sql, &cmd, &stmt.args, &stmt.named_args);
@@ -557,7 +615,7 @@ impl Session {
         {
             if let Some((columns, rows)) = inspection.native_foreign_keys(want_rows).await? {
                 let cols = statement::columns(&columns);
-                output.begin(&cols);
+                output.begin(&cols)?;
                 for row in rows {
                     output.row(statement::encode_row(row)?).await?;
                 }

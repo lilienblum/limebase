@@ -40,6 +40,7 @@ impl FailedCommit {
 }
 
 struct Job {
+    limits: super::QueryLimits,
     batch: Batch,
     commit: usize,
 
@@ -113,6 +114,7 @@ impl Queue {
         let (reply, response) = oneshot::channel();
         let publishing = Arc::new(Mutex::new(None));
         if let Err(job) = channel.send(Job {
+            limits: engine.query_limits(),
             batch,
             commit,
             reply,
@@ -257,7 +259,7 @@ async fn stage_jobs(
     for index in 0..crate::commit_group::WINDOW {
         let Some(job) = next.take() else { break };
         if !job.reply.is_closed() {
-            let stage = job.batch.stage(group, job.commit);
+            let stage = job.batch.stage(group, job.commit, job.limits);
             let prepared = match deadline {
                 Some(end) => tokio::time::timeout_at(end, stage)
                     .await
@@ -423,6 +425,7 @@ impl Batch {
         &self,
         group: &mut ExclusiveGroup<'_>,
         commit: usize,
+        limits: super::QueryLimits,
     ) -> anyhow::Result<(p::BatchResult, Receipt)> {
         let tx = group.begin_next().await?;
         let mut result = empty_result(self.0.steps.len());
@@ -431,13 +434,17 @@ impl Batch {
             let stmt = &step.stmt;
             let sql = stmt.sql.as_deref().expect("checked SQL text");
             let cmd = parse_one(sql)?;
+            limits.check_args(stmt)?;
             let value = run_statement(
                 &tx,
                 sql,
                 &cmd,
                 parameters(sql, &cmd, &stmt.args, &stmt.named_args)?,
                 false,
-                &mut Vec::new(),
+                &mut super::limits::Output {
+                    budget: &mut super::Budget::new(limits),
+                    sink: &mut Vec::new(),
+                },
             )
             .await?;
             anyhow::ensure!(tx.is_active()?, "transaction ended while staging a write");

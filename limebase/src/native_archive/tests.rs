@@ -673,3 +673,49 @@ async fn an_incomplete_snapshot_does_not_install_or_activate_an_archive() -> Res
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn hosted_archive_queries_bound_cold_and_installed_rows() -> Result<()> {
+    use crate::sql::{QueryError, QueryLimits, query_archive};
+    let root = tempfile::tempdir()?;
+    let primary = Database::open_native_local(root.path().join("primary"), KEY).await?;
+    let archive = Database::new(Arc::new(InMemory::new()), "limits".into(), KEY).with_query_limits(
+        QueryLimits {
+            max_result_bytes: 1024,
+            ..Default::default()
+        },
+    );
+    let receipt = primary
+        .execute("CREATE TABLE ledger(id INTEGER PRIMARY KEY)", ())
+        .await?;
+    assert_eq!(primary.backup_native(&archive).await?, Some(receipt));
+    let replica = archive
+        .open_archive_replica(root.path().join("reader"))
+        .await?;
+    for installed in [false, true] {
+        if installed {
+            assert_eq!(replica.refresh().await?, Some(receipt));
+        }
+        let snapshot = replica.snapshot().await?.unwrap();
+        let err = query_archive(
+            &snapshot,
+            "SELECT zeroblob(500) UNION ALL SELECT zeroblob(500)",
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<QueryError>(),
+            Some(&QueryError::ResultTooBig)
+        );
+        assert_eq!(query_archive(&snapshot, "SELECT 1").await?.rows.len(), 1);
+    }
+    let restored = archive
+        .restore_native_local(&root.path().join("replacement"))
+        .await?;
+    assert_eq!(restored.committed_head().await?, Some(receipt));
+    let new_head = restored.execute("INSERT INTO ledger VALUES(1)", ()).await?;
+    assert_eq!(restored.backup_native(&archive).await?, Some(new_head));
+    primary.execute("INSERT INTO ledger VALUES(2)", ()).await?;
+    assert!(primary.backup_native(&archive).await.is_err());
+    Ok(())
+}

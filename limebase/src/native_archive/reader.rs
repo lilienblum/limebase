@@ -25,6 +25,7 @@ type ColdEngine = tokio::sync::OnceCell<(turso::Database, Option<Receipt>)>;
 
 /// A read handle pinned to one verified generation, including across refreshes.
 pub struct ArchiveSnapshot {
+    pub(crate) limits: crate::sql::QueryLimits,
     cold: bool,
     connection: turso::Connection,
     receipt: Option<Receipt>,
@@ -95,6 +96,7 @@ impl ArchiveReplica {
     pub async fn snapshot(&self) -> Result<Option<ArchiveSnapshot>> {
         if let Some((connection, receipt)) = self.receiver.read().await? {
             return Ok(Some(ArchiveSnapshot {
+                limits: self.archive.db.query_limits,
                 cold: false,
                 connection,
                 receipt,
@@ -108,6 +110,7 @@ impl ArchiveReplica {
             .clone();
         if let Some((connection, receipt)) = self.receiver.read().await? {
             return Ok(Some(ArchiveSnapshot {
+                limits: self.archive.db.query_limits,
                 cold: false,
                 connection,
                 receipt,
@@ -134,6 +137,7 @@ impl ArchiveReplica {
         })
         .await?;
         Ok(Some(ArchiveSnapshot {
+            limits: self.archive.db.query_limits,
             cold: true,
             connection,
             receipt: *receipt,
@@ -149,6 +153,7 @@ impl ArchiveSnapshot {
     /// Run one read-only SQL statement against this snapshot.
     pub async fn query(&self, sql: &str, params: impl turso::IntoParams) -> Result<ArchiveRows> {
         crate::sql::validate_snapshot_query(sql)?;
+        self.limits.apply(&self.connection)?;
         if !self.cold {
             let rows = self.connection.query(sql, params).await?;
             return Ok(ArchiveRows(Cursor::Installed(rows)));
