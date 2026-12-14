@@ -7,7 +7,7 @@ use std::{
 
 use libsql_hrana::proto as p;
 use tokio::sync::{Semaphore, mpsc, oneshot};
-use turso_parser::ast::{Cmd, Stmt, TransactionType};
+use turso::core::ast::{Cmd, Stmt, TransactionType};
 
 use super::{
     Engine, MAX_WAITING_BATCHES, WRITE_PERMITS,

@@ -11,10 +11,8 @@ use std::sync::{
 };
 use tokio::sync::{RwLock, Semaphore};
 use turso::core::OpenFlags;
-use turso_parser::{
-    ast::{PragmaBody, Stmt},
-    parser::Parser,
-};
+use turso::core::ast::{PragmaBody, Stmt};
+use turso_parser::parser::Parser;
 
 use crate::{Database, Error, History, Receipt, Result, Transaction, image::WorkingImage};
 
@@ -183,6 +181,18 @@ impl Database {
     }
 }
 
+// Turso defers the snapshot for BEGIN and BEGIN CONCURRENT until the first
+// database read. Do that read while admission still holds the publication gate.
+pub(super) async fn pin_snapshot(connection: &turso::Connection) -> Result<()> {
+    let mut rows = connection
+        .prepare_cached("SELECT rootpage FROM main.sqlite_schema LIMIT 1")
+        .await?
+        .query(())
+        .await?;
+    rows.next().await?;
+    Ok(())
+}
+
 async fn journal_mode(connection: &turso::Connection, sql: &str, expected: &str) -> Result<()> {
     let mut rows = connection.query(sql, ()).await?;
     let row = rows
@@ -312,6 +322,7 @@ impl Writer {
         };
         connection.execute("PRAGMA temp_store = MEMORY", ()).await?;
         connection.execute("BEGIN CONCURRENT", ()).await?;
+        pin_snapshot(&connection).await?;
         Ok(Transaction {
             db: db.clone(),
 

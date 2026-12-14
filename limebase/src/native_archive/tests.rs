@@ -64,14 +64,15 @@ async fn archived_reader_reopens_without_storage_and_keeps_its_last_snapshot() -
 }
 
 async fn native(path: &Path) -> Result<(turso::Database, Connection)> {
-    let db = Builder::new_local(path.to_str().context("invalid test path")?)
-        .experimental_encryption(true)
-        .with_encryption(EncryptionOpts {
-            cipher: "aes256gcm".into(),
-            hexkey: hex::encode(KEY),
-        })
-        .build()
-        .await?;
+    let db = turso::local::open_for_replication(
+        Builder::new_local(path.to_str().context("invalid test path")?)
+            .experimental_encryption(true)
+            .with_encryption(EncryptionOpts {
+                cipher: "aes256gcm".into(),
+                hexkey: hex::encode(KEY),
+            }),
+    )
+    .await?;
     let conn = db.connect()?;
     for sql in ["PRAGMA synchronous=FULL", "PRAGMA fullfsync=1"] {
         pragma(&conn, sql).await?;

@@ -92,16 +92,15 @@ fn restore(
 }
 
 async fn open(path: &Path) -> Result<Database> {
-    Ok(
+    Ok(turso::local::open_for_replication(
         Builder::new_local(path.to_str().context("invalid test database path")?)
             .experimental_encryption(true)
             .with_encryption(EncryptionOpts {
                 cipher: "aes256gcm".into(),
                 hexkey: "3f".repeat(32),
-            })
-            .build()
-            .await?,
+            }),
     )
+    .await?)
 }
 
 async fn writer(db: &Database) -> Result<Connection> {

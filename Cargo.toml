@@ -15,6 +15,6 @@ object_store = "0.14.0"
 serde_json = "1"
 sha2 = "0.11"
 tokio = "1"
-turso = { package = "limebase-turso", version = "=0.8.4-limebase.3", git = "https://github.com/lilienblum/turso.git", rev = "bc06d0c96cd559d9ba1ffcdd3d229ab0f1235faf", default-features = false, features = ["pure-rust-crypto"] }
-turso_parser = "=0.8.4"
+turso = { package = "limebase-turso", version = "=0.9.0-limebase.2", default-features = false, features = ["pure-rust-crypto"] }
+turso_parser = { package = "limebase-turso-parser", version = "=0.9.0-limebase.2" }
 uuid = "1"
