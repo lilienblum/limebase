@@ -22,6 +22,7 @@ use uuid::Uuid;
 mod read_pool;
 use read_pool::ReadPool;
 
+pub(super) const APPLICATION_ID: i64 = 0x4c696d65;
 const GROUP_SIZE: usize = 16;
 const GROUP_LINGER: Duration = Duration::from_millis(3);
 const RECENT_CONTENTION: Duration = Duration::from_millis(40);
@@ -273,7 +274,6 @@ impl Database {
         // A fresh, empty database also needs a real native checkpoint generation
         // for an explicit backup taken before the first application transaction.
         // The SQLite application ID identifies this file format on recovery.
-        const APPLICATION_ID: i64 = 0x4c696d65;
         let application_id: i64 = flush
             .query("PRAGMA application_id", ())
             .await?

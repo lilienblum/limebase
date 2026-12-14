@@ -113,6 +113,16 @@ impl Kv {
         Self { database, writer }
     }
 
+    /// Back up the store, including absolute expirations, to a native archive.
+    /// The archive must use the same encryption key as the store.
+    #[cfg(feature = "cluster")]
+    pub async fn backup_native(
+        &self,
+        archive: &Database,
+    ) -> anyhow::Result<Option<crate::Receipt>> {
+        self.database.backup_native(archive).await
+    }
+
     /// Fetch a live value. Missing and expired keys return `None`.
     pub async fn get_item(&self, key: &str) -> crate::Result<Option<Vec<u8>>> {
         self.snapshot().await?.read_and_finish(key).await
@@ -364,6 +374,42 @@ impl KvWrite {
             self.tx.execute("DELETE FROM kv WHERE rowid IN (SELECT rowid FROM kv WHERE expires>0 AND expires<=? ORDER BY expires LIMIT 16)", [self.now_ms]).await?;
             self.tx.commit().await?;
         }
+        Ok(())
+    }
+}
+
+#[cfg(all(test, feature = "cluster"))]
+mod tests {
+    use super::*;
+    use object_store::memory::InMemory;
+
+    #[tokio::test]
+    async fn native_kv_backup_preserves_values_and_absolute_expirations() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let key = [0x48; 32];
+        let kv = Kv::open(root.path().join("source"), key).await?;
+        let archive = Database::new(Arc::new(InMemory::new()), "archive".into(), key);
+        let mut write = kv.begin_write_at(1_000).await?;
+        write
+            .set_item("temporary", vec![0, 255], Some(Duration::from_millis(20)))
+            .await?;
+        write.set_item("permanent", vec![42], None).await?;
+        write.commit().await?;
+        let receipt = kv.backup_native(&archive).await?;
+        assert_eq!(receipt.unwrap().revision, 1);
+        kv.remove_item("permanent").await?;
+
+        let path = root.path().join("restored");
+        let restored = archive.restore_native_local(&path).await?;
+        assert_eq!(restored.latest_receipt().await?, receipt);
+        drop(restored);
+        let copy = Kv::open(&path, key).await?;
+        assert_eq!(
+            copy.get_item_at("temporary", 1_019).await?,
+            Some(vec![0, 255])
+        );
+        assert_eq!(copy.get_item_at("temporary", 1_020).await?, None);
+        assert_eq!(copy.get_item("permanent").await?, Some(vec![42]));
         Ok(())
     }
 }

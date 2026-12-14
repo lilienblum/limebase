@@ -193,6 +193,37 @@ impl Database {
         }
     }
 
+    /// Inspect the latest confirmed native backup without restoring it.
+    /// Returns the revision (zero for an empty database) and the combined
+    /// checkpoint and log lengths. A concurrent backup can advance this tip.
+    pub async fn native_backup_info(&self) -> Result<Option<(u64, u64)>> {
+        let Some(owner) = self.read_owner().await? else {
+            return Ok(None);
+        };
+        ensure!(
+            owner.get_version_num() == 4,
+            "storage prefix is not an embedded native archive"
+        );
+        let archive = NativeArchive::new(self, owner);
+        let Some(tip) = archive.tip().await? else {
+            return Ok(None);
+        };
+        let checkpoint = if tip.manifest.checkpoint == tip.manifest.sequence {
+            tip.manifest.size
+        } else {
+            let base = archive.read(tip.manifest.checkpoint).await?;
+            ensure!(
+                base.manifest.after.is_none(),
+                "missing native archive checkpoint"
+            );
+            base.manifest.size
+        };
+        let bytes = checkpoint
+            .checked_add(tip.manifest.end.offset)
+            .context("native backup length overflow")?;
+        Ok(Some((tip.receipt().map_or(0, |r| r.revision), bytes)))
+    }
+
     /// Restore this object-store archive to a new native local database in an
     /// absent directory. Its parent must exist. Authenticate and open a private
     /// staging generation, compare the restored receipt, then install it with

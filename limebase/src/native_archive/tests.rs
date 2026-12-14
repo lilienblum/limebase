@@ -433,6 +433,9 @@ async fn embedded_archive_binds_the_source_and_restores_exact_receipts_before_in
     drop(source);
     let source = Database::open_native_local(&directory, KEY).await?;
     assert_eq!(source.backup_native(&archive).await?, Some(two));
+    let (revision, bytes) = archive.native_backup_info().await?.unwrap();
+    assert_eq!(revision, two.revision);
+    assert!(bytes > 0);
     // A copy can still have the correct source identity and a different commit
     // at exactly the same revision. It cannot append to the original archive.
     let fork = stale
@@ -489,7 +492,12 @@ async fn an_empty_embedded_database_has_a_restorable_checkpoint() -> Result<()> 
     let archive = Database::new(Arc::new(InMemory::new()), "empty".into(), KEY);
     let source = Database::open_native_local(root.path().join("primary"), KEY).await?;
     // A genuinely empty database has a restorable authenticated checkpoint.
+    assert_eq!(archive.native_backup_info().await?, None);
     assert_eq!(source.backup_native(&archive).await?, None);
+    assert!(matches!(
+        archive.native_backup_info().await?,
+        Some((0, 1..))
+    ));
     let empty = archive
         .restore_native_local(&root.path().join("empty"))
         .await?;

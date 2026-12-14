@@ -1,4 +1,4 @@
-//! Import a stock SQLite file into an empty native primary.
+//! Logical copies between stock SQLite files and native primaries.
 use std::{collections::HashMap, path::Path};
 
 use turso::{Builder, Connection, IntoParams, Value, params};
@@ -41,42 +41,13 @@ impl Database {
             )));
         }
 
-        let (tables, objects) = catalog(&source).await?;
-        validate_tables(&source, &tables).await?;
-        let mut plans = Vec::with_capacity(tables.len());
-        for (name, _) in &tables {
-            plans.push(plan(&source, name).await?);
-        }
-        let sequences = sequences(&source).await?;
-        let user_version = number(&source, "PRAGMA user_version", ()).await?;
-        let application_id = number(&source, "PRAGMA application_id", ()).await?;
-
+        let plan = CopyPlan::read(&source, CopyMode::Import).await?;
         let mut tx = self.begin().await?;
         if tx.parent.is_some() {
             tx.rollback().await?;
             return Err(Error::Conflict(1));
         }
-        let conn = tx.connection.clone();
-        let copied = async {
-            for (_, sql) in &tables {
-                conn.execute(sql, ()).await?;
-            }
-            for (name, plan) in tables.iter().map(|(name, _)| name).zip(&plans) {
-                copy_rows(&source, &conn, name, plan).await?;
-            }
-            for sql in &objects {
-                conn.execute(sql, ()).await?;
-            }
-            restore_sequences(&conn, &tables, &plans, &sequences).await?;
-            conn.execute(format!("PRAGMA user_version={user_version}"), ())
-                .await?;
-            conn.execute(format!("PRAGMA application_id={application_id}"), ())
-                .await?;
-            Ok(())
-        }
-        .await;
-        drop(source);
-        if let Err(error) = copied {
+        if let Err(error) = plan.copy(&source, &tx.connection).await {
             tx.rollback().await?;
             return Err(error);
         }
@@ -87,6 +58,152 @@ impl Database {
             id: uuid::Builder::from_custom_bytes(uuid::Uuid::new_v4().into_bytes()).into_uuid(),
         };
         tx.commit().await
+    }
+
+    /// Write a single unencrypted SQLite file from a pinned read. The destination
+    /// must not exist. Schema restrictions are the same as for `import_sqlite_file`.
+    pub async fn export_sqlite_file(&self, dest: &Path) -> Result<()> {
+        if dest.try_exists()? {
+            return Err(Error::Invalid(format!(
+                "destination already exists: {}",
+                dest.display()
+            )));
+        }
+        let parent = dest
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        // Stage in a private directory so failures never publish a partial
+        // database and WAL sidecars cannot collide with existing files.
+        let stage = tempfile::tempdir_in(parent)?;
+        let file = tempfile::NamedTempFile::new_in(stage.path())?;
+        {
+            let source = self
+                .open_with_cache(Some(&Default::default()), false)
+                .await?;
+            let plan = CopyPlan::read(&source.connection, CopyMode::Export).await?;
+            let path = file
+                .path()
+                .to_str()
+                .ok_or_else(|| Error::Invalid("invalid SQLite database path".into()))?;
+            let db = Builder::new_local(path).build().await?;
+            let out = db.connect()?;
+            out.execute("BEGIN IMMEDIATE", ()).await?;
+            plan.copy(&source.connection, &out).await?;
+            out.execute("COMMIT", ()).await?;
+            if number(&out, "PRAGMA wal_checkpoint(TRUNCATE)", ()).await? != 0 {
+                return Err(Error::Invalid("SQLite export checkpoint busy".into()));
+            }
+        }
+        file.persist_noclobber(dest).map_err(|e| e.error)?;
+        Ok(())
+    }
+
+    /// Replace this native primary's user schema and rows in one commit.
+    /// The source is read at one snapshot. This primary keeps its identity,
+    /// application ID, receipt history and native archive lineage.
+    pub async fn replace_from(&self, source: &Database) -> Result<Receipt> {
+        if self.native_primary.is_none() {
+            return Err(Error::Invalid("expected a native primary".into()));
+        }
+        let source = source
+            .open_with_cache(Some(&Default::default()), false)
+            .await?;
+        let plan = CopyPlan::read(&source.connection, CopyMode::Replace).await?;
+        let tx = self.begin().await?;
+        let copied = async {
+            let (tables, objects) = catalog(&tx.connection, CopyMode::Replace).await?;
+            for kind in ["trigger", "view"] {
+                for obj in objects.iter().filter(|obj| obj.kind == kind) {
+                    tx.connection
+                        .execute(format!("DROP {kind} main.{}", ident(&obj.name)), ())
+                        .await?;
+                }
+            }
+            // DROP TABLE also removes its indexes and implicit sequences.
+            for (name, _) in tables {
+                tx.connection
+                    .execute(format!("DROP TABLE main.{}", ident(&name)), ())
+                    .await?;
+            }
+            plan.copy(&source.connection, &tx.connection).await
+        }
+        .await;
+        if let Err(error) = copied {
+            tx.rollback().await?;
+            return Err(error);
+        }
+        tx.commit().await
+    }
+}
+
+struct Object {
+    kind: String,
+    name: String,
+    sql: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CopyMode {
+    Import,
+    Export,
+    Replace,
+}
+
+struct CopyPlan {
+    mode: CopyMode,
+    tables: Vec<(String, String)>,
+    plans: Vec<Table>,
+    objects: Vec<Object>,
+    sequences: Vec<(String, i64)>,
+    user_version: i64,
+    application_id: i64,
+}
+
+impl CopyPlan {
+    async fn read(source: &Connection, mode: CopyMode) -> Result<Self> {
+        let (tables, objects) = catalog(source, mode).await?;
+        validate_tables(source, &tables).await?;
+        let mut plans = Vec::with_capacity(tables.len());
+        for (name, _) in &tables {
+            plans.push(plan(source, name).await?);
+        }
+        Ok(Self {
+            mode,
+            tables,
+            plans,
+            objects,
+            sequences: sequences(source).await?,
+            user_version: number(source, "PRAGMA user_version", ()).await?,
+            application_id: number(source, "PRAGMA application_id", ()).await?,
+        })
+    }
+
+    async fn copy(&self, source: &Connection, conn: &Connection) -> Result<()> {
+        for (_, sql) in &self.tables {
+            conn.execute(sql, ()).await?;
+        }
+        for ((name, _), plan) in self.tables.iter().zip(&self.plans) {
+            copy_rows(source, conn, name, plan).await?;
+        }
+        for object in &self.objects {
+            conn.execute(&object.sql, ()).await?;
+        }
+        restore_sequences(conn, &self.tables, &self.plans, &self.sequences, self.mode).await?;
+        conn.execute(format!("PRAGMA user_version={}", self.user_version), ())
+            .await?;
+        if self.mode != CopyMode::Replace {
+            let id = if self.mode == CopyMode::Export
+                && self.application_id == crate::native_primary::APPLICATION_ID
+            {
+                0
+            } else {
+                self.application_id
+            };
+            conn.execute(format!("PRAGMA application_id={id}"), ())
+                .await?;
+        }
+        Ok(())
     }
 }
 
@@ -124,7 +241,10 @@ fn reject_native_image(path: &Path) -> Result<()> {
     Ok(())
 }
 
-async fn catalog(source: &Connection) -> Result<(Vec<(String, String)>, Vec<String>)> {
+async fn catalog(
+    source: &Connection,
+    mode: CopyMode,
+) -> Result<(Vec<(String, String)>, Vec<Object>)> {
     let mut rows = source
         .query(
             "SELECT type, name, ifnull(sql, '') FROM main.sqlite_schema ORDER BY rowid",
@@ -139,6 +259,9 @@ async fn catalog(source: &Connection) -> Result<(Vec<(String, String)>, Vec<Stri
         let sql: String = row.get(2)?;
         let lower = name.to_ascii_lowercase();
         if lower.starts_with("__turso_internal_") {
+            if mode != CopyMode::Import {
+                continue;
+            }
             return Err(Error::Invalid(format!(
                 "unsupported internal schema object {name}"
             )));
@@ -157,7 +280,7 @@ async fn catalog(source: &Connection) -> Result<(Vec<(String, String)>, Vec<Stri
                 }
                 tables.push((name, sql));
             }
-            "index" | "view" | "trigger" => objects.push(sql),
+            "index" | "view" | "trigger" => objects.push(Object { kind, name, sql }),
             _ => {}
         }
     }
@@ -309,6 +432,7 @@ async fn restore_sequences(
     tables: &[(String, String)],
     plans: &[Table],
     sequence: &[(String, i64)],
+    mode: CopyMode,
 ) -> Result<()> {
     let mut backing = std::collections::BTreeSet::new();
     let mut rows = destination.query("PRAGMA table_list", ()).await?;
@@ -349,6 +473,18 @@ async fn restore_sequences(
             .map_or(0, |(_, seq)| *seq)
             .max(largest)
             .max(0);
+        if mode == CopyMode::Export {
+            // Turso creates private backing tables for AUTOINCREMENT. Stock
+            // SQLite only needs the public sqlite_sequence watermark.
+            let sequence = ident(&format!("__turso_internal_autoincrement_{owner}"));
+            destination
+                .execute(format!("DROP SEQUENCE {sequence}"), ())
+                .await?;
+            if seq != 0 {
+                restored.push((name.clone(), seq));
+            }
+            continue;
+        }
         if seq == 0 {
             continue;
         }
@@ -521,6 +657,181 @@ mod tests {
             rows.next().await?.unwrap().get(0)?
         };
         assert_eq!(after, 4);
+        Ok(())
+    }
+
+    const KEY: [u8; 32] = [0x35; 32];
+
+    #[tokio::test]
+    async fn exports_a_standalone_sqlite_file_without_engine_metadata() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let db = Database::open_native_local(root.path().join("src"), KEY).await?;
+        for sql in [
+            "CREATE TABLE items(id INTEGER PRIMARY KEY AUTOINCREMENT, v BLOB)",
+            "INSERT INTO items VALUES (1, x'00FF'), (8, NULL)",
+            "DELETE FROM items WHERE id = 8",
+            "CREATE TABLE log(message TEXT)",
+            "INSERT INTO log(rowid,message) VALUES(29, 'first')",
+            "CREATE INDEX log_idx ON log(message)",
+            "CREATE VIEW messages AS SELECT message FROM log",
+            "CREATE TRIGGER on_item AFTER INSERT ON items BEGIN INSERT INTO log VALUES('new'); END",
+            "PRAGMA user_version=17",
+        ] {
+            db.execute(sql, ()).await?;
+        }
+        let dest = root.path().join("portable.sqlite");
+        db.export_sqlite_file(&dest).await?;
+        let data = std::fs::read(&dest)?;
+        assert!(data.starts_with(b"SQLite format 3\0"));
+        assert!(db.export_sqlite_file(&dest).await.is_err());
+        assert_eq!(std::fs::read(&dest)?, data);
+
+        let file = open_source(&dest).await?;
+        assert_eq!(
+            number(
+                &file,
+                "SELECT count(*) FROM sqlite_schema WHERE name GLOB '__turso_internal_*'",
+                ()
+            )
+            .await?,
+            0
+        );
+        assert_eq!(number(&file, "SELECT rowid FROM log", ()).await?, 29);
+        assert_eq!(text(&file, "SELECT hex(v) FROM items").await?, "00FF");
+        assert_eq!(number(&file, "PRAGMA user_version", ()).await?, 17);
+        assert_eq!(
+            number(
+                &file,
+                "SELECT seq FROM sqlite_sequence WHERE name='items'",
+                ()
+            )
+            .await?,
+            8
+        );
+        drop(file);
+        let target = Database::open_native_local(root.path().join("dest"), KEY).await?;
+        target.import_sqlite_file(&dest).await?;
+        target
+            .execute("INSERT INTO items(v) VALUES(NULL)", ())
+            .await?;
+        let tx = target.begin().await?;
+        assert_eq!(
+            number(&tx.connection, "SELECT max(id) FROM items", ()).await?,
+            9
+        );
+        assert_eq!(
+            number(&tx.connection, "SELECT count(*) FROM messages", ()).await?,
+            2
+        );
+        Ok(())
+    }
+
+    #[cfg(feature = "cluster")]
+    #[tokio::test]
+    async fn replacement_continues_the_destination_archive() -> anyhow::Result<()> {
+        use object_store::memory::InMemory;
+        use std::sync::Arc;
+
+        let root = tempfile::tempdir()?;
+        let archive = Database::new(Arc::new(InMemory::new()), "archive".into(), KEY);
+        let dest = Database::open_native_local(root.path().join("dest"), KEY).await?;
+        let src = Database::open_native_local(root.path().join("src"), [0x36; 32]).await?;
+        for db in [&src, &dest] {
+            db.execute(
+                "CREATE TABLE items(id INTEGER PRIMARY KEY AUTOINCREMENT, value)",
+                (),
+            )
+            .await?;
+            db.execute("CREATE VIEW labels AS SELECT value FROM items", ())
+                .await?;
+            db.execute("CREATE INDEX idx ON items(value)", ()).await?;
+            db.execute("CREATE TRIGGER echo AFTER INSERT ON items BEGIN UPDATE items SET value=upper(value) WHERE id=new.id; END", ()).await?;
+        }
+        dest.execute("CREATE TABLE obsolete(k)", ()).await?;
+        let prev = dest
+            .execute("INSERT INTO items VALUES(99,'old')", ())
+            .await?;
+        assert_eq!(dest.backup_native(&archive).await?, Some(prev));
+        src.execute("INSERT INTO items VALUES(3,'new')", ()).await?;
+        let next = dest.replace_from(&src).await?;
+        assert_eq!(next.revision, prev.revision + 1);
+        assert_eq!(dest.backup_native(&archive).await?, Some(next));
+        let restored = archive
+            .restore_native_local(&root.path().join("restored"))
+            .await?;
+        assert_eq!(restored.latest_receipt().await?, Some(next));
+        let tx = restored.begin().await?;
+        assert_eq!(
+            text(&tx.connection, "SELECT value FROM labels").await?,
+            "NEW"
+        );
+        assert_eq!(
+            number(
+                &tx.connection,
+                "SELECT count(*) FROM sqlite_schema WHERE name='obsolete'",
+                ()
+            )
+            .await?,
+            0
+        );
+        tx.rollback().await?;
+        restored
+            .execute("INSERT INTO items(value) VALUES('after')", ())
+            .await?;
+        let tx = restored.begin().await?;
+        assert_eq!(
+            number(&tx.connection, "SELECT max(id) FROM items", ()).await?,
+            4
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn empty_export_and_replace_clear_user_state() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let empty = Database::open_native_local(root.path().join("empty"), KEY).await?;
+        let file = root.path().join("empty.sqlite");
+        empty.export_sqlite_file(&file).await?;
+        assert!(std::fs::read(&file)?.starts_with(b"SQLite format 3\0"));
+        let conn = open_source(&file).await?;
+        assert_eq!(number(&conn, "PRAGMA application_id", ()).await?, 0);
+        assert_eq!(
+            number(&conn, "SELECT count(*) FROM sqlite_schema", ()).await?,
+            0
+        );
+        let dest = Database::open_native_local(root.path().join("dest"), KEY).await?;
+        dest.execute("CREATE TABLE obsolete(n)", ()).await?;
+        dest.replace_from(&empty).await?;
+        let tx = dest.begin().await?;
+        assert!(
+            catalog(&tx.connection, CopyMode::Replace)
+                .await?
+                .0
+                .is_empty()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failed_copy_rolls_back_schema_and_keeps_export_unpublished() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let src = Database::open_native_local(root.path().join("src"), KEY).await?;
+        // The watermark check runs after the old tables have been dropped.
+        src.execute(
+            "CREATE TABLE \"bad.name\"(id INTEGER PRIMARY KEY AUTOINCREMENT)",
+            (),
+        )
+        .await?;
+        let dest = Database::open_native_local(root.path().join("dest"), KEY).await?;
+        dest.execute("CREATE TABLE keep(n)", ()).await?;
+        let before = dest.execute("INSERT INTO keep VALUES(123)", ()).await?;
+        assert!(dest.replace_from(&src).await.is_err());
+        let tx = dest.begin().await?;
+        assert_eq!(tx.parent, Some(before));
+        assert_eq!(number(&tx.connection, "SELECT n FROM keep", ()).await?, 123);
+        let file = root.path().join("failed.sqlite");
+        assert!(src.export_sqlite_file(&file).await.is_err());
+        assert!(!file.exists());
         Ok(())
     }
 }

@@ -11,10 +11,6 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use turso_parser::ast::{Cmd, Stmt, TransactionType};
 
 pub mod hrana;
-mod local;
-pub use local::{
-    LocalConnection, LocalEffect, LocalError, LocalRows, LocalStatement, StatementError,
-};
 mod limits;
 pub(crate) use limits::Budget;
 pub use limits::{QueryError, QueryLimits};
