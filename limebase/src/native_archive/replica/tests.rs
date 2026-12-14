@@ -19,7 +19,7 @@ async fn scalar(conn: &turso::Connection, sql: &str) -> Result<i64> {
 async fn offline_replica_restores_only_its_signed_prefix_and_continues_the_source_archive()
 -> Result<()> {
     let root = tempfile::tempdir()?;
-    let primary = Database::open_native_local(root.path().join("original"), KEY).await?;
+    let primary = Database::open_local(root.path().join("original"), KEY).await?;
     let objects = Database::new(Arc::new(InMemory::new()), "shop".into(), KEY);
     let schema = primary
         .execute(
@@ -30,15 +30,15 @@ async fn offline_replica_restores_only_its_signed_prefix_and_continues_the_sourc
     primary
         .execute("INSERT INTO orders VALUES (1, zeroblob(131072))", ())
         .await?;
-    primary.backup_native(&objects).await?;
+    primary.backup(&objects).await?;
     let two = primary
         .execute("INSERT INTO orders VALUES (2, NULL)", ())
         .await?;
-    primary.backup_native(&objects).await?;
+    primary.backup(&objects).await?;
     let directory = root.path().join("replica");
     let installed = objects.open_archive_replica(&directory).await?;
     let destination = root.path().join("replacement");
-    assert!(installed.restore_native_local(&destination).await.is_err());
+    assert!(installed.restore_local(&destination).await.is_err());
     assert!(!destination.exists());
     assert_eq!(installed.refresh().await?, Some(two));
     drop(installed);
@@ -74,7 +74,7 @@ async fn offline_replica_restores_only_its_signed_prefix_and_continues_the_sourc
     assert!(reader.refresh().await.is_err());
     assert!(
         reader
-            .restore_native_local(&directory.join("replacement"))
+            .restore_local(&directory.join("replacement"))
             .await
             .is_err()
     );
@@ -85,25 +85,25 @@ async fn offline_replica_restores_only_its_signed_prefix_and_continues_the_sourc
     let mut bytes = fs::read(&image)?;
     *bytes.last_mut().unwrap() ^= 1;
     fs::write(&image, &bytes)?;
-    assert!(reader.restore_native_local(&destination).await.is_err());
+    assert!(reader.restore_local(&destination).await.is_err());
     assert!(!destination.exists());
     *bytes.last_mut().unwrap() ^= 1;
     fs::write(&image, bytes)?;
 
     let log = fs::read(&log_file)?;
     fs::write(&log_file, &log[..tip.manifest.end.offset as usize - 1])?;
-    assert!(reader.restore_native_local(&destination).await.is_err());
+    assert!(reader.restore_local(&destination).await.is_err());
     assert!(!destination.exists());
     let mut damaged = log.clone();
     let first = tip.manifest.after.as_ref().unwrap().offset;
     damaged[((first + tip.manifest.end.offset) / 2) as usize] ^= 1;
     fs::write(&log_file, damaged)?;
-    assert!(reader.restore_native_local(&destination).await.is_err());
+    assert!(reader.restore_local(&destination).await.is_err());
     assert!(!destination.exists());
     fs::write(&log_file, &log)?;
     #[cfg(unix)]
     fs::set_permissions(&image, std::os::unix::fs::PermissionsExt::from_mode(0o400))?;
-    let recovered = reader.restore_native_local(&destination).await?;
+    let recovered = reader.restore_local(&destination).await?;
     assert_eq!(recovered.committed_head().await?, Some(two));
     assert_eq!(recovered.receipt_at(schema.revision).await?, Some(schema));
     assert_eq!(recovered.receipt_at(third.revision).await?, None);
@@ -124,7 +124,7 @@ async fn offline_replica_restores_only_its_signed_prefix_and_continues_the_sourc
         .await?;
     assert_eq!(next.revision, third.revision);
     assert_ne!(next.id, third.id);
-    assert_eq!(recovered.backup_native(&objects).await?, Some(next));
+    assert_eq!(recovered.backup(&objects).await?, Some(next));
     let newer = archive.tip().await?.unwrap();
     assert_eq!(newer.manifest.parent, Some(tip.tag));
     assert_eq!(pin.receipt(), Some(two));
@@ -137,13 +137,13 @@ async fn encrypted_native_replica_pins_schema_and_rows_across_verified_updates_a
 -> Result<()> {
     let primary_dir = tempfile::tempdir()?;
     let replica_dir = tempfile::tempdir()?;
-    let primary = Database::open_native_local(primary_dir.path(), KEY).await?;
+    let primary = Database::open_local(primary_dir.path(), KEY).await?;
     primary
         .execute("CREATE TABLE orders(id INTEGER PRIMARY KEY)", ())
         .await?;
     primary.execute("INSERT INTO orders VALUES (1)", ()).await?;
     let objects = Database::new(Arc::new(InMemory::new()), "orders".into(), KEY);
-    primary.backup_native(&objects).await?;
+    primary.backup(&objects).await?;
     let archive = NativeArchive::new(&objects, objects.read_owner().await?.unwrap());
     let base = archive.tip().await?.unwrap();
     let receiver = NativeReplica::open(replica_dir.path(), &archive).await?;
@@ -167,7 +167,7 @@ async fn encrypted_native_replica_pins_schema_and_rows_across_verified_updates_a
     primary
         .execute("CREATE INDEX idx_sales ON sales(id)", ())
         .await?;
-    primary.backup_native(&objects).await?;
+    primary.backup(&objects).await?;
     let tip = archive.tip().await?.unwrap();
     assert!(tip.manifest.after.is_some());
     let dir = generation(replica_dir.path(), tip.manifest.checkpoint);
@@ -214,7 +214,7 @@ async fn encrypted_native_replica_pins_schema_and_rows_across_verified_updates_a
     assert_eq!(receipt, tip.receipt());
     assert_eq!(scalar(&db, "SELECT sum(id) FROM sales").await?, 6);
     primary.execute("INSERT INTO sales VALUES (4)", ()).await?;
-    primary.backup_native(&objects).await?;
+    primary.backup(&objects).await?;
     let next = archive.tip().await?.unwrap();
     recovered.advance(&archive, &next).await?;
     assert_eq!(fs::metadata(log_path)?.len(), next.manifest.end.offset);
@@ -236,7 +236,7 @@ async fn encrypted_native_replica_pins_schema_and_rows_across_verified_updates_a
 
     // A request cancelled in the queue submits no background writes.
     primary.execute("INSERT INTO sales VALUES (5)", ()).await?;
-    primary.backup_native(&objects).await?;
+    primary.backup(&objects).await?;
     let final_tip = archive.tip().await?.unwrap();
     let guard = recovered.applying.lock().await;
     let owners = Arc::strong_count(&recovered.applying);
@@ -332,13 +332,13 @@ async fn abrupt_exit_after_durable_suffix_preserves_last_published_snapshot() ->
     }
     let root = tempfile::tempdir()?;
     let path = root.path().join("replica");
-    let primary = Database::open_native_local(root.path().join("writer"), KEY).await?;
+    let primary = Database::open_local(root.path().join("writer"), KEY).await?;
     primary
         .execute("CREATE TABLE orders(id INTEGER PRIMARY KEY)", ())
         .await?;
     let first = primary.execute("INSERT INTO orders VALUES (1)", ()).await?;
     let objects = store(root.path())?;
-    primary.backup_native(&objects).await?;
+    primary.backup(&objects).await?;
     let archive = NativeArchive::new(&objects, objects.read_owner().await?.unwrap());
     let receiver = NativeReplica::open(&path, &archive).await?;
     receiver
@@ -346,7 +346,7 @@ async fn abrupt_exit_after_durable_suffix_preserves_last_published_snapshot() ->
         .await?;
     drop(receiver);
     let latest = primary.execute("INSERT INTO orders VALUES (2)", ()).await?;
-    primary.backup_native(&objects).await?;
+    primary.backup(&objects).await?;
     let out = std::process::Command::new(std::env::current_exe()?)
         .args(["--exact", "native_archive::replica::tests::abrupt_exit_after_durable_suffix_preserves_last_published_snapshot", "--nocapture"])
         .env(CHILD, root.path()).output()?;
@@ -375,7 +375,7 @@ async fn damaged_local_replica_repairs_its_signed_floor_before_following_newer_b
 -> Result<()> {
     let root = tempfile::tempdir()?;
     let directory = root.path().join("replica");
-    let primary = Database::open_native_local(root.path().join("primary"), KEY).await?;
+    let primary = Database::open_local(root.path().join("primary"), KEY).await?;
     let objects = Database::new(Arc::new(InMemory::new()), "ledger".into(), KEY);
     primary
         .execute("CREATE TABLE t(id INTEGER PRIMARY KEY, data BLOB)", ())
@@ -383,17 +383,17 @@ async fn damaged_local_replica_repairs_its_signed_floor_before_following_newer_b
     primary
         .execute("INSERT INTO t VALUES(1, zeroblob(262144))", ())
         .await?;
-    primary.backup_native(&objects).await?;
+    primary.backup(&objects).await?;
     let archive = NativeArchive::new(&objects, objects.read_owner().await?.unwrap());
     primary.execute("INSERT INTO t VALUES(2, NULL)", ()).await?;
-    primary.backup_native(&objects).await?;
+    primary.backup(&objects).await?;
     let floor = archive.tip().await?.unwrap();
     ensure!(floor.manifest.after.is_some(), "expected signed tail");
     let receiver = NativeReplica::open(&directory, &archive).await?;
     receiver.advance(&archive, &floor).await?;
     drop(receiver);
     primary.execute("INSERT INTO t VALUES(3, NULL)", ()).await?;
-    primary.backup_native(&objects).await?;
+    primary.backup(&objects).await?;
     let newer = archive.tip().await?.unwrap();
     let generation = generation(&directory, floor.manifest.checkpoint);
     let image = generation.join(DATABASE_FILE);
@@ -459,7 +459,7 @@ async fn peer_bytes(primary: &Database, binding: &NativeArchive, cursor: &[u8]) 
 #[tokio::test]
 async fn peer_pull_bootstraps_offline_retries_corruption_and_rejects_forks() -> Result<()> {
     let root = tempfile::tempdir()?;
-    let primary = Database::open_native_local(root.path().join("primary"), KEY).await?;
+    let primary = Database::open_local(root.path().join("primary"), KEY).await?;
     let binding = Database::new(Arc::new(InMemory::new()), "north".into(), KEY);
     let archive = NativeArchive::new(&binding, primary.native_source_id()?);
     let replica_dir = root.path().join("replica");
@@ -477,7 +477,7 @@ async fn peer_pull_bootstraps_offline_retries_corruption_and_rejects_forks() -> 
     let old = receiver.read().await?.unwrap().0;
     let first = receiver.peer_cursor(&archive)?;
     let fork = receiver
-        .restore_native_local(&archive, &root.path().join("fork"))
+        .restore_local(&archive, &root.path().join("fork"))
         .await?;
     let advanced = primary.execute("INSERT INTO users VALUES(1)", ()).await?;
     let delta = peer_bytes(&primary, &archive, &first).await?;
@@ -564,14 +564,14 @@ async fn peer_pull_bootstraps_offline_retries_corruption_and_rejects_forks() -> 
 async fn peer_and_archive_switch_by_native_ancestry_across_independent_sequences() -> Result<()> {
     let root = tempfile::tempdir()?;
     let local = root.path().join("receiver");
-    let primary = Database::open_native_local(root.path().join("primary"), KEY).await?;
+    let primary = Database::open_local(root.path().join("primary"), KEY).await?;
     let binding = Database::new(Arc::new(InMemory::new()), "orders".into(), KEY);
     let archive = NativeArchive::new(&binding, primary.native_source_id()?);
     let receiver = NativeReplica::open(&local, &archive).await?;
     primary
         .execute("CREATE TABLE orders(id INTEGER PRIMARY KEY)", ())
         .await?;
-    primary.backup_native(&binding).await?;
+    primary.backup(&binding).await?;
     let seed = archive.tip().await?.unwrap();
     receiver.advance(&archive, &seed).await?;
     let old_cursor = receiver.peer_cursor(&archive)?;
@@ -584,10 +584,10 @@ async fn peer_and_archive_switch_by_native_ancestry_across_independent_sequences
     assert_eq!(receiver.tip().unwrap().receipt(), Some(second));
     let pinned = receiver.read().await?.unwrap().0;
     let fork = receiver
-        .restore_native_local(&archive, &root.path().join("fork"))
+        .restore_local(&archive, &root.path().join("fork"))
         .await?;
     let third = primary.execute("INSERT INTO orders VALUES(3)", ()).await?;
-    primary.backup_native(&binding).await?;
+    primary.backup(&binding).await?;
     let catchup = archive.tip().await?.unwrap();
     assert_eq!(
         catchup.manifest.sequence,
@@ -609,7 +609,7 @@ async fn peer_and_archive_switch_by_native_ancestry_across_independent_sequences
         fork.execute(&format!("INSERT INTO orders VALUES({id})"), ())
             .await?;
     }
-    fork.backup_native(&fork_binding).await?;
+    fork.backup(&fork_binding).await?;
     let divergent = fork_archive.tip().await?.unwrap();
     assert!(
         receiver
@@ -636,11 +636,11 @@ async fn stalled_archive_bootstrap_cannot_delay_a_returned_primary() -> Result<(
     use object_store::throttle::{ThrottleConfig, ThrottledStore};
     use std::time::Duration;
     let root = tempfile::tempdir()?;
-    let primary = Database::open_native_local(root.path().join("primary"), KEY).await?;
+    let primary = Database::open_local(root.path().join("primary"), KEY).await?;
     let store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
     let objects = Database::new(store.clone(), "orders".into(), KEY);
     primary.execute("CREATE TABLE t(n)", ()).await?;
-    primary.backup_native(&objects).await?;
+    primary.backup(&objects).await?;
     let owner = primary.native_source_id()?;
     let archive = NativeArchive::new(&objects, owner);
     let tip = archive.tip().await?.unwrap();
@@ -690,7 +690,7 @@ async fn stalled_archive_bootstrap_cannot_delay_a_returned_primary() -> Result<(
 #[tokio::test]
 async fn joining_replicas_share_a_checkpoint_while_the_primary_keeps_writing() -> Result<()> {
     let root = tempfile::tempdir()?;
-    let primary = Database::open_native_local(root.path().join("primary"), KEY).await?;
+    let primary = Database::open_local(root.path().join("primary"), KEY).await?;
     let db = Database::new(Arc::new(InMemory::new()), "orders".into(), KEY);
     let archive = NativeArchive::new(&db, primary.native_source_id()?);
     primary.execute("CREATE TABLE x(n)", ()).await?;

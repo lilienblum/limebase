@@ -97,7 +97,7 @@ async fn a_write_reclaims_expired_rows_and_preserves_overwritten_items() -> crat
     drop(kv);
 
     // Reading the physical table distinguishes reclamation from TTL filtering.
-    let database = crate::Database::open_native_local(dir.path(), KEY).await?;
+    let database = crate::Database::open_local(dir.path(), KEY).await?;
     let mut rows = database
         .query("SELECT count(*) FROM kv WHERE key='expired'", ())
         .await?;
@@ -113,7 +113,7 @@ async fn a_write_reclaims_expired_rows_and_preserves_overwritten_items() -> crat
 #[tokio::test]
 async fn open_rejects_unrelated_sql_tables_without_changing_them() -> crate::Result<()> {
     let dir = tempfile::tempdir()?;
-    let db = crate::Database::open_native_local(dir.path(), KEY).await?;
+    let db = crate::Database::open_local(dir.path(), KEY).await?;
     let tx = db.begin().await?;
     tx.execute("CREATE TABLE kv (message TEXT)", ()).await?;
     tx.execute("INSERT INTO kv VALUES ('keep')", ()).await?;
@@ -123,7 +123,7 @@ async fn open_rejects_unrelated_sql_tables_without_changing_them() -> crate::Res
         Kv::open(dir.path(), KEY).await,
         Err(crate::Error::Invalid(_))
     ));
-    let db = crate::Database::open_native_local(dir.path(), KEY).await?;
+    let db = crate::Database::open_local(dir.path(), KEY).await?;
     let mut rows = db.query("SELECT message FROM kv", ()).await?;
     assert_eq!(rows.next().await?.unwrap().get::<String>(0)?, "keep");
     Ok(())
@@ -135,7 +135,7 @@ async fn open_rejects_a_kv_schema_shared_with_an_application() -> crate::Result<
     let kv = Kv::open(dir.path(), KEY).await?;
     kv.set_item("existing", vec![42], None).await?;
     drop(kv);
-    let db = crate::Database::open_native_local(dir.path(), KEY).await?;
+    let db = crate::Database::open_local(dir.path(), KEY).await?;
     db.execute("CREATE TABLE users (id INTEGER PRIMARY KEY)", ())
         .await?;
     drop(db);

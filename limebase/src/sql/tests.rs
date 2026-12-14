@@ -885,7 +885,7 @@ async fn conditional_batch_can_continue_after_a_statement_error() -> Result<()> 
 #[tokio::test]
 async fn native_describe_and_change_counts_preserve_sqlite_semantics() -> Result<()> {
     let directory = tempfile::tempdir()?;
-    let db = Database::open_native_local(directory.path(), [19; 32]).await?;
+    let db = Database::open_local(directory.path(), [19; 32]).await?;
     let engine = Engine::new(db.clone());
     let mut session = Session::default();
     for (sql, count) in [
@@ -919,7 +919,7 @@ async fn native_describe_and_change_counts_preserve_sqlite_semantics() -> Result
 async fn hosted_limits_stop_a_scan_and_preserve_the_transaction() -> Result<()> {
     use super::{QueryError, QueryLimits};
     let root = tempfile::tempdir()?;
-    let db = Database::open_native_local(root.path(), native_test_key())
+    let db = Database::open_local(root.path(), native_test_key())
         .await?
         .with_query_limits(QueryLimits {
             max_value_bytes: 512,
@@ -1028,7 +1028,7 @@ async fn hosted_deadlines_interrupt_the_vm_and_leave_the_session_usable() -> Res
     use super::{QueryError, QueryLimits};
     use std::time::{Duration, Instant};
     let root = tempfile::tempdir()?;
-    let db = Database::open_native_local(root.path(), native_test_key()).await?;
+    let db = Database::open_local(root.path(), native_test_key()).await?;
     db.execute("CREATE TABLE log(id INTEGER PRIMARY KEY)", ())
         .await?;
     let engine = Engine::new(db.with_query_limits(QueryLimits {
@@ -1070,7 +1070,7 @@ async fn hosted_deadlines_interrupt_the_vm_and_leave_the_session_usable() -> Res
 #[tokio::test]
 async fn hosted_migration_sql() -> Result<()> {
     let root = tempfile::tempdir()?;
-    let engine = Engine::new(Database::open_native_local(root.path(), native_test_key()).await?);
+    let engine = Engine::new(Database::open_local(root.path(), native_test_key()).await?);
     let mut s = Session::default();
     for sql in [
         "PRAGMA foreign_keys=ON",
@@ -1188,7 +1188,7 @@ fn exhausted_response_budget_preserves_the_error_code() {
 async fn rejected_write_metadata_does_not_commit_the_write() -> Result<()> {
     let root = tempfile::tempdir()?;
     let key = native_test_key();
-    let db = Database::open_native_local(root.path(), key).await?;
+    let db = Database::open_local(root.path(), key).await?;
     let engine = Engine::new(db);
     let mut session = Session::default();
     for sql in [
@@ -1217,7 +1217,7 @@ async fn rejected_write_metadata_does_not_commit_the_write() -> Result<()> {
         .await?;
     drop(session);
     drop(engine);
-    let db = Database::open_native_local(root.path(), key).await?;
+    let db = Database::open_local(root.path(), key).await?;
     let result = super::query_once(db, "SELECT id FROM log".to_owned()).await?;
     assert_eq!(result.rows.len(), 1);
     assert!(matches!(

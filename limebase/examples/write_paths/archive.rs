@@ -179,12 +179,12 @@ pub(super) async fn routes(
         }
         _ => return Err(anyhow!("unknown archive backend {storage}")),
     };
-    primary.backup_native(&archive).await?;
+    primary.backup(&archive).await?;
     let replica = Arc::new(archive.open_archive_replica(dir.join("reader")).await?);
     let (tx, backup) = watch::channel(Ok(Progress::default()));
     let writer = primary.clone();
     tokio::spawn(async move {
-        poll(tx, || writer.backup_native(&archive)).await;
+        poll(tx, || writer.backup(&archive)).await;
     });
     let refresh = if live_reader {
         replica.refresh().await?;

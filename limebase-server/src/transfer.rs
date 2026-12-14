@@ -1,4 +1,4 @@
-//! Native snapshot exchange for the CLI.
+//! Offline database exchange for the CLI.
 use crate::{Backend, Connection, DatabaseTarget};
 use anyhow::{Context, Result, bail};
 use limebase::cluster::Cluster;
@@ -45,12 +45,18 @@ pub(super) async fn dump(path: &Path, target: DatabaseTarget) -> Result<()> {
             staging = tempfile::tempdir()?;
             connection
                 .open(prefix)
-                .restore_native_local(&staging.path().join("snapshot"))
+                .restore_local(&staging.path().join("snapshot"))
                 .await?
         }
     };
-    let receipt = db.dump(&path).await?;
-    eprintln!("Dumped revision {} to {}", receipt.revision, path.display());
+    match db.dump(&path).await? {
+        Some(receipt) => eprintln!(
+            "Dumped revision {} to {} (unencrypted)",
+            receipt.revision,
+            path.display()
+        ),
+        None => eprintln!("Dumped empty database to {} (unencrypted)", path.display()),
+    }
     Ok(())
 }
 
@@ -58,17 +64,25 @@ pub(super) async fn import(path: &Path, target: DatabaseTarget) -> Result<()> {
     let path = transfer_path(path)?;
     let connection = target.connect()?;
     let prefix = connection.transfer_target(&target)?;
+    const SOURCE_KEY: &str = "LIMEBASE_SOURCE_KEY";
+    let source_key = match std::env::var(SOURCE_KEY) {
+        Ok(value) => Some(crate::decode_secret(SOURCE_KEY, &value)?),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(std::env::VarError::NotUnicode(_)) => bail!("invalid LIMEBASE_SOURCE_KEY"),
+    };
     let receipt = match &connection.backend {
-        Backend::Local(store) if path.is_dir() => {
+        Backend::Local(store) => {
+            let source_key = source_key.or(path.metadata()?.is_dir().then_some(connection.key));
+            // Only standalone nodes allow local replacement. Configured disks
+            // must retain their archive binding and follow the recovery path.
             let directory = store.path_to_filesystem(&prefix)?;
-            Cluster::import_standalone(&path, &directory, connection.key).await?
-        }
-        Backend::Local(_) => {
-            let db = connection.database(prefix, Some(&target.name())).await?;
-            db.import_sqlite_file(&path).await?
+            Cluster::import_standalone(&path, &directory, connection.key, source_key).await?
         }
         #[cfg(feature = "s3")]
         Backend::Bucket { .. } => {
+            if source_key.is_some() {
+                bail!("LIMEBASE_SOURCE_KEY is only supported for local imports");
+            }
             let root = target.dir.as_deref().unwrap_or(Path::new("replica"));
             Cluster::import(&connection.open(prefix), Some(&target.name()), root, &path).await?
         }

@@ -132,7 +132,7 @@ impl Database {
     /// This method releases the writer barrier before doing object-store I/O.
     /// Concurrent publications use immutable confirmation slots. A failed upload
     /// can be retried without rolling back a previously confirmed backup.
-    pub async fn backup_native(&self, archive: &Database) -> Result<Option<Receipt>> {
+    pub async fn backup(&self, archive: &Database) -> Result<Option<Receipt>> {
         let primary = self
             .native_primary
             .as_ref()
@@ -196,7 +196,7 @@ impl Database {
     /// Inspect the latest confirmed native backup without restoring it.
     /// Returns the revision (zero for an empty database) and the combined
     /// checkpoint and log lengths. A concurrent backup can advance this tip.
-    pub async fn native_backup_info(&self) -> Result<Option<(u64, u64)>> {
+    pub async fn backup_info(&self) -> Result<Option<(u64, u64)>> {
         let Some(owner) = self.read_owner().await? else {
             return Ok(None);
         };
@@ -228,7 +228,7 @@ impl Database {
     /// absent directory. Its parent must exist. Authenticate and open a private
     /// staging generation, compare the restored receipt, then install it with
     /// one rename. Restore a writable replacement only after fencing the old writer.
-    pub async fn restore_native_local(&self, destination: &Path) -> Result<Database> {
+    pub async fn restore_local(&self, destination: &Path) -> Result<Database> {
         let owner = self
             .read_owner()
             .await?
@@ -274,7 +274,7 @@ pub(super) async fn install_primary(
     key: [u8; 32],
 ) -> Result<Database> {
     {
-        let recovered = Database::open_native_local(staged.path(), key).await?;
+        let recovered = Database::open_local(staged.path(), key).await?;
         recovered
             .native_primary
             .as_ref()
@@ -286,7 +286,7 @@ pub(super) async fn install_primary(
         );
     }
     install_staged(staged, destination)?;
-    Ok(Database::open_native_local(destination, key).await?)
+    Ok(Database::open_local(destination, key).await?)
 }
 
 pub(crate) fn parent_directory(path: &Path) -> &Path {

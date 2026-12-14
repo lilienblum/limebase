@@ -82,7 +82,7 @@ mod tests {
     #[tokio::test]
     async fn the_timer_drains_an_idle_database_and_can_start_again() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
-        let db = Database::open_native_local(dir.path(), [42; 32]).await?;
+        let db = Database::open_local(dir.path(), [42; 32]).await?;
         let primary = db.native_primary.as_ref().unwrap();
         for _ in 0..2 {
             let conn = primary.engine.connect()?;

@@ -75,7 +75,7 @@ mod s3;
 #[cfg(not(target_arch = "wasm32"))]
 mod sqlite_file;
 #[cfg(not(target_arch = "wasm32"))]
-mod sqlite_import;
+mod transfer;
 #[cfg(feature = "s3")]
 pub use s3::{s3_store, s3_store_builder};
 #[cfg(not(target_arch = "wasm32"))]

@@ -97,7 +97,7 @@ pub(crate) async fn connect_native_sql(engine: &turso::Database) -> Result<turso
 impl Database {
     /// Open an encrypted, single-process Turso primary in a dedicated directory.
     /// Clones share one writer. Successful commits include a full native log flush.
-    pub async fn open_native_local(directory: impl AsRef<Path>, key: [u8; 32]) -> Result<Self> {
+    pub async fn open_local(directory: impl AsRef<Path>, key: [u8; 32]) -> Result<Self> {
         let directory = directory.as_ref();
         let store = Arc::new(crate::open_local_store(directory)?);
         let mut db = Self::new(store.clone(), Default::default(), key);
@@ -129,11 +129,11 @@ impl Database {
     /// Open a standalone primary's `data/` directory.
     /// The same files can seed a configured primary with an empty archive.
     #[cfg(feature = "http")]
-    pub async fn open_native_node(directory: impl AsRef<Path>, key: [u8; 32]) -> Result<Self> {
+    pub async fn open_node(directory: impl AsRef<Path>, key: [u8; 32]) -> Result<Self> {
         crate::open_local_store(&directory)?;
         let directory = directory.as_ref().canonicalize()?;
         Self::check_standalone_node_directory(&directory)?;
-        Self::open_native_local(directory.join("data"), key).await
+        Self::open_local(directory.join("data"), key).await
     }
 
     #[cfg(feature = "http")]
@@ -155,7 +155,7 @@ impl Database {
 
     /// Open the local storage for on-demand databases without opening a SQL database.
     #[cfg(feature = "http")]
-    pub fn open_native_catalog(directory: impl AsRef<Path>, key: [u8; 32]) -> Result<Self> {
+    pub fn open_catalog(directory: impl AsRef<Path>, key: [u8; 32]) -> Result<Self> {
         let directory = directory.as_ref();
         let store = Arc::new(crate::open_local_store(directory)?);
         let mut db = Self::new_local(store, Default::default(), key);
@@ -169,7 +169,7 @@ impl Database {
         root: &Path,
         name: &crate::cluster::DatabaseName,
     ) -> Result<Self> {
-        let mut db = Self::open_native_node(name.replica_directory(root), self.key).await?;
+        let mut db = Self::open_node(name.replica_directory(root), self.key).await?;
         db.logger.clone_from(&self.logger);
         db.query_limits = self.query_limits;
         Ok(db.with_read_cache_bytes(self.read_cache_bytes))
@@ -281,7 +281,7 @@ impl Database {
             .await?
             .ok_or_else(|| Error::Invalid("missing native application ID".into()))?
             .get(0)?;
-        let mut initialize = application_id != APPLICATION_ID;
+        let initialize = application_id != APPLICATION_ID;
         if initialize {
             let mut schema = flush
                 .query("SELECT name FROM main.sqlite_schema", ())
@@ -296,15 +296,7 @@ impl Database {
                 }
             }
             drop(schema);
-            // A native import preserves the input file's application_id. Its
-            // first receipt carries an import-specific UUID version.
-            if has_metadata
-                && flush.mvcc_commit_receipt(1)?.is_some_and(|id| {
-                    crate::sqlite_import::is_native_import_id(Uuid::from_bytes(id))
-                })
-            {
-                initialize = false;
-            } else if application_id != 0
+            if application_id != 0
                 || has_user_schema
                 || directory.join(".limebase-native-source").try_exists()?
                 || (has_metadata && flush.latest_mvcc_commit_receipt()?.is_some())
@@ -436,7 +428,6 @@ impl Transaction {
 }
 
 impl NativePrimary {
-    #[cfg(feature = "cluster")]
     pub(super) fn directory(&self) -> &Path {
         &self.directory
     }
@@ -607,12 +598,6 @@ impl NativePrimary {
                 ));
                 continue;
             };
-            // An import initializes revision one. Check the serialized head
-            // again in case another publication won since the import began.
-            if crate::sqlite_import::is_native_import_id(request.id) && revision != 1 {
-                replies.push((request.done, Err(Error::Conflict(1))));
-                continue;
-            }
             let receipt = Receipt {
                 revision,
                 id: request.id,
@@ -803,48 +788,6 @@ async fn stage_and_commit(
         }
     }
     Err(Rejected(rejected.into()))
-}
-
-#[cfg(feature = "cluster")]
-impl Database {
-    /// Write this primary's native files and receipt into a new snapshot directory.
-    /// The destination's parent must exist.
-    pub async fn dump(&self, destination: &Path) -> Result<Receipt> {
-        use crate::{
-            native_archive::{install_staged, parent_directory},
-            native_snapshot::write_receipt,
-        };
-
-        if destination.try_exists()? {
-            return Err(Error::Invalid(format!(
-                "destination already exists: {}",
-                destination.display()
-            )));
-        }
-        let primary = self
-            .native_primary
-            .as_ref()
-            .ok_or_else(|| Error::Invalid("expected a native primary".into()))?;
-        let parent = parent_directory(destination).canonicalize()?;
-        if parent.starts_with(primary.directory()) {
-            return Err(Error::Invalid(
-                "dump destination is inside the native database".into(),
-            ));
-        }
-        let state = primary.state.read().await;
-        if !state.available {
-            return Err(unavailable());
-        }
-        let receipt = state
-            .head
-            .ok_or_else(|| Error::Invalid("native database has no committed revision".into()))?;
-        let staged = tempfile::tempdir_in(parent)?;
-        write_receipt(staged.path(), &self.key, receipt)?;
-        Self::copy_native_snapshot(primary.directory(), staged.path())?;
-        drop(state);
-        install_staged(staged, destination)?;
-        Ok(receipt)
-    }
 }
 
 #[cfg(test)]

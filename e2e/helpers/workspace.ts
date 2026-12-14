@@ -11,8 +11,10 @@ export const binary = join(
   release ? "release" : "debug",
   "limebase",
 );
-export const encryptionKey = new Uint8Array(32).fill(0x42).toBase64();
-export const authToken = new Uint8Array(32).fill(0x43).toBase64();
+export const encryptionKey = crypto
+  .getRandomValues(new Uint8Array(32))
+  .toBase64();
+export const authToken = crypto.getRandomValues(new Uint8Array(32)).toBase64();
 export const testDatabase = "main";
 
 // The previous writer must be fenced before the caller restores a new disk.

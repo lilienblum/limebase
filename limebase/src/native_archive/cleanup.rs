@@ -9,7 +9,7 @@ use object_store::ObjectStoreExt;
 impl Database {
     /// Count external parts in a native archive. Delete proven losing parts when
     /// requested. An unconfirmed slot can still publish, so its parts are retained.
-    pub async fn cleanup_native_archive(&self, apply: bool) -> Result<CleanupReport> {
+    pub async fn cleanup_archive(&self, apply: bool) -> Result<CleanupReport> {
         ensure!(!self.is_read_only() || !apply, "read-only archive");
         let Some(owner) = self.checked_owner().await? else {
             return Ok(CleanupReport::default());
@@ -76,11 +76,11 @@ mod tests {
         let tmp = tempfile::tempdir()?;
         let store = Arc::new(InMemory::new());
         let db = Database::new(store.clone(), "backup".into(), [47; 32]);
-        let writer = Database::open_native_local(tmp.path().join("writer"), [47; 32]).await?;
+        let writer = Database::open_local(tmp.path().join("writer"), [47; 32]).await?;
         let first = writer
             .execute("CREATE TABLE orders(id INTEGER PRIMARY KEY)", ())
             .await?;
-        writer.backup_native(&db).await?;
+        writer.backup(&db).await?;
         let archive = NativeArchive::new(&db, writer.native_source_id()?);
         let loser = archive.part(1, &[3; 32], 0);
         let pending = archive.part(2, &[3; 32], 0);
@@ -88,7 +88,7 @@ mod tests {
             store.put(key, vec![3].into()).await?;
         }
         for apply in [false, true] {
-            let report = db.cleanup_native_archive(apply).await?;
+            let report = db.cleanup_archive(apply).await?;
             assert_eq!(
                 (report.published, report.unreachable, report.unresolved),
                 (1, 1, 1)
@@ -96,9 +96,7 @@ mod tests {
             assert!(store.head(&pending).await.is_ok());
             assert_eq!(store.head(&loser).await.is_ok(), !apply);
         }
-        let recovered = db
-            .restore_native_local(&tmp.path().join("recovered"))
-            .await?;
+        let recovered = db.restore_local(&tmp.path().join("recovered")).await?;
         assert_eq!(recovered.receipt_at(1).await?, Some(first));
         Ok(())
     }

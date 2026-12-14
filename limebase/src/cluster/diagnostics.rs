@@ -267,8 +267,8 @@ mod tests {
             "status claimed the uninitialized store"
         );
         let disk = tempfile::tempdir()?;
-        let primary = Database::open_native_local(disk.path(), backup.key).await?;
-        primary.backup_native(&backup).await?;
+        let primary = Database::open_local(disk.path(), backup.key).await?;
+        primary.backup(&backup).await?;
         let report = replica.diagnostics().await;
         let peer = report
             .members
@@ -349,8 +349,8 @@ mod tests {
         let archive = memory_db(3);
         let original_disk = memory_db(3);
         let disk = tempfile::tempdir()?;
-        let primary = Database::open_native_local(disk.path(), archive.key).await?;
-        primary.backup_native(&archive).await?;
+        let primary = Database::open_local(disk.path(), archive.key).await?;
+        primary.backup(&archive).await?;
         fixed::activate_restored(&original_disk, None, primary.native_source_id()?).await?;
         let dir = tempfile::tempdir()?;
         let config =

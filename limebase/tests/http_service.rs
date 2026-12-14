@@ -60,7 +60,7 @@ async fn on_demand_native_databases_are_isolated_and_reopen() -> anyhow::Result<
 
     let disk = tempfile::tempdir()?;
     for restart in [false, true] {
-        let catalog = Database::open_native_catalog(disk.path(), [42; 32])?;
+        let catalog = Database::open_catalog(disk.path(), [42; 32])?;
         let config = LimebaseConfig::new().with_client_token("client");
         let mut router = Limebase::on_demand_router(config, catalog).await?;
         let response = TowerService::call(
@@ -113,7 +113,7 @@ async fn native_foreign_key_inspection_keeps_the_transaction_enforcing_constrain
         uuid::Uuid::new_v4().into_bytes(),
     ];
     let key = key_parts.as_flattened().try_into()?;
-    let db = Database::open_native_local(disk.path(), key).await?;
+    let db = Database::open_local(disk.path(), key).await?;
     let mut config = LimebaseConfig::new().with_client_token("client");
     config.set_databases([DatabaseConfig::primary("main", db.clone())])?;
     let service = Limebase::open(config).await?;
@@ -791,7 +791,7 @@ async fn check_upsert_rowids(endpoint: &str) -> anyhow::Result<()> {
         uuid::Uuid::new_v4().into_bytes(),
     ];
     let key = key_parts.as_flattened().try_into()?;
-    let db = Database::open_native_local(disk.path(), key).await?;
+    let db = Database::open_local(disk.path(), key).await?;
     let mut config = LimebaseConfig::new().with_client_token("client");
     config.set_databases([DatabaseConfig::primary("notes", db)])?;
     let mut router = Limebase::open(config).await?.router();

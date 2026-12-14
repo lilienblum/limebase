@@ -1,14 +1,9 @@
-//! Logical imports into native primaries and replacement between primaries.
+//! Transactional transfers between Turso databases.
 use std::{collections::HashMap, path::Path};
 
 use turso::{Builder, Connection, IntoParams, Value, params};
 
 use crate::{Database, Error, Receipt, Result};
-
-/// Identifies a first receipt created by importing a stock SQLite file.
-pub(crate) fn is_native_import_id(id: uuid::Uuid) -> bool {
-    id.get_version_num() == 8
-}
 
 struct Table {
     select: String,
@@ -17,63 +12,112 @@ struct Table {
     width: usize,
 }
 
-impl Database {
-    /// Copy one stock SQLite database into this empty native primary.
-    ///
-    /// Tables, ordinary indexes, views, triggers, hidden rowids and
-    /// `sqlite_sequence` are preserved. Virtual tables, generated columns and
-    /// WITHOUT ROWID tables are rejected before the transaction commits, as
-    /// are AUTOINCREMENT sequences that the native engine cannot preserve.
-    pub async fn import_sqlite_file(&self, path: &Path) -> Result<Receipt> {
-        self.check_import_destination().await?;
-        let source = open_source(path).await?;
-
-        let integrity: String = text(&source, "PRAGMA integrity_check").await?;
-        if !integrity.eq_ignore_ascii_case("ok") {
-            return Err(Error::Invalid(format!(
-                "SQLite integrity check failed: {integrity}"
-            )));
+// A newly published main file must never pick up a stale log from a
+// previously deleted database at the same path.
+fn check_destination(destination: &Path) -> Result<()> {
+    for suffix in ["", "-wal", "-shm", "-journal", "-log"] {
+        let mut path = destination.as_os_str().to_owned();
+        path.push(suffix);
+        match std::fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+            Ok(_) => {
+                return Err(Error::Invalid(format!(
+                    "destination already exists: {}",
+                    Path::new(&path).display()
+                )));
+            }
         }
-        let encoding: String = text(&source, "PRAGMA encoding").await?;
-        if !encoding.eq_ignore_ascii_case("UTF-8") {
-            return Err(Error::Invalid(format!(
-                "unsupported SQLite text encoding {encoding}"
-            )));
-        }
-
-        let plan = CopyPlan::read(&source, CopyMode::Import).await?;
-        let mut tx = self.begin().await?;
-        if tx.parent.is_some() {
-            tx.rollback().await?;
-            return Err(Error::Conflict(1));
-        }
-        if let Err(error) = plan.copy(&source, &tx.connection).await {
-            tx.rollback().await?;
-            return Err(error);
-        }
-        // A native import preserves the source application_id. Its first
-        // receipt carries a version-8 UUID so reopening accepts the file.
-        tx.receipt = Receipt {
-            revision: 1,
-            id: uuid::Builder::from_custom_bytes(uuid::Uuid::new_v4().into_bytes()).into_uuid(),
-        };
-        tx.commit().await
     }
+    Ok(())
+}
 
-    /// Replace this native primary's user schema and rows in one commit.
-    /// The source is read at one snapshot. This primary keeps its identity,
-    /// application ID, receipt history and native archive lineage.
-    pub async fn replace_from(&self, source: &Database) -> Result<Receipt> {
-        if self.native_primary.is_none() {
-            return Err(Error::Invalid("expected a native primary".into()));
+impl Database {
+    /// Write one consistent, unencrypted Turso file, returning the pinned receipt.
+    /// A new database has no receipt but can still be dumped. The destination
+    /// must not already exist. Keep the file private.
+    pub async fn dump(&self, destination: &Path) -> Result<Option<Receipt>> {
+        check_destination(destination)?;
+        let parent = destination
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."))
+            .canonicalize()?;
+        if self
+            .native_primary
+            .as_ref()
+            .is_some_and(|p| parent.starts_with(p.directory()))
+        {
+            return Err(Error::Invalid(
+                "dump destination is inside the database".into(),
+            ));
         }
-        let source = source
+        let source = self
             .open_with_cache(Some(&Default::default()), false)
             .await?;
-        let plan = CopyPlan::read(&source.connection, CopyMode::Replace).await?;
+        let plan = CopyPlan::read(&source.connection).await?;
+        // An isolated directory keeps the temporary WAL beside the output.
+        let stage = tempfile::tempdir_in(parent)?;
+        let file = tempfile::NamedTempFile::new_in(stage.path())?;
+        {
+            let db = Builder::new_local(
+                file.path()
+                    .to_str()
+                    .ok_or_else(|| Error::Invalid("invalid dump path".into()))?,
+            )
+            .build()
+            .await?;
+            let out = db.connect()?;
+            out.execute("BEGIN IMMEDIATE", ()).await?;
+            plan.copy(&source.connection, &out).await?;
+            out.execute("COMMIT", ()).await?;
+            if number(&out, "PRAGMA wal_checkpoint(TRUNCATE)", ()).await? != 0 {
+                return Err(Error::Invalid("dump checkpoint busy".into()));
+            }
+        }
+        file.as_file().sync_all()?;
+        check_destination(destination)?;
+        file.persist_noclobber(destination).map_err(|e| e.error)?;
+        Ok(source.parent)
+    }
+
+    /// Import a Turso file or a stopped encrypted Limebase directory.
+    /// Pass the source key for encrypted data and None for a plain file.
+    /// Open the destination with its own key first. Its schema and rows are
+    /// replaced in one commit, retaining its identity and backup history.
+    pub async fn import(&self, source: &Path, source_key: Option<[u8; 32]>) -> Result<Receipt> {
+        let snapshot;
+        let file;
+        let source = if source.is_dir() {
+            let key = source_key.ok_or_else(|| {
+                Error::Invalid("encrypted database requires its source key".into())
+            })?;
+            if !source.join("main.db").is_file() || !source.join("storage-owner").is_file() {
+                return Err(Error::Invalid("not a Limebase database directory".into()));
+            }
+            if !source.join("main.db-log").is_file() && !source.join(".limebase-snapshot").is_file()
+            {
+                return Err(Error::Invalid("database is missing its commit log".into()));
+            }
+            let db = Self::open_local(source, key).await?;
+            snapshot = db.open_with_cache(Some(&Default::default()), false).await?;
+            #[cfg(feature = "cluster")]
+            if let Some(expected) = crate::native_snapshot::read_receipt(source, &key)?
+                && snapshot.parent != Some(expected)
+            {
+                return Err(Error::Invalid(
+                    "snapshot receipt does not match its manifest".into(),
+                ));
+            }
+            &snapshot.connection
+        } else {
+            file = open_source(source, source_key).await?;
+            &file
+        };
+        let plan = CopyPlan::read(source).await?;
         let tx = self.begin().await?;
         let copied = async {
-            let (tables, objects) = catalog(&tx.connection, CopyMode::Replace).await?;
+            let (tables, objects) = catalog(&tx.connection).await?;
             for kind in ["trigger", "view"] {
                 for obj in objects.iter().filter(|obj| obj.kind == kind) {
                     tx.connection
@@ -81,13 +125,13 @@ impl Database {
                         .await?;
                 }
             }
-            // DROP TABLE also removes its indexes and implicit sequences.
+            // DROP TABLE removes the old indexes and implicit sequences.
             for (name, _) in tables {
                 tx.connection
                     .execute(format!("DROP TABLE main.{}", ident(&name)), ())
                     .await?;
             }
-            plan.copy(&source.connection, &tx.connection).await
+            plan.copy(source, &tx.connection).await
         }
         .await;
         if let Err(error) = copied {
@@ -104,38 +148,28 @@ struct Object {
     sql: String,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum CopyMode {
-    Import,
-    Replace,
-}
-
 struct CopyPlan {
-    mode: CopyMode,
     tables: Vec<(String, String)>,
     plans: Vec<Table>,
     objects: Vec<Object>,
     sequences: Vec<(String, i64)>,
     user_version: i64,
-    application_id: i64,
 }
 
 impl CopyPlan {
-    async fn read(source: &Connection, mode: CopyMode) -> Result<Self> {
-        let (tables, objects) = catalog(source, mode).await?;
+    async fn read(source: &Connection) -> Result<Self> {
+        let (tables, objects) = catalog(source).await?;
         validate_tables(source, &tables).await?;
         let mut plans = Vec::with_capacity(tables.len());
         for (name, _) in &tables {
             plans.push(plan(source, name).await?);
         }
         Ok(Self {
-            mode,
             tables,
             plans,
             objects,
             sequences: sequences(source).await?,
             user_version: number(source, "PRAGMA user_version", ()).await?,
-            application_id: number(source, "PRAGMA application_id", ()).await?,
         })
     }
 
@@ -152,53 +186,50 @@ impl CopyPlan {
         restore_sequences(conn, &self.tables, &self.plans, &self.sequences).await?;
         conn.execute(format!("PRAGMA user_version={}", self.user_version), ())
             .await?;
-        if self.mode != CopyMode::Replace {
-            let id = self.application_id;
-            conn.execute(format!("PRAGMA application_id={id}"), ())
-                .await?;
-        }
         Ok(())
     }
 }
 
-async fn open_source(path: &Path) -> Result<Connection> {
-    if !path.is_file() {
+async fn open_source(path: &Path, key: Option<[u8; 32]>) -> Result<Connection> {
+    let metadata = path.metadata()?;
+    if !metadata.is_file() || metadata.len() == 0 {
         return Err(Error::Invalid(format!(
-            "expected a SQLite database at {}",
+            "expected a Turso database at {}",
             path.display()
         )));
     }
-    reject_native_image(path)?;
-    let path = path
-        .to_str()
-        .ok_or_else(|| Error::Invalid("invalid SQLite database path".into()))?;
-    let source = Builder::new_local(path)
-        .read_only(true)
-        .build()
-        .await
-        .map_err(|error| Error::Invalid(format!("open SQLite source: {error}")))?
-        .connect()?;
-    // Read the schema, metadata, and every table from one SQLite snapshot.
+    if path.file_name().is_some_and(|n| n == "main.db")
+        && path.with_file_name("storage-owner").try_exists()?
+    {
+        return Err(Error::Invalid(
+            "import the encrypted database directory, not its main.db".into(),
+        ));
+    }
+    let mut builder = Builder::new_local(
+        path.to_str()
+            .ok_or_else(|| Error::Invalid("invalid Turso database path".into()))?,
+    )
+    .read_only(true);
+    if let Some(key) = key {
+        builder = builder
+            .experimental_encryption(true)
+            .with_encryption(turso::EncryptionOpts {
+                cipher: "aes256gcm".into(),
+                hexkey: hex::encode(key),
+            });
+    }
+    let source = builder.build().await?.connect()?;
     source.execute("BEGIN", ()).await?;
+    let integrity = text(&source, "PRAGMA integrity_check").await?;
+    if !integrity.eq_ignore_ascii_case("ok") {
+        return Err(Error::Invalid(format!(
+            "Turso integrity check failed: {integrity}"
+        )));
+    }
     Ok(source)
 }
 
-fn reject_native_image(path: &Path) -> Result<()> {
-    use std::io::Read;
-    let mut header = [0_u8; 16];
-    let read = std::fs::File::open(path)?.read(&mut header)?;
-    if read == header.len() && header.starts_with(b"Turso\0") {
-        return Err(Error::Invalid(
-            "this is a native main.db; import its snapshot directory instead".into(),
-        ));
-    }
-    Ok(())
-}
-
-async fn catalog(
-    source: &Connection,
-    mode: CopyMode,
-) -> Result<(Vec<(String, String)>, Vec<Object>)> {
+async fn catalog(source: &Connection) -> Result<(Vec<(String, String)>, Vec<Object>)> {
     let mut rows = source
         .query(
             "SELECT type, name, ifnull(sql, '') FROM main.sqlite_schema ORDER BY rowid",
@@ -212,15 +243,8 @@ async fn catalog(
         let name: String = row.get(1)?;
         let sql: String = row.get(2)?;
         let lower = name.to_ascii_lowercase();
-        if lower.starts_with("__turso_internal_") {
-            if mode != CopyMode::Import {
-                continue;
-            }
-            return Err(Error::Invalid(format!(
-                "unsupported internal schema object {name}"
-            )));
-        }
-        if lower.starts_with("sqlite_") || sql.is_empty() {
+        if lower.starts_with("__turso_internal_") || lower.starts_with("sqlite_") || sql.is_empty()
+        {
             continue;
         }
         match kind.as_str() {
@@ -261,7 +285,7 @@ async fn validate_tables(source: &Connection, tables: &[(String, String)]) -> Re
                     "unsupported {kind} or WITHOUT ROWID table {name}"
                 )));
             }
-            None => return Err(Error::Invalid(format!("missing SQLite table {name}"))),
+            None => return Err(Error::Invalid(format!("missing Turso table {name}"))),
         }
     }
     Ok(())
@@ -294,7 +318,7 @@ async fn plan(source: &Connection, name: &str) -> Result<Table> {
     drop(info);
     if columns.is_empty() {
         return Err(Error::Invalid(format!(
-            "missing columns for SQLite table {name}"
+            "missing columns for Turso table {name}"
         )));
     }
 
@@ -499,7 +523,7 @@ mod tests {
     #[tokio::test]
     async fn import_source_reads_one_snapshot_across_a_concurrent_commit() -> anyhow::Result<()> {
         let root = tempfile::tempdir()?;
-        let path = root.path().join("source.sqlite");
+        let path = root.path().join("source.db");
         let db = Builder::new_local(path.to_str().unwrap()).build().await?;
         let writer = db.connect()?;
         drain(&writer, "PRAGMA journal_mode=WAL").await?;
@@ -512,7 +536,7 @@ mod tests {
             writer.execute(sql, ()).await?;
         }
 
-        let reader = open_source(&path).await?;
+        let reader = open_source(&path, None).await?;
         assert_eq!(number(&reader, "SELECT n FROM first", ()).await?, 1);
         writer.execute("BEGIN", ()).await?;
         writer.execute("UPDATE first SET n = 2", ()).await?;
@@ -527,7 +551,7 @@ mod tests {
     #[tokio::test]
     async fn imports_schema_rows_and_objects() -> anyhow::Result<()> {
         let root = tempfile::tempdir()?;
-        let source = root.path().join("source.sqlite");
+        let source = root.path().join("source.db");
         {
             let db = Builder::new_local(source.to_str().unwrap()).build().await?;
             let conn = db.connect()?;
@@ -552,8 +576,8 @@ mod tests {
             uuid::Uuid::new_v4().into_bytes(),
         ];
         let key = key_parts.as_flattened().try_into()?;
-        let dest = Database::open_native_local(root.path().join("dest"), key).await?;
-        let receipt = dest.import_sqlite_file(&source).await?;
+        let dest = Database::open_local(root.path().join("dest"), key).await?;
+        let receipt = dest.import(&source, None).await?;
         assert_eq!(receipt.revision, 1);
 
         let mut rows = dest.query("SELECT id,v FROM ids ORDER BY id", ()).await?;
@@ -601,7 +625,88 @@ mod tests {
         Ok(())
     }
 
-    const KEY: [u8; 32] = [0x35; 32];
+    fn test_key() -> [u8; 32] {
+        let parts = [
+            uuid::Uuid::new_v4().into_bytes(),
+            uuid::Uuid::new_v4().into_bytes(),
+        ];
+        parts.as_flattened().try_into().unwrap()
+    }
+
+    #[tokio::test]
+    async fn encrypted_source_dumps_to_one_plain_file_and_reimports_with_a_new_key()
+    -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let source_key = test_key();
+        let source_file = root.path().join("encrypted.db");
+        {
+            let db = Builder::new_local(source_file.to_str().unwrap())
+                .experimental_encryption(true)
+                .with_encryption(turso::EncryptionOpts {
+                    cipher: "aes256gcm".into(),
+                    hexkey: hex::encode(source_key),
+                })
+                .build()
+                .await?;
+            let conn = db.connect()?;
+            conn.execute(
+                "CREATE TABLE notes(id INTEGER PRIMARY KEY AUTOINCREMENT, body BLOB)",
+                (),
+            )
+            .await?;
+            conn.execute("INSERT INTO notes VALUES(1,x'00ff'),(2,x'11')", ())
+                .await?;
+            conn.execute("DELETE FROM notes WHERE id=2", ()).await?;
+            drain(&conn, "PRAGMA wal_checkpoint(TRUNCATE)").await?;
+        }
+        let primary = Database::open_local(root.path().join("primary"), test_key()).await?;
+        assert!(primary.import(&source_file, None).await.is_err());
+        assert!(
+            primary
+                .import(&source_file, Some(test_key()))
+                .await
+                .is_err()
+        );
+        assert_eq!(primary.latest_receipt().await?, None);
+        let receipt = primary.import(&source_file, Some(source_key)).await?;
+        let plain = root.path().join("plain.db");
+        assert_eq!(primary.dump(&plain).await?, Some(receipt));
+        assert!(primary.dump(&plain).await.is_err());
+        assert!(
+            primary
+                .dump(&root.path().join("primary/inside.db"))
+                .await
+                .is_err()
+        );
+        let plain = {
+            let moved = root.path().join("moved.db");
+            std::fs::rename(plain, &moved)?;
+            moved
+        };
+        let reader = open_source(&plain, None).await?;
+        assert_eq!(text(&reader, "SELECT hex(body) FROM notes").await?, "00FF");
+        drop(reader);
+        let key = test_key();
+        let dest_path = root.path().join("dest");
+        let dest = Database::open_local(&dest_path, key).await?;
+        dest.execute("CREATE TABLE old(x)", ()).await?;
+        let imported = dest.import(&plain, None).await?;
+        drop(dest);
+        let dest = Database::open_local(&dest_path, key).await?;
+        assert_eq!(dest.latest_receipt().await?, Some(imported));
+        dest.execute("INSERT INTO notes(body) VALUES(x'33')", ())
+            .await?;
+        let tx = dest.begin().await?;
+        assert_eq!(
+            number(&tx.connection, "SELECT max(id) FROM notes", ()).await?,
+            3
+        );
+        assert_eq!(
+            text(&tx.connection, "SELECT hex(body) FROM notes WHERE id=1").await?,
+            "00FF"
+        );
+        Ok(())
+    }
 
     #[cfg(feature = "cluster")]
     #[tokio::test]
@@ -610,9 +715,11 @@ mod tests {
         use std::sync::Arc;
 
         let root = tempfile::tempdir()?;
-        let archive = Database::new(Arc::new(InMemory::new()), "archive".into(), KEY);
-        let dest = Database::open_native_local(root.path().join("dest"), KEY).await?;
-        let src = Database::open_native_local(root.path().join("src"), [0x36; 32]).await?;
+        let key = test_key();
+        let src_key = test_key();
+        let archive = Database::new(Arc::new(InMemory::new()), "archive".into(), key);
+        let dest = Database::open_local(root.path().join("dest"), key).await?;
+        let src = Database::open_local(root.path().join("src"), src_key).await?;
         for db in [&src, &dest] {
             db.execute(
                 "CREATE TABLE items(id INTEGER PRIMARY KEY AUTOINCREMENT, value)",
@@ -628,14 +735,13 @@ mod tests {
         let prev = dest
             .execute("INSERT INTO items VALUES(99,'old')", ())
             .await?;
-        assert_eq!(dest.backup_native(&archive).await?, Some(prev));
+        assert_eq!(dest.backup(&archive).await?, Some(prev));
         src.execute("INSERT INTO items VALUES(3,'new')", ()).await?;
-        let next = dest.replace_from(&src).await?;
+        drop(src);
+        let next = dest.import(&root.path().join("src"), Some(src_key)).await?;
         assert_eq!(next.revision, prev.revision + 1);
-        assert_eq!(dest.backup_native(&archive).await?, Some(next));
-        let restored = archive
-            .restore_native_local(&root.path().join("restored"))
-            .await?;
+        assert_eq!(dest.backup(&archive).await?, Some(next));
+        let restored = archive.restore_local(&root.path().join("restored")).await?;
         assert_eq!(restored.latest_receipt().await?, Some(next));
         let tx = restored.begin().await?;
         assert_eq!(
@@ -660,40 +766,80 @@ mod tests {
             number(&tx.connection, "SELECT max(id) FROM items", ()).await?,
             4
         );
+        drop(tx);
+        let empty = Database::open_local(root.path().join("empty"), test_key()).await?;
+        let dump = root.path().join("reset.db");
+        empty.dump(&dump).await?;
+        let reset = dest.import(&dump, None).await?;
+        assert_eq!(reset.revision, next.revision + 1);
+        assert_eq!(dest.backup(&archive).await?, Some(reset));
+        let reset_db = archive.restore_local(&root.path().join("reset")).await?;
+        assert_eq!(reset_db.latest_receipt().await?, Some(reset));
+        let tx = reset_db.begin().await?;
+        assert!(catalog(&tx.connection).await?.0.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rejects_orphan_logs_and_incomplete_sources_before_replacement() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let db = Database::open_local(root.path().join("dest"), test_key()).await?;
+        let before = db.execute("CREATE TABLE keep(n)", ()).await?;
+        let file = root.path().join("file.db");
+        std::fs::write(root.path().join("file.db-wal"), "old")?;
+        assert!(db.dump(&file).await.is_err());
+        assert!(!file.exists());
+
+        let key = test_key();
+        let dir = root.path().join("source");
+        let src = Database::open_local(&dir, key).await?;
+        src.execute("CREATE TABLE other(n)", ()).await?;
+        drop(src);
+        std::fs::remove_file(dir.join("main.db-log"))?;
+        assert!(db.import(&dir, Some(key)).await.is_err());
+        assert_eq!(db.latest_receipt().await?, Some(before));
+        assert!(!dir.join("main.db-log").exists());
         Ok(())
     }
 
     #[tokio::test]
     async fn empty_replacement_clears_user_state() -> anyhow::Result<()> {
         let root = tempfile::tempdir()?;
-        let empty = Database::open_native_local(root.path().join("empty"), KEY).await?;
-        let dest = Database::open_native_local(root.path().join("dest"), KEY).await?;
+        let empty = Database::open_local(root.path().join("empty"), test_key()).await?;
+        let file = root.path().join("empty.db");
+        assert_eq!(empty.dump(&file).await?, None);
+        let dest = Database::open_local(root.path().join("dest"), test_key()).await?;
         dest.execute("CREATE TABLE obsolete(n)", ()).await?;
-        dest.replace_from(&empty).await?;
+        dest.import(&file, None).await?;
+        let key = test_key();
+        let empty_dir = root.path().join("empty-encrypted");
+        drop(Database::open_local(&empty_dir, key).await?);
+        dest.import(&empty_dir, Some(key)).await?;
         let tx = dest.begin().await?;
-        assert!(
-            catalog(&tx.connection, CopyMode::Replace)
-                .await?
-                .0
-                .is_empty()
-        );
+        assert!(catalog(&tx.connection).await?.0.is_empty());
         Ok(())
     }
 
     #[tokio::test]
     async fn failed_replacement_rolls_back_schema() -> anyhow::Result<()> {
         let root = tempfile::tempdir()?;
-        let src = Database::open_native_local(root.path().join("src"), KEY).await?;
+        let key = test_key();
+        let src = Database::open_local(root.path().join("src"), key).await?;
         // The watermark check runs after the old tables have been dropped.
         src.execute(
             "CREATE TABLE \"bad.name\"(id INTEGER PRIMARY KEY AUTOINCREMENT)",
             (),
         )
         .await?;
-        let dest = Database::open_native_local(root.path().join("dest"), KEY).await?;
+        let dest = Database::open_local(root.path().join("dest"), test_key()).await?;
         dest.execute("CREATE TABLE keep(n)", ()).await?;
         let before = dest.execute("INSERT INTO keep VALUES(123)", ()).await?;
-        assert!(dest.replace_from(&src).await.is_err());
+        drop(src);
+        assert!(
+            dest.import(&root.path().join("src"), Some(key))
+                .await
+                .is_err()
+        );
         let tx = dest.begin().await?;
         assert_eq!(tx.parent, Some(before));
         assert_eq!(number(&tx.connection, "SELECT n FROM keep", ()).await?, 123);

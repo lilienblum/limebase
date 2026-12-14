@@ -99,7 +99,7 @@ pub struct Kv {
 impl Kv {
     /// Open a dedicated KV directory, creating the store if necessary.
     pub async fn open(directory: impl AsRef<Path>, key: [u8; 32]) -> crate::Result<Self> {
-        let database = Database::open_native_local(directory, key).await?;
+        let database = Database::open_local(directory, key).await?;
         let kv = Self::new(database, Arc::default());
         let tx = kv.begin_read().await?;
         if tx.receipt().revision != 1 {
@@ -116,11 +116,8 @@ impl Kv {
     /// Back up the store, including absolute expirations, to a native archive.
     /// The archive must use the same encryption key as the store.
     #[cfg(feature = "cluster")]
-    pub async fn backup_native(
-        &self,
-        archive: &Database,
-    ) -> anyhow::Result<Option<crate::Receipt>> {
-        self.database.backup_native(archive).await
+    pub async fn backup(&self, archive: &Database) -> anyhow::Result<Option<crate::Receipt>> {
+        self.database.backup(archive).await
     }
 
     /// Fetch a live value. Missing and expired keys return `None`.
@@ -386,7 +383,11 @@ mod tests {
     #[tokio::test]
     async fn native_kv_backup_preserves_values_and_absolute_expirations() -> anyhow::Result<()> {
         let root = tempfile::tempdir()?;
-        let key = [0x48; 32];
+        let parts = [
+            uuid::Uuid::new_v4().into_bytes(),
+            uuid::Uuid::new_v4().into_bytes(),
+        ];
+        let key = parts.as_flattened().try_into()?;
         let kv = Kv::open(root.path().join("source"), key).await?;
         let archive = Database::new(Arc::new(InMemory::new()), "archive".into(), key);
         let mut write = kv.begin_write_at(1_000).await?;
@@ -395,12 +396,12 @@ mod tests {
             .await?;
         write.set_item("permanent", vec![42], None).await?;
         write.commit().await?;
-        let receipt = kv.backup_native(&archive).await?;
+        let receipt = kv.backup(&archive).await?;
         assert_eq!(receipt.unwrap().revision, 1);
         kv.remove_item("permanent").await?;
 
         let path = root.path().join("restored");
-        let restored = archive.restore_native_local(&path).await?;
+        let restored = archive.restore_local(&path).await?;
         assert_eq!(restored.latest_receipt().await?, receipt);
         drop(restored);
         let copy = Kv::open(&path, key).await?;

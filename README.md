@@ -10,7 +10,7 @@ Limebase is a self-hosted SQL database built on top of [Turso](https://github.co
 - **Fast reads and writes.** Turso's row-level MVCC lets transactions update different rows at the same time. [Performance](#performance)
 - **Reads close to users.** Replicas keep serving their local copy even if the primary goes down.
 - **Many databases on one server.** Give each customer or project its own named database on demand.
-- **Easy to integrate.** Import an existing SQLite database, connect with Turso or libSQL clients, or embed Limebase in Rust. [Rust embedding](#embed-limebase-in-rust)
+- **Easy to integrate.** Import a Turso database, connect with Turso or libSQL clients, or embed Limebase in Rust. [Rust embedding](#embed-limebase-in-rust)
 
 ## Quickstart
 
@@ -30,17 +30,15 @@ export LIMEBASE_STORAGE_REGION=us-east-1
 export LIMEBASE_AUTH_TOKEN="$(openssl rand -base64 32)"
 export LIMEBASE_ENCRYPTION_KEY="$(openssl rand -base64 32)"
 
-# Import an existing SQLite database
-limebase import ./existing.sqlite --database main --bucket --dir /mnt/limebase
+# Optionally initialize a new bucket database from a Turso file
+limebase import ./existing.db --database main --bucket --dir /mnt/limebase
 
-# Dump the primary to a native snapshot for another environment
-limebase dump ./snapshot --database main --bucket
-limebase import ./snapshot --database main --dir ./dev
+# Export the confirmed revision to an unencrypted file. Keep it private.
+limebase dump ./snapshot.db --database main --bucket
+tursodb ./snapshot.db "SELECT name FROM sqlite_schema"
 
-# Open the same snapshot with the Turso shell
-HEX=$(printf %s "$LIMEBASE_ENCRYPTION_KEY" | openssl base64 -d -A | xxd -p -c 32)
-tursodb --experimental-encryption \
-  "file:./snapshot/main.db?cipher=aes256gcm&hexkey=$HEX"
+# Replace the main database on a stopped standalone development node
+limebase import ./snapshot.db --database main --dir ./dev
 
 # Primary server
 limebase --listen :8080 --bucket --dir /mnt/limebase
@@ -160,7 +158,7 @@ For a filesystem archive, pass its original `--archive-dir` to `recover`. Use th
 
 ## Embed Limebase in Rust
 
-Open an encrypted Turso database with `Database::open_native_local(directory, key).await?`. Its Rust SQL methods and HTTP service share the primary's commit path. A configured cluster streams the same durable log to replicas and object storage. [Storage and backup](docs/storage-format.md#native-turso-commit-stream)
+Open an encrypted Turso database with `Database::open_local(directory, key).await?`. Its Rust SQL methods and HTTP service share the primary's commit path. A configured cluster streams the same durable log to replicas and object storage. [Storage and backup](docs/storage-format.md#native-turso-commit-stream)
 
 ```sh
 cargo add limebase --features http
@@ -215,10 +213,10 @@ Yes. Limebase serves Turso's HTTP API, so `@tursodatabase/serverless`, `@libsql/
 No. Any S3-compatible bucket works, and `--archive-dir` gives a replicated deployment a filesystem archive instead. Without either, Limebase runs standalone and keeps data only on local disk, with no off-host backup. A replica needs the primary's URL, auth token and encryption key, and can keep following the primary during a bucket outage.
 
 **Is my data encrypted?**
-Yes. Database files, commit logs and archive objects are encrypted with `LIMEBASE_ENCRYPTION_KEY`, and uploaded parts carry authentication tags. The key stays on your hosts and must match on every primary and replica; without it the data cannot be recovered.
+Limebase encrypts the primary, replicas, commit logs and archive objects with `LIMEBASE_ENCRYPTION_KEY`. Keep the same key on every primary and replica and store a safe copy for recovery. **Files created by `limebase dump` are unencrypted.**
 
 **How do I import or export a database?**
-`limebase import ./file.sqlite` loads an existing SQLite database. `limebase dump ./snapshot` writes a committed snapshot as an encrypted native directory, which you can restore with `limebase import ./snapshot`. `limebase query 'select ...'` runs a statement against a local disk, a bucket, or a server URL.
+`limebase dump ./snapshot.db` writes a committed snapshot to a new, unencrypted Turso file. `limebase import ./snapshot.db --dir ./dev` replaces the selected standalone database, including its schema and rows. Stop the local server first. For an encrypted source, set `LIMEBASE_SOURCE_KEY` to the source's Base64 key. A database directory defaults to the destination key. [Database transfers](docs/storage-format.md#database-transfers)
 
 **Why not Raft or another decentralized strategy?**
 Multi-writer consensus is slow: every commit waits for a quorum round trip instead of one local flush, and that cost sits directly on the write path. It also conflicts with the recovery model. Limebase keeps one ordered commit history per database; replicas and backups verify signed receipts against a single predecessor chain, and recovery refuses divergent histories. Conflict-free replication avoids consensus but does not preserve general SQL transaction semantics. One primary keeps commits local; replicas apply the same ordered log asynchronously.
