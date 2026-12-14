@@ -667,7 +667,7 @@ mod tests {
                 .await
                 .is_err()
         );
-        assert_eq!(primary.latest_receipt().await?, None);
+        assert_eq!(primary.begin().await?.parent, None);
         let receipt = primary.import(&source_file, Some(source_key)).await?;
         let plain = root.path().join("plain.db");
         assert_eq!(primary.dump(&plain).await?, Some(receipt));
@@ -693,7 +693,7 @@ mod tests {
         let imported = dest.import(&plain, None).await?;
         drop(dest);
         let dest = Database::open_local(&dest_path, key).await?;
-        assert_eq!(dest.latest_receipt().await?, Some(imported));
+        assert_eq!(dest.begin().await?.parent, Some(imported));
         dest.execute("INSERT INTO notes(body) VALUES(x'33')", ())
             .await?;
         let tx = dest.begin().await?;
@@ -797,7 +797,7 @@ mod tests {
         drop(src);
         std::fs::remove_file(dir.join("main.db-log"))?;
         assert!(db.import(&dir, Some(key)).await.is_err());
-        assert_eq!(db.latest_receipt().await?, Some(before));
+        assert_eq!(db.begin().await?.parent, Some(before));
         assert!(!dir.join("main.db-log").exists());
         Ok(())
     }
