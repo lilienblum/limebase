@@ -430,7 +430,7 @@ async fn damaged_local_replica_repairs_its_signed_floor_before_following_newer_b
     drop((old, receiver));
 
     // Truncate whole pages beyond startup's working set, leaving the header and log.
-    let page_size = crate::sqlite_file::page_size(&image_bytes)? as u64;
+    let page_size = crate::page_header::page_size(&image_bytes)? as u64;
     File::options()
         .write(true)
         .open(&image)?

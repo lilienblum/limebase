@@ -272,7 +272,7 @@ impl Database {
         pragma(&flush, "PRAGMA synchronous=FULL").await?;
         // A fresh, empty database also needs a real native checkpoint generation
         // for an explicit backup taken before the first application transaction.
-        // The SQLite application ID identifies this file format on recovery.
+        // The application ID identifies this file format on recovery.
         const APPLICATION_ID: i64 = 0x4c696d65;
         let application_id: i64 = flush
             .query("PRAGMA application_id", ())

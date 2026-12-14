@@ -85,10 +85,10 @@ impl WalCursor {
 impl WorkingImage {
     pub(super) fn set_wal_header(&self, key: &[u8; 32]) -> Result<()> {
         let header = self.read_chunk(&self.file, 0, 100)?;
-        // SQLite's read and write format bytes remain at offsets 18 and 19
+        // Turso's read and write format bytes remain at offsets 18 and 19
         // in Turso's encrypted header. Authenticate the page before updating
         // it and let the engine's codec generate a new authenticated page.
-        let page_size = crate::sqlite_file::page_size(header.as_slice())?;
+        let page_size = crate::page_header::page_size(header.as_slice())?;
         let crypto = EncryptionContext::new(
             CipherMode::Aes256Gcm,
             &EncryptionKey::new_256(*key),

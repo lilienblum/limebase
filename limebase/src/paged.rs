@@ -339,7 +339,7 @@ impl PagedFile {
         self.db.read_checkpoint_range(index, source).await
     }
 
-    /// Assemble a bounded dump chunk, including SQLite pages larger than a patch page.
+    /// Assemble a bounded dump chunk, including Turso pages larger than a patch page.
     /// Keep streamed bytes out of MemoryIO.
     #[cfg(test)]
     pub(crate) async fn export_chunk(

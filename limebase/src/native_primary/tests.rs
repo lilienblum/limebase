@@ -269,7 +269,7 @@ async fn native_process_crash_keeps_success_and_excludes_open_transaction() -> a
             .execute("INSERT INTO ledger VALUES (33)", ())
             .await?;
         println!("acknowledged {} {}", receipt.revision, receipt.id);
-        // Bypass all Rust destructors, SQLite close hooks, and Tokio shutdown.
+        // Bypass all Rust destructors, Turso close hooks, and Tokio shutdown.
         std::process::exit(71);
     }
     let key = test_key();

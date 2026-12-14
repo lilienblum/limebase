@@ -1,4 +1,4 @@
-//! Parse the SQLite page header shared with the native engine.
+//! Read the page size from an encrypted Turso database header.
 use turso::core::CipherMode;
 
 use crate::{Error, Result};
@@ -13,7 +13,7 @@ pub(super) fn page_size(header: &[u8]) -> Result<usize> {
         || usize::from(header[20]) != CIPHER.metadata_size()
     {
         return Err(Error::Invalid(
-            "unexpected SQLite page size or reserved bytes".into(),
+            "unexpected Turso page size or reserved bytes".into(),
         ));
     }
     Ok(size)

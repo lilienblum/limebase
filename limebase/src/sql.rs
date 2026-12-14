@@ -627,7 +627,7 @@ impl Session {
             return run_statement(&inspection.tx, &sql, &cmd, params, want_rows, output).await;
         }
         if let Some(enabled) = foreign_keys_assignment(&cmd)? {
-            // SQLite only changes enforcement between transactions.
+            // Turso only changes enforcement between transactions.
             if self.autocommit() {
                 self.foreign_keys = enabled;
             }
@@ -643,7 +643,7 @@ impl Session {
                 self.writer = Some(engine.reserve(Access::Exclusive)?);
             }
             let result = run_statement(tx, &sql, &cmd, params, want_rows, output).await;
-            // SQLite conflict policies may roll back the whole transaction.
+            // SQL conflict policies may roll back the whole transaction.
             if !tx.is_active()? {
                 self.transaction = None;
                 self.writer = None;

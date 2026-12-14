@@ -883,7 +883,7 @@ async fn conditional_batch_can_continue_after_a_statement_error() -> Result<()> 
 }
 
 #[tokio::test]
-async fn native_describe_and_change_counts_preserve_sqlite_semantics() -> Result<()> {
+async fn describe_and_change_counts_follow_turso_semantics() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let db = Database::open_local(directory.path(), [19; 32]).await?;
     let engine = Engine::new(db.clone());
