@@ -132,7 +132,7 @@ impl Database {
     /// This method releases the writer barrier before doing object-store I/O.
     /// Concurrent publications use immutable confirmation slots. A failed upload
     /// can be retried without rolling back a previously confirmed backup.
-    pub async fn backup_native(&self, archive: &Database) -> Result<Option<Receipt>> {
+    pub async fn backup(&self, archive: &Database) -> Result<Option<Receipt>> {
         let primary = self
             .native_primary
             .as_ref()
@@ -193,11 +193,42 @@ impl Database {
         }
     }
 
-    /// Restore this object-store archive to a new native local database in an
+    /// Inspect the latest confirmed native backup without restoring it.
+    /// Returns the revision (zero for an empty database) and the combined
+    /// checkpoint and log lengths. A concurrent backup can advance this tip.
+    pub async fn backup_info(&self) -> Result<Option<(u64, u64)>> {
+        let Some(owner) = self.read_owner().await? else {
+            return Ok(None);
+        };
+        ensure!(
+            owner.get_version_num() == 4,
+            "storage prefix is not an embedded native archive"
+        );
+        let archive = NativeArchive::new(self, owner);
+        let Some(tip) = archive.tip().await? else {
+            return Ok(None);
+        };
+        let checkpoint = if tip.manifest.checkpoint == tip.manifest.sequence {
+            tip.manifest.size
+        } else {
+            let base = archive.read(tip.manifest.checkpoint).await?;
+            ensure!(
+                base.manifest.after.is_none(),
+                "missing native archive checkpoint"
+            );
+            base.manifest.size
+        };
+        let bytes = checkpoint
+            .checked_add(tip.manifest.end.offset)
+            .context("native backup length overflow")?;
+        Ok(Some((tip.receipt().map_or(0, |r| r.revision), bytes)))
+    }
+
+    /// Restore the latest confirmed backup to a new Turso database in an
     /// absent directory. Its parent must exist. Authenticate and open a private
     /// staging generation, compare the restored receipt, then install it with
     /// one rename. Restore a writable replacement only after fencing the old writer.
-    pub async fn restore_native_local(&self, destination: &Path) -> Result<Database> {
+    pub async fn restore(&self, destination: &Path) -> Result<Database> {
         let owner = self
             .read_owner()
             .await?
@@ -243,7 +274,7 @@ pub(super) async fn install_primary(
     key: [u8; 32],
 ) -> Result<Database> {
     {
-        let recovered = Database::open_native_local(staged.path(), key).await?;
+        let recovered = Database::open(staged.path(), key).await?;
         recovered
             .native_primary
             .as_ref()
@@ -255,7 +286,7 @@ pub(super) async fn install_primary(
         );
     }
     install_staged(staged, destination)?;
-    Ok(Database::open_native_local(destination, key).await?)
+    Ok(Database::open(destination, key).await?)
 }
 
 pub(crate) fn parent_directory(path: &Path) -> &Path {

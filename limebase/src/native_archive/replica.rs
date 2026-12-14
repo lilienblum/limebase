@@ -232,7 +232,7 @@ impl NativeReplica {
         Ok(Some((conn, published.tip.receipt())))
     }
 
-    pub(crate) async fn restore_native_local(
+    pub(crate) async fn restore(
         self: &Arc<Self>,
         archive: &NativeArchive,
         destination: &Path,
@@ -466,7 +466,7 @@ fn check_image_length(path: &Path, tip: &NativeTip) -> Result<()> {
     let len = image.metadata()?.len();
     let mut header = [0u8; 100];
     (&image).read_exact(&mut header)?;
-    let page_size = crate::sqlite_file::page_size(&header)? as u64;
+    let page_size = crate::page_header::page_size(&header)? as u64;
     let pages = u32::from_be_bytes(header[28..32].try_into()?);
     ensure!(
         pages > 0 && len >= u64::from(pages) * page_size && len % page_size == 0,
@@ -493,7 +493,7 @@ async fn open_or_repair(
     let path = installed_generation(directory, tip);
     check_generation_paths(&path)?;
     let local = async {
-        // The encrypted checkpoint keeps its SQLite header as authenticated associated
+        // The encrypted checkpoint keeps its Turso header as authenticated associated
         // data. A truncation beyond the pages touched during engine startup must still
         // trigger repair. An appended log has its own separately verified length.
         check_image_length(&path, tip)?;

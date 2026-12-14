@@ -26,9 +26,9 @@ use std::time::Duration;
 use limebase::Kv;
 
 let kv = Kv::open(directory, encryption_key).await?;
-kv.set_item("session:42", b"active".to_vec(), Some(Duration::from_millis(250))).await?;
-let value = kv.get_item("session:42").await?;
-let removed = kv.remove_item("session:42").await?;
+kv.set("session:42", b"active".to_vec(), Some(Duration::from_millis(250))).await?;
+let value = kv.get("session:42").await?;
+let removed = kv.remove("session:42").await?;
 ```
 
-For a consistent export, `kv.snapshot()` pins both the committed revision and the time used to evaluate expiry. Its `entries()` cursor returns live keys with their original expiration timestamps. For an atomic import, use `kv.begin_write()`, call `set_item_until` with the absolute Unix expiration in milliseconds, then call `commit()`. Dropping an uncommitted batch discards its changes.
+For a consistent export, `kv.snapshot()` pins both the committed revision and the time used to evaluate expiry. Its `entries()` cursor returns live keys with their original expiration timestamps. For an atomic import, use `kv.begin_write()`, call `set_until` with the absolute Unix expiration in milliseconds, then call `commit()`. Dropping an uncommitted batch discards its changes.

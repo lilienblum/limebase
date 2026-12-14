@@ -57,17 +57,22 @@ enum Command {
         #[cfg_attr(feature = "s3", arg(conflicts_with = "bucket"))]
         url: Option<reqwest::Url>,
     },
-    /// Write a native snapshot directory that the Turso shell can open.
+    /// Write an unencrypted database file that the Turso shell can open.
     #[cfg_attr(feature = "s3", command(group(clap::ArgGroup::new("storage-source").args(["dir", "bucket"]))))]
     Dump {
-        /// Snapshot directory.
+        /// New Turso database file. Keep it private.
         file: PathBuf,
         #[command(flatten)]
         target: DatabaseTarget,
     },
-    /// Restore a native snapshot directory or import a SQLite database file.
+    /// Replace a standalone database.
+    #[cfg_attr(
+        feature = "s3",
+        command(about = "Replace a standalone database or initialize an empty bucket database")
+    )]
     Import {
-        /// Native snapshot directory or SQLite database file.
+        /// Turso file or encrypted database directory. For local imports, set
+        /// LIMEBASE_SOURCE_KEY to decrypt a file or use a different directory key.
         file: PathBuf,
         #[command(flatten)]
         target: DatabaseTarget,
@@ -295,7 +300,7 @@ async fn main() -> Result<()> {
             let archive = storage
                 .connect(archive_dir.as_deref())?
                 .open(store.into_name().storage_prefix(&storage.prefix()?));
-            let report = archive.cleanup_native_archive(apply).await?;
+            let report = archive.cleanup_archive(apply).await?;
             println!(
                 "published={} unreachable={} unresolved={} applied={apply}",
                 report.published, report.unreachable, report.unresolved
@@ -352,7 +357,7 @@ impl Serve {
         let catalog = if replicated {
             connection.open(prefix.clone())
         } else {
-            Database::open_native_catalog(&disk_dir, connection.key)?
+            Database::open_catalog(&disk_dir, connection.key)?
         };
         if !on_demand {
             let mut seen = std::collections::BTreeSet::new();
@@ -368,8 +373,7 @@ impl Serve {
                 let db = if replicated {
                     connection.open(name.storage_prefix(&prefix))
                 } else {
-                    Database::open_native_node(name.replica_directory(&disk_dir), connection.key)
-                        .await?
+                    Database::open_node(name.replica_directory(&disk_dir), connection.key).await?
                 };
                 databases.push(match &self.primary_url {
                     Some(url) => DatabaseConfig::replica(name.as_str(), db, url.clone()),
@@ -514,6 +518,30 @@ impl Connection {
 #[cfg(test)]
 mod cli_tests {
     use super::*;
+
+    #[test]
+    fn local_transfers_select_a_named_database() {
+        for command in ["dump", "import"] {
+            let cli = Cli::try_parse_from([
+                "limebase",
+                command,
+                "notes.db",
+                "--dir",
+                "dev",
+                "--database",
+                "notes",
+            ])
+            .unwrap();
+            let Some(Command::Dump { file, target } | Command::Import { file, target }) =
+                cli.command
+            else {
+                panic!("expected a database transfer")
+            };
+            assert_eq!(file, PathBuf::from("notes.db"));
+            assert_eq!(target.dir.as_deref(), Some(std::path::Path::new("dev")));
+            assert_eq!(target.name().as_str(), "notes");
+        }
+    }
 
     #[test]
     fn sql_limit_flags_override_each_budget() {

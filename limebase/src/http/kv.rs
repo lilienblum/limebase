@@ -165,12 +165,12 @@ async fn item(
                 })?,
         };
         write
-            .set_item_until(&key, body.to_vec(), (expires != 0).then_some(expires))
+            .set_until(&key, body.to_vec(), (expires != 0).then_some(expires))
             .await
             .map_err(|e| unavailable(e.into()))?;
     } else {
         write
-            .remove_item(&key)
+            .remove(&key)
             .await
             .map_err(|e| unavailable(e.into()))?;
     }

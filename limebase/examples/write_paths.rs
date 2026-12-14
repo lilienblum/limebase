@@ -50,9 +50,7 @@ async fn engine_connection(db: &turso::Database) -> Result<Connection> {
 impl Backend {
     async fn open(mode: &str, dir: &Path, key: [u8; 32]) -> Result<Self> {
         if mode == "embedded" {
-            return Ok(Self::Limebase(Arc::new(
-                Database::open_native_local(dir, key).await?,
-            )));
+            return Ok(Self::Limebase(Arc::new(Database::open(dir, key).await?)));
         }
         ensure!(mode == "turso", "unknown mode");
         let path = dir.join("main.db");
@@ -241,7 +239,7 @@ async fn main() -> Result<()> {
         } else {
             dir.to_owned()
         };
-        let db = Database::open_native_local(data, key).await?;
+        let db = Database::open(data, key).await?;
         let mut config = LimebaseConfig::new().with_client_token("shopping-test-only");
         config.set_databases([DatabaseConfig::primary("shop", db.clone())])?;
         let service = Limebase::open(config).await?;

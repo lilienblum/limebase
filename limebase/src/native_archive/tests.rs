@@ -14,18 +14,18 @@ const KEY: [u8; 32] = [0x35; 32];
 async fn archived_reader_reopens_without_storage_and_keeps_its_last_snapshot() -> Result<()> {
     let root = tempfile::tempdir()?;
     let disk = root.path().join("reader");
-    let primary = Database::open_native_local(root.path().join("writer"), KEY).await?;
+    let primary = Database::open(root.path().join("writer"), KEY).await?;
     let archive = Database::new(Arc::new(InMemory::new()), "shop".into(), KEY);
     let created = primary
         .execute("CREATE TABLE ledger(id INTEGER PRIMARY KEY)", ())
         .await?;
-    primary.backup_native(&archive).await?;
+    primary.backup(&archive).await?;
     let replica = archive.open_archive_replica(&disk).await?;
     assert_eq!(replica.snapshot().await?.unwrap().receipt(), Some(created));
     assert_eq!(replica.refresh().await?, Some(created));
     let old = replica.snapshot().await?.unwrap();
     let paid = primary.execute("INSERT INTO ledger VALUES(23)", ()).await?;
-    primary.backup_native(&archive).await?;
+    primary.backup(&archive).await?;
     assert_eq!(replica.refresh().await?, Some(paid));
     assert!(
         old.query("SELECT id FROM ledger", ())
@@ -403,14 +403,14 @@ async fn embedded_archive_binds_the_source_and_restores_exact_receipts_before_in
     let root = tempfile::tempdir()?;
     let archive = Database::new(Arc::new(InMemory::new()), "orders".into(), KEY);
     let directory = root.path().join("primary");
-    let source = Database::open_native_local(&directory, KEY).await?;
+    let source = Database::open(&directory, KEY).await?;
 
     let nested = Database::new_local(
         Arc::new(crate::open_local_store(&directory)?),
         "nested".into(),
         KEY,
     );
-    assert!(source.backup_native(&nested).await.is_err());
+    assert!(source.backup(&nested).await.is_err());
     assert!(!directory.join("nested").exists());
     let schema = source
         .execute("CREATE TABLE orders(id INTEGER PRIMARY KEY, note)", ())
@@ -418,21 +418,22 @@ async fn embedded_archive_binds_the_source_and_restores_exact_receipts_before_in
     let one = source
         .execute("INSERT INTO orders VALUES(1,'only once')", ())
         .await?;
-    assert_eq!(source.backup_native(&archive).await?, Some(one));
-    let stale = archive
-        .restore_native_local(&root.path().join("stale"))
-        .await?;
+    assert_eq!(source.backup(&archive).await?, Some(one));
+    let stale = archive.restore(&root.path().join("stale")).await?;
     let two = source
         .execute("INSERT INTO orders VALUES(2,'second')", ())
         .await?;
     let owner_key = archive.storage_owner_path();
     let binding = archive.store.get(&owner_key).await?.bytes().await?;
     archive.store.delete(&owner_key).await?;
-    assert!(source.backup_native(&archive).await.is_err());
+    assert!(source.backup(&archive).await.is_err());
     archive.store.put(&owner_key, binding.into()).await?;
     drop(source);
-    let source = Database::open_native_local(&directory, KEY).await?;
-    assert_eq!(source.backup_native(&archive).await?, Some(two));
+    let source = Database::open(&directory, KEY).await?;
+    assert_eq!(source.backup(&archive).await?, Some(two));
+    let (revision, bytes) = archive.backup_info().await?.unwrap();
+    assert_eq!(revision, two.revision);
+    assert!(bytes > 0);
     // A copy can still have the correct source identity and a different commit
     // at exactly the same revision. It cannot append to the original archive.
     let fork = stale
@@ -440,19 +441,19 @@ async fn embedded_archive_binds_the_source_and_restores_exact_receipts_before_in
         .await?;
     assert_eq!(fork.revision, two.revision);
     assert_ne!(fork, two);
-    assert!(stale.backup_native(&archive).await.is_err());
+    assert!(stale.backup(&archive).await.is_err());
     let wrong_key = Database::new(archive.store.clone(), "orders".into(), [0; 32]);
     assert!(
         wrong_key
-            .restore_native_local(&root.path().join("wrong-key"))
+            .restore(&root.path().join("wrong-key"))
             .await
             .is_err()
     );
 
-    let foreign = Database::open_native_local(root.path().join("another"), KEY).await?;
+    let foreign = Database::open(root.path().join("another"), KEY).await?;
     foreign.execute("CREATE TABLE unrelated(id)", ()).await?;
-    assert!(foreign.backup_native(&archive).await.is_err());
-    assert!(archive.restore_native_local(&directory).await.is_err());
+    assert!(foreign.backup(&archive).await.is_err());
+    assert!(archive.restore(&directory).await.is_err());
     let owner = archive.read_owner().await?.unwrap();
     let native = NativeArchive::new(&archive, owner);
     let tip = native.tip().await?.unwrap();
@@ -462,11 +463,11 @@ async fn embedded_archive_binds_the_source_and_restores_exact_receipts_before_in
     altered[0] ^= 1;
     archive.store.put(&slot, altered.into()).await?;
     let destination = root.path().join("restored");
-    assert!(archive.restore_native_local(&destination).await.is_err());
+    assert!(archive.restore(&destination).await.is_err());
     assert!(!destination.exists());
     archive.store.put(&slot, saved.into()).await?;
     drop(source);
-    let restored = archive.restore_native_local(&destination).await?;
+    let restored = archive.restore(&destination).await?;
     assert_eq!(restored.committed_head().await?, Some(two));
     for r in [schema, one, two] {
         assert_eq!(restored.receipt_at(r.revision).await?, Some(r));
@@ -479,7 +480,7 @@ async fn embedded_archive_binds_the_source_and_restores_exact_receipts_before_in
     let next = restored
         .execute("INSERT INTO orders VALUES(3,'after restore')", ())
         .await?;
-    assert_eq!(restored.backup_native(&archive).await?, Some(next));
+    assert_eq!(restored.backup(&archive).await?, Some(next));
     Ok(())
 }
 
@@ -487,12 +488,12 @@ async fn embedded_archive_binds_the_source_and_restores_exact_receipts_before_in
 async fn an_empty_embedded_database_has_a_restorable_checkpoint() -> Result<()> {
     let root = tempfile::tempdir()?;
     let archive = Database::new(Arc::new(InMemory::new()), "empty".into(), KEY);
-    let source = Database::open_native_local(root.path().join("primary"), KEY).await?;
+    let source = Database::open(root.path().join("primary"), KEY).await?;
     // A genuinely empty database has a restorable authenticated checkpoint.
-    assert_eq!(source.backup_native(&archive).await?, None);
-    let empty = archive
-        .restore_native_local(&root.path().join("empty"))
-        .await?;
+    assert_eq!(archive.backup_info().await?, None);
+    assert_eq!(source.backup(&archive).await?, None);
+    assert!(matches!(archive.backup_info().await?, Some((0, 1..))));
+    let empty = archive.restore(&root.path().join("empty")).await?;
     assert!(empty.committed_head().await?.is_none());
     drop(empty);
 
@@ -503,12 +504,12 @@ async fn an_empty_embedded_database_has_a_restorable_checkpoint() -> Result<()> 
 async fn inline_tail_confirms_one_object_and_large_tail_requires_verified_external_data()
 -> Result<()> {
     let root = tempfile::tempdir()?;
-    let primary = Database::open_native_local(root.path().join("primary"), KEY).await?;
+    let primary = Database::open(root.path().join("primary"), KEY).await?;
     let objects = Database::new(Arc::new(InMemory::new()), "orders".into(), KEY);
     primary
         .execute("CREATE TABLE docs(id INTEGER PRIMARY KEY, body BLOB)", ())
         .await?;
-    primary.backup_native(&objects).await?;
+    primary.backup(&objects).await?;
     let archive = NativeArchive::new(&objects, objects.read_owner().await?.unwrap());
     let base = archive.tip().await?.unwrap();
     let directory = root.path().join("replica");
@@ -517,7 +518,7 @@ async fn inline_tail_confirms_one_object_and_large_tail_requires_verified_extern
     primary
         .execute("INSERT INTO docs VALUES(1,zeroblob(8192))", ())
         .await?;
-    primary.backup_native(&objects).await?;
+    primary.backup(&objects).await?;
     let small = archive.tip().await?.unwrap();
     assert!(small.manifest.inline_len() > MAX_HEADER);
     assert!(matches!(
@@ -559,7 +560,7 @@ async fn inline_tail_confirms_one_object_and_large_tail_requires_verified_extern
     primary
         .execute("INSERT INTO docs VALUES(2,zeroblob(524288))", ())
         .await?;
-    primary.backup_native(&objects).await?;
+    primary.backup(&objects).await?;
     let large = archive.tip().await?.unwrap();
     assert!(large.manifest.after.is_some() && large.manifest.size > INLINE_LOG as u64);
     let header = archive.confirmation(large.manifest.sequence, true).await?;
@@ -590,24 +591,19 @@ async fn inline_tail_confirms_one_object_and_large_tail_requires_verified_extern
 #[tokio::test]
 async fn import_restores_a_snapshot_into_an_empty_archive() -> Result<()> {
     let root = tempfile::tempdir()?;
-    let source = Database::open_native_local(root.path().join("prod"), KEY).await?;
+    let source = Database::open(root.path().join("prod"), KEY).await?;
     source.execute("CREATE TABLE notes(body TEXT)", ()).await?;
-    source
+    let dumped = source
         .execute("INSERT INTO notes VALUES('kept')", ())
         .await?;
-    let snapshot = root.path().join("snapshot");
-    let dumped = source.dump(&snapshot).await?;
-    assert!(source.dump(&snapshot).await.is_err());
-    assert!(source.dump(&root.path().join("prod/nested")).await.is_err());
-    let readable = Database::open_native_local(&snapshot, KEY).await?;
-    assert_eq!(readable.latest_receipt().await?, Some(dumped));
-
+    drop(source);
+    let snapshot = root.path().join("prod");
     let destination = Database::new(Arc::new(InMemory::new()), "dev".into(), KEY);
     let disk = root.path().join("dev-disk");
     let receipt = crate::cluster::Cluster::import(&destination, None, &disk, &snapshot).await?;
     assert_eq!(receipt, dumped);
 
-    let clone = Database::open_native_local(disk.join("data"), KEY).await?;
+    let clone = Database::open(disk.join("data"), KEY).await?;
     let mut rows = clone.query("SELECT body FROM notes", ()).await?;
     assert_eq!(rows.next().await?.unwrap().get::<String>(0)?, "kept");
     assert_eq!(clone.latest_receipt().await?, Some(receipt));
@@ -625,33 +621,31 @@ async fn an_incomplete_snapshot_does_not_install_or_activate_an_archive() -> Res
     use crate::cluster::Cluster;
 
     let root = tempfile::tempdir()?;
-    let source = Database::open_native_local(root.path().join("source"), KEY).await?;
+    let source = Database::open(root.path().join("source"), KEY).await?;
     source.execute("CREATE TABLE events(v)", ()).await?;
     let archive = Database::new(Arc::new(InMemory::new()), "source".into(), KEY);
-    source.backup_native(&archive).await?;
+    source.backup(&archive).await?;
     let expected = source.execute("INSERT INTO events VALUES(42)", ()).await?;
-    let snapshot = root.path().join("snapshot");
-    assert_eq!(source.dump(&snapshot).await?, expected);
+    drop(source);
+    let snapshot = root.path().join("source");
+    crate::native_snapshot::write_receipt(&snapshot, &KEY, expected)?;
 
     let log = snapshot.join("main.db-log");
     let saved_log = root.path().join("saved-log");
     std::fs::rename(&log, &saved_log)?;
     let destination = Database::new(Arc::new(InMemory::new()), "destination".into(), KEY);
     let disk = root.path().join("disk");
-    let standalone = root.path().join("standalone");
+    let standalone = Database::open(root.path().join("standalone"), KEY).await?;
     let empty = root.path().join("empty");
-    let empty_db = Database::open_native_local(&empty, KEY).await?;
-    let empty_dump = root.path().join("empty-dump");
-    assert!(empty_db.dump(&empty_dump).await.is_err());
-    assert!(!empty_dump.exists());
+    let empty_db = Database::open(&empty, KEY).await?;
     drop(empty_db);
     assert!(
         Cluster::import(&destination, None, &disk, &empty)
             .await
             .is_err()
     );
-    assert!(Database::import(&snapshot, &standalone, KEY).await.is_err());
-    assert!(!standalone.exists());
+    assert!(standalone.import(&snapshot, Some(KEY)).await.is_err());
+    assert_eq!(standalone.latest_receipt().await?, None);
     assert!(
         Cluster::import(&destination, None, &disk, &snapshot)
             .await
@@ -667,10 +661,10 @@ async fn an_incomplete_snapshot_does_not_install_or_activate_an_archive() -> Res
     );
 
     std::fs::remove_file(snapshot.join(".limebase-snapshot"))?;
-    assert_eq!(
-        Database::import(&snapshot, &standalone, KEY).await?,
-        expected
-    );
+    let imported = standalone.import(&snapshot, Some(KEY)).await?;
+    assert_eq!(imported.revision, 1);
+    let mut rows = standalone.query("SELECT v FROM events", ()).await?;
+    assert_eq!(rows.next().await?.unwrap().get::<i64>(0)?, 42);
     Ok(())
 }
 
@@ -678,7 +672,7 @@ async fn an_incomplete_snapshot_does_not_install_or_activate_an_archive() -> Res
 async fn hosted_archive_queries_bound_cold_and_installed_rows() -> Result<()> {
     use crate::sql::{QueryError, QueryLimits, query_archive};
     let root = tempfile::tempdir()?;
-    let primary = Database::open_native_local(root.path().join("primary"), KEY).await?;
+    let primary = Database::open(root.path().join("primary"), KEY).await?;
     let archive = Database::new(Arc::new(InMemory::new()), "limits".into(), KEY).with_query_limits(
         QueryLimits {
             max_result_bytes: 1024,
@@ -688,7 +682,7 @@ async fn hosted_archive_queries_bound_cold_and_installed_rows() -> Result<()> {
     let receipt = primary
         .execute("CREATE TABLE ledger(id INTEGER PRIMARY KEY)", ())
         .await?;
-    assert_eq!(primary.backup_native(&archive).await?, Some(receipt));
+    assert_eq!(primary.backup(&archive).await?, Some(receipt));
     let replica = archive
         .open_archive_replica(root.path().join("reader"))
         .await?;
@@ -709,13 +703,11 @@ async fn hosted_archive_queries_bound_cold_and_installed_rows() -> Result<()> {
         );
         assert_eq!(query_archive(&snapshot, "SELECT 1").await?.rows.len(), 1);
     }
-    let restored = archive
-        .restore_native_local(&root.path().join("replacement"))
-        .await?;
+    let restored = archive.restore(&root.path().join("replacement")).await?;
     assert_eq!(restored.committed_head().await?, Some(receipt));
     let new_head = restored.execute("INSERT INTO ledger VALUES(1)", ()).await?;
-    assert_eq!(restored.backup_native(&archive).await?, Some(new_head));
+    assert_eq!(restored.backup(&archive).await?, Some(new_head));
     primary.execute("INSERT INTO ledger VALUES(2)", ()).await?;
-    assert!(primary.backup_native(&archive).await.is_err());
+    assert!(primary.backup(&archive).await.is_err());
     Ok(())
 }

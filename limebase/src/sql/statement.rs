@@ -145,7 +145,7 @@ pub(super) fn pragma_sets_value(cmd: &Cmd) -> bool {
     )
 }
 
-// SQLite numbers each distinct named parameter once. The lexer skips parameter-like text in literals and comments.
+// Turso numbers each distinct named parameter once. The lexer skips parameter-like text in literals and comments.
 pub(super) fn slots(sql: &str) -> Result<Vec<Option<String>>> {
     let mut slots = Vec::new();
     for token in Lexer::new(sql.as_bytes()) {
@@ -198,7 +198,7 @@ pub(super) fn parameters(
             let Some(name) = name.as_deref() else {
                 continue;
             };
-            // A bare Hrana name can bind several SQLite slots. An explicit prefix
+            // A bare Hrana name can bind several parameter slots. An explicit prefix
             // overrides that fallback only for the matching slot.
             let key = if bindings.contains_key(name) {
                 Some(name)

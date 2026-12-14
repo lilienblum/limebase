@@ -99,7 +99,7 @@ pub struct Kv {
 impl Kv {
     /// Open a dedicated KV directory, creating the store if necessary.
     pub async fn open(directory: impl AsRef<Path>, key: [u8; 32]) -> crate::Result<Self> {
-        let database = Database::open_native_local(directory, key).await?;
+        let database = Database::open(directory, key).await?;
         let kv = Self::new(database, Arc::default());
         let tx = kv.begin_read().await?;
         if tx.receipt().revision != 1 {
@@ -113,32 +113,34 @@ impl Kv {
         Self { database, writer }
     }
 
+    /// Back up the store, including absolute expirations, to a native archive.
+    /// The archive must use the same encryption key as the store.
+    #[cfg(feature = "cluster")]
+    pub async fn backup(&self, archive: &Database) -> anyhow::Result<Option<crate::Receipt>> {
+        self.database.backup(archive).await
+    }
+
     /// Fetch a live value. Missing and expired keys return `None`.
-    pub async fn get_item(&self, key: &str) -> crate::Result<Option<Vec<u8>>> {
+    pub async fn get(&self, key: &str) -> crate::Result<Option<Vec<u8>>> {
         self.snapshot().await?.read_and_finish(key).await
     }
 
     /// Fetch a value, evaluating its expiry at the supplied Unix time in milliseconds.
-    pub async fn get_item_at(&self, key: &str, now_ms: i64) -> crate::Result<Option<Vec<u8>>> {
+    pub async fn get_at(&self, key: &str, now_ms: i64) -> crate::Result<Option<Vec<u8>>> {
         self.snapshot_at(now_ms).await?.read_and_finish(key).await
     }
 
     /// Durably replace a value and its optional TTL. Omitting the TTL clears any previous expiry.
-    pub async fn set_item(
-        &self,
-        key: &str,
-        value: Vec<u8>,
-        ttl: Option<Duration>,
-    ) -> crate::Result<()> {
+    pub async fn set(&self, key: &str, value: Vec<u8>, ttl: Option<Duration>) -> crate::Result<()> {
         let mut write = self.begin_write().await?;
-        write.set_item(key, value, ttl).await?;
+        write.set(key, value, ttl).await?;
         write.commit().await
     }
 
     /// Durably delete a key, returning whether it held a live value.
-    pub async fn remove_item(&self, key: &str) -> crate::Result<bool> {
+    pub async fn remove(&self, key: &str) -> crate::Result<bool> {
         let mut write = self.begin_write().await?;
-        let deleted = write.remove_item(key).await?;
+        let deleted = write.remove(key).await?;
         write.commit().await?;
         Ok(deleted)
     }
@@ -209,7 +211,7 @@ pub struct KvWrite {
 
 impl KvSnapshot {
     async fn read_and_finish(self, key: &str) -> crate::Result<Option<Vec<u8>>> {
-        let value = self.get_item(key).await?;
+        let value = self.get(key).await?;
         self.finish().await?;
         Ok(value)
     }
@@ -220,7 +222,7 @@ impl KvSnapshot {
     }
 
     /// Fetch the live bytes at this snapshot’s expiration cutoff.
-    pub async fn get_item(&self, key: &str) -> crate::Result<Option<Vec<u8>>> {
+    pub async fn get(&self, key: &str) -> crate::Result<Option<Vec<u8>>> {
         Ok(read(&self.tx, key, true, self.now_ms)
             .await?
             .and_then(|v| v.value))
@@ -290,7 +292,7 @@ impl KvEntries<'_> {
 
 impl KvWrite {
     /// Replace both the value and TTL. Positive fractional milliseconds round up.
-    pub async fn set_item(
+    pub async fn set(
         &mut self,
         key: &str,
         value: Vec<u8>,
@@ -308,11 +310,11 @@ impl KvWrite {
                     })
             })
             .transpose()?;
-        self.set_item_until(key, value, expires).await
+        self.set_until(key, value, expires).await
     }
 
     /// Insert or overwrite a value. Expiration is an absolute Unix timestamp in milliseconds.
-    pub async fn set_item_until(
+    pub async fn set_until(
         &mut self,
         key: &str,
         value: Vec<u8>,
@@ -334,7 +336,7 @@ impl KvWrite {
     }
 
     /// Delete a key, returning whether it was live at the given Unix time.
-    pub async fn remove_item(&mut self, key: &str) -> crate::Result<bool> {
+    pub async fn remove(&mut self, key: &str) -> crate::Result<bool> {
         if !self.initialized {
             return Ok(false);
         }
@@ -364,6 +366,39 @@ impl KvWrite {
             self.tx.execute("DELETE FROM kv WHERE rowid IN (SELECT rowid FROM kv WHERE expires>0 AND expires<=? ORDER BY expires LIMIT 16)", [self.now_ms]).await?;
             self.tx.commit().await?;
         }
+        Ok(())
+    }
+}
+
+#[cfg(all(test, feature = "cluster"))]
+mod tests {
+    use super::*;
+    use object_store::memory::InMemory;
+
+    #[tokio::test]
+    async fn native_kv_backup_preserves_values_and_absolute_expirations() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let key = crate::tests::test_key();
+        let kv = Kv::open(root.path().join("source"), key).await?;
+        let archive = Database::new(Arc::new(InMemory::new()), "archive".into(), key);
+        let mut write = kv.begin_write_at(1_000).await?;
+        write
+            .set("temporary", vec![0, 255], Some(Duration::from_millis(20)))
+            .await?;
+        write.set("permanent", vec![42], None).await?;
+        write.commit().await?;
+        let receipt = kv.backup(&archive).await?;
+        assert_eq!(receipt.unwrap().revision, 1);
+        kv.remove("permanent").await?;
+
+        let path = root.path().join("restored");
+        let restored = archive.restore(&path).await?;
+        assert_eq!(restored.latest_receipt().await?, receipt);
+        drop(restored);
+        let copy = Kv::open(&path, key).await?;
+        assert_eq!(copy.get_at("temporary", 1_019).await?, Some(vec![0, 255]));
+        assert_eq!(copy.get_at("temporary", 1_020).await?, None);
+        assert_eq!(copy.get("permanent").await?, Some(vec![42]));
         Ok(())
     }
 }

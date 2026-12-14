@@ -92,7 +92,7 @@ pub(super) async fn run_fixed(
     loop {
         requests.requested.borrow_and_update();
         changes.borrow_and_update();
-        match db.backup_native(&state.archive).await {
+        match db.backup(&state.archive).await {
             Ok(receipt) => requests.confirm(&state, receipt.map_or(0, |r| r.revision)),
             Err(err) => {
                 requests.failed(&err);

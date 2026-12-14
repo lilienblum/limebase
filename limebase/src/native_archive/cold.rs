@@ -137,7 +137,7 @@ mod tests {
     -> Result<()> {
         let root = tempfile::tempdir()?;
         let key = [0x32; 32];
-        let primary = Database::open_native_local(root.path(), key).await?;
+        let primary = Database::open(root.path(), key).await?;
         primary
             .execute(
                 "CREATE TABLE orders(id INTEGER PRIMARY KEY, code INTEGER)",
@@ -162,7 +162,7 @@ mod tests {
                 .await?;
         }
         let objects = Database::new(Arc::new(InMemory::new()), "shop".into(), key);
-        primary.backup_native(&objects).await?;
+        primary.backup(&objects).await?;
         let archive = NativeArchive::new(&objects, objects.read_owner().await?.unwrap());
         let base = archive.tip().await?.unwrap();
         assert!(base.manifest.size >= 2 * super::super::PART_SIZE as u64);
@@ -181,7 +181,7 @@ mod tests {
         let stored = primary
             .execute("INSERT INTO orders VALUES(2,701,10)", ())
             .await?;
-        primary.backup_native(&objects).await?;
+        primary.backup(&objects).await?;
         let tail = archive.tip().await?.unwrap();
         assert!(tail.manifest.after.is_some());
         let unavailable = archive.part(base.manifest.sequence, &base.manifest.digest, 1);
@@ -263,11 +263,11 @@ mod tests {
         use std::time::Duration;
         let root = tempfile::tempdir()?;
         let key = [0x55; 32];
-        let writer = Database::open_native_local(root.path().join("primary"), key).await?;
+        let writer = Database::open(root.path().join("primary"), key).await?;
         let objects = Database::new(Arc::new(InMemory::new()), "shop".into(), key);
         let database = root.path().join("replica");
         let receipt = writer.execute("CREATE TABLE orders(n INTEGER)", ()).await?;
-        writer.backup_native(&objects).await?;
+        writer.backup(&objects).await?;
         let replica = objects.open_archive_replica(&database).await?;
         assert_eq!(replica.snapshot().await?.unwrap().receipt(), Some(receipt));
         assert!(!database.join("current").exists());
@@ -306,14 +306,14 @@ mod tests {
         use std::time::Duration;
         let root = tempfile::tempdir()?;
         let key = [19; 32];
-        let writer = Database::open_native_local(root.path().join("primary"), key).await?;
+        let writer = Database::open(root.path().join("primary"), key).await?;
         let storage: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
         let objects = Database::new(storage.clone(), "orders".into(), key);
         writer
             .execute("CREATE TABLE orders(id INTEGER PRIMARY KEY)", ())
             .await?;
         let receipt = writer.execute("INSERT INTO orders VALUES(13)", ()).await?;
-        writer.backup_native(&objects).await?;
+        writer.backup(&objects).await?;
         let slow = Database::new(
             Arc::new(ThrottledStore::new(
                 storage,
@@ -368,14 +368,15 @@ mod tests {
     async fn read_with_one_storage_connection() -> Result<()> {
         use object_store::limit::LimitStore;
         let root = tempfile::tempdir()?;
-        let writer = Database::open_native_local(root.path().join("writer"), [12; 32]).await?;
+        let key = crate::tests::test_key();
+        let writer = Database::open(root.path().join("writer"), key).await?;
         writer.execute("CREATE TABLE photos(data BLOB)", ()).await?;
         writer
             .execute("INSERT INTO photos VALUES(zeroblob(1048576))", ())
             .await?;
         let store = Arc::new(LimitStore::new(InMemory::new(), 1));
-        let archive = Database::new(store.clone(), "photos".into(), [12; 32]);
-        writer.backup_native(&archive).await?;
+        let archive = Database::new(store.clone(), "photos".into(), key);
+        writer.backup(&archive).await?;
         let reader = archive
             .open_archive_replica(root.path().join("reader"))
             .await?;

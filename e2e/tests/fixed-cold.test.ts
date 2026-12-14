@@ -3,7 +3,6 @@ import { rename, rm } from "node:fs/promises";
 import { join, dirname } from "node:path";
 
 import { describe, onTestFinished, test } from "bun:test";
-import { Database as SQLite } from "bun:sqlite";
 
 import { execute, nodeAddresses } from "../helpers/cluster-scenarios";
 import {
@@ -27,33 +26,28 @@ describe("Cold replica reads", () => {
     () =>
       withArchive(async (env, archive) => {
         const { root } = await workspace("archive-import-retry", null);
-        const sqlite = join(root, "source.sqlite");
-        const replacementSqlite = join(root, "replacement.sqlite");
-        const snapshot = join(root, "snapshot");
-        const replacementSnapshot = join(root, "replacement-snapshot");
-        const standalone = join(root, "local");
-        {
-          using db = new SQLite(sqlite, { create: true });
-          db.exec(
-            "PRAGMA journal_mode=WAL; CREATE TABLE events(v); INSERT INTO events VALUES (42)",
-          );
-        }
-        {
-          using db = new SQLite(replacementSqlite, { create: true });
-          db.exec("CREATE TABLE events(v); INSERT INTO events VALUES (99)");
-        }
         const cli = (...args: string[]) =>
           Bun.$`${binary} ${args}`
             .env({ ...env, LIMEBASE_ENCRYPTION_KEY: encryptionKey })
             .quiet();
-        await cli("import", sqlite, "--dir", standalone);
-        await cli("dump", snapshot, "--dir", standalone);
-        await cli("query", "UPDATE events SET v=99", "--dir", standalone);
-        await cli("dump", replacementSnapshot, "--dir", standalone);
+        const fixture = async (name: string, value: number) => {
+          const node = join(root, name);
+          const file = join(root, name + ".db");
+          await cli(
+            "query",
+            `CREATE TABLE events AS SELECT ${value} AS v`,
+            "--dir",
+            node,
+          );
+          await cli("dump", file, "--dir", node);
+          return { file, data: join(node, "sql", "main", "data") };
+        };
+        const original = await fixture("original", 42);
+        const changed = await fixture("changed", 99);
 
         for (const [prefix, source, replacement] of [
-          ["sqlite", sqlite, replacementSqlite],
-          ["native", snapshot, replacementSnapshot],
+          ["turso", original.file, changed.file],
+          ["native", original.data, changed.data],
         ] as const) {
           const disk = join(root, prefix);
           const args = [
@@ -71,8 +65,20 @@ describe("Cold replica reads", () => {
           assert.notEqual((await cli(...args).nothrow()).exitCode, 0);
           assert(archive.access.deniedPrefixRequests > denied);
           archive.access.blockedPrefix = "";
-          const original = source + ".original";
-          await rename(source, original);
+          if (prefix === "turso") {
+            // A new sidecar changes the source even if the main file is unchanged.
+            const wal = source + "-wal";
+            await Bun.write(wal, "changed");
+            const mismatch = await cli(...args).nothrow();
+            assert.notEqual(mismatch.exitCode, 0);
+            assert.match(
+              mismatch.stderr.toString(),
+              /archive import source has changed/,
+            );
+            await rm(wal);
+          }
+          const saved = source + ".original";
+          await rename(source, saved);
           await rename(replacement, source);
           const published = archive.totals.confirmationPuts;
           const mismatch = await cli(...args).nothrow();
@@ -83,7 +89,7 @@ describe("Cold replica reads", () => {
           );
           assert.equal(archive.totals.confirmationPuts, published);
           await rename(source, replacement);
-          await rename(original, source);
+          await rename(saved, source);
           assert.match((await cli(...args)).stderr.toString(), /at revision 1/);
           const result = await cli(
             "query",
@@ -93,41 +99,6 @@ describe("Cold replica reads", () => {
             prefix,
           );
           assert.deepEqual(result.json().rows, [[42]]);
-        }
-
-        const walSource = join(root, "with-wal.sqlite");
-        {
-          using db = new SQLite(walSource, { create: true });
-          db.exec(`
-            PRAGMA journal_mode=WAL;
-            PRAGMA wal_autocheckpoint=0;
-            CREATE TABLE events(v);
-            INSERT INTO events VALUES (42);
-          `);
-          const main = await Bun.file(walSource).bytes();
-          const args = [
-            "import",
-            walSource,
-            "--bucket",
-            "--storage-prefix",
-            "wal",
-            "--dir",
-            join(root, "wal"),
-          ];
-          const denied = archive.access.deniedPrefixRequests;
-          archive.access.blockedPrefix =
-            "wal/sql/main/archive/native-v1/through/";
-          assert.notEqual((await cli(...args).nothrow()).exitCode, 0);
-          assert(archive.access.deniedPrefixRequests > denied);
-          archive.access.blockedPrefix = "";
-          db.exec("UPDATE events SET v=99");
-          assert.deepEqual(await Bun.file(walSource).bytes(), main);
-          const mismatch = await cli(...args).nothrow();
-          assert.notEqual(mismatch.exitCode, 0);
-          assert.match(
-            mismatch.stderr.toString(),
-            /archive import source has changed/,
-          );
         }
       }),
     90_000,

@@ -18,6 +18,14 @@ use reqwest::Client;
 use serde_json::{Value, json};
 use tokio::{net::TcpListener, sync::mpsc};
 
+fn test_key() -> [u8; 32] {
+    let parts = [
+        uuid::Uuid::new_v4().into_bytes(),
+        uuid::Uuid::new_v4().into_bytes(),
+    ];
+    parts.as_flattened().try_into().unwrap()
+}
+
 fn database(store: &Arc<InMemory>, prefix: &str) -> Database {
     Database::new(store.clone(), Path::from(prefix), [42; 32])
 }
@@ -59,8 +67,9 @@ async fn on_demand_native_databases_are_isolated_and_reopen() -> anyhow::Result<
     }
 
     let disk = tempfile::tempdir()?;
+    let key = test_key();
     for restart in [false, true] {
-        let catalog = Database::open_native_catalog(disk.path(), [42; 32])?;
+        let catalog = Database::open_catalog(disk.path(), key)?;
         let config = LimebaseConfig::new().with_client_token("client");
         let mut router = Limebase::on_demand_router(config, catalog).await?;
         let response = TowerService::call(
@@ -108,12 +117,8 @@ async fn native_foreign_key_inspection_keeps_the_transaction_enforcing_constrain
     use tower_service::Service as TowerService;
 
     let disk = tempfile::tempdir()?;
-    let key_parts = [
-        uuid::Uuid::new_v4().into_bytes(),
-        uuid::Uuid::new_v4().into_bytes(),
-    ];
-    let key = key_parts.as_flattened().try_into()?;
-    let db = Database::open_native_local(disk.path(), key).await?;
+    let key = test_key();
+    let db = Database::open(disk.path(), key).await?;
     let mut config = LimebaseConfig::new().with_client_token("client");
     config.set_databases([DatabaseConfig::primary("main", db.clone())])?;
     let service = Limebase::open(config).await?;
@@ -786,12 +791,8 @@ async fn check_upsert_rowids(endpoint: &str) -> anyhow::Result<()> {
         ("COMMIT", 0, None),
     ];
     let disk = tempfile::tempdir()?;
-    let key_parts = [
-        uuid::Uuid::new_v4().into_bytes(),
-        uuid::Uuid::new_v4().into_bytes(),
-    ];
-    let key = key_parts.as_flattened().try_into()?;
-    let db = Database::open_native_local(disk.path(), key).await?;
+    let key = test_key();
+    let db = Database::open(disk.path(), key).await?;
     let mut config = LimebaseConfig::new().with_client_token("client");
     config.set_databases([DatabaseConfig::primary("notes", db)])?;
     let mut router = Limebase::open(config).await?.router();

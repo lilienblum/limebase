@@ -244,9 +244,7 @@ impl ArchiveReplica {
     /// requires a successful refresh and reads only local files. Fence the
     /// previous writer before calling this method. Newer unreplicated commits
     /// will be absent, and a divergent archive will reject subsequent backups.
-    pub async fn restore_native_local(&self, destination: &Path) -> Result<Database> {
-        self.receiver
-            .restore_native_local(&self.archive, destination)
-            .await
+    pub async fn restore(&self, destination: &Path) -> Result<Database> {
+        self.receiver.restore(&self.archive, destination).await
     }
 }
