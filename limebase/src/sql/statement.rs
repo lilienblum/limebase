@@ -4,13 +4,9 @@ use std::collections::HashMap;
 
 use anyhow::{Result, anyhow, bail, ensure};
 use libsql_hrana::proto as p;
+use turso::core::ast::{Cmd, Expr, Literal, PragmaBody, Stmt};
 use turso::{Value, params::Params};
-use turso_parser::{
-    ast::{Cmd, Expr, Literal, PragmaBody, Stmt},
-    lexer::Lexer,
-    parser::Parser,
-    token::TokenType,
-};
+use turso_parser::{lexer::Lexer, parser::Parser, token::TokenType};
 
 use super::Access;
 use crate::Transaction;
@@ -99,7 +95,7 @@ pub(super) fn foreign_keys_assignment(cmd: &Cmd) -> Result<Option<bool>> {
         return Ok(None);
     }
     ensure!(
-        name.db_name
+        name.namespace
             .as_ref()
             .is_none_or(|db| db.as_str().eq_ignore_ascii_case("main")),
         "unknown database for PRAGMA foreign_keys"

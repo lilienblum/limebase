@@ -11,10 +11,8 @@ use std::sync::{
 };
 use tokio::sync::{RwLock, Semaphore};
 use turso::core::OpenFlags;
-use turso_parser::{
-    ast::{PragmaBody, Stmt},
-    parser::Parser,
-};
+use turso::core::ast::{PragmaBody, Stmt};
+use turso_parser::parser::Parser;
 
 use crate::{Database, Error, History, Receipt, Result, Transaction, image::WorkingImage};
 

@@ -8,7 +8,7 @@ use anyhow::{Result, anyhow, bail, ensure};
 use libsql_hrana::proto as p;
 pub use libsql_hrana::proto;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
-use turso_parser::ast::{Cmd, Stmt, TransactionType};
+use turso::core::ast::{Cmd, Stmt, TransactionType};
 
 pub mod hrana;
 mod limits;
@@ -550,7 +550,7 @@ impl Session {
         let bind = || parameters(&sql, &cmd, &stmt.args, &stmt.named_args);
         let params = bind()?;
         match &cmd {
-            Cmd::Stmt(Stmt::Begin { typ, name }) => {
+            Cmd::Stmt(Stmt::Begin { typ, name, .. }) => {
                 ensure!(self.autocommit(), "transaction already open");
                 let access = match typ {
                     // libSQL sends BEGIN TRANSACTION READONLY for a read transaction.
@@ -749,7 +749,7 @@ fn statement_error(mut err: &turso::Error) -> &turso::Error {
     err
 }
 
-/// Turso 0.8.4 exposes its row conflict through the generic SQL error variant.
+/// Turso exposes its row conflict through the generic SQL error variant.
 pub(crate) fn is_write_conflict(error: &turso::Error) -> bool {
     match statement_error(error) {
         turso::Error::Busy(_) | turso::Error::BusySnapshot(_) => true,

@@ -3,10 +3,8 @@
 use crate::sql::{Budget, Engine, QueryError, Session};
 use anyhow::{Result, bail, ensure};
 use libsql_hrana::proto as p;
-use turso_parser::{
-    ast::{Cmd, Stmt, TransactionType},
-    parser::Parser,
-};
+use turso::core::ast::{Cmd, Stmt, TransactionType};
+use turso_parser::parser::Parser;
 
 pub(super) const MAX_BATCH_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 

@@ -257,55 +257,61 @@ impl Database {
                 "native database is missing its checkpoint".into(),
             ));
         }
-        let engine = Builder::new_local(
-            path.to_str()
-                .ok_or_else(|| Error::Invalid("invalid native database path".into()))?,
-        )
-        .experimental_encryption(true)
-        .with_encryption(EncryptionOpts {
-            cipher: "aes256gcm".into(),
-            hexkey: hex::encode(key),
-        })
-        .build()
-        .await?;
+        let filename = path
+            .to_str()
+            .ok_or_else(|| Error::Invalid("invalid native database path".into()))?;
+        let builder = || {
+            Builder::new_local(filename)
+                .experimental_encryption(true)
+                .with_encryption(EncryptionOpts {
+                    cipher: "aes256gcm".into(),
+                    hexkey: hex::encode(key),
+                })
+        };
+        // Opening for replication converts the file to MVCC. Validate existing
+        // files first so rejecting a foreign database leaves its journal mode intact.
+        const APPLICATION_ID: i64 = 0x4c696d65;
+        let initialize = if path.try_exists()? {
+            let engine = builder().build().await?;
+            let flush = connect_native_sql(&engine).await?;
+            let application_id: i64 = flush
+                .query("PRAGMA application_id", ())
+                .await?
+                .next()
+                .await?
+                .ok_or_else(|| Error::Invalid("missing native application ID".into()))?
+                .get(0)?;
+            let initialize = application_id != APPLICATION_ID;
+            if initialize {
+                let mut schema = flush
+                    .query("SELECT name FROM main.sqlite_schema", ())
+                    .await?;
+                let mut has_metadata = false;
+                let mut has_user_schema = false;
+                while let Some(row) = schema.next().await? {
+                    if row.get::<String>(0)? == "__turso_internal_mvcc_meta" {
+                        has_metadata = true;
+                    } else {
+                        has_user_schema = true;
+                    }
+                }
+                drop(schema);
+                if application_id != 0
+                    || has_user_schema
+                    || directory.join(".limebase-native-source").try_exists()?
+                    || (has_metadata && flush.latest_mvcc_commit_receipt()?.is_some())
+                {
+                    return Err(Error::Invalid("unrecognized native database file".into()));
+                }
+            }
+            initialize
+        } else {
+            true
+        };
+        let engine = turso::local::open_for_replication(builder()).await?;
         let flush = connect_native_sql(&engine).await?;
         pragma(&flush, "PRAGMA fullfsync=1").await?;
         pragma(&flush, "PRAGMA synchronous=FULL").await?;
-        // A fresh, empty database also needs a real native checkpoint generation
-        // for an explicit backup taken before the first application transaction.
-        // The application ID identifies this file format on recovery.
-        const APPLICATION_ID: i64 = 0x4c696d65;
-        let application_id: i64 = flush
-            .query("PRAGMA application_id", ())
-            .await?
-            .next()
-            .await?
-            .ok_or_else(|| Error::Invalid("missing native application ID".into()))?
-            .get(0)?;
-        let initialize = application_id != APPLICATION_ID;
-        if initialize {
-            let mut schema = flush
-                .query("SELECT name FROM main.sqlite_schema", ())
-                .await?;
-            let mut has_metadata = false;
-            let mut has_user_schema = false;
-            while let Some(row) = schema.next().await? {
-                if row.get::<String>(0)? == "__turso_internal_mvcc_meta" {
-                    has_metadata = true;
-                } else {
-                    has_user_schema = true;
-                }
-            }
-            drop(schema);
-            if application_id != 0
-                || has_user_schema
-                || directory.join(".limebase-native-source").try_exists()?
-                || (has_metadata && flush.latest_mvcc_commit_receipt()?.is_some())
-            {
-                return Err(Error::Invalid("unrecognized native database file".into()));
-            }
-        }
-        pragma(&flush, "PRAGMA journal_mode=mvcc").await?;
         pragma(&flush, "PRAGMA mvcc_checkpoint_threshold=-1").await?;
         if initialize {
             pragma(&flush, &format!("PRAGMA application_id={APPLICATION_ID}")).await?;

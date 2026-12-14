@@ -147,16 +147,17 @@ pub(in crate::native_archive) async fn open_with_main(
         log: Arc::new(Prefix { file: log, len }),
         private: MemoryIO::new(),
     });
-    let db = turso::Builder::new_local(&name)
-        .experimental_encryption(true)
-        .with_encryption(turso::EncryptionOpts {
-            cipher: "aes256gcm".into(),
-            hexkey: hex::encode(key),
-        })
-        .with_io_impl(io)
-        .build()
-        .await
-        .context("opening replica generation")?;
+    let db = turso::local::open_for_replication(
+        turso::Builder::new_local(&name)
+            .experimental_encryption(true)
+            .with_encryption(turso::EncryptionOpts {
+                cipher: "aes256gcm".into(),
+                hexkey: hex::encode(key),
+            })
+            .with_io_impl(io),
+    )
+    .await
+    .context("opening replica generation")?;
     tip.verify_position(&db.connect()?)?;
     Ok(db)
 }
