@@ -77,7 +77,7 @@ mod tests {
         let store = Arc::new(InMemory::new());
         let key = crate::tests::test_key();
         let db = Database::new(store.clone(), "backup".into(), key);
-        let writer = Database::open_local(tmp.path().join("writer"), key).await?;
+        let writer = Database::open(tmp.path().join("writer"), key).await?;
         let first = writer
             .execute("CREATE TABLE orders(id INTEGER PRIMARY KEY)", ())
             .await?;
@@ -97,7 +97,7 @@ mod tests {
             assert!(store.head(&pending).await.is_ok());
             assert_eq!(store.head(&loser).await.is_ok(), !apply);
         }
-        let recovered = db.restore_local(&tmp.path().join("recovered")).await?;
+        let recovered = db.restore(&tmp.path().join("recovered")).await?;
         assert_eq!(recovered.receipt_at(1).await?, Some(first));
         Ok(())
     }

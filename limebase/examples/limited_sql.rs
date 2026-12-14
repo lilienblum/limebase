@@ -30,7 +30,7 @@ impl ResultRows for Count {
 async fn main() -> anyhow::Result<()> {
     let directory = tempfile::tempdir()?;
     let key = [Uuid::new_v4().into_bytes(), Uuid::new_v4().into_bytes()];
-    let db = Database::open_local(directory.path(), key.as_flattened().try_into()?).await?;
+    let db = Database::open(directory.path(), key.as_flattened().try_into()?).await?;
     let engine = Engine::new(db.with_query_limits(QueryLimits {
         max_value_bytes: 512,
         max_result_bytes: 1024,

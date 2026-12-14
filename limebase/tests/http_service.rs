@@ -118,7 +118,7 @@ async fn native_foreign_key_inspection_keeps_the_transaction_enforcing_constrain
 
     let disk = tempfile::tempdir()?;
     let key = test_key();
-    let db = Database::open_local(disk.path(), key).await?;
+    let db = Database::open(disk.path(), key).await?;
     let mut config = LimebaseConfig::new().with_client_token("client");
     config.set_databases([DatabaseConfig::primary("main", db.clone())])?;
     let service = Limebase::open(config).await?;
@@ -792,7 +792,7 @@ async fn check_upsert_rowids(endpoint: &str) -> anyhow::Result<()> {
     ];
     let disk = tempfile::tempdir()?;
     let key = test_key();
-    let db = Database::open_local(disk.path(), key).await?;
+    let db = Database::open(disk.path(), key).await?;
     let mut config = LimebaseConfig::new().with_client_token("client");
     config.set_databases([DatabaseConfig::primary("notes", db)])?;
     let mut router = Limebase::open(config).await?.router();

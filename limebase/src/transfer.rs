@@ -99,7 +99,7 @@ impl Database {
             {
                 return Err(Error::Invalid("database is missing its commit log".into()));
             }
-            let db = Self::open_local(source, key).await?;
+            let db = Self::open(source, key).await?;
             snapshot = db.open_with_cache(Some(&Default::default()), false).await?;
             #[cfg(feature = "cluster")]
             if let Some(expected) = crate::native_snapshot::read_receipt(source, &key)?
@@ -573,7 +573,7 @@ mod tests {
         }
 
         let key = test_key();
-        let dest = Database::open_local(root.path().join("dest"), key).await?;
+        let dest = Database::open(root.path().join("dest"), key).await?;
         let receipt = dest.import(&source, None).await?;
         assert_eq!(receipt.revision, 1);
 
@@ -648,7 +648,7 @@ mod tests {
             conn.execute("DELETE FROM notes WHERE id=2", ()).await?;
             drain(&conn, "PRAGMA wal_checkpoint(TRUNCATE)").await?;
         }
-        let primary = Database::open_local(root.path().join("primary"), test_key()).await?;
+        let primary = Database::open(root.path().join("primary"), test_key()).await?;
         assert!(primary.import(&source_file, None).await.is_err());
         assert!(
             primary
@@ -677,11 +677,11 @@ mod tests {
         drop(reader);
         let key = test_key();
         let dest_path = root.path().join("dest");
-        let dest = Database::open_local(&dest_path, key).await?;
+        let dest = Database::open(&dest_path, key).await?;
         dest.execute("CREATE TABLE old(x)", ()).await?;
         let imported = dest.import(&plain, None).await?;
         drop(dest);
-        let dest = Database::open_local(&dest_path, key).await?;
+        let dest = Database::open(&dest_path, key).await?;
         assert_eq!(dest.begin().await?.parent, Some(imported));
         dest.execute("INSERT INTO notes(body) VALUES(x'33')", ())
             .await?;
@@ -707,8 +707,8 @@ mod tests {
         let key = test_key();
         let src_key = test_key();
         let archive = Database::new(Arc::new(InMemory::new()), "archive".into(), key);
-        let dest = Database::open_local(root.path().join("dest"), key).await?;
-        let src = Database::open_local(root.path().join("src"), src_key).await?;
+        let dest = Database::open(root.path().join("dest"), key).await?;
+        let src = Database::open(root.path().join("src"), src_key).await?;
         for db in [&src, &dest] {
             db.execute(
                 "CREATE TABLE items(id INTEGER PRIMARY KEY AUTOINCREMENT, value)",
@@ -730,7 +730,7 @@ mod tests {
         let next = dest.import(&root.path().join("src"), Some(src_key)).await?;
         assert_eq!(next.revision, prev.revision + 1);
         assert_eq!(dest.backup(&archive).await?, Some(next));
-        let restored = archive.restore_local(&root.path().join("restored")).await?;
+        let restored = archive.restore(&root.path().join("restored")).await?;
         assert_eq!(restored.latest_receipt().await?, Some(next));
         let tx = restored.begin().await?;
         assert_eq!(
@@ -756,13 +756,13 @@ mod tests {
             4
         );
         drop(tx);
-        let empty = Database::open_local(root.path().join("empty"), test_key()).await?;
+        let empty = Database::open(root.path().join("empty"), test_key()).await?;
         let dump = root.path().join("reset.db");
         empty.dump(&dump).await?;
         let reset = dest.import(&dump, None).await?;
         assert_eq!(reset.revision, next.revision + 1);
         assert_eq!(dest.backup(&archive).await?, Some(reset));
-        let reset_db = archive.restore_local(&root.path().join("reset")).await?;
+        let reset_db = archive.restore(&root.path().join("reset")).await?;
         assert_eq!(reset_db.latest_receipt().await?, Some(reset));
         let tx = reset_db.begin().await?;
         assert!(catalog(&tx.connection).await?.0.is_empty());
@@ -772,7 +772,7 @@ mod tests {
     #[tokio::test]
     async fn rejects_orphan_logs_and_incomplete_sources_before_replacement() -> anyhow::Result<()> {
         let root = tempfile::tempdir()?;
-        let db = Database::open_local(root.path().join("dest"), test_key()).await?;
+        let db = Database::open(root.path().join("dest"), test_key()).await?;
         let before = db.execute("CREATE TABLE keep(n)", ()).await?;
         let file = root.path().join("file.db");
         std::fs::write(root.path().join("file.db-wal"), "old")?;
@@ -781,7 +781,7 @@ mod tests {
 
         let key = test_key();
         let dir = root.path().join("source");
-        let src = Database::open_local(&dir, key).await?;
+        let src = Database::open(&dir, key).await?;
         src.execute("CREATE TABLE other(n)", ()).await?;
         drop(src);
         std::fs::remove_file(dir.join("main.db-log"))?;
@@ -794,15 +794,15 @@ mod tests {
     #[tokio::test]
     async fn empty_replacement_clears_user_state() -> anyhow::Result<()> {
         let root = tempfile::tempdir()?;
-        let empty = Database::open_local(root.path().join("empty"), test_key()).await?;
+        let empty = Database::open(root.path().join("empty"), test_key()).await?;
         let file = root.path().join("empty.db");
         assert_eq!(empty.dump(&file).await?, None);
-        let dest = Database::open_local(root.path().join("dest"), test_key()).await?;
+        let dest = Database::open(root.path().join("dest"), test_key()).await?;
         dest.execute("CREATE TABLE obsolete(n)", ()).await?;
         dest.import(&file, None).await?;
         let key = test_key();
         let empty_dir = root.path().join("empty-encrypted");
-        drop(Database::open_local(&empty_dir, key).await?);
+        drop(Database::open(&empty_dir, key).await?);
         dest.import(&empty_dir, Some(key)).await?;
         let tx = dest.begin().await?;
         assert!(catalog(&tx.connection).await?.0.is_empty());
@@ -813,14 +813,14 @@ mod tests {
     async fn failed_replacement_rolls_back_schema() -> anyhow::Result<()> {
         let root = tempfile::tempdir()?;
         let key = test_key();
-        let src = Database::open_local(root.path().join("src"), key).await?;
+        let src = Database::open(root.path().join("src"), key).await?;
         // The watermark check runs after the old tables have been dropped.
         src.execute(
             "CREATE TABLE \"bad.name\"(id INTEGER PRIMARY KEY AUTOINCREMENT)",
             (),
         )
         .await?;
-        let dest = Database::open_local(root.path().join("dest"), test_key()).await?;
+        let dest = Database::open(root.path().join("dest"), test_key()).await?;
         dest.execute("CREATE TABLE keep(n)", ()).await?;
         let before = dest.execute("INSERT INTO keep VALUES(123)", ()).await?;
         drop(src);

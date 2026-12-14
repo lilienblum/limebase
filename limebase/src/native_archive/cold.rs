@@ -137,7 +137,7 @@ mod tests {
     -> Result<()> {
         let root = tempfile::tempdir()?;
         let key = [0x32; 32];
-        let primary = Database::open_local(root.path(), key).await?;
+        let primary = Database::open(root.path(), key).await?;
         primary
             .execute(
                 "CREATE TABLE orders(id INTEGER PRIMARY KEY, code INTEGER)",
@@ -263,7 +263,7 @@ mod tests {
         use std::time::Duration;
         let root = tempfile::tempdir()?;
         let key = [0x55; 32];
-        let writer = Database::open_local(root.path().join("primary"), key).await?;
+        let writer = Database::open(root.path().join("primary"), key).await?;
         let objects = Database::new(Arc::new(InMemory::new()), "shop".into(), key);
         let database = root.path().join("replica");
         let receipt = writer.execute("CREATE TABLE orders(n INTEGER)", ()).await?;
@@ -306,7 +306,7 @@ mod tests {
         use std::time::Duration;
         let root = tempfile::tempdir()?;
         let key = [19; 32];
-        let writer = Database::open_local(root.path().join("primary"), key).await?;
+        let writer = Database::open(root.path().join("primary"), key).await?;
         let storage: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
         let objects = Database::new(storage.clone(), "orders".into(), key);
         writer
@@ -369,7 +369,7 @@ mod tests {
         use object_store::limit::LimitStore;
         let root = tempfile::tempdir()?;
         let key = crate::tests::test_key();
-        let writer = Database::open_local(root.path().join("writer"), key).await?;
+        let writer = Database::open(root.path().join("writer"), key).await?;
         writer.execute("CREATE TABLE photos(data BLOB)", ()).await?;
         writer
             .execute("INSERT INTO photos VALUES(zeroblob(1048576))", ())

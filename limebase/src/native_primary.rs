@@ -95,9 +95,10 @@ pub(crate) async fn connect_native_sql(engine: &turso::Database) -> Result<turso
 }
 
 impl Database {
-    /// Open an encrypted, single-process Turso primary in a dedicated directory.
-    /// Clones share one writer. Successful commits include a full native log flush.
-    pub async fn open_local(directory: impl AsRef<Path>, key: [u8; 32]) -> Result<Self> {
+    /// Open or create an encrypted Turso database in a dedicated directory.
+    /// Only one process can open it at a time. Clones share one writer.
+    /// Successful commits include a full log flush.
+    pub async fn open(directory: impl AsRef<Path>, key: [u8; 32]) -> Result<Self> {
         let directory = directory.as_ref();
         let store = Arc::new(crate::open_local_store(directory)?);
         let mut db = Self::new(store.clone(), Default::default(), key);
@@ -133,7 +134,7 @@ impl Database {
         crate::open_local_store(&directory)?;
         let directory = directory.as_ref().canonicalize()?;
         Self::check_standalone_node_directory(&directory)?;
-        Self::open_local(directory.join("data"), key).await
+        Self::open(directory.join("data"), key).await
     }
 
     #[cfg(feature = "http")]

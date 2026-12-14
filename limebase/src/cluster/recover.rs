@@ -53,12 +53,12 @@ impl Cluster {
         Database::check_standalone_node_directory(directory)?;
         let data = directory.join("data");
         if data.try_exists()? {
-            let db = Database::open_local(data, key).await?;
+            let db = Database::open(data, key).await?;
             return Ok(db.import(source, source_key).await?);
         }
         // Do not leave a new, empty primary behind after a failed import.
         let staged = tempfile::tempdir_in(directory)?;
-        let db = Database::open_local(staged.path(), key).await?;
+        let db = Database::open(staged.path(), key).await?;
         let receipt = db.import(source, source_key).await?;
         drop(db);
         install_staged(staged, &data)?;
@@ -84,7 +84,7 @@ impl Cluster {
             directory.join("data/main.db").is_file(),
             "activated writer is missing its native database"
         );
-        let mut db = Database::open_local(directory.join("data"), binding.key).await?;
+        let mut db = Database::open(directory.join("data"), binding.key).await?;
         ensure!(
             db.native_source_id()? == source,
             "writer disk differs from its activated native source"
@@ -131,7 +131,7 @@ impl Cluster {
             .context("import requires an empty destination or the same unfinished import")?;
         let mut signature = Vec::new();
         marker.take(33).read_to_end(&mut signature)?;
-        let db = Database::open_local(&data, archive.key).await?;
+        let db = Database::open(&data, archive.key).await?;
         let receipt = db
             .committed_head()
             .await?
@@ -229,7 +229,7 @@ impl Cluster {
                 "replica has no installed data directory"
             );
             let replica = archive.open_archive_replica(source.join("data")).await?;
-            let local = replica.restore_local(&data).await?;
+            let local = replica.restore(&data).await?;
             let owner = local.native_source_id()?;
             ensure!(
                 super::archive::fixed_archive_id(&metadata, name.map(DatabaseName::as_str)).await?
@@ -249,7 +249,7 @@ impl Cluster {
                     .receipt();
                 if confirmed.map_or(0, |r| r.revision) > local_tip.map_or(0, |r| r.revision) {
                     let newer = staging.path().join("archived");
-                    let archived = archive.restore_local(&newer).await?;
+                    let archived = archive.restore(&newer).await?;
                     ensure_contains(&archived, local_tip).await?;
                     drop(local);
                     drop(archived);
@@ -257,7 +257,7 @@ impl Cluster {
                     // visible only after the chosen generation and its role are durable.
                     fs::remove_dir_all(&data)?;
                     fs::rename(newer, &data)?;
-                    Database::open_local(&data, archive.key).await?
+                    Database::open(&data, archive.key).await?
                 } else {
                     ensure_contains(&local, confirmed).await?;
                     local
@@ -266,7 +266,7 @@ impl Cluster {
                 local
             }
         } else {
-            archive.restore_local(&data).await?
+            archive.restore(&data).await?
         };
         let owner = restored.native_source_id()?;
         let position = restored.committed_head().await?;

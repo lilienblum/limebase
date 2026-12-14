@@ -232,7 +232,7 @@ impl NativeReplica {
         Ok(Some((conn, published.tip.receipt())))
     }
 
-    pub(crate) async fn restore_local(
+    pub(crate) async fn restore(
         self: &Arc<Self>,
         archive: &NativeArchive,
         destination: &Path,

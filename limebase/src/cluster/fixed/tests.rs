@@ -304,7 +304,7 @@ async fn configured_node_refuses_an_embedded_primary_directory_without_touching_
 -> anyhow::Result<()> {
     let disk = tempfile::tempdir()?;
     let key = [23; 32];
-    let primary = Database::open_local(disk.path(), key).await?;
+    let primary = Database::open(disk.path(), key).await?;
     let committed = primary
         .execute("CREATE TABLE ledger AS SELECT 47 AS id", ())
         .await?;
@@ -318,7 +318,7 @@ async fn configured_node_refuses_an_embedded_primary_directory_without_touching_
     for name in [ROLE_FILE, ".limebase-fixed-lock", "control", "data"] {
         assert!(!disk.path().join(name).exists());
     }
-    let reopened = Database::open_local(disk.path(), key).await?;
+    let reopened = Database::open(disk.path(), key).await?;
     assert_eq!(
         reopened.receipt_at(committed.revision).await?,
         Some(committed)

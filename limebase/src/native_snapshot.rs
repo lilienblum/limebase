@@ -69,7 +69,7 @@ impl<'a> ImportSource<'a> {
         let staged = tempfile::tempdir_in(parent)?;
         let receipt = match self {
             Self::Turso(source) => {
-                let db = Database::open_local(staged.path(), key).await?;
+                let db = Database::open(staged.path(), key).await?;
                 db.import(source, None).await?
             }
             Self::Native(snapshot) => restore(snapshot, staged.path(), key).await?,
@@ -134,7 +134,7 @@ async fn restore(snapshot: &Path, staged: &Path, key: [u8; 32]) -> Result<Receip
             "native snapshot is missing its manifest and native log".into(),
         ));
     }
-    let db = Database::open_local(staged, key).await?;
+    let db = Database::open(staged, key).await?;
     let receipt = db
         .latest_receipt()
         .await?
@@ -210,7 +210,7 @@ mod tests {
         let key_parts = [Uuid::new_v4().into_bytes(), Uuid::new_v4().into_bytes()];
         let key = key_parts.as_flattened().try_into()?;
         let destination = root.path().join("database");
-        let database = Database::open_local(&destination, key).await?;
+        let database = Database::open(&destination, key).await?;
         let receipt = database.import(&source, None).await?;
         assert_eq!(database.latest_receipt().await?, Some(receipt));
         let mut rows = database.query("SELECT value FROM notes", ()).await?;

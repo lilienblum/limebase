@@ -224,11 +224,11 @@ impl Database {
         Ok(Some((tip.receipt().map_or(0, |r| r.revision), bytes)))
     }
 
-    /// Restore this object-store archive to a new native local database in an
+    /// Restore the latest confirmed backup to a new Turso database in an
     /// absent directory. Its parent must exist. Authenticate and open a private
     /// staging generation, compare the restored receipt, then install it with
     /// one rename. Restore a writable replacement only after fencing the old writer.
-    pub async fn restore_local(&self, destination: &Path) -> Result<Database> {
+    pub async fn restore(&self, destination: &Path) -> Result<Database> {
         let owner = self
             .read_owner()
             .await?
@@ -274,7 +274,7 @@ pub(super) async fn install_primary(
     key: [u8; 32],
 ) -> Result<Database> {
     {
-        let recovered = Database::open_local(staged.path(), key).await?;
+        let recovered = Database::open(staged.path(), key).await?;
         recovered
             .native_primary
             .as_ref()
@@ -286,7 +286,7 @@ pub(super) async fn install_primary(
         );
     }
     install_staged(staged, destination)?;
-    Ok(Database::open_local(destination, key).await?)
+    Ok(Database::open(destination, key).await?)
 }
 
 pub(crate) fn parent_directory(path: &Path) -> &Path {

@@ -164,7 +164,7 @@ pub(super) async fn prepare_primary(
         bound.is_none() || data.join("main.db").is_file(),
         "activated writer is missing its native database"
     );
-    let mut db = Database::open_local(data, metadata.key).await?;
+    let mut db = Database::open(data, metadata.key).await?;
     activate_primary(metadata, archive, &db, database_name).await?;
     db.fixed_disk_lock.clone_from(&metadata.fixed_disk_lock);
     db.logger.clone_from(&archive.logger);

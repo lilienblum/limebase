@@ -158,7 +158,7 @@ For a filesystem archive, pass its original `--archive-dir` to `recover`. Use th
 
 ## Embed Limebase in Rust
 
-Open an encrypted Turso database with `Database::open_local(directory, key).await?`. Its Rust SQL methods and HTTP service share the primary's commit path. A configured cluster streams the same durable log to replicas and object storage. [Storage and backup](docs/storage-format.md#native-turso-commit-stream)
+Open an encrypted Turso database with `Database::open(directory, key).await?`. Its Rust SQL methods and HTTP service share the primary's commit path. A configured cluster streams the same durable log to replicas and object storage. [Storage and backup](docs/storage-format.md#native-turso-commit-stream)
 
 ```sh
 cargo add limebase --features http

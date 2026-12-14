@@ -45,7 +45,7 @@ pub(super) async fn dump(path: &Path, target: DatabaseTarget) -> Result<()> {
             staging = tempfile::tempdir()?;
             connection
                 .open(prefix)
-                .restore_local(&staging.path().join("snapshot"))
+                .restore(&staging.path().join("snapshot"))
                 .await?
         }
     };
