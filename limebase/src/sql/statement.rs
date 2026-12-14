@@ -239,7 +239,8 @@ fn value(value: &p::Value) -> Result<Value> {
 /// A pipeline collects its rows. A cursor encodes each row as Turso produces it.
 pub trait ResultRows {
     /// Return true only when the consumer applies backpressure and releases
-    /// delivered rows. Such a sink is charged per row instead of cumulatively.
+    /// delivered rows. Such a sink is charged per row. Time spent consuming
+    /// each row is excluded from the statement timeout.
     fn streams_rows(&self) -> bool {
         false
     }
@@ -307,7 +308,8 @@ pub(super) async fn run_statement(
     }
     let mut delivering = false;
     let response = async {
-        let mut rows = tx.query(sql, params).await?;
+        let streams_rows = want_rows && output.sink.streams_rows();
+        let mut rows = tx.query_for_sink(sql, params, streams_rows).await?;
         let cols = columns(&rows.columns());
         // Step once before exposing metadata. A preparation/initial step error
         // (including the imported-sequence retry) emits no partial step.

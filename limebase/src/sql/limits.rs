@@ -17,7 +17,8 @@ pub struct QueryLimits {
     /// Shared by a buffered pipeline, batch or spool. For streaming sinks
     /// this bounds each encoded row independently.
     pub max_result_bytes: usize,
-    /// Wall time from the first VM step, including time between rows.
+    /// Wall time from the first VM step. Streaming sinks exclude the interval
+    /// between a returned row and the next fetch. All fetches share one timeout.
     /// A queued write gets a separate wait of this duration for a writer slot.
     pub statement_timeout: Duration,
 }

@@ -25,7 +25,9 @@ Use `limebase::sql::Engine::new(db.with_query_limits(limits))` for embedded Hran
 | `max_value_bytes`   | 64 MiB     | One text or blob value, including parameters and stored values decoded into registers                                                     |
 | `max_row_bytes`     | 64 MiB     | Raw result payload before the Rust driver copies a row. Numbers count as eight bytes and NULL as one                                      |
 | `max_result_bytes`  | 64 MiB     | A buffered result, including the combined steps of a batch, pipeline or spooled cursor. A live cursor charges each encoded row separately |
-| `statement_timeout` | 30 seconds | Time from the first VM step, including time between rows. Zero disables the deadline                                                      |
+| `statement_timeout` | 30 seconds | Time from the first VM step, excluding live row delivery. Zero disables the deadline                                                      |
+
+A live read cursor or streaming sink pauses the deadline while the client consumes each row. The next fetch uses the time remaining on the same statement. Database I/O, work before the first row and work between rows all count. Buffered results and spooled cursors keep the full wall-clock deadline.
 
 Turso checks its clock during execution. A single long function or blocking I/O call can delay an interrupt until the VM regains control. Durable publication has its own completion rules. The host should also bound request bodies, simultaneous requests, idle clients and total memory. These limits do not cap all process allocations. For example, a sort, a join or a function's working buffers can use additional memory.
 

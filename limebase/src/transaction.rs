@@ -43,7 +43,7 @@ impl Database {
         } else {
             false
         };
-        let rows = snapshot.open_rows(sql, params).await?;
+        let rows = snapshot.open_rows(sql, params, false).await?;
         Ok(QueryRows {
             rows,
             snapshot: Some(snapshot),
@@ -217,32 +217,52 @@ impl Transaction {
     }
 
     pub async fn query(&self, sql: &str, params: impl IntoParams) -> Result<Rows<'_>> {
+        self.query_for_sink(sql, params, false).await
+    }
+
+    pub(crate) async fn query_for_sink(
+        &self,
+        sql: &str,
+        params: impl IntoParams,
+        streams_rows: bool,
+    ) -> Result<Rows<'_>> {
         #[cfg(not(target_arch = "wasm32"))]
         self.check_concurrent_statement(sql)?;
         Ok(Rows {
-            inner: self.open_rows(sql, params).await?,
+            inner: self.open_rows(sql, params, streams_rows).await?,
             transaction: self,
         })
     }
 
-    async fn open_rows(&self, sql: &str, params: impl IntoParams) -> Result<SqlRows> {
+    async fn open_rows(
+        &self,
+        sql: &str,
+        params: impl IntoParams,
+        streams_rows: bool,
+    ) -> Result<SqlRows> {
         #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
         if self.db.has_cold_reader() {
             let connection = self.connection.clone();
             let sql = sql.to_owned();
             let params = params.into_params()?;
-            let rows = self
+            let mut rows = self
                 .db
                 .read_sql(async move { Ok(connection.query(&sql, params).await?) })
                 .await?;
+            if streams_rows {
+                rows.pause_timeout_between_rows()?;
+            }
             return Ok(SqlRows::Cold(crate::ArchiveRows::cold(rows)));
         }
-        Ok(SqlRows::Local(
-            self.connection
-                .query(sql, params)
-                .await
-                .inspect_err(|err| self.note_sql_error(err))?,
-        ))
+        let mut rows = self
+            .connection
+            .query(sql, params)
+            .await
+            .inspect_err(|err| self.note_sql_error(err))?;
+        if streams_rows {
+            rows.pause_timeout_between_rows()?;
+        }
+        Ok(SqlRows::Local(rows))
     }
 
     pub async fn rollback(self) -> Result<()> {

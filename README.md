@@ -188,7 +188,7 @@ Before upgrading, check the largest values, rows and encoded responses your clie
 | `--max-result-bytes`  | `LIMEBASE_MAX_RESULT_BYTES`  | 67108864   |
 | `--statement-timeout` | `LIMEBASE_STATEMENT_TIMEOUT` | 30 seconds |
 
-The timeout takes whole seconds. Zero disables the deadline. Time waiting for a client to read rows counts toward this deadline.
+The timeout takes whole seconds. Zero disables the deadline. Live cursors and streaming sinks pause the deadline during row delivery. All fetches share the remaining time. Hosts should set a separate idle timeout for slow clients.
 
 `Session::execute` collects rows. `Session::execute_to` awaits a `sql::ResultRows` consumer for each row. A streaming consumer can read a report larger than the buffer limit while keeping each row within the limit. [Run the example](limebase/examples/limited_sql.rs) with `cargo run --locked -p limebase --example limited_sql`. See [SQL execution limits](docs/storage-format.md#sql-execution-limits) for error codes, timing and memory accounting.
 
