@@ -50,6 +50,7 @@ winapi-util = "0.1"
 async-trait = "0.1"
 digest-io = { version = "0.1", optional = true }
 futures-timer = "3"
+futures-executor = "0.3"
 axum = { version = "0.8", features = ["http2"], optional = true }
 hyper-util = { version = "0.1", features = ["service"], optional = true }
 tower-service = { version = "0.3", optional = true }
