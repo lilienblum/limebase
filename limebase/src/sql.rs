@@ -320,7 +320,7 @@ impl Engine {
             } else {
                 tokio::time::timeout(timeout, acquire)
                     .await
-                    .map_err(|_| QueryError::Timeout)??
+                    .map_err(|_| QueryError::WriterBusy)??
             });
         }
         let tx = if access == Access::Concurrent {

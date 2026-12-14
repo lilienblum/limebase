@@ -990,6 +990,40 @@ async fn hosted_limits_stop_a_scan_and_preserve_the_transaction() -> Result<()> 
 }
 
 #[tokio::test]
+async fn hosted_limit_rolls_back_a_partial_insert_without_returning() -> Result<()> {
+    let db = engine().db;
+    db.execute("CREATE TABLE src(y TEXT)", ()).await?;
+    db.execute("INSERT INTO src VALUES ('small'), (?)", ("x".repeat(1024),))
+        .await?;
+    let engine = Engine::new(db.with_query_limits(super::QueryLimits {
+        max_value_bytes: 512,
+        max_result_bytes: usize::MAX,
+        ..Default::default()
+    }));
+    let mut session = Session::default();
+    let stmt = |sql: &str| p::Stmt::new(sql, true);
+    for sql in [
+        "CREATE TABLE kept(x TEXT)",
+        "BEGIN IMMEDIATE",
+        "INSERT INTO kept VALUES ('earlier')",
+    ] {
+        session.execute(&engine, stmt(sql)).await?;
+    }
+    let err = session
+        .execute(&engine, stmt("INSERT INTO kept SELECT y FROM src"))
+        .await
+        .unwrap_err();
+    assert_eq!(super::hrana::sql_error(err).code, "SQLITE_TOOBIG");
+    session.execute(&engine, stmt("COMMIT")).await?;
+    let result = session.execute(&engine, stmt("SELECT x FROM kept")).await?;
+    assert_eq!(result.rows.len(), 1);
+    assert!(
+        matches!(&result.rows[0].values[0], p::Value::Text {value} if value.as_ref() == "earlier")
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn hosted_deadlines_interrupt_the_vm_and_leave_the_session_usable() -> Result<()> {
     use super::{QueryError, QueryLimits};
     use std::time::{Duration, Instant};
@@ -1093,8 +1127,9 @@ async fn hosted_writer_timeout_releases_admission_and_runs_no_sql() -> Result<()
         .unwrap_err();
     assert_eq!(
         error.downcast_ref::<super::QueryError>(),
-        Some(&super::QueryError::Timeout)
+        Some(&super::QueryError::WriterBusy)
     );
+    assert_eq!(super::hrana::sql_error(error).code, "SQLITE_BUSY");
     drop(permits);
     s.execute(&engine, stmt("BEGIN IMMEDIATE")).await?;
     assert!(

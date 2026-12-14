@@ -12,6 +12,7 @@ pub(super) const MAX_BATCH_WAIT: std::time::Duration = std::time::Duration::from
 
 pub fn sql_error(err: anyhow::Error) -> p::Error {
     let code = match err.downcast_ref::<QueryError>() {
+        Some(QueryError::WriterBusy) => "SQLITE_BUSY",
         Some(QueryError::Timeout) => "SQLITE_INTERRUPT",
         Some(QueryError::TooBig | QueryError::ResultTooBig) => "SQLITE_TOOBIG",
         None => match err.downcast_ref::<crate::Error>() {

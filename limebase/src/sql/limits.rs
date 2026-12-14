@@ -18,6 +18,7 @@ pub struct QueryLimits {
     /// this bounds each encoded row independently.
     pub max_result_bytes: usize,
     /// Wall time from the first VM step, including time between rows.
+    /// A queued write gets a separate wait of this duration for a writer slot.
     pub statement_timeout: Duration,
 }
 
@@ -57,6 +58,8 @@ pub enum QueryError {
     TooBig,
     #[error("SQL result exceeds the configured byte limit")]
     ResultTooBig,
+    #[error("timed out waiting for a SQL writer slot")]
+    WriterBusy,
     #[error("SQL statement deadline exceeded")]
     Timeout,
 }
@@ -75,10 +78,13 @@ pub(super) fn classify(error: anyhow::Error) -> anyhow::Error {
 
 impl QueryLimits {
     pub(crate) fn apply(self, connection: &turso::Connection) -> turso::Result<()> {
+        // The pinned VM treats u64::MAX as permission to skip the statement
+        // journal. Keep a finite RETURNING cap even for an unlimited result
+        // budget. An INSERT ... SELECT can hit a value limit mid-write.
         connection.set_sql_limits(
             self.max_value_bytes,
             self.max_row_bytes.min(self.max_result_bytes),
-            self.max_result_bytes,
+            self.max_result_bytes.min(usize::MAX - 1),
         )?;
         let timeout = match self.statement_timeout {
             Duration::ZERO => Duration::ZERO,
