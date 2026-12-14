@@ -75,8 +75,9 @@ mod tests {
     async fn native_collection_retains_confirmed_and_in_flight_parts() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let store = Arc::new(InMemory::new());
-        let db = Database::new(store.clone(), "backup".into(), [47; 32]);
-        let writer = Database::open_local(tmp.path().join("writer"), [47; 32]).await?;
+        let key = crate::tests::test_key();
+        let db = Database::new(store.clone(), "backup".into(), key);
+        let writer = Database::open_local(tmp.path().join("writer"), key).await?;
         let first = writer
             .execute("CREATE TABLE orders(id INTEGER PRIMARY KEY)", ())
             .await?;

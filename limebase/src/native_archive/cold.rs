@@ -368,13 +368,14 @@ mod tests {
     async fn read_with_one_storage_connection() -> Result<()> {
         use object_store::limit::LimitStore;
         let root = tempfile::tempdir()?;
-        let writer = Database::open_local(root.path().join("writer"), [12; 32]).await?;
+        let key = crate::tests::test_key();
+        let writer = Database::open_local(root.path().join("writer"), key).await?;
         writer.execute("CREATE TABLE photos(data BLOB)", ()).await?;
         writer
             .execute("INSERT INTO photos VALUES(zeroblob(1048576))", ())
             .await?;
         let store = Arc::new(LimitStore::new(InMemory::new(), 1));
-        let archive = Database::new(store.clone(), "photos".into(), [12; 32]);
+        let archive = Database::new(store.clone(), "photos".into(), key);
         writer.backup(&archive).await?;
         let reader = archive
             .open_archive_replica(root.path().join("reader"))

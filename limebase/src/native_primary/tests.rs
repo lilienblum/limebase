@@ -1,16 +1,7 @@
 use super::*;
+use crate::tests::test_key;
 use std::process::Command;
 use tempfile::tempdir;
-
-/// Per-test encryption key. Generating it at runtime keeps real key material out
-/// of the repository; the crash test passes it to its child through the
-/// environment.
-fn test_key() -> [u8; 32] {
-    let mut key = Vec::with_capacity(32);
-    key.extend_from_slice(Uuid::new_v4().as_bytes());
-    key.extend_from_slice(Uuid::new_v4().as_bytes());
-    key.try_into().expect("two UUIDs make a 32-byte test key")
-}
 
 #[test]
 fn native_writes_survive_replacement_of_the_opening_runtime() -> anyhow::Result<()> {

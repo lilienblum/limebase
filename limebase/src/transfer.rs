@@ -512,6 +512,7 @@ fn ident(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::test_key;
     use turso::Builder;
 
     async fn drain(conn: &Connection, sql: &str) -> Result<()> {
@@ -571,11 +572,7 @@ mod tests {
             drain(&conn, "PRAGMA journal_mode=DELETE").await?;
         }
 
-        let key_parts = [
-            uuid::Uuid::new_v4().into_bytes(),
-            uuid::Uuid::new_v4().into_bytes(),
-        ];
-        let key = key_parts.as_flattened().try_into()?;
+        let key = test_key();
         let dest = Database::open_local(root.path().join("dest"), key).await?;
         let receipt = dest.import(&source, None).await?;
         assert_eq!(receipt.revision, 1);
@@ -623,14 +620,6 @@ mod tests {
         };
         assert_eq!(after, 4);
         Ok(())
-    }
-
-    fn test_key() -> [u8; 32] {
-        let parts = [
-            uuid::Uuid::new_v4().into_bytes(),
-            uuid::Uuid::new_v4().into_bytes(),
-        ];
-        parts.as_flattened().try_into().unwrap()
     }
 
     #[tokio::test]

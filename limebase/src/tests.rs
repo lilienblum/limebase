@@ -12,6 +12,15 @@ use object_store::aws::AmazonS3Builder;
 use object_store::{ObjectStoreExt, local::LocalFileSystem, memory::InMemory};
 use std::process::Command;
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn test_key() -> [u8; 32] {
+    let parts = [
+        uuid::Uuid::new_v4().into_bytes(),
+        uuid::Uuid::new_v4().into_bytes(),
+    ];
+    parts.as_flattened().try_into().unwrap()
+}
+
 const KEY: [u8; 32] = [0x5a; 32];
 
 #[cfg(all(not(target_arch = "wasm32"), any(feature = "http", feature = "s3")))]

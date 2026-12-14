@@ -383,11 +383,7 @@ mod tests {
     #[tokio::test]
     async fn native_kv_backup_preserves_values_and_absolute_expirations() -> anyhow::Result<()> {
         let root = tempfile::tempdir()?;
-        let parts = [
-            uuid::Uuid::new_v4().into_bytes(),
-            uuid::Uuid::new_v4().into_bytes(),
-        ];
-        let key = parts.as_flattened().try_into()?;
+        let key = crate::tests::test_key();
         let kv = Kv::open(root.path().join("source"), key).await?;
         let archive = Database::new(Arc::new(InMemory::new()), "archive".into(), key);
         let mut write = kv.begin_write_at(1_000).await?;
