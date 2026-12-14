@@ -26,7 +26,7 @@ tempfile = "3"
 anyhow = "1"
 axum = "0.8"
 base64.workspace = true
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", features = ["derive", "env"] }
 limebase = { path = "../limebase", default-features = false, features = [
   "http",
 ] }

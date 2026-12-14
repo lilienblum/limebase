@@ -177,7 +177,18 @@ let app: axum::Router = axum::Router::new().nest("/db", service.router());
 
 ### SQL limits and streaming
 
-The SQL service and embedded `sql::Session` default to a 30-second statement timeout and 64 MiB each for a value, a raw row and a buffered result. Configure `sql::QueryLimits` with `Database::with_query_limits`, `DatabaseConfig::with_query_limits` or a service-wide `LimebaseConfig::with_query_limits` override. These settings leave KV and low-level transactions unchanged.
+**Upgrading from 0.3.x.** The SQL service and embedded `sql::Session` now default to a 30-second statement timeout and 64 MiB each for a value, a raw row and a buffered result. Configure `sql::QueryLimits` with `Database::with_query_limits`, `DatabaseConfig::with_query_limits` or a service-wide `LimebaseConfig::with_query_limits` override. These settings leave KV and low-level transactions unchanged.
+
+Before upgrading, check the largest values, rows and encoded responses your clients use. For example, to return a 100 MiB blob, allow room for the raw value, the row and the larger base64 response. The server accepts these overrides for both named and on-demand SQL databases. Flags take precedence over environment variables.
+
+| Server flag           | Environment variable         | Default    |
+| --------------------- | ---------------------------- | ---------- |
+| `--max-value-bytes`   | `LIMEBASE_MAX_VALUE_BYTES`   | 67108864   |
+| `--max-row-bytes`     | `LIMEBASE_MAX_ROW_BYTES`     | 67108864   |
+| `--max-result-bytes`  | `LIMEBASE_MAX_RESULT_BYTES`  | 67108864   |
+| `--statement-timeout` | `LIMEBASE_STATEMENT_TIMEOUT` | 30 seconds |
+
+The timeout takes whole seconds. Zero disables the deadline. Time waiting for a client to read rows counts toward this deadline.
 
 `Session::execute` collects rows. `Session::execute_to` awaits a `sql::ResultRows` consumer for each row. A streaming consumer can read a report larger than the buffer limit while keeping each row within the limit. [Run the example](limebase/examples/limited_sql.rs) with `cargo run --locked -p limebase --example limited_sql`. See [SQL execution limits](docs/storage-format.md#sql-execution-limits) for error codes, timing and memory accounting.
 
