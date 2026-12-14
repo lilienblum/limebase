@@ -512,16 +512,8 @@ impl NativePrimary {
             (),
         )
         .await?;
-        // BEGIN IMMEDIATE and BEGIN CONCURRENT pin their snapshots in the
-        // engine's Transaction opcode. A deferred BEGIN only disables autocommit.
-        if matches!(mode, Begin::Read | Begin::Deferred) {
-            // Cached bytecode still executes inside this new transaction, under the publication gate.
-            let mut pin = conn
-                .prepare_cached("SELECT rootpage FROM main.sqlite_schema LIMIT 1")
-                .await?
-                .query(())
-                .await?;
-            pin.next().await?;
+        if !matches!(mode, Begin::Exclusive) {
+            crate::mvcc::pin_snapshot(&conn).await?;
         }
         Ok(Transaction {
             db: handle,
