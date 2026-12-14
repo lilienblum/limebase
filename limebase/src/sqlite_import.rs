@@ -1,4 +1,4 @@
-//! Logical copies between stock SQLite files and native primaries.
+//! Logical imports into native primaries and replacement between primaries.
 use std::{collections::HashMap, path::Path};
 
 use turso::{Builder, Connection, IntoParams, Value, params};
@@ -60,45 +60,6 @@ impl Database {
         tx.commit().await
     }
 
-    /// Write a single unencrypted SQLite file from a pinned read. The destination
-    /// must not exist. Schema restrictions are the same as for `import_sqlite_file`.
-    pub async fn export_sqlite_file(&self, dest: &Path) -> Result<()> {
-        if dest.try_exists()? {
-            return Err(Error::Invalid(format!(
-                "destination already exists: {}",
-                dest.display()
-            )));
-        }
-        let parent = dest
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        // Stage in a private directory so failures never publish a partial
-        // database and WAL sidecars cannot collide with existing files.
-        let stage = tempfile::tempdir_in(parent)?;
-        let file = tempfile::NamedTempFile::new_in(stage.path())?;
-        {
-            let source = self
-                .open_with_cache(Some(&Default::default()), false)
-                .await?;
-            let plan = CopyPlan::read(&source.connection, CopyMode::Export).await?;
-            let path = file
-                .path()
-                .to_str()
-                .ok_or_else(|| Error::Invalid("invalid SQLite database path".into()))?;
-            let db = Builder::new_local(path).build().await?;
-            let out = db.connect()?;
-            out.execute("BEGIN IMMEDIATE", ()).await?;
-            plan.copy(&source.connection, &out).await?;
-            out.execute("COMMIT", ()).await?;
-            if number(&out, "PRAGMA wal_checkpoint(TRUNCATE)", ()).await? != 0 {
-                return Err(Error::Invalid("SQLite export checkpoint busy".into()));
-            }
-        }
-        file.persist_noclobber(dest).map_err(|e| e.error)?;
-        Ok(())
-    }
-
     /// Replace this native primary's user schema and rows in one commit.
     /// The source is read at one snapshot. This primary keeps its identity,
     /// application ID, receipt history and native archive lineage.
@@ -146,7 +107,6 @@ struct Object {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CopyMode {
     Import,
-    Export,
     Replace,
 }
 
@@ -189,17 +149,11 @@ impl CopyPlan {
         for object in &self.objects {
             conn.execute(&object.sql, ()).await?;
         }
-        restore_sequences(conn, &self.tables, &self.plans, &self.sequences, self.mode).await?;
+        restore_sequences(conn, &self.tables, &self.plans, &self.sequences).await?;
         conn.execute(format!("PRAGMA user_version={}", self.user_version), ())
             .await?;
         if self.mode != CopyMode::Replace {
-            let id = if self.mode == CopyMode::Export
-                && self.application_id == crate::native_primary::APPLICATION_ID
-            {
-                0
-            } else {
-                self.application_id
-            };
+            let id = self.application_id;
             conn.execute(format!("PRAGMA application_id={id}"), ())
                 .await?;
         }
@@ -432,7 +386,6 @@ async fn restore_sequences(
     tables: &[(String, String)],
     plans: &[Table],
     sequence: &[(String, i64)],
-    mode: CopyMode,
 ) -> Result<()> {
     let mut backing = std::collections::BTreeSet::new();
     let mut rows = destination.query("PRAGMA table_list", ()).await?;
@@ -473,18 +426,6 @@ async fn restore_sequences(
             .map_or(0, |(_, seq)| *seq)
             .max(largest)
             .max(0);
-        if mode == CopyMode::Export {
-            // Turso creates private backing tables for AUTOINCREMENT. Stock
-            // SQLite only needs the public sqlite_sequence watermark.
-            let sequence = ident(&format!("__turso_internal_autoincrement_{owner}"));
-            destination
-                .execute(format!("DROP SEQUENCE {sequence}"), ())
-                .await?;
-            if seq != 0 {
-                restored.push((name.clone(), seq));
-            }
-            continue;
-        }
         if seq == 0 {
             continue;
         }
@@ -662,70 +603,6 @@ mod tests {
 
     const KEY: [u8; 32] = [0x35; 32];
 
-    #[tokio::test]
-    async fn exports_a_standalone_sqlite_file_without_engine_metadata() -> anyhow::Result<()> {
-        let root = tempfile::tempdir()?;
-        let db = Database::open_native_local(root.path().join("src"), KEY).await?;
-        for sql in [
-            "CREATE TABLE items(id INTEGER PRIMARY KEY AUTOINCREMENT, v BLOB)",
-            "INSERT INTO items VALUES (1, x'00FF'), (8, NULL)",
-            "DELETE FROM items WHERE id = 8",
-            "CREATE TABLE log(message TEXT)",
-            "INSERT INTO log(rowid,message) VALUES(29, 'first')",
-            "CREATE INDEX log_idx ON log(message)",
-            "CREATE VIEW messages AS SELECT message FROM log",
-            "CREATE TRIGGER on_item AFTER INSERT ON items BEGIN INSERT INTO log VALUES('new'); END",
-            "PRAGMA user_version=17",
-        ] {
-            db.execute(sql, ()).await?;
-        }
-        let dest = root.path().join("portable.sqlite");
-        db.export_sqlite_file(&dest).await?;
-        let data = std::fs::read(&dest)?;
-        assert!(data.starts_with(b"SQLite format 3\0"));
-        assert!(db.export_sqlite_file(&dest).await.is_err());
-        assert_eq!(std::fs::read(&dest)?, data);
-
-        let file = open_source(&dest).await?;
-        assert_eq!(
-            number(
-                &file,
-                "SELECT count(*) FROM sqlite_schema WHERE name GLOB '__turso_internal_*'",
-                ()
-            )
-            .await?,
-            0
-        );
-        assert_eq!(number(&file, "SELECT rowid FROM log", ()).await?, 29);
-        assert_eq!(text(&file, "SELECT hex(v) FROM items").await?, "00FF");
-        assert_eq!(number(&file, "PRAGMA user_version", ()).await?, 17);
-        assert_eq!(
-            number(
-                &file,
-                "SELECT seq FROM sqlite_sequence WHERE name='items'",
-                ()
-            )
-            .await?,
-            8
-        );
-        drop(file);
-        let target = Database::open_native_local(root.path().join("dest"), KEY).await?;
-        target.import_sqlite_file(&dest).await?;
-        target
-            .execute("INSERT INTO items(v) VALUES(NULL)", ())
-            .await?;
-        let tx = target.begin().await?;
-        assert_eq!(
-            number(&tx.connection, "SELECT max(id) FROM items", ()).await?,
-            9
-        );
-        assert_eq!(
-            number(&tx.connection, "SELECT count(*) FROM messages", ()).await?,
-            2
-        );
-        Ok(())
-    }
-
     #[cfg(feature = "cluster")]
     #[tokio::test]
     async fn replacement_continues_the_destination_archive() -> anyhow::Result<()> {
@@ -787,18 +664,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn empty_export_and_replace_clear_user_state() -> anyhow::Result<()> {
+    async fn empty_replacement_clears_user_state() -> anyhow::Result<()> {
         let root = tempfile::tempdir()?;
         let empty = Database::open_native_local(root.path().join("empty"), KEY).await?;
-        let file = root.path().join("empty.sqlite");
-        empty.export_sqlite_file(&file).await?;
-        assert!(std::fs::read(&file)?.starts_with(b"SQLite format 3\0"));
-        let conn = open_source(&file).await?;
-        assert_eq!(number(&conn, "PRAGMA application_id", ()).await?, 0);
-        assert_eq!(
-            number(&conn, "SELECT count(*) FROM sqlite_schema", ()).await?,
-            0
-        );
         let dest = Database::open_native_local(root.path().join("dest"), KEY).await?;
         dest.execute("CREATE TABLE obsolete(n)", ()).await?;
         dest.replace_from(&empty).await?;
@@ -813,7 +681,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn failed_copy_rolls_back_schema_and_keeps_export_unpublished() -> anyhow::Result<()> {
+    async fn failed_replacement_rolls_back_schema() -> anyhow::Result<()> {
         let root = tempfile::tempdir()?;
         let src = Database::open_native_local(root.path().join("src"), KEY).await?;
         // The watermark check runs after the old tables have been dropped.
@@ -829,9 +697,6 @@ mod tests {
         let tx = dest.begin().await?;
         assert_eq!(tx.parent, Some(before));
         assert_eq!(number(&tx.connection, "SELECT n FROM keep", ()).await?, 123);
-        let file = root.path().join("failed.sqlite");
-        assert!(src.export_sqlite_file(&file).await.is_err());
-        assert!(!file.exists());
         Ok(())
     }
 }
