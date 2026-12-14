@@ -1,6 +1,6 @@
 //! Execute Hrana stream operations against a Limebase SQL session.
 
-use crate::sql::{Engine, Session};
+use crate::sql::{Budget, Engine, QueryError, Session};
 use anyhow::{Result, bail, ensure};
 use libsql_hrana::proto as p;
 use turso_parser::{
@@ -11,19 +11,24 @@ use turso_parser::{
 pub(super) const MAX_BATCH_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 pub fn sql_error(err: anyhow::Error) -> p::Error {
-    let code = match err.downcast_ref::<crate::Error>() {
-        Some(crate::Error::ReadOnly) => "SQLITE_READONLY",
-        Some(crate::Error::Conflict(_)) => "SQLITE_BUSY",
-        Some(crate::Error::Sql(error)) if crate::sql::is_write_conflict(error) => "SQLITE_BUSY",
-        Some(crate::Error::Sql(error))
-            if matches!(super::statement_error(error), turso::Error::Constraint(_)) =>
-        {
-            "SQLITE_CONSTRAINT"
-        }
-        Some(crate::Error::OutcomeUnknown { .. }) => "COMMIT_OUTCOME_UNKNOWN",
-        _ if err.is::<super::TransactionAborted>() => "TRANSACTION_CLOSED",
-        _ if err.to_string() == "database is busy" => "SQLITE_BUSY",
-        _ => "SQL_ERROR",
+    let code = match err.downcast_ref::<QueryError>() {
+        Some(QueryError::WriterBusy) => "SQLITE_BUSY",
+        Some(QueryError::Timeout) => "SQLITE_INTERRUPT",
+        Some(QueryError::TooBig | QueryError::ResultTooBig) => "SQLITE_TOOBIG",
+        None => match err.downcast_ref::<crate::Error>() {
+            Some(crate::Error::ReadOnly) => "SQLITE_READONLY",
+            Some(crate::Error::Conflict(_)) => "SQLITE_BUSY",
+            Some(crate::Error::Sql(error)) if crate::sql::is_write_conflict(error) => "SQLITE_BUSY",
+            Some(crate::Error::Sql(error))
+                if matches!(super::statement_error(error), turso::Error::Constraint(_)) =>
+            {
+                "SQLITE_CONSTRAINT"
+            }
+            Some(crate::Error::OutcomeUnknown { .. }) => "COMMIT_OUTCOME_UNKNOWN",
+            _ if err.is::<super::TransactionAborted>() => "TRANSACTION_CLOSED",
+            _ if err.to_string() == "database is busy" => "SQLITE_BUSY",
+            _ => "SQL_ERROR",
+        },
     };
     p::Error {
         code: code.into(),
@@ -36,6 +41,15 @@ pub async fn dispatch(
     s: &mut Session,
     request: p::StreamRequest,
 ) -> Result<p::StreamResponse> {
+    dispatch_with_budget(engine, s, request, &mut Budget::new(engine.query_limits())).await
+}
+
+pub(crate) async fn dispatch_with_budget(
+    engine: &Engine,
+    s: &mut Session,
+    request: p::StreamRequest,
+    budget: &mut Budget,
+) -> Result<p::StreamResponse> {
     use p::{StreamRequest as Q, StreamResponse as R};
     Ok(match request {
         Q::Close(_) => R::Close(Default::default()),
@@ -43,13 +57,14 @@ pub async fn dispatch(
             is_autocommit: s.autocommit(),
         }),
         Q::Execute(q) => R::Execute(p::ExecuteStreamResp {
-            result: s.execute(engine, q.stmt).await?,
+            result: s.collect(engine, q.stmt, budget).await?,
         }),
         Q::Batch(q) => {
+            budget.reserve_steps(q.batch.steps.len())?;
             let batch = Batch::new(q.batch)?;
             R::Batch(p::BatchStreamResp {
                 result: batch
-                    .try_execute(engine, s)
+                    .try_execute(engine, s, budget)
                     .await
                     .map_err(|failure| failure.error)?,
             })
@@ -65,9 +80,9 @@ pub async fn dispatch(
         }
         Q::Describe(q) => {
             let sql = s.sql(q.sql, q.sql_id)?;
-            R::Describe(p::DescribeStreamResp {
-                result: s.describe(engine, sql).await?,
-            })
+            let result = s.describe(engine, sql).await?;
+            budget.json(&result)?;
+            R::Describe(p::DescribeStreamResp { result })
         }
         Q::Sequence(q) => {
             let sql = s.sql(q.sql, q.sql_id)?;
@@ -278,7 +293,15 @@ impl Batch {
     }
 
     pub async fn execute(self, engine: &Engine, session: &mut Session) -> p::BatchResult {
-        self.try_execute(engine, session)
+        let mut budget = Budget::new(engine.query_limits());
+        if let Err(err) = budget.reserve_steps(self.0.steps.len()) {
+            return p::BatchResult {
+                step_errors: vec![Some(sql_error(err))],
+                step_results: vec![None],
+                ..Default::default()
+            };
+        }
+        self.try_execute(engine, session, &mut budget)
             .await
             .unwrap_or_else(|failure| failure.into_step_result())
     }
@@ -290,6 +313,7 @@ impl Batch {
         self,
         engine: &Engine,
         session: &mut Session,
+        budget: &mut Budget,
     ) -> Result<p::BatchResult, Box<super::ordered::FailedCommit>> {
         let steps = if let Some(queue) = &engine.ordered_batches
             && session.autocommit()
@@ -319,13 +343,13 @@ impl Batch {
         let mut steps = steps;
         while let Some((index, stmt)) = steps.next(session) {
             let value = match stmt {
-                Ok(stmt) => session.execute(engine, stmt).await,
+                Ok(stmt) => session.collect(engine, stmt, budget).await,
                 Err(error) => Err(error),
             };
             steps.record(value.is_ok(), session);
             match value {
                 Ok(value) => result.step_results[index] = Some(value),
-                Err(error) => result.step_errors[index] = Some(sql_error(error)),
+                Err(error) => result.step_errors[index] = Some(budget.error(error)),
             }
         }
         Ok(result)

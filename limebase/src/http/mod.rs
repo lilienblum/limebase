@@ -16,7 +16,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::sql::hrana::{dispatch, sql_error};
+use crate::sql::{
+    Budget,
+    hrana::{dispatch_with_budget, sql_error},
+};
 use anyhow::Result;
 use axum::{
     Extension, Json, Router,
@@ -166,13 +169,19 @@ impl MountedSql {
     fn authenticated_routes(&self, token: String) -> Result<(Router, Router)> {
         crate::cluster::validate_token(&token)?;
         let token = Arc::new(token);
+        let probes = Router::new()
+            .route("/v2", get(|| async { StatusCode::OK }))
+            .route("/v3", get(|| async { StatusCode::OK }))
+            .route("/health", get(|| async { StatusCode::OK }));
         let mut sql = self
             .sql
             .clone()
+            .merge(probes.clone())
             .route_layer(middleware::from_fn_with_state(token.clone(), authorize));
         let replica = self
             .replica
             .clone()
+            .merge(probes)
             .route_layer(middleware::from_fn_with_state(token.clone(), authorize));
         if let Some(cluster) = self.source.cluster() {
             let standalone = cluster.single_node().then_some(token);
@@ -390,6 +399,13 @@ async fn pipeline<const GUARD_AUTOMATIC_ROLLBACK: bool>(
             "close must end the pipeline".into(),
         ));
     }
+    let mut budget = Budget::new(app.engine.query_limits());
+    if let Err(err) = budget
+        .charge(128)
+        .and_then(|_| budget.reserve_steps(body.requests.len()))
+    {
+        return Ok((StatusCode::PAYLOAD_TOO_LARGE, Json(sql_error(err))).into_response());
+    }
     let app = app.at_minimum(body.baton.as_deref(), minimum).await?;
     let mut session = app.take(body.baton)?;
     session.closes_with_request = close;
@@ -398,11 +414,11 @@ async fn pipeline<const GUARD_AUTOMATIC_ROLLBACK: bool>(
     }
     let mut results = Vec::new();
     for request in body.requests {
-        let response = dispatch(&app.engine, &mut session, request).await;
+        let response = dispatch_with_budget(&app.engine, &mut session, request, &mut budget).await;
         results.push(match response {
             Ok(response) => p::StreamResult::Ok { response },
             Err(err) => p::StreamResult::Error {
-                error: sql_error(err),
+                error: budget.error(err),
             },
         });
     }

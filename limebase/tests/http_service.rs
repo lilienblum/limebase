@@ -854,3 +854,148 @@ async fn check_upsert_rowids(endpoint: &str) -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn hosted_hrana_isolates_tokens_and_bounds_pipelines_and_cursors() -> anyhow::Result<()> {
+    use axum::body::{Body, to_bytes};
+    use limebase::sql::QueryLimits;
+    use tower_service::Service as TowerService;
+
+    let store = Arc::new(InMemory::new());
+    let mut config = LimebaseConfig::new().with_client_token("default");
+    config.set_databases([
+        DatabaseConfig::primary("one", database(&store, "one"))
+            .with_client_token("first")
+            .with_query_limits(QueryLimits {
+                max_result_bytes: 2048,
+                statement_timeout: std::time::Duration::from_millis(50),
+                ..Default::default()
+            }),
+        DatabaseConfig::primary("two", database(&store, "two")).with_client_token("second"),
+    ])?;
+    let service = Limebase::open(config).await?;
+    let mut router = service.router();
+    for (name, token, status) in [
+        ("one", Some("first"), 200),
+        ("two", Some("second"), 200),
+        ("one-replica", Some("second"), 401),
+        ("one", None, 401),
+        ("one", Some("default"), 401),
+        ("two", Some("first"), 401),
+    ] {
+        for route in ["v2", "v3", "health"] {
+            let mut req = Request::get(format!("/sql/{name}/{route}"));
+            if let Some(token) = token {
+                req = req.header("authorization", format!("Bearer {token}"));
+            }
+            let response = TowerService::call(&mut router, req.body(Body::empty())?).await?;
+            assert_eq!(response.status(), status);
+        }
+    }
+    let execute = |sql: &str| json!({"type":"execute", "stmt":{"sql":sql}});
+    // A framing rejection should not need a readable replica snapshot.
+    let req = Request::post("/sql/one-replica/v3/pipeline")
+        .header("authorization", "Bearer first")
+        .header("x-limebase-min-revision", u64::MAX)
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({"requests": vec![execute("SELECT 1"); 8]}).to_string(),
+        ))?;
+    let response = TowerService::call(&mut router, req).await?;
+    assert_eq!(response.status(), 413);
+    let body: Value = serde_json::from_slice(&to_bytes(response.into_body(), 2048).await?)?;
+    assert_eq!(body["code"], "SQLITE_TOOBIG");
+    let scan = "WITH RECURSIVE t(x) AS (VALUES(0) UNION ALL SELECT x+1 FROM t WHERE x<100000000) SELECT sum(x) FROM t";
+    let blob = "SELECT zeroblob(600)";
+    for version in ["v2", "v3"] {
+        let req = Request::post(format!("/sql/one/{version}/pipeline"))
+            .header("authorization", "Bearer first")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({"requests":[execute(blob), execute(blob), execute(scan)]}).to_string(),
+            ))?;
+        let response = TowerService::call(&mut router, req).await?;
+        let body: Value = serde_json::from_slice(&to_bytes(response.into_body(), 2048).await?)?;
+        let results = &body["results"];
+        assert_eq!(results[0]["type"], "ok", "{body}");
+        assert_eq!(results[1]["error"]["code"], "SQLITE_TOOBIG", "{body}");
+        assert_eq!(results[2]["error"]["code"], "SQLITE_INTERRUPT", "{body}");
+    }
+    for sql in [
+        "SELECT zeroblob(200) UNION ALL SELECT zeroblob(1600)",
+        "INSERT INTO notes VALUES (1),(2) RETURNING zeroblob(600)",
+    ] {
+        let mut steps = vec![];
+        if sql.starts_with("INSERT") {
+            steps.push(json!({"stmt":{"sql":"CREATE TABLE notes(id INTEGER PRIMARY KEY)"}}));
+        }
+        steps.push(json!({"stmt":{"sql":sql}}));
+        let req = Request::post("/sql/one/v3/cursor")
+            .header("authorization", "Bearer first")
+            .header("content-type", "application/json")
+            .body(Body::from(json!({"batch":{"steps":steps}}).to_string()))?;
+        let response = TowerService::call(&mut router, req).await?;
+        let bytes = to_bytes(response.into_body(), 2048).await?;
+        let lines = serde_json::Deserializer::from_slice(&bytes)
+            .into_iter::<Value>()
+            .collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(
+            lines.last().unwrap()["error"]["code"],
+            "SQLITE_TOOBIG",
+            "{lines:?}"
+        );
+        assert_eq!(
+            lines.iter().any(|v| v["type"] == "row"),
+            !sql.starts_with("INSERT")
+        );
+    }
+    let tx = service.begin("one").await?;
+    assert!(tx.run("SELECT * FROM notes", ()).await?.rows().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn retained_mount_rotates_credentials_on_probes_and_pipelines() -> anyhow::Result<()> {
+    use axum::body::Body;
+    use tower_service::Service as TowerService;
+
+    let store = Arc::new(InMemory::new());
+    let db = database(&store, "rotated");
+    let config = |token: &str| -> anyhow::Result<_> {
+        let mut config = LimebaseConfig::new().with_client_token("default");
+        config.set_databases([
+            DatabaseConfig::primary("rotated", db.clone()).with_client_token(token)
+        ])?;
+        Ok(config)
+    };
+    let service = Limebase::open(config("before")?).await?;
+    let mut router = service.router();
+    for (current, stale) in [("before", "after"), ("after", "before")] {
+        if current == "after" {
+            service.reconfigure(config(current)?).await?;
+        }
+        for (token, expected) in [(current, 200), (stale, 401), ("default", 401)] {
+            for name in ["rotated", "rotated-replica"] {
+                for path in ["health", "v2", "v3", "v3/pipeline"] {
+                    let uri = format!("/sql/{name}/{path}");
+                    let (request, body) = if path == "v3/pipeline" {
+                        (
+                            Request::post(&uri).header("content-type", "application/json"),
+                            Body::from(
+                                r#"{"requests":[{"type":"execute","stmt":{"sql":"SELECT 1"}}]}"#,
+                            ),
+                        )
+                    } else {
+                        (Request::get(&uri), Body::empty())
+                    };
+                    let req = request
+                        .header("authorization", format!("Bearer {token}"))
+                        .body(body)?;
+                    let response = TowerService::call(&mut router, req).await?;
+                    assert_eq!(response.status(), expected, "{uri} during {current}");
+                }
+            }
+        }
+    }
+    Ok(())
+}

@@ -11,6 +11,7 @@ use clap::{Parser, Subcommand};
 use limebase::{
     ClusterConfig, Database, DatabaseConfig, Limebase, LimebaseConfig,
     cluster::{Cluster, DatabaseName, PeerTransport},
+    sql::QueryLimits,
 };
 use object_store::{local::LocalFileSystem, path::Path};
 use std::{borrow::Cow, env, path::PathBuf, sync::Arc};
@@ -129,6 +130,18 @@ impl StoreSelector {
 
 #[derive(clap::Args)]
 struct Serve {
+    /// Maximum bytes in a single SQL text or blob value.
+    #[arg(long, env = "LIMEBASE_MAX_VALUE_BYTES", default_value_t = QueryLimits::default().max_value_bytes)]
+    max_value_bytes: usize,
+    /// Maximum bytes in one raw SQL result row.
+    #[arg(long, env = "LIMEBASE_MAX_ROW_BYTES", default_value_t = QueryLimits::default().max_row_bytes)]
+    max_row_bytes: usize,
+    /// Maximum bytes in a buffered SQL response or one streamed row.
+    #[arg(long, env = "LIMEBASE_MAX_RESULT_BYTES", default_value_t = QueryLimits::default().max_result_bytes)]
+    max_result_bytes: usize,
+    /// SQL statement timeout in seconds. Zero disables the deadline.
+    #[arg(long, env = "LIMEBASE_STATEMENT_TIMEOUT", value_name = "SECONDS", default_value_t = QueryLimits::default().statement_timeout.as_secs() as u32)]
+    statement_timeout: u32,
     /// Restrict SQL and KV service to these names. Omit to open stores on demand.
     #[arg(long = "database", value_name = "NAME")]
     databases: Vec<DatabaseName>,
@@ -294,6 +307,15 @@ async fn main() -> Result<()> {
 }
 
 impl Serve {
+    fn query_limits(&self) -> QueryLimits {
+        QueryLimits {
+            max_value_bytes: self.max_value_bytes,
+            max_row_bytes: self.max_row_bytes,
+            max_result_bytes: self.max_result_bytes,
+            statement_timeout: std::time::Duration::from_secs(self.statement_timeout.into()),
+        }
+    }
+
     async fn router(self) -> Result<axum::Router> {
         #[cfg(feature = "s3")]
         let backed_up = self.storage.bucket;
@@ -309,7 +331,9 @@ impl Serve {
         let prefix = self.storage.prefix()?;
         let token = env_setting("LIMEBASE_AUTH_TOKEN")?;
         decode_secret("LIMEBASE_AUTH_TOKEN", &token)?;
-        let mut config = LimebaseConfig::new().with_client_token(token.clone());
+        let mut config = LimebaseConfig::new()
+            .with_client_token(token.clone())
+            .with_query_limits(self.query_limits());
         let on_demand = self.databases.is_empty();
         let disk_dir = self.dir.unwrap_or_else(|| {
             PathBuf::from(if replicated {
@@ -490,6 +514,32 @@ impl Connection {
 #[cfg(test)]
 mod cli_tests {
     use super::*;
+
+    #[test]
+    fn sql_limit_flags_override_each_budget() {
+        let cli = Cli::try_parse_from([
+            "limebase",
+            "--max-value-bytes",
+            "1024",
+            "--max-row-bytes",
+            "2048",
+            "--max-result-bytes",
+            "4096",
+            "--statement-timeout",
+            "0",
+        ])
+        .unwrap();
+        assert_eq!(
+            cli.server.query_limits(),
+            QueryLimits {
+                max_value_bytes: 1024,
+                max_row_bytes: 2048,
+                max_result_bytes: 4096,
+                statement_timeout: std::time::Duration::ZERO,
+            }
+        );
+        assert!(Cli::try_parse_from(["limebase", "--statement-timeout", "-1"]).is_err());
+    }
 
     #[test]
     fn listen_accepts_repeated_addresses() {

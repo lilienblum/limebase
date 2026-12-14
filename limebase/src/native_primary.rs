@@ -171,6 +171,7 @@ impl Database {
     ) -> Result<Self> {
         let mut db = Self::open_native_node(name.replica_directory(root), self.key).await?;
         db.logger.clone_from(&self.logger);
+        db.query_limits = self.query_limits;
         Ok(db.with_read_cache_bytes(self.read_cache_bytes))
     }
 

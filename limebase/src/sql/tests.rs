@@ -7,6 +7,14 @@ use object_store::{ObjectStoreExt, memory::InMemory, path::Path};
 
 use super::{Database, Engine, Session};
 
+fn native_test_key() -> [u8; 32] {
+    let key = [
+        uuid::Uuid::new_v4().into_bytes(),
+        uuid::Uuid::new_v4().into_bytes(),
+    ];
+    key.as_flattened().try_into().unwrap()
+}
+
 fn engine() -> Engine {
     Engine::new(Database::new(
         Arc::new(InMemory::new()),
@@ -904,5 +912,317 @@ async fn native_describe_and_change_counts_preserve_sqlite_semantics() -> Result
     assert_eq!(desc.cols[0].name, "id");
     assert_eq!(desc.params[0].name.as_deref(), Some(":body"));
     assert_eq!(db.receipt_at(6).await?, None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn hosted_limits_stop_a_scan_and_preserve_the_transaction() -> Result<()> {
+    use super::{QueryError, QueryLimits};
+    let root = tempfile::tempdir()?;
+    let db = Database::open_native_local(root.path(), native_test_key())
+        .await?
+        .with_query_limits(QueryLimits {
+            max_value_bytes: 512,
+            max_row_bytes: 600,
+            max_result_bytes: 1024,
+            ..Default::default()
+        });
+    let engine = Engine::new(db.clone());
+    let mut s = Session::default();
+    let query = |sql: &str| p::Stmt::new(sql, true);
+    for sql in [
+        "CREATE TABLE log(id INTEGER PRIMARY KEY)",
+        "BEGIN IMMEDIATE",
+        "INSERT INTO log VALUES(1)",
+    ] {
+        s.execute(&engine, query(sql)).await?;
+    }
+    for sql in [
+        "SELECT length(zeroblob(513))",
+        "SELECT length(randomblob(513))",
+        "SELECT zeroblob(400), zeroblob(400)",
+        "SELECT hex(zeroblob(300))",
+        "INSERT INTO log VALUES (2) RETURNING zeroblob(513)",
+        "INSERT INTO log VALUES (2),(3),(4) RETURNING zeroblob(400)",
+        "INSERT INTO log VALUES (2),(3) RETURNING zeroblob(400)",
+    ] {
+        let err = s.execute(&engine, query(sql)).await.unwrap_err();
+        assert!(err.is::<QueryError>(), "{sql}: {err:#}");
+        assert_eq!(super::hrana::sql_error(err).code, "SQLITE_TOOBIG");
+        assert!(!s.autocommit(), "{sql}");
+    }
+    let mut stmt = query("SELECT ?");
+    stmt.args.push(p::Value::Text {
+        value: "x".repeat(513).into(),
+    });
+    assert!(
+        s.execute(&engine, stmt)
+            .await
+            .unwrap_err()
+            .is::<QueryError>()
+    );
+    s.execute(&engine, query("COMMIT")).await?;
+    assert_eq!(
+        s.execute(&engine, query("SELECT * FROM log"))
+            .await?
+            .rows
+            .len(),
+        1
+    );
+    let sql = "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n) SELECT i, zeroblob(200) FROM n";
+    let mut rows = Vec::new();
+    let err = s
+        .execute_to(&engine, query(sql), &mut rows)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<QueryError>(),
+        Some(&QueryError::ResultTooBig)
+    );
+    assert!((1..=3).contains(&rows.len()));
+    assert!(
+        super::query_once(db, sql.to_owned())
+            .await
+            .unwrap_err()
+            .is::<QueryError>()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn hosted_limit_rolls_back_a_partial_insert_without_returning() -> Result<()> {
+    let db = engine().db;
+    db.execute("CREATE TABLE src(y TEXT)", ()).await?;
+    db.execute("INSERT INTO src VALUES ('small'), (?)", ("x".repeat(1024),))
+        .await?;
+    let engine = Engine::new(db.with_query_limits(super::QueryLimits {
+        max_value_bytes: 512,
+        max_result_bytes: usize::MAX,
+        ..Default::default()
+    }));
+    let mut session = Session::default();
+    let stmt = |sql: &str| p::Stmt::new(sql, true);
+    for sql in [
+        "CREATE TABLE kept(x TEXT)",
+        "BEGIN IMMEDIATE",
+        "INSERT INTO kept VALUES ('earlier')",
+    ] {
+        session.execute(&engine, stmt(sql)).await?;
+    }
+    let err = session
+        .execute(&engine, stmt("INSERT INTO kept SELECT y FROM src"))
+        .await
+        .unwrap_err();
+    assert_eq!(super::hrana::sql_error(err).code, "SQLITE_TOOBIG");
+    session.execute(&engine, stmt("COMMIT")).await?;
+    let result = session.execute(&engine, stmt("SELECT x FROM kept")).await?;
+    assert_eq!(result.rows.len(), 1);
+    assert!(
+        matches!(&result.rows[0].values[0], p::Value::Text {value} if value.as_ref() == "earlier")
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn hosted_deadlines_interrupt_the_vm_and_leave_the_session_usable() -> Result<()> {
+    use super::{QueryError, QueryLimits};
+    use std::time::{Duration, Instant};
+    let root = tempfile::tempdir()?;
+    let db = Database::open_native_local(root.path(), native_test_key()).await?;
+    db.execute("CREATE TABLE log(id INTEGER PRIMARY KEY)", ())
+        .await?;
+    let engine = Engine::new(db.with_query_limits(QueryLimits {
+        statement_timeout: Duration::from_millis(35),
+        ..Default::default()
+    }));
+    let mut s = Session::default();
+    for action in [
+        "SELECT sum(i) FROM n",
+        "INSERT INTO log SELECT sum(i) FROM n",
+        "INSERT INTO log SELECT sum(i) FROM n RETURNING id",
+    ] {
+        let sql = format!(
+            "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<100000000) {action}"
+        );
+        let start = Instant::now();
+        let err = s
+            .execute(&engine, p::Stmt::new(sql, true))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<QueryError>(),
+            Some(&QueryError::Timeout),
+            "{action}: {err:#}"
+        );
+        assert!(
+            start.elapsed() >= Duration::from_millis(25)
+                && start.elapsed() < Duration::from_secs(3)
+        );
+        assert_eq!(super::hrana::sql_error(err).code, "SQLITE_INTERRUPT");
+        let result = s
+            .execute(&engine, p::Stmt::new("SELECT * FROM log", true))
+            .await?;
+        assert!(result.rows.is_empty());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn hosted_migration_sql() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let engine = Engine::new(Database::open_native_local(root.path(), native_test_key()).await?);
+    let mut s = Session::default();
+    for sql in [
+        "PRAGMA foreign_keys=ON",
+        "PRAGMA auto_vacuum=NONE",
+        "BEGIN IMMEDIATE",
+        "PRAGMA user_version=2",
+        "PRAGMA application_id",
+        "CREATE TABLE items(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE)",
+        "CREATE TABLE links(id INTEGER REFERENCES items)",
+        "INSERT INTO items(name) VALUES('a') ON CONFLICT(name) DO UPDATE SET name=excluded.name RETURNING id",
+        "ALTER TABLE items ADD COLUMN data TEXT",
+        "PRAGMA foreign_key_check",
+        "SELECT * FROM sqlite_sequence",
+        "SELECT name FROM sqlite_schema",
+        "SELECT json_extract('{\"x\":1}', '$.x')",
+        "COMMIT",
+        "PRAGMA user_version",
+    ] {
+        s.execute(&engine, p::Stmt::new(sql, true))
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+    }
+    for sql in [
+        "PRAGMA application_id=3",
+        "CREATE TABLE tags(name TEXT PRIMARY KEY) WITHOUT ROWID",
+        "ATTACH ':memory:' AS bad",
+        "VACUUM INTO 'bad'",
+        "SELECT load_extension('bad')",
+        "PRAGMA journal_mode=WAL",
+    ] {
+        assert!(
+            s.execute(&engine, p::Stmt::new(sql, true)).await.is_err(),
+            "{sql}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn hosted_writer_timeout_releases_admission_and_runs_no_sql() -> Result<()> {
+    let engine = engine();
+    let mut s = Session::default();
+    let stmt = |sql: &str| p::Stmt::new(sql, true);
+    s.execute(&engine, stmt("CREATE TABLE ledger(id INTEGER PRIMARY KEY)"))
+        .await?;
+    let permits = engine
+        .request_writers
+        .clone()
+        .acquire_many_owned(engine.request_writers.available_permits().try_into()?)
+        .await?;
+    let error = s
+        .execute(&engine, stmt("INSERT INTO ledger VALUES(1)"))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<super::QueryError>(),
+        Some(&super::QueryError::WriterBusy)
+    );
+    assert_eq!(super::hrana::sql_error(error).code, "SQLITE_BUSY");
+    drop(permits);
+    s.execute(&engine, stmt("BEGIN IMMEDIATE")).await?;
+    assert!(
+        s.execute(&engine, stmt("SELECT * FROM ledger"))
+            .await?
+            .rows
+            .is_empty()
+    );
+    s.execute(&engine, stmt("ROLLBACK")).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn hosted_batch_counts_encoded_rows_and_columns_across_steps() -> Result<()> {
+    let engine = Engine::new(engine().db.with_query_limits(super::QueryLimits {
+        max_result_bytes: 2048,
+        ..Default::default()
+    }));
+    let mut s = Session::default();
+    let stmt = p::Stmt::new("SELECT ? AS payload", true);
+    let mut first = stmt.clone();
+    first.args.push(p::Value::Text {
+        value: "\n".repeat(400).into(),
+    });
+    let mut second = stmt;
+    second.args.push(p::Value::Blob {
+        value: vec![0; 600].into(),
+    });
+    let batch = super::hrana::Batch::new([first, second].into_iter().collect())?;
+    let result = batch.execute(&engine, &mut s).await;
+    assert!(result.step_results[0].is_some());
+    assert_eq!(
+        result.step_errors[1].as_ref().unwrap().code,
+        "SQLITE_TOOBIG"
+    );
+    let label = "x".repeat(2048);
+    let sql = format!("SELECT 1 AS {label}");
+    let err = s
+        .execute(&engine, p::Stmt::new(sql, true))
+        .await
+        .unwrap_err();
+    assert_eq!(super::hrana::sql_error(err).code, "SQLITE_TOOBIG");
+    Ok(())
+}
+
+#[test]
+fn exhausted_response_budget_preserves_the_error_code() {
+    let mut budget = super::Budget::new(super::QueryLimits::default());
+    budget.charge(budget.limits.max_result_bytes).unwrap();
+    let error = budget.error(super::QueryError::Timeout.into());
+    assert_eq!(error.code, "SQLITE_INTERRUPT");
+    assert!(serde_json::to_vec(&error).unwrap().len() < 128);
+}
+
+#[tokio::test]
+async fn rejected_write_metadata_does_not_commit_the_write() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let key = native_test_key();
+    let db = Database::open_native_local(root.path(), key).await?;
+    let engine = Engine::new(db);
+    let mut session = Session::default();
+    for sql in [
+        "CREATE TABLE log(id INTEGER PRIMARY KEY)",
+        "BEGIN IMMEDIATE",
+        "INSERT INTO log VALUES(1)",
+    ] {
+        session.execute(&engine, p::Stmt::new(sql, false)).await?;
+    }
+
+    // A previous result left too little room for even an empty column list.
+    let mut budget = super::Budget::new(engine.query_limits());
+    budget.charge(budget.limits.max_result_bytes - 1)?;
+    for sql in [
+        "INSERT INTO log VALUES(2)",
+        "INSERT INTO log VALUES(3) RETURNING id",
+    ] {
+        let err = session
+            .collect(&engine, p::Stmt::new(sql, false), &mut budget)
+            .await
+            .unwrap_err();
+        assert_eq!(err.downcast_ref(), Some(&super::QueryError::ResultTooBig));
+    }
+    session
+        .execute(&engine, p::Stmt::new("COMMIT", false))
+        .await?;
+    drop(session);
+    drop(engine);
+    let db = Database::open_native_local(root.path(), key).await?;
+    let result = super::query_once(db, "SELECT id FROM log".to_owned()).await?;
+    assert_eq!(result.rows.len(), 1);
+    assert!(matches!(
+        result.rows[0].values[0],
+        p::Value::Integer { value: 1 }
+    ));
     Ok(())
 }

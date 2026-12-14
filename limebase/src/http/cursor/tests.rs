@@ -292,3 +292,80 @@ async fn failed_watermark_flush_discards_spooled_returning_rows() -> Result<()> 
     assert_eq!(entries[6]["row"][0]["value"], "after");
     Ok(())
 }
+
+#[tokio::test]
+async fn live_cursor_releases_each_rows_budget() -> Result<()> {
+    let db = Database::new(Arc::new(InMemory::new()), "live".into(), [42; 32]).with_query_limits(
+        crate::sql::QueryLimits {
+            max_result_bytes: 1024,
+            ..Default::default()
+        },
+    );
+    let app = Server::new(db, String::new());
+    let response = request(app, json!([{"stmt":{"sql":
+        "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<100) SELECT zeroblob(512) FROM n"
+    }}])).await;
+    let mut chunks = response.into_body().into_data_stream();
+    let mut count = 0;
+    while let Some(chunk) = chunks.next().await {
+        let chunk = chunk?;
+        assert!(chunk.len() < CHUNK_BYTES + 1024);
+        for entry in serde_json::Deserializer::from_slice(&chunk).into_iter::<Value>() {
+            let entry = entry?;
+            assert_ne!(entry["type"], "step_error");
+            count += usize::from(entry["type"] == "row");
+        }
+    }
+    assert_eq!(count, 100);
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_cursor_survives_backpressure_longer_than_the_vm_timeout() -> Result<()> {
+    use std::time::Duration;
+
+    let db = Database::new(Arc::new(InMemory::new()), "paused".into(), [42; 32]).with_query_limits(
+        crate::sql::QueryLimits {
+            statement_timeout: Duration::from_millis(250),
+            ..Default::default()
+        },
+    );
+    let app = Server::new(db, String::new());
+    // Fill several chunks so the producer must wait for the reader.
+    let response = request(app.clone(), json!([{"stmt":{"sql":
+        "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<100) SELECT zeroblob(2048) FROM n"
+    }}])).await;
+    let mut chunks = response.into_body().into_data_stream();
+    let mut rows = 0;
+    while let Some(chunk) = chunks.next().await {
+        for entry in serde_json::Deserializer::from_slice(&chunk?).into_iter::<Value>() {
+            let entry = entry?;
+            assert_ne!(entry["type"], "step_error", "{entry}");
+            if entry["type"] == "row" {
+                rows += 1;
+                if rows == 1 {
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                }
+            }
+        }
+    }
+    assert_eq!(rows, 100);
+
+    // A client can still see a timeout if producing the next row is expensive.
+    let response = request(
+        app,
+        json!([{"stmt":{"sql":
+            "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<100000000)
+             SELECT 1 UNION ALL SELECT sum(i) FROM n"
+        }}]),
+    )
+    .await;
+    let body = axum::body::to_bytes(response.into_body(), 4096).await?;
+    let entries = serde_json::Deserializer::from_slice(&body)
+        .into_iter::<Value>()
+        .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(entries[2]["type"], "row");
+    assert_eq!(entries[3]["type"], "step_error");
+    assert_eq!(entries[3]["error"]["code"], "SQLITE_INTERRUPT");
+    Ok(())
+}

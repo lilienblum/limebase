@@ -18,7 +18,7 @@ use tokio::sync::mpsc;
 
 use super::{App, Failure, Sessions, StandaloneMinimum, baton_expiry, with_commit_receipt};
 use crate::sql::{
-    ResultRows, Session,
+    Budget, ResultRows, Session,
     hrana::{Batch, sql_error},
 };
 
@@ -31,6 +31,14 @@ pub(super) async fn cursor(
     minimum: StandaloneMinimum,
     Json(request): Json<p::CursorReqBody>,
 ) -> Result<Response, Failure> {
+    let mut budget = Budget::new(app.engine.query_limits());
+    if let Err(err) = budget
+        .charge(128)
+        .and_then(|_| budget.reserve_steps(request.batch.steps.len()))
+    {
+        use axum::response::IntoResponse;
+        return Ok((StatusCode::PAYLOAD_TOO_LARGE, Json(sql_error(err))).into_response());
+    }
     let batch = Batch::new(request.batch).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
     let app = app.at_minimum(request.baton.as_deref(), minimum).await?;
     let mut session = app.take(request.baton)?;
@@ -50,7 +58,7 @@ pub(super) async fn cursor(
         let producer = stream::once(async move {
             let _lease = lease;
             let mut writer = CursorWriter::new(Destination::Live(tx));
-            writer.execute(batch, &app, &mut reader).await?;
+            writer.execute(batch, &app, &mut reader, budget).await?;
             writer.flush().await
         })
         .filter_map(|result| async move { result.err().map(Err) });
@@ -61,7 +69,7 @@ pub(super) async fn cursor(
     } else {
         let mut writer = CursorWriter::new(Destination::Spool(None));
         let entries = async {
-            writer.execute(batch, &app, &mut session).await?;
+            writer.execute(batch, &app, &mut session, budget).await?;
             writer.into_spool_body().await
         }
         .await;
@@ -181,7 +189,13 @@ impl CursorWriter {
         Ok(())
     }
 
-    async fn execute(&mut self, batch: Batch, app: &App, session: &mut Session) -> io::Result<()> {
+    async fn execute(
+        &mut self,
+        batch: Batch,
+        app: &App,
+        session: &mut Session,
+        mut budget: Budget,
+    ) -> io::Result<()> {
         let mut steps = batch.into_steps(&app.engine, session).await;
         while let Some((index, stmt)) = steps.next(session) {
             let start = self.spool_position();
@@ -189,7 +203,7 @@ impl CursorWriter {
             self.began = false;
             self.first_row = true;
             let result = match stmt {
-                Ok(stmt) => session.execute_to(&app.engine, stmt, self).await,
+                Ok(stmt) => session.stream(&app.engine, stmt, self, &mut budget).await,
                 Err(error) => Err(error),
             };
             // A later SQL error can supersede the row callback error. Once
@@ -201,7 +215,7 @@ impl CursorWriter {
             match result {
                 Ok(result) => {
                     if !self.began {
-                        self.begin(&result.cols);
+                        self.begin(&result.cols).map_err(io::Error::other)?;
                     }
                     #[derive(Serialize)]
                     struct StepEnd {
@@ -225,7 +239,7 @@ impl CursorWriter {
                     }
                     self.line(p::CursorEntry::StepError(p::StepErrorEntry {
                         step: index as u32,
-                        error: sql_error(error),
+                        error: budget.error(error),
                     }));
                 }
             }
@@ -248,15 +262,20 @@ impl CursorWriter {
 }
 
 impl ResultRows for CursorWriter {
-    fn begin(&mut self, cols: &[p::Col]) {
+    fn streams_rows(&self) -> bool {
+        matches!(self.destination, Destination::Live(_))
+    }
+
+    fn begin(&mut self, cols: &[p::Col]) -> Result<()> {
         self.line(p::CursorEntry::StepBegin(p::StepBeginEntry {
             step: self.step as u32,
             cols: cols.to_vec(),
         }));
         self.began = true;
+        Ok(())
     }
 
-    async fn row(&mut self, row: p::Row) -> Result<()> {
+    async fn row(&mut self, row: p::Row, _: usize) -> Result<()> {
         self.line(p::CursorEntry::Row { row });
         let emit_first_row = self.first_row && matches!(self.destination, Destination::Live(_));
         if (self.buffer.len() >= CHUNK_BYTES || emit_first_row)

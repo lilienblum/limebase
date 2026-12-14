@@ -16,6 +16,27 @@ Replication and forwarded SQL share an HTTP connection pool across databases on 
 
 Fence the previous primary before restoring another. The recovery command compares the receipts of the stopped replica and the latest confirmed backup when both are available. It chooses the longer history only after checking that it contains the shorter history’s exact receipt. Divergence stops recovery. A failed archive check stops the command. With `--from-replica-dir` and `--offline`, the stopped replica supplies its verified position without consulting the bucket. The operator owns the choice of primary address. [Writer recovery](../README.md#recover-the-writer)
 
+## SQL execution limits
+
+Use `limebase::sql::Engine::new(db.with_query_limits(limits))` for embedded Hrana sessions. The same handle policy applies to `sql::query_once` and to `sql::query_archive` through the archive handle used to open the replica. HTTP mounts inherit their database policy unless the service sets an override. Unmount a running database before changing its limits. [Runnable streaming example](../limebase/examples/limited_sql.rs)
+
+| QueryLimits field   | Default    | What it bounds                                                                                                                            |
+| ------------------- | ---------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| `max_value_bytes`   | 64 MiB     | One text or blob value, including parameters and stored values decoded into registers                                                     |
+| `max_row_bytes`     | 64 MiB     | Raw result payload before the Rust driver copies a row. Numbers count as eight bytes and NULL as one                                      |
+| `max_result_bytes`  | 64 MiB     | A buffered result, including the combined steps of a batch, pipeline or spooled cursor. A live cursor charges each encoded row separately |
+| `statement_timeout` | 30 seconds | Time from the first VM step, excluding live row delivery. Zero disables the deadline                                                      |
+
+A live read cursor or streaming sink pauses the deadline while the client consumes each row. The next fetch uses the time remaining on the same statement. Database I/O, work before the first row and work between rows all count. Buffered results and spooled cursors keep the full wall-clock deadline.
+
+Turso checks its clock during execution. A single long function or blocking I/O call can delay an interrupt until the VM regains control. Durable publication has its own completion rules. The host should also bound request bodies, simultaneous requests, idle clients and total memory. These limits do not cap all process allocations. For example, a sort, a join or a function's working buffers can use additional memory.
+
+The response budget counts JSON escaping, base64 expansion, column metadata and errors, with conservative allowances for protocol framing. A request whose framing alone exceeds the budget gets HTTP 413 before execution. A statement that exceeds a size limit returns `SQLITE_TOOBIG`. If the wait for a writer slot times out, the statement has not run and returns `SQLITE_BUSY` (`QueryError::WriterBusy`). A VM deadline returns `SQLITE_INTERRUPT` (`QueryError::Timeout`). Rust callers can downcast the error to `sql::QueryError`. The low-level `Transaction::run` collects its entire result. Use the session API when executing client SQL.
+
+Return `true` from `ResultRows::streams_rows` only when the sink releases rows as it goes. Await any downstream capacity in the row callback and return an error to stop. Treat rows as provisional until the final result succeeds. A rejected `RETURNING` response rolls back that statement. A live cursor can deliver rows before a later step error.
+
+The SQL service supports `BEGIN IMMEDIATE`, `PRAGMA user_version`, `PRAGMA foreign_keys` and `PRAGMA foreign_key_check` on the main database. Native recovery reserves `application_id`. Clients can read it. Auto-vacuum is off, and MVCC requires rowid tables. The service rejects `ATTACH`, `VACUUM INTO` and extension loading.
+
 ## Cleaning up uploads
 
 `limebase cleanup --bucket` previews unreachable encrypted payload parts. Add `--apply` to remove parts belonging to a confirmed upload that lost to another publisher. Parts for pending slots and all confirmed archive history are retained. Keep the archive prefix outside object-expiration rules.
@@ -29,6 +50,10 @@ Limebase pins a Turso fork exposing the durable encrypted MVCC log through the R
 With the Rust `cluster` feature enabled, `Database::dump` writes a new snapshot directory and `Database::import` creates a native primary from a snapshot directory or a SQLite file. `Cluster::import` accepts the same sources and confirms the imported revision in object storage.
 
 ### Embedded native backups
+
+For S3-compatible storage, build an `object_store::aws::AmazonS3` client and pass `Database::new(Arc::new(client), prefix, key)` as the archive. Enable the `s3` and `cluster` features. The result of `primary.backup_native(&archive).await?` is the confirmed `Option<Receipt>`. An empty checkpoint can return `None`. Keep each database's prefix separate.
+
+Stop the former writer and its backup jobs or revoke their access before promotion. A restore preserves the source identity. The archive rejects divergent receipts, but a restore alone cannot revoke a running writer's credentials. `archive.cleanup_native_archive(false).await?` previews unreachable upload parts. Pass `true` to delete those parts. Removing a database's entire history requires deleting its dedicated prefix after every writer is fenced.
 
 With the `cluster` feature, an embedded database opened with `Database::open_native_local` can back up to an object-store handle using `primary.backup_native(&archive).await?`. Use the primary's encryption key and a dedicated archive prefix. For a filesystem archive use `Database::new_local` so Limebase can check for path overlap. A custom object-store adapter must keep its physical files outside the primary data directory. The first backup binds the prefix to a random source UUID retained on the primary disk. The signed storage owner binds that UUID to the archive prefix.
 

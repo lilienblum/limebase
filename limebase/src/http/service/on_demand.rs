@@ -209,6 +209,7 @@ impl Catalog {
             None => Database::new(self.root.store.clone(), prefix, self.root.key),
         }
         .with_read_cache_bytes(self.root.read_cache_bytes);
+        db.query_limits = self.root.query_limits;
         db.logger.clone_from(&self.root.logger);
         self.config.prepare(&db)
     }
@@ -342,6 +343,17 @@ async fn dispatch(State(catalog): State<Arc<Catalog>>, req: Request) -> Response
                 StatusCode::METHOD_NOT_ALLOWED.into_response()
             };
         }
+    }
+    // Client protocol probes must not create an empty database.
+    if catalog.primitive == Primitive::Sql
+        && req.method() == Method::GET
+        && matches!(path, "v2" | "v3" | "health")
+    {
+        return if authorized(req.headers(), &catalog.config.client_token) {
+            StatusCode::OK.into_response()
+        } else {
+            unauthorized()
+        };
     }
     let cached = catalog
         .mounts

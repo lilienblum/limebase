@@ -175,6 +175,25 @@ let service = Limebase::open(config).await?;
 let app: axum::Router = axum::Router::new().nest("/db", service.router());
 ```
 
+### SQL limits and streaming
+
+**Upgrading from 0.3.x.** The SQL service and embedded `sql::Session` now default to a 30-second statement timeout and 64 MiB each for a value, a raw row and a buffered result. Configure `sql::QueryLimits` with `Database::with_query_limits`, `DatabaseConfig::with_query_limits` or a service-wide `LimebaseConfig::with_query_limits` override. These settings leave KV and low-level transactions unchanged.
+
+Before upgrading, check the largest values, rows and encoded responses your clients use. For example, to return a 100 MiB blob, allow room for the raw value, the row and the larger base64 response. The server accepts these overrides for both named and on-demand SQL databases. Flags take precedence over environment variables.
+
+| Server flag           | Environment variable         | Default    |
+| --------------------- | ---------------------------- | ---------- |
+| `--max-value-bytes`   | `LIMEBASE_MAX_VALUE_BYTES`   | 67108864   |
+| `--max-row-bytes`     | `LIMEBASE_MAX_ROW_BYTES`     | 67108864   |
+| `--max-result-bytes`  | `LIMEBASE_MAX_RESULT_BYTES`  | 67108864   |
+| `--statement-timeout` | `LIMEBASE_STATEMENT_TIMEOUT` | 30 seconds |
+
+The timeout takes whole seconds. Zero disables the deadline. Live cursors and streaming sinks pause the deadline during row delivery. All fetches share the remaining time. Hosts should set a separate idle timeout for slow clients.
+
+`Session::execute` collects rows. `Session::execute_to` awaits a `sql::ResultRows` consumer for each row. A streaming consumer can read a report larger than the buffer limit while keeping each row within the limit. [Run the example](limebase/examples/limited_sql.rs) with `cargo run --locked -p limebase --example limited_sql`. See [SQL execution limits](docs/storage-format.md#sql-execution-limits) for error codes, timing and memory accounting.
+
+For explicit mounts, `DatabaseConfig::with_client_token` sets the only bearer token accepted on that database's primary and replica SQL routes. Mounts without an override use the service token. Supply a distinct token on every mount to isolate clients. On-demand catalogs share a service token.
+
 ## FAQ
 
 **Does a write wait for the bucket?**
@@ -184,7 +203,7 @@ No. The primary acknowledges a write after the local device flush, so normal SQL
 Each replica opens a stream to the primary. The primary sends new log entries as it commits, and the replica verifies, flushes and applies them locally. A replica that disconnects reconnects from its last installed position; when the primary is unreachable it can follow confirmed backups instead. Reads on `-replica` endpoints may lag, so use `/sql/<name>/` when you need read-your-writes.
 
 **How do I create a database? Can I run many?**
-The first request to `/sql/<name>/` mounts that database on demand, so there is no separate provisioning service or control plane. Pass `--database <name>` to serve an explicit allowlist instead. Each database has its own primary state, replicas and archive prefix, so one server can host as many as you need; tenancy, quotas and per-database tokens belong in your app.
+The first SQL request to `/sql/<name>/` mounts that database on demand. Pass `--database <name>` to serve an explicit allowlist instead. Each database has its own primary state, replicas and archive prefix. The CLI shares one client token across databases. An embedded service can set a token per mount.
 
 **How do I check whether backups are caught up?**
 `limebase status` prints the current writer, the last revision confirmed by the archive, each member's applied revision, and the oldest observed unarchived work. When the confirmed revision matches the writer's committed revision, the archive has caught up. Use `--json` for scripts or monitoring.

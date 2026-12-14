@@ -205,6 +205,8 @@ pub struct Database {
     embedded_reads: Option<Arc<snapshot::ReadCache>>,
     head_cache: Arc<Mutex<History>>,
     read_cache_bytes: usize,
+    #[cfg(not(target_arch = "wasm32"))]
+    query_limits: sql::QueryLimits,
     // Set only on the immutable SQL engine's private database handle.
     snapshot_ranges: Option<Arc<Mutex<checkpoint_blocks::BlockCache>>>,
     index_blocks: Arc<Mutex<checkpoint_blocks::BlockCache>>,
@@ -337,6 +339,8 @@ impl Database {
             embedded_reads: Some(Arc::default()),
             head_cache: Arc::default(),
             read_cache_bytes: 16 * 1024 * 1024,
+            #[cfg(not(target_arch = "wasm32"))]
+            query_limits: sql::QueryLimits::default(),
             snapshot_ranges: None,
             index_blocks: Arc::default(),
             checkpoint_index: None,

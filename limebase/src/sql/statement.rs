@@ -42,12 +42,18 @@ pub(super) fn statement_access(cmd: &Cmd) -> Result<Access> {
                         | "index_info"
                         | "index_list"
                         | "foreign_key_list"
+                        | "foreign_key_check"
                         | "integrity_check"
                 ) =>
         {
             Ok(Access::Snapshot)
         }
-        Stmt::Pragma { name, body } if name.name.as_str().eq_ignore_ascii_case("user_version") => {
+        Stmt::Pragma { name, body }
+            if matches!(
+                name.name.as_str().to_ascii_lowercase().as_str(),
+                "user_version" | "auto_vacuum"
+            ) =>
+        {
             Ok(if body.is_some() {
                 Access::Exclusive
             } else {
@@ -55,7 +61,8 @@ pub(super) fn statement_access(cmd: &Cmd) -> Result<Access> {
             })
         }
         Stmt::Pragma { name, body: None }
-            if name.name.as_str().eq_ignore_ascii_case("schema_version")
+            if name.name.as_str().eq_ignore_ascii_case("application_id")
+                || name.name.as_str().eq_ignore_ascii_case("schema_version")
                 || name.name.as_str().eq_ignore_ascii_case("foreign_keys") =>
         {
             Ok(Access::Snapshot)
@@ -128,6 +135,7 @@ pub(super) fn pragma_sets_value(cmd: &Cmd) -> bool {
             | "index_xinfo"
             | "index_list"
             | "foreign_key_list"
+            | "foreign_key_check"
             | "table_list"
             | "table_info"
             | "table_xinfo"
@@ -229,15 +237,27 @@ fn value(value: &p::Value) -> Result<Value> {
 }
 
 /// A pipeline collects its rows. A cursor encodes each row as Turso produces it.
-pub(crate) trait ResultRows {
-    fn begin(&mut self, cols: &[p::Col]);
-    async fn row(&mut self, row: p::Row) -> Result<()>;
+pub trait ResultRows {
+    /// Return true only when the consumer applies backpressure and releases
+    /// delivered rows. Such a sink is charged per row. Time spent consuming
+    /// each row is excluded from the statement timeout.
+    fn streams_rows(&self) -> bool {
+        false
+    }
+
+    fn begin(&mut self, cols: &[p::Col]) -> Result<()>;
+
+    /// The size includes a conservative allowance for the NDJSON envelope.
+    fn row(&mut self, row: p::Row, encoded_bytes: usize)
+    -> impl Future<Output = Result<()>> + Send;
 }
 
 impl ResultRows for Vec<p::Row> {
-    fn begin(&mut self, _: &[p::Col]) {}
+    fn begin(&mut self, _: &[p::Col]) -> Result<()> {
+        Ok(())
+    }
 
-    async fn row(&mut self, row: p::Row) -> Result<()> {
+    async fn row(&mut self, row: p::Row, _: usize) -> Result<()> {
         self.push(row);
         Ok(())
     }
@@ -249,8 +269,10 @@ pub(super) async fn run_statement(
     cmd: &Cmd,
     params: Params,
     want_rows: bool,
-    output: &mut impl ResultRows,
+    output: &mut super::limits::Output<'_, impl ResultRows>,
 ) -> Result<p::StmtResult> {
+    let _reset = super::limits::Reset(&tx.connection);
+    output.budget.limits.apply(&tx.connection)?;
     let returning = match cmd {
         Cmd::Stmt(Stmt::Insert { returning, .. } | Stmt::Delete { returning, .. }) => {
             !returning.is_empty()
@@ -260,6 +282,9 @@ pub(super) async fn run_statement(
     };
     let access = statement_access(cmd)?;
     if !returning && access != Access::Snapshot {
+        // Non-returning writes have an empty column list. Reserve it before
+        // changing a caller-owned transaction that may later be committed.
+        output.budget.charge(b"[]".len())?;
         let result = tx.run(sql, params).await?;
         // The native engine counts internal catalog writes during DDL. Hrana
         // exposes rows changed by INSERT, UPDATE and DELETE in user tables.
@@ -268,33 +293,35 @@ pub(super) async fn run_statement(
         } else {
             0
         };
+        let cols = columns(result.columns());
         return Ok(p::StmtResult {
-            cols: columns(result.columns()),
+            cols,
             affected_row_count: affected,
             last_insert_rowid: result.last_insert_rowid(),
             ..Default::default()
         });
     }
 
-    let savepoint = returning && want_rows;
+    let savepoint = returning;
     if savepoint {
         tx.execute("SAVEPOINT limebase_returning", ()).await?;
     }
-    let mut statement_finished = false;
+    let mut delivering = false;
     let response = async {
-        let mut rows = tx.query(sql, params).await?;
+        let streams_rows = want_rows && output.sink.streams_rows();
+        let mut rows = tx.query_for_sink(sql, params, streams_rows).await?;
         let cols = columns(&rows.columns());
         // Step once before exposing metadata. A preparation/initial step error
         // (including the imported-sequence retry) emits no partial step.
         let mut next = rows.next().await?;
-        output.begin(&cols);
-        let mut encoded = Ok(());
+        delivering = true;
+        output.begin(&cols)?;
+        delivering = false;
         while let Some(row) = next {
-            if want_rows && encoded.is_ok() {
-                encoded = match encode_row(row) {
-                    Ok(row) => output.row(row).await,
-                    Err(error) => Err(error),
-                };
+            if want_rows {
+                delivering = true;
+                output.row(encode_row(row)?).await?;
+                delivering = false;
             }
             // Large want_rows=false scans must also allow cancellation and peers to run.
             tokio::task::consume_budget().await;
@@ -302,8 +329,7 @@ pub(super) async fn run_statement(
         }
         let last_insert_rowid = rows.last_insert_rowid();
         drop(rows);
-        statement_finished = true;
-        encoded?;
+        delivering = true;
         let affected_row_count = if returning {
             // Turso reports zero changes for a statement with result columns.
             let result = tx.run("SELECT changes()", ()).await?;
@@ -323,10 +349,11 @@ pub(super) async fn run_statement(
         })
     }
     .await;
+    drop(_reset);
     if savepoint && tx.is_active()? {
         // A SQL error preserves its conflict policy. A conversion failure rolls
         // back the successful write, even inside a caller-owned transaction.
-        if statement_finished && response.is_err() {
+        if delivering && response.is_err() {
             tx.execute("ROLLBACK TO limebase_returning", ()).await?;
         }
         tx.execute("RELEASE limebase_returning", ()).await?;

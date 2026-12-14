@@ -231,7 +231,17 @@ mod tests {
         let fixture = tempfile::NamedTempFile::new()?;
         spool.file = File::from_std(std::fs::File::open(fixture.path())?);
         let mut writer = CursorWriter::new(Destination::Spool(Some(Box::new(spool))));
-        assert!(writer.execute(batch, &app, &mut session).await.is_err());
+        assert!(
+            writer
+                .execute(
+                    batch,
+                    &app,
+                    &mut session,
+                    crate::sql::Budget::new(app.engine.query_limits())
+                )
+                .await
+                .is_err()
+        );
         assert!(!session.autocommit(), "the final COMMIT did not run");
         let result = session
             .execute(

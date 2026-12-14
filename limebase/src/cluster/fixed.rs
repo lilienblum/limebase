@@ -63,6 +63,7 @@ fn open_disk_with_control(
     );
     db.fixed_disk_lock = Some(Arc::new(lock.try_clone()?));
     db.logger.clone_from(&archive.logger);
+    db.query_limits = archive.query_limits;
     db.read_only = true;
     Ok((lock, db, fresh, authority))
 }
@@ -167,6 +168,7 @@ pub(super) async fn prepare_primary(
     activate_primary(metadata, archive, &db, database_name).await?;
     db.fixed_disk_lock.clone_from(&metadata.fixed_disk_lock);
     db.logger.clone_from(&archive.logger);
+    db.query_limits = archive.query_limits;
     Ok(db)
 }
 
