@@ -7,6 +7,14 @@ use object_store::{ObjectStoreExt, memory::InMemory, path::Path};
 
 use super::{Database, Engine, Session};
 
+fn native_test_key() -> [u8; 32] {
+    let key = [
+        uuid::Uuid::new_v4().into_bytes(),
+        uuid::Uuid::new_v4().into_bytes(),
+    ];
+    key.as_flattened().try_into().unwrap()
+}
+
 fn engine() -> Engine {
     Engine::new(Database::new(
         Arc::new(InMemory::new()),
@@ -911,7 +919,7 @@ async fn native_describe_and_change_counts_preserve_sqlite_semantics() -> Result
 async fn hosted_limits_stop_a_scan_and_preserve_the_transaction() -> Result<()> {
     use super::{QueryError, QueryLimits};
     let root = tempfile::tempdir()?;
-    let db = Database::open_native_local(root.path(), [31; 32])
+    let db = Database::open_native_local(root.path(), native_test_key())
         .await?
         .with_query_limits(QueryLimits {
             max_value_bytes: 512,
@@ -986,7 +994,7 @@ async fn hosted_deadlines_interrupt_the_vm_and_leave_the_session_usable() -> Res
     use super::{QueryError, QueryLimits};
     use std::time::{Duration, Instant};
     let root = tempfile::tempdir()?;
-    let db = Database::open_native_local(root.path(), [32; 32]).await?;
+    let db = Database::open_native_local(root.path(), native_test_key()).await?;
     db.execute("CREATE TABLE log(id INTEGER PRIMARY KEY)", ())
         .await?;
     let engine = Engine::new(db.with_query_limits(QueryLimits {
@@ -1028,7 +1036,7 @@ async fn hosted_deadlines_interrupt_the_vm_and_leave_the_session_usable() -> Res
 #[tokio::test]
 async fn hosted_migration_sql() -> Result<()> {
     let root = tempfile::tempdir()?;
-    let engine = Engine::new(Database::open_native_local(root.path(), [33; 32]).await?);
+    let engine = Engine::new(Database::open_native_local(root.path(), native_test_key()).await?);
     let mut s = Session::default();
     for sql in [
         "PRAGMA foreign_keys=ON",
@@ -1139,4 +1147,47 @@ fn exhausted_response_budget_preserves_the_error_code() {
     let error = budget.error(super::QueryError::Timeout.into());
     assert_eq!(error.code, "SQLITE_INTERRUPT");
     assert!(serde_json::to_vec(&error).unwrap().len() < 128);
+}
+
+#[tokio::test]
+async fn rejected_write_metadata_does_not_commit_the_write() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let key = native_test_key();
+    let db = Database::open_native_local(root.path(), key).await?;
+    let engine = Engine::new(db);
+    let mut session = Session::default();
+    for sql in [
+        "CREATE TABLE log(id INTEGER PRIMARY KEY)",
+        "BEGIN IMMEDIATE",
+        "INSERT INTO log VALUES(1)",
+    ] {
+        session.execute(&engine, p::Stmt::new(sql, false)).await?;
+    }
+
+    // A previous result left too little room for even an empty column list.
+    let mut budget = super::Budget::new(engine.query_limits());
+    budget.charge(budget.limits.max_result_bytes - 1)?;
+    for sql in [
+        "INSERT INTO log VALUES(2)",
+        "INSERT INTO log VALUES(3) RETURNING id",
+    ] {
+        let err = session
+            .collect(&engine, p::Stmt::new(sql, false), &mut budget)
+            .await
+            .unwrap_err();
+        assert_eq!(err.downcast_ref(), Some(&super::QueryError::ResultTooBig));
+    }
+    session
+        .execute(&engine, p::Stmt::new("COMMIT", false))
+        .await?;
+    drop(session);
+    drop(engine);
+    let db = Database::open_native_local(root.path(), key).await?;
+    let result = super::query_once(db, "SELECT id FROM log".to_owned()).await?;
+    assert_eq!(result.rows.len(), 1);
+    assert!(matches!(
+        result.rows[0].values[0],
+        p::Value::Integer { value: 1 }
+    ));
+    Ok(())
 }

@@ -281,6 +281,9 @@ pub(super) async fn run_statement(
     };
     let access = statement_access(cmd)?;
     if !returning && access != Access::Snapshot {
+        // Non-returning writes have an empty column list. Reserve it before
+        // changing a caller-owned transaction that may later be committed.
+        output.budget.charge(b"[]".len())?;
         let result = tx.run(sql, params).await?;
         // The native engine counts internal catalog writes during DDL. Hrana
         // exposes rows changed by INSERT, UPDATE and DELETE in user tables.
@@ -290,7 +293,6 @@ pub(super) async fn run_statement(
             0
         };
         let cols = columns(result.columns());
-        output.budget.json(&cols)?;
         return Ok(p::StmtResult {
             cols,
             affected_row_count: affected,
@@ -299,7 +301,7 @@ pub(super) async fn run_statement(
         });
     }
 
-    let savepoint = returning && want_rows;
+    let savepoint = returning;
     if savepoint {
         tx.execute("SAVEPOINT limebase_returning", ()).await?;
     }
