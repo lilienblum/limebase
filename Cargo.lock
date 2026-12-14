@@ -1665,7 +1665,8 @@ dependencies = [
 [[package]]
 name = "limebase-turso"
 version = "0.9.0-limebase.2"
-source = "git+https://github.com/lilienblum/turso.git?rev=6c60967db9fe066cc33b0224d0d7c6e1f3643721#6c60967db9fe066cc33b0224d0d7c6e1f3643721"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "72c1abfdaba7f1ba6ab6f033f0c649451483e687a2233e50022c3719465f2227"
 dependencies = [
  "limebase-turso-core",
  "limebase-turso-sdk-kit",
@@ -1678,7 +1679,8 @@ dependencies = [
 [[package]]
 name = "limebase-turso-ast"
 version = "0.9.0-limebase.2"
-source = "git+https://github.com/lilienblum/turso.git?rev=6c60967db9fe066cc33b0224d0d7c6e1f3643721#6c60967db9fe066cc33b0224d0d7c6e1f3643721"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d6854a4668643dca541249afcb9f16ebefc9e1baa710504ea17eb56e87b85b81"
 dependencies = [
  "bitflags",
  "limebase-turso-macros",
@@ -1691,7 +1693,8 @@ dependencies = [
 [[package]]
 name = "limebase-turso-core"
 version = "0.9.0-limebase.2"
-source = "git+https://github.com/lilienblum/turso.git?rev=6c60967db9fe066cc33b0224d0d7c6e1f3643721#6c60967db9fe066cc33b0224d0d7c6e1f3643721"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "41e09483e1b678700d03c500b81e8bdad46912a5ed5b9dfd65f90446ca67c4d6"
 dependencies = [
  "aegis",
  "aes",
@@ -1761,7 +1764,8 @@ dependencies = [
 [[package]]
 name = "limebase-turso-ext"
 version = "0.9.0-limebase.2"
-source = "git+https://github.com/lilienblum/turso.git?rev=6c60967db9fe066cc33b0224d0d7c6e1f3643721#6c60967db9fe066cc33b0224d0d7c6e1f3643721"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3edda9bd4dc92bcd01fe54401e8bf8ae5526e13f7f938aed094cc17430186cf1"
 dependencies = [
  "chrono",
  "getrandom 0.4.3",
@@ -1771,7 +1775,8 @@ dependencies = [
 [[package]]
 name = "limebase-turso-macros"
 version = "0.9.0-limebase.2"
-source = "git+https://github.com/lilienblum/turso.git?rev=6c60967db9fe066cc33b0224d0d7c6e1f3643721#6c60967db9fe066cc33b0224d0d7c6e1f3643721"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e0ac8c3d414fa878f387e5fa9018f24fb5a228b074e4e69f4b6b15478c010f76"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1781,7 +1786,8 @@ dependencies = [
 [[package]]
 name = "limebase-turso-parser"
 version = "0.9.0-limebase.2"
-source = "git+https://github.com/lilienblum/turso.git?rev=6c60967db9fe066cc33b0224d0d7c6e1f3643721#6c60967db9fe066cc33b0224d0d7c6e1f3643721"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a7ec9890337043e45fdded55c25e3f703dbd0f82d2b147fadd23add188221ffa"
 dependencies = [
  "limebase-turso-ast",
  "limebase-turso-macros",
@@ -1791,7 +1797,8 @@ dependencies = [
 [[package]]
 name = "limebase-turso-sdk-kit"
 version = "0.9.0-limebase.2"
-source = "git+https://github.com/lilienblum/turso.git?rev=6c60967db9fe066cc33b0224d0d7c6e1f3643721#6c60967db9fe066cc33b0224d0d7c6e1f3643721"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0aa4c0cef4bb7d958f56e206c5b3f51a74e7520bd514cd232ceb74ef161c2a3b"
 dependencies = [
  "bindgen",
  "env_logger",
@@ -1809,7 +1816,8 @@ dependencies = [
 [[package]]
 name = "limebase-turso-sdk-kit-macros"
 version = "0.9.0-limebase.2"
-source = "git+https://github.com/lilienblum/turso.git?rev=6c60967db9fe066cc33b0224d0d7c6e1f3643721#6c60967db9fe066cc33b0224d0d7c6e1f3643721"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "06d5a6313d5eb68dda0a92586495ad05649246e14705a5504bfb734df8a8f68b"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1819,7 +1827,8 @@ dependencies = [
 [[package]]
 name = "limebase-turso-sqlite"
 version = "0.9.0-limebase.2"
-source = "git+https://github.com/lilienblum/turso.git?rev=6c60967db9fe066cc33b0224d0d7c6e1f3643721#6c60967db9fe066cc33b0224d0d7c6e1f3643721"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "27d3a8656943c15d5df7752b73ee9c6cac1e80de4007c72c6ecf8f31aeedcd7b"
 dependencies = [
  "limebase-turso-core",
  "limebase-turso-parser",
@@ -1828,7 +1837,8 @@ dependencies = [
 [[package]]
 name = "limebase-turso-sync-engine"
 version = "0.9.0-limebase.2"
-source = "git+https://github.com/lilienblum/turso.git?rev=6c60967db9fe066cc33b0224d0d7c6e1f3643721#6c60967db9fe066cc33b0224d0d7c6e1f3643721"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8dcd4012a521c424a58e9559abd250c41a2f1cfb4fc85266c316d72786e08c9e"
 dependencies = [
  "aristo",
  "base64 0.22.1",
@@ -1853,7 +1863,8 @@ dependencies = [
 [[package]]
 name = "limebase-turso-sync-sdk-kit"
 version = "0.9.0-limebase.2"
-source = "git+https://github.com/lilienblum/turso.git?rev=6c60967db9fe066cc33b0224d0d7c6e1f3643721#6c60967db9fe066cc33b0224d0d7c6e1f3643721"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e4fbf32e15926c394123bccbae77412b746f0e0eaf06ffad504b07086987b9a3"
 dependencies = [
  "bindgen",
  "env_logger",
