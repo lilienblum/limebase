@@ -893,6 +893,18 @@ async fn hosted_hrana_isolates_tokens_and_bounds_pipelines_and_cursors() -> anyh
         }
     }
     let execute = |sql: &str| json!({"type":"execute", "stmt":{"sql":sql}});
+    // A framing rejection should not need a readable replica snapshot.
+    let req = Request::post("/sql/one-replica/v3/pipeline")
+        .header("authorization", "Bearer first")
+        .header("x-limebase-min-revision", u64::MAX)
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({"requests": vec![execute("SELECT 1"); 8]}).to_string(),
+        ))?;
+    let response = TowerService::call(&mut router, req).await?;
+    assert_eq!(response.status(), 413);
+    let body: Value = serde_json::from_slice(&to_bytes(response.into_body(), 2048).await?)?;
+    assert_eq!(body["code"], "SQLITE_TOOBIG");
     let scan = "WITH RECURSIVE t(x) AS (VALUES(0) UNION ALL SELECT x+1 FROM t WHERE x<100000000) SELECT sum(x) FROM t";
     let blob = "SELECT zeroblob(600)";
     for version in ["v2", "v3"] {
@@ -939,5 +951,51 @@ async fn hosted_hrana_isolates_tokens_and_bounds_pipelines_and_cursors() -> anyh
     }
     let tx = service.begin("one").await?;
     assert!(tx.run("SELECT * FROM notes", ()).await?.rows().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn retained_mount_rotates_credentials_on_probes_and_pipelines() -> anyhow::Result<()> {
+    use axum::body::Body;
+    use tower_service::Service as TowerService;
+
+    let store = Arc::new(InMemory::new());
+    let db = database(&store, "rotated");
+    let config = |token: &str| -> anyhow::Result<_> {
+        let mut config = LimebaseConfig::new().with_client_token("default");
+        config.set_databases([
+            DatabaseConfig::primary("rotated", db.clone()).with_client_token(token)
+        ])?;
+        Ok(config)
+    };
+    let service = Limebase::open(config("before")?).await?;
+    let mut router = service.router();
+    for (current, stale) in [("before", "after"), ("after", "before")] {
+        if current == "after" {
+            service.reconfigure(config(current)?).await?;
+        }
+        for (token, expected) in [(current, 200), (stale, 401), ("default", 401)] {
+            for name in ["rotated", "rotated-replica"] {
+                for path in ["health", "v2", "v3", "v3/pipeline"] {
+                    let uri = format!("/sql/{name}/{path}");
+                    let (request, body) = if path == "v3/pipeline" {
+                        (
+                            Request::post(&uri).header("content-type", "application/json"),
+                            Body::from(
+                                r#"{"requests":[{"type":"execute","stmt":{"sql":"SELECT 1"}}]}"#,
+                            ),
+                        )
+                    } else {
+                        (Request::get(&uri), Body::empty())
+                    };
+                    let req = request
+                        .header("authorization", format!("Bearer {token}"))
+                        .body(body)?;
+                    let response = TowerService::call(&mut router, req).await?;
+                    assert_eq!(response.status(), expected, "{uri} during {current}");
+                }
+            }
+        }
+    }
     Ok(())
 }

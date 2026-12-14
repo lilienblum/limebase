@@ -399,7 +399,6 @@ async fn pipeline<const GUARD_AUTOMATIC_ROLLBACK: bool>(
             "close must end the pipeline".into(),
         ));
     }
-    let app = app.at_minimum(body.baton.as_deref(), minimum).await?;
     let mut budget = Budget::new(app.engine.query_limits());
     if let Err(err) = budget
         .charge(128)
@@ -407,6 +406,7 @@ async fn pipeline<const GUARD_AUTOMATIC_ROLLBACK: bool>(
     {
         return Ok((StatusCode::PAYLOAD_TOO_LARGE, Json(sql_error(err))).into_response());
     }
+    let app = app.at_minimum(body.baton.as_deref(), minimum).await?;
     let mut session = app.take(body.baton)?;
     session.closes_with_request = close;
     if GUARD_AUTOMATIC_ROLLBACK {
