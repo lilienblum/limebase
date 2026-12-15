@@ -1,12 +1,14 @@
 import assert from "node:assert/strict";
 import { join } from "node:path";
 import { createClient } from "@libsql/client";
+import { localComparison, summarize } from "./results";
 import {
   load,
   read,
   rowsPerRequest,
   seed,
   seeded,
+  tursoReaders,
   verify,
   verifyWrites,
   write,
@@ -22,8 +24,12 @@ import { withRustFS } from "../helpers/rustfs-container";
 import { withSqld } from "../helpers/sqld";
 import { authToken, eventually, repo } from "../helpers/workspace";
 
-const sqld = Bun.env.LIBSQL_BENCH_BINARY ?? Bun.which("sqld");
-if (!sqld)
+// Keep the existing libSQL control available locally, outside the CI history.
+const metricsPath = Bun.env.BENCHMARK_METRICS;
+const sqld = metricsPath
+  ? undefined
+  : (Bun.env.LIBSQL_BENCH_BINARY ?? Bun.which("sqld"));
+if (!sqld && Bun.argv.includes("--libsql-fullfsync"))
   throw new Error(
     "Install sqld on PATH or set LIBSQL_BENCH_BINARY to its executable.",
   );
@@ -65,7 +71,12 @@ const targetDir = join(repo, ordinaryFsync ? "target/bench-fsync" : "target");
 const fsyncFeatures = ordinaryFsync
   ? ["--features", "limebase/bench-macos-fsync"]
   : [];
-await Bun.$`cargo build --release --locked -p limebase-server ${fsyncFeatures} --target-dir ${targetDir}`
+const standardSuite =
+  !stress && !transactions && !growingLedger && !offeredRate;
+const examples = standardSuite
+  ? ["-p", "limebase", "--example", "replica_reads"]
+  : [];
+await Bun.$`cargo build --release --locked -p limebase-server --bin limebase ${examples} ${fsyncFeatures} --target-dir ${targetDir}`
   .cwd(repo)
   .env({
     ...Bun.env,
@@ -95,6 +106,7 @@ const rows: {
   stage: string;
   seconds: number;
   completed_rows: number;
+  rows_per_request: number;
   requests_per_sec: number;
   rows_per_sec: number;
   p95_ms: number;
@@ -139,9 +151,10 @@ async function measure(
     await verify(db, seeded);
     await eventually(() => verify(follower, seeded), 120_000, 100);
     await waitForReplicationAndBackup?.();
-    // Both read phases use the same unchanged ledger. Alternate which node runs first.
+    // All reads use the same unchanged ledger. Alternate which node runs first.
     const reads =
       trial % 2 ? ["read", "replica_read"] : ["replica_read", "read"];
+    if (standardSuite && engine === "Limebase") reads.push("cursor_read");
     const phases =
       !transactions &&
       !growingLedger &&
@@ -151,12 +164,24 @@ async function measure(
         : ["write"];
     for (const phase of phases) {
       const reader = phase === "replica_read" ? follower : db;
-      for (const clients of phase === "write" ? writers : readLevels) {
-        const query = (i: number) =>
-          phase === "write"
-            ? writeOrderRows(first + i * rowsPerRequest)
-            : read(reader, i);
-        const attempts = phase === "write" ? 4_096 : 65_536;
+      const levels =
+        phase === "write"
+          ? writers
+          : phase === "cursor_read"
+            ? [8]
+            : readLevels;
+      for (const clients of levels) {
+        await using cursors =
+          phase === "cursor_read"
+            ? tursoReaders(primary, authToken, clients)
+            : null;
+        const query = (i: number) => {
+          if (phase === "write")
+            return writeOrderRows(first + i * rowsPerRequest);
+          if (cursors) return cursors.read(i, "all");
+          return read(reader, i);
+        };
+        const attempts = phase === "write" || cursors ? 4_096 : 65_536;
         for (const [stage, operations] of [
           ["warmup", 512],
           ["timed", attempts],
@@ -174,7 +199,8 @@ async function measure(
                 )
               : undefined,
           );
-          if (!offeredRate)
+          // The Turso SDK owns its fetch calls and uses one connection per reader.
+          if (!offeredRate && !cursors)
             assert(
               peakInFlight >= clients,
               `Expected ${clients} overlapping ${phase} HTTP requests, saw ${peakInFlight}`,
@@ -186,6 +212,7 @@ async function measure(
             clients,
             stage,
             count: operations,
+            rows_per_request: rowsPerRequest,
             rejected: rejected.length,
             ...timing,
           };
@@ -253,6 +280,7 @@ async function limebase(
 for (let trial = 1; trial <= trials; trial++) {
   for (const writers of writerRuns) {
     const libsql = () =>
+      sqld &&
       withSqld(
         sqld,
         (primary, replica) =>
@@ -270,6 +298,29 @@ for (let trial = 1; trial <= trials; trial++) {
     if (trial % 2 === 0) await libsql();
   }
 }
+if (standardSuite) {
+  const executable = join(targetDir, "release/examples/replica_reads");
+  const output = await Bun.$`${executable} ${trials}`.quiet();
+  for (const line of output.text().trim().split("\n")) {
+    const { phase, trial, clients, count, seconds, p95_ms } = JSON.parse(line);
+    rows.push({
+      engine: "Limebase",
+      trial,
+      phase,
+      clients,
+      stage: "timed",
+      count,
+      rejected: 0,
+      seconds,
+      rows_per_request: 1,
+      completed_rows: count,
+      requests_per_sec: count / seconds,
+      rows_per_sec: count / seconds,
+      p95_ms,
+    });
+  }
+}
+
 console.log(
   "engine,trial,phase,clients,stage,attempted_requests,rejected_requests,rows_per_request,completed_rows,seconds,requests_per_sec,rows_per_sec,p95_ms,offered_requests_per_sec,platform,commit_sync",
 );
@@ -283,7 +334,7 @@ for (const row of rows) {
       row.stage,
       row.count,
       row.rejected,
-      rowsPerRequest,
+      row.rows_per_request,
       row.completed_rows,
       row.seconds.toFixed(6),
       row.requests_per_sec.toFixed(3),
@@ -293,5 +344,28 @@ for (const row of rows) {
       process.platform,
       commitSync,
     ].join(","),
+  );
+}
+
+// Keep stdout as CSV. Only a fully verified local run can advance the baseline.
+if (metricsPath) {
+  const summary = summarize(rows);
+  if (typeof summary === "string") throw new Error(summary);
+  await Bun.write(metricsPath, JSON.stringify(summary.results, null, 2));
+} else if (!Bun.env.CI && !Bun.env.GITHUB_ACTIONS) {
+  console.error(
+    await localComparison(
+      join(repo, "target/benchmarks/local"),
+      {
+        commitSync,
+        growingLedger,
+        offeredRate,
+        transactions,
+        stress,
+        seeded,
+        rowsPerRequest,
+      },
+      rows,
+    ),
   );
 }

@@ -17,7 +17,7 @@ run = [
 ]
 
 [tasks.bench]
-description = "Measure primary and replica reads at 64 readers and writes at 2, 4, and 8 writers"
+description = "Measure primary and replica reads, writes and sparse cache reopens"
 run = [
   "bun install --cwd e2e --frozen-lockfile >&2",
   "bun run e2e/bench/primary.ts",

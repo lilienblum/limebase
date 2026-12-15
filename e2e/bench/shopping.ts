@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { connect } from "@tursodatabase/serverless";
 import { LibsqlError, type Client } from "@libsql/client";
 
 export const rowsPerRequest = 16;
@@ -91,6 +92,36 @@ export async function read(db: Client, n: number) {
     args: [buyer, rowsPerRequest],
   });
   verifyCustomerOrders(result.rows, buyer);
+}
+
+export function tursoReaders(url: string, token: string, readers: number) {
+  // Each Turso connection serializes its requests. Give each reader a connection.
+  const clients = Array.from({ length: readers }, () =>
+    connect({ url, authToken: token }),
+  );
+  const idle = clients.slice();
+  return {
+    async read(i: number, method: "all" | "batch") {
+      const buyer = readCustomer(i);
+      const args = [buyer, rowsPerRequest];
+      const client = idle.pop()!;
+      try {
+        const rows: { id: number; customer: number; cents: number }[] =
+          method === "all"
+            ? await client.all(customerOrdersSql, args)
+            : (await client.batch([{ sql: customerOrdersSql, args }]))[0].rows;
+        verifyCustomerOrders(
+          rows.map((r) => [r.id, r.customer, r.cents]),
+          buyer,
+        );
+      } finally {
+        idle.push(client);
+      }
+    },
+    async [Symbol.asyncDispose]() {
+      await Promise.all(clients.map((client) => client.close()));
+    },
+  };
 }
 
 export async function write(db: Client, first: number) {

@@ -17,6 +17,30 @@ async fn request(app: App, steps: Value) -> Response {
 }
 
 #[tokio::test]
+async fn live_cursor_returns_the_next_ready_chunk_without_yielding() -> Result<()> {
+    use futures_util::FutureExt;
+
+    let response = request(
+        server(),
+        json!([{"stmt":{"sql":"SELECT 1 UNION ALL SELECT 2"}}]),
+    )
+    .await;
+    let mut body = response.into_body().into_data_stream();
+    let _header = body.next().await.unwrap()?;
+    let _first_row = body.next().await.unwrap()?;
+    // Reading the first row frees the channel slot for the already prepared tail.
+    let tail = body
+        .next()
+        .now_or_never()
+        .expect("ready rows should not force an HTTP flush")
+        .unwrap()?;
+    let mut entries = serde_json::Deserializer::from_slice(&tail).into_iter::<Value>();
+    assert_eq!(entries.next().unwrap()?["row"][0]["value"], "2");
+    assert_eq!(entries.next().unwrap()?["type"], "step_end");
+    Ok(())
+}
+
+#[tokio::test]
 async fn dropping_partially_consumed_report_releases_the_snapshot() -> Result<()> {
     let app = server();
     let db = app.engine.db.clone();

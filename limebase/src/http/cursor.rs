@@ -62,10 +62,12 @@ pub(super) async fn cursor(
             writer.flush().await
         })
         .filter_map(|result| async move { result.err().map(Err) });
-        (
-            response_body(baton, stream::select(chunks, producer)),
-            receipt,
-        )
+        // Poll SQL before the receiver so a chunk it just queued is ready in
+        // this same poll. Returning Pending here can flush a tiny HTTP frame
+        // and leave the rest of the response waiting for a delayed TCP ACK.
+        let entries =
+            stream::select_with_strategy(producer, chunks, |_: &mut ()| stream::PollNext::Left);
+        (response_body(baton, entries), receipt)
     } else {
         let mut writer = CursorWriter::new(Destination::Spool(None));
         let entries = async {

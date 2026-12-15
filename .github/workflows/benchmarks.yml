@@ -1,0 +1,51 @@
+name: OLTP benchmarks
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [master]
+    paths: &performance-paths
+      - .cargo/**
+      - .github/workflows/benchmarks.yml
+      - .github/workflows/bencher.yml
+      - e2e/bench/**
+      - e2e/helpers/**
+      - e2e/bun.lock
+      - e2e/package.json
+      - limebase/**
+      - limebase-server/**
+      - Cargo.toml
+      - Cargo.lock
+      - mise.toml
+  pull_request:
+    paths: *performance-paths
+
+permissions:
+  contents: read
+
+jobs:
+  measure:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@v5
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-bin: false
+          save-if: ${{ github.event_name == 'push' }}
+      - name: Run the OLTP suite
+        env:
+          BENCHMARK_METRICS: ${{ runner.temp }}/measurements/metrics.json
+        run: |
+          mkdir "$RUNNER_TEMP/measurements"
+          mise run bench > "$RUNNER_TEMP/measurements/trials.csv"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: oltp-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/measurements/
+          retention-days: 90
+          if-no-files-found: error

@@ -5,7 +5,6 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createClient } from "@libsql/client";
-import { connect } from "@tursodatabase/serverless";
 import {
   appliedRevision,
   clusterWorkspace,
@@ -15,7 +14,6 @@ import { withSqld } from "../helpers/sqld";
 import { authToken, eventually, repo } from "../helpers/workspace";
 import { withPostgresStandby } from "./postgres-standby";
 import {
-  customerOrdersSql,
   ledgerSql,
   load,
   read,
@@ -24,6 +22,7 @@ import {
   seed,
   seeded,
   seedStatements,
+  tursoReaders,
   verify,
   verifyCustomerOrders,
 } from "./shopping";
@@ -68,34 +67,12 @@ async function measure(
 }
 
 async function tursoSdkReads(trial: number, url: string, token: string) {
-  // Each Turso connection serializes its requests. Give each reader a connection.
-  const clients = Array.from({ length: readers }, () =>
-    connect({ url, authToken: token }),
-  );
-  const idle = clients.slice();
-  try {
-    for (const method of trial % 2 ? ["all", "batch"] : ["batch", "all"]) {
-      await measure(trial, `limebase-turso-${method}`, async (i) => {
-        const buyer = readCustomer(i);
-        const args = [buyer, rowsPerRequest];
-        const client = idle.pop()!;
-        try {
-          const rows: { id: number; customer: number; cents: number }[] =
-            method === "all"
-              ? await client.all(customerOrdersSql, args)
-              : (await client.batch([{ sql: customerOrdersSql, args }]))[0]
-                  .rows;
-          verifyCustomerOrders(
-            rows.map((r) => [r.id, r.customer, r.cents]),
-            buyer,
-          );
-        } finally {
-          idle.push(client);
-        }
-      });
-    }
-  } finally {
-    await Promise.all(clients.map((client) => client.close()));
+  await using pool = tursoReaders(url, token, readers);
+  const methods = ["all", "batch"] as const;
+  for (const method of trial % 2 ? methods : methods.toReversed()) {
+    await measure(trial, `limebase-turso-${method}`, (i) =>
+      pool.read(i, method),
+    );
   }
 }
 
