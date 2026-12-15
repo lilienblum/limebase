@@ -1,0 +1,42 @@
+name: OLTP benchmarks
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/benchmarks.yml
+      - e2e/bench/**
+      - limebase/examples/replica_reads.rs
+      - limebase/examples/replica_reads/**
+      - scripts/benchmarks.sh
+
+permissions:
+  contents: read
+
+jobs:
+  measure:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@v5
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/master' }}
+      - name: Run release benchmarks sequentially
+        run: bash scripts/benchmarks.sh "$RUNNER_TEMP/measurements"
+      - name: Show results
+        if: always()
+        run: |
+          if [[ -f "$RUNNER_TEMP/measurements/report.md" ]]; then
+            cat "$RUNNER_TEMP/measurements/report.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: oltp-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/measurements/
+          if-no-files-found: error

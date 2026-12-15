@@ -77,3 +77,7 @@ tokio = { workspace = true, features = [
 [[example]]
 name = "write_paths"
 required-features = ["http"]
+
+[[example]]
+name = "replica_reads"
+required-features = ["cluster"]
