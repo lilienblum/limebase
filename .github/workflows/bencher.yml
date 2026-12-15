@@ -74,6 +74,7 @@ jobs:
               metrics = json.loads(archive.read(entry))
 
           expected = {"Limebase read (64 clients)", "Limebase replica_read (64 clients)"}
+          expected.add("Limebase cursor_read (8 clients)")
           expected.update(f"Limebase write ({n} clients)" for n in (2, 4, 8))
           expected.update(f"Limebase sparse_{phase}_{ms}ms (8 clients)"
                           for phase in ("cold", "reopen") for ms in (0, 10))

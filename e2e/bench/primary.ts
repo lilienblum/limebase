@@ -8,6 +8,7 @@ import {
   rowsPerRequest,
   seed,
   seeded,
+  tursoReaders,
   verify,
   verifyWrites,
   write,
@@ -70,9 +71,9 @@ const targetDir = join(repo, ordinaryFsync ? "target/bench-fsync" : "target");
 const fsyncFeatures = ordinaryFsync
   ? ["--features", "limebase/bench-macos-fsync"]
   : [];
-const includeSparse =
+const standardSuite =
   !stress && !transactions && !growingLedger && !offeredRate;
-const examples = includeSparse
+const examples = standardSuite
   ? ["-p", "limebase", "--example", "replica_reads"]
   : [];
 await Bun.$`cargo build --release --locked -p limebase-server --bin limebase ${examples} ${fsyncFeatures} --target-dir ${targetDir}`
@@ -150,9 +151,10 @@ async function measure(
     await verify(db, seeded);
     await eventually(() => verify(follower, seeded), 120_000, 100);
     await waitForReplicationAndBackup?.();
-    // Both read phases use the same unchanged ledger. Alternate which node runs first.
+    // All reads use the same unchanged ledger. Alternate which node runs first.
     const reads =
       trial % 2 ? ["read", "replica_read"] : ["replica_read", "read"];
+    if (standardSuite && engine === "Limebase") reads.push("cursor_read");
     const phases =
       !transactions &&
       !growingLedger &&
@@ -162,12 +164,24 @@ async function measure(
         : ["write"];
     for (const phase of phases) {
       const reader = phase === "replica_read" ? follower : db;
-      for (const clients of phase === "write" ? writers : readLevels) {
-        const query = (i: number) =>
-          phase === "write"
-            ? writeOrderRows(first + i * rowsPerRequest)
-            : read(reader, i);
-        const attempts = phase === "write" ? 4_096 : 65_536;
+      const levels =
+        phase === "write"
+          ? writers
+          : phase === "cursor_read"
+            ? [8]
+            : readLevels;
+      for (const clients of levels) {
+        await using cursors =
+          phase === "cursor_read"
+            ? tursoReaders(primary, authToken, clients)
+            : null;
+        const query = (i: number) => {
+          if (phase === "write")
+            return writeOrderRows(first + i * rowsPerRequest);
+          if (cursors) return cursors.read(i, "all");
+          return read(reader, i);
+        };
+        const attempts = phase === "write" || cursors ? 4_096 : 65_536;
         for (const [stage, operations] of [
           ["warmup", 512],
           ["timed", attempts],
@@ -185,7 +199,8 @@ async function measure(
                 )
               : undefined,
           );
-          if (!offeredRate)
+          // The Turso SDK owns its fetch calls and uses one connection per reader.
+          if (!offeredRate && !cursors)
             assert(
               peakInFlight >= clients,
               `Expected ${clients} overlapping ${phase} HTTP requests, saw ${peakInFlight}`,
@@ -283,7 +298,7 @@ for (let trial = 1; trial <= trials; trial++) {
     if (trial % 2 === 0) await libsql();
   }
 }
-if (includeSparse) {
+if (standardSuite) {
   const executable = join(targetDir, "release/examples/replica_reads");
   const output = await Bun.$`${executable} ${trials}`.quiet();
   for (const line of output.text().trim().split("\n")) {
