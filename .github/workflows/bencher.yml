@@ -128,5 +128,5 @@ jobs:
             options=(--start-point master --start-point-reset --start-point-clone-thresholds)
             if [[ -n "$BASE_SHA" ]]; then options+=(--start-point-hash "$BASE_SHA"); fi
           fi
-          ./bencher run --branch "$BRANCH" --hash "$HEAD_SHA" --testbed ubuntu-24-04-x64 \
+          ./bencher run --branch "$BRANCH" --hash "$HEAD_SHA" --testbed ubuntu-26-04-x64 \
             --adapter json --file bencher.json --github-actions "$GH_TOKEN" "${options[@]}"
