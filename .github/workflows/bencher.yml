@@ -24,7 +24,7 @@ jobs:
         github.event.workflow_run.head_branch == 'master' &&
         github.event.workflow_run.head_repository.id == github.event.repository.id))
     environment: bencher
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 5
     steps:
       - name: Identify the revision and validate the measurements
