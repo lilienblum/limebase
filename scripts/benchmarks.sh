@@ -46,19 +46,25 @@ sha256sum "$release"/{limebase,examples/{write_paths,replica_reads}} >> "$out/ho
 
 "$release/examples/replica_reads" > "$out/replicas.jsonl"
 bun e2e/bench/report.ts "$out" --replicas | tee "$out/report.md"
-if [[ -n ${LIMEBASE_BENCH_BASE:-} ]]; then
-  git -C "$LIMEBASE_BENCH_BASE" rev-parse HEAD >> "$out/host.txt"
-  cargo build --manifest-path "$LIMEBASE_BENCH_BASE/Cargo.toml" --target-dir target/base-build \
-    --release --locked --no-default-features --features limebase/http \
-    -p limebase-server --bin limebase -p limebase --example write_paths
-  baseline="$PWD/target/base-build/release/limebase"
-  sha256sum "$baseline" >> "$out/host.txt"
-  timeout -k 10s 6m bun e2e/bench/reads.ts --compare "$baseline" > "$out/paired.csv"
-  timeout -k 10s 8m bun e2e/bench/cluster-write-path.ts "$baseline" "$(realpath "$release/limebase")" > "$out/paired-writes.csv"
-  bun e2e/bench/report.ts "$out" --paired | tee -a "$out/report.md"
+# Compare the same revision with one rustc switch. Isolate these binaries
+# from the stock server and the example builds used for the controls.
+build=(cargo rustc -p limebase-server --bin limebase --release --locked --no-default-features
+       --target-dir target/bench-http)
+"${build[@]}" -- --cfg bench_tcp_nodelay
+cp target/bench-http/release/limebase "$tools/nodelay"
+"${build[@]}"
+cp target/bench-http/release/limebase "$tools/stock"
+sha256sum "$tools/stock" "$tools/nodelay" >> "$out/host.txt"
+if cmp -s "$tools/stock" "$tools/nodelay"; then
+  echo "The TCP comparison requires distinct server binaries" >&2
+  exit 1
 fi
+timeout -k 10s 6m bun e2e/bench/reads.ts --compare "$tools/stock" "$tools/nodelay" > "$out/paired.csv"
+timeout -k 10s 8m bun e2e/bench/cluster-write-path.ts "$tools/stock" "$tools/nodelay" > "$out/paired-writes.csv"
+bun e2e/bench/report.ts "$out" --paired | tee -a "$out/report.md"
+
 timeout -k 10s 6m bun e2e/bench/write-paths.ts --cluster > "$out/cluster.csv"
-timeout -k 10s 8m bun e2e/bench/reads.ts "$sqld" "$pg" > "$out/reads.csv"
+timeout -k 10s 8m bun e2e/bench/reads.ts "$sqld" "$pg" --short-cursor > "$out/reads.csv"
 # Keep a stalled external writer from invalidating the other controls. Preserve
 # partial samples and omit the whole arm on timeout. Verification errors fail.
 timeout -k 10s 6m bun e2e/bench/server-write-controls.ts "$sqld" "$pg" postgres > "$out/postgres.csv"

@@ -10,6 +10,7 @@ on:
       - limebase/examples/replica_reads/**
       - limebase/examples/write_paths.rs
       - limebase/examples/write_paths/**
+      - limebase-server/Cargo.toml
       - limebase-server/src/main.rs
       - scripts/benchmarks.sh
 
@@ -29,16 +30,7 @@ jobs:
         with:
           cache-bin: false
           save-if: ${{ github.ref == 'refs/heads/master' }}
-      - name: Check out the PR base for paired reads and writes
-        if: github.event_name == 'pull_request'
-        uses: actions/checkout@v7
-        with:
-          ref: ${{ github.event.pull_request.base.sha }}
-          path: target/base-src
-          persist-credentials: false
       - name: Run release benchmarks sequentially
-        env:
-          LIMEBASE_BENCH_BASE: ${{ github.event_name == 'pull_request' && 'target/base-src' || '' }}
         run: bash scripts/benchmarks.sh "$RUNNER_TEMP/measurements"
       - name: Show results
         if: always()

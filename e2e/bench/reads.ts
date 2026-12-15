@@ -1,6 +1,6 @@
 // bun e2e/bench/reads.ts /path/to/sqld /path/to/postgres/bin
 // bun e2e/bench/reads.ts --limebase
-// bun e2e/bench/reads.ts --compare /absolute/path/to/baseline
+// bun e2e/bench/reads.ts --compare /path/to/stock /path/to/nodelay
 import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -29,14 +29,20 @@ import {
   verifyCustomerOrders,
 } from "./shopping";
 
-const [sqld, pgBin] = Bun.argv.slice(2);
-const baseline = sqld === "--compare" ? pgBin : undefined;
+const args = Bun.argv.slice(2);
+const [sqld, pgBin] = args;
+const compare = args[0] === "--compare";
+const shortCursor = compare || args[2] === "--short-cursor";
 let arm = "";
 const limebaseOnly = sqld === "--limebase" && pgBin === undefined;
 const sdkOnly = sqld === "--turso-sdk" && pgBin === undefined;
 assert(
-  limebaseOnly || sdkOnly || (sqld && pgBin),
-  "pass --limebase, --turso-sdk, --compare <baseline>, or <sqld> <PostgreSQL bin directory>",
+  compare
+    ? args.length === 3
+    : limebaseOnly ||
+        sdkOnly ||
+        (sqld && pgBin && args.length === (shortCursor ? 3 : 2)),
+  "pass --limebase, --turso-sdk, --compare <stock> <nodelay>, or <sqld> <PostgreSQL bin directory> [--short-cursor]",
 );
 const release = join(
   Bun.env.CARGO_TARGET_DIR ?? join(repo, "target"),
@@ -50,10 +56,10 @@ async function measure(
   query: (i: number) => Promise<void>,
 ) {
   // Keep the comparison bounded even when each cursor stalls on a delayed ACK.
-  const cursor = engine === "limebase-turso-all";
+  const cursor = shortCursor && engine === "limebase-turso-all";
   for (const [stage, count] of [
-    ["warmup", baseline && cursor ? 128 : 2048],
-    ["timed", baseline ? (cursor ? 512 : 16_384) : 65_536],
+    ["warmup", cursor ? 128 : 2048],
+    ["timed", cursor ? 512 : compare ? 16_384 : 65_536],
   ] as const) {
     const result = await load(count, readers, query);
     assert.equal(result.rejected.length, 0);
@@ -201,11 +207,12 @@ async function turso(trial: number) {
 console.log(
   "trial,engine,stage,queries,returned_rows,seconds,rows_per_sec,p95_ms",
 );
-if (baseline) {
+if (compare) {
+  const [, stock, nodelay] = args;
   for (let pair = 1; pair <= 8; pair++) {
-    for (const name of pair % 2 ? ["base", "head"] : ["head", "base"]) {
+    for (const name of pair % 2 ? ["stock", "nodelay"] : ["nodelay", "stock"]) {
       arm = name + "-";
-      await limebase(pair, name === "base" ? baseline : undefined);
+      await limebase(pair, name === "stock" ? stock : nodelay);
     }
   }
 } else {

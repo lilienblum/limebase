@@ -132,12 +132,12 @@ function replicas(trials: Trial[]) {
 }
 
 async function paired() {
-  console.log("\n## Primary on the PR base and candidate\n");
+  console.log("\n## Primary with stock TCP settings and TCP_NODELAY\n");
   console.log(
     "Eight pairs in alternating order. Each request reads or writes 16 rows. Positive p95 reductions indicate faster responses.\n",
   );
   console.log(
-    "| Path | Base rows/s | Head rows/s | Base p95 ms | Head p95 ms | Paired p95 reduction | Wins | ≥10% slower |",
+    "| Path | Stock rows/s | NODELAY rows/s | Stock p95 ms | NODELAY p95 ms | Paired p95 reduction | Wins | ≥10% slower |",
   );
   console.log("|---|---:|---:|---:|---:|---:|---:|---:|");
   for (const [file, engines] of [
@@ -150,7 +150,7 @@ async function paired() {
     assert.equal(rows.length, 16 * engines.length);
     for (const engine of engines) {
       const trials = rows.filter(
-        (r) => r[1] === "base-" + engine || r[1] === "head-" + engine,
+        (r) => r[1] === "stock-" + engine || r[1] === "nodelay-" + engine,
       );
       assert.equal(trials.length, 16);
       const base: string[][] = [];
@@ -159,7 +159,7 @@ async function paired() {
         const pair = Math.floor(i / 2) + 1;
         const isBase = pair % 2 !== i % 2;
         assert.equal(r[0], String(pair));
-        assert.equal(r[1], (isBase ? "base-" : "head-") + engine);
+        assert.equal(r[1], (isBase ? "stock-" : "nodelay-") + engine);
         const count =
           engine === "two-node-local"
             ? 4096
@@ -205,7 +205,7 @@ async function paired() {
           "\nTime from the last write acknowledgment until the final revision is observed. Each trial supplies one observation per destination.\n",
         );
         console.log(
-          "| Destination | Base ms | Head ms | Paired reduction | Wins | ≥10% slower |",
+          "| Destination | Stock ms | NODELAY ms | Paired reduction | Wins | ≥10% slower |",
         );
         console.log("|---|---:|---:|---:|---:|---:|");
         console.log(`| Replica | ${latency("replica_catchup_ms")} |`);
@@ -218,7 +218,7 @@ async function paired() {
 async function primary() {
   console.log("\n## Primary controls\n");
   console.log(
-    "Median of three timed trials, eight clients, 16 rows per request. Protocols, encryption and background work differ. See docs/benchmarks/replica-reads.md.\n",
+    "Stock servers. Median of three timed trials, eight clients, 16 rows per request. The streaming all() control uses 512 timed requests. Protocols, encryption and background work differ. See docs/benchmarks/replica-reads.md.\n",
   );
   console.log("| Workload | Engine | Rows/s | p95 ms |");
   console.log("|---|---|---:|---:|");
