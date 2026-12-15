@@ -15,6 +15,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::task::JoinSet;
+use uuid::Uuid;
 
 const ROWS: usize = 32_768;
 const CLIENTS: usize = 8;
@@ -103,7 +104,10 @@ async fn main() -> Result<()> {
         InMemory::new(),
         ThrottleConfig::default(),
     ));
-    let archive = Database::new(origin.clone(), "shop".into(), [7; 32]).with_paged_checkpoints();
+    let key = [Uuid::new_v4().into_bytes(), Uuid::new_v4().into_bytes()]
+        .as_flattened()
+        .try_into()?;
+    let archive = Database::new(origin.clone(), "shop".into(), key).with_paged_checkpoints();
     let receipt = seed(&archive).await?;
     for delay in [0, 10] {
         origin.config_mut(|cfg| cfg.wait_get_per_call = Duration::from_millis(delay));
