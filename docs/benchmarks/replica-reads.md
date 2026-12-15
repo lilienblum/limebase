@@ -4,7 +4,7 @@ How much does it cost to populate a sparse cache, and when does a second open pa
 
 ## Reproduce a run
 
-Use **Actions → OLTP benchmarks → Run workflow** on the revision to measure. Changes to the harness also run on pull requests. Each job builds release binaries, runs all trials sequentially on one Ubuntu runner and saves the summary, raw samples, control CSVs, host details and binary hashes in the job artifact.
+Use **Actions → OLTP benchmarks → Run workflow** on the revision to measure. Pull requests touching the harness or the CLI listener also run the suite. Each job builds release binaries, runs all trials sequentially on one Ubuntu runner and saves the summary, raw samples, control CSVs, host details and binary hashes in the job artifact.
 
 For the same suite locally on x86-64 Linux, use an unprivileged account and a new output directory. Set `TMPDIR` to a local disk if the default temporary directory uses tmpfs.
 
@@ -12,6 +12,8 @@ For the same suite locally on x86-64 Linux, use an unprivileged account and a ne
 mise install
 mise exec -- bash scripts/benchmarks.sh "$PWD/target/measurements"
 ```
+
+Pull request runs also build the exact base SHA in a separate target directory. To include that comparison locally, set `LIMEBASE_BENCH_BASE` to the absolute path of a clean base checkout before running the script. The current checkout supplies both client drivers.
 
 The script fetches checksum-pinned sqld 0.24.32 and PostgreSQL 18.7 archives in a temporary directory. It never needs cloud storage credentials. For a quick replica-only check with Rust, run one pair per condition.
 
@@ -36,7 +38,8 @@ The origin is in memory. A second series adds a 10 ms timer before each non-HEAD
 ## Interpret the artifact
 
 - `replicas.jsonl` records one row per arm and phase. Startup includes replica open, optional install, opening all eight readers and checking one lookup. The timed interval covers 256 additional dispersed reads. Counts include startup except for `timed_gets`. Bytes count successful origin GET payloads. Put attempts include discarded writes.
-- The report takes the median of eight per-trial measurements. Percentiles use nearest rank on individual request latency. P99 is descriptive with this sample size. The paired p95 gain is the median of `100 × (1 − B/A)` across matched pairs. A slower empty pass can outweigh a fast reopen. Compare total session time using startup and elapsed seconds for both passes.
-- `reads.csv`, `cluster.csv` and `controls.csv` use the [primary benchmark protocol](../../README.md#performance). Compare Limebase with libSQL using the same HTTP client. The Turso SDK methods are separate Limebase rows. Embedded Turso avoids HTTP and PostgreSQL uses its native protocol. Encryption, flush methods and backup work differ. These three-trial controls describe the runner and do not measure the effect of the replica cache on the primary.
+- The report takes the median of eight per-trial measurements. Percentiles use nearest rank on individual request latency. P99 is descriptive with this sample size. The paired p95 gain is the median of `100 × (1 − B/A)` across matched pairs. A slower empty pass can outweigh a fast reopen. The session table sums startup and elapsed time for both passes within each pair before comparing them.
+- `paired.csv` and `paired-writes.csv` compare release servers from the PR base and candidate on loopback. Eight pairs alternate which binary runs first. Each uses eight clients with 16 rows per request. Buffered reads use 2,048 warmup and 16,384 timed requests. The streaming SDK `all()` path uses 128 and 512 to bound the cost of delayed TCP acknowledgments. Two-node writes use 512 and 4,096 transactions and check the ledger, replica receipt and archive progress.
+- `reads.csv`, `cluster.csv`, `postgres.csv` and `libsql.csv` use the [primary benchmark protocol](../../README.md#performance). Compare Limebase with libSQL using the same HTTP client. The Turso SDK methods are separate Limebase rows. Embedded Turso avoids HTTP and PostgreSQL uses its native protocol. Encryption, flush methods and backup work differ. These three-trial controls describe the runner and do not measure the effect of the replica cache on the primary.
 
-Treat a 10% median p95 improvement with at least seven wins in eight pairs as a reason to investigate. A median slowdown over 5% or two slowdowns of 10% or more in a protected workload argues against enabling a change by default. Hosted runners vary. Timing differences alone never fail CI. A timeout or failed verification fails the run. Completed sections remain in the artifact. Confirm candidate changes under representative storage latency, concurrent writes and replica refresh before changing production behavior.
+Treat a 10% median p95 improvement with at least seven wins in eight pairs as a reason to investigate. A median slowdown over 5% or two slowdowns of 10% or more in a protected workload argues against enabling a change by default. Hosted runners vary. Timing differences alone never fail CI. Verification failures and timeouts fail the run, with one exception. The standalone libSQL write control has stalled on Linux. If it exceeds three minutes, the job records `libsql-timeout.txt`, retains partial samples and excludes that entire control from comparisons. Completed sections remain in the artifact. Confirm candidate changes under representative storage latency, concurrent writes and replica refresh before changing production behavior.

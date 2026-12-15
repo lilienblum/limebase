@@ -48,6 +48,7 @@ function replicas(trials: Trial[]) {
   );
   console.log("|---|---:|---|---:|---:|---:|---:|---:|---:|");
   const effects: string[] = [];
+  const sessions: string[] = [];
   let next = 0;
   for (const modes of groups) {
     for (const delay of [0, 10]) {
@@ -70,6 +71,18 @@ function replicas(trials: Trial[]) {
         assert(row.samples_ns.every((x) => x > 0));
       }
 
+      // Count both opens, including the cost of filling the cache.
+      const [base, candidate] = modes.map((mode) =>
+        Array.from({ length: pairs }, (_, i) =>
+          rows
+            .filter((t) => t.mode === mode && t.pair === i + 1)
+            .reduce((ms, t) => ms + t.startup_ns / 1e6 + t.seconds * 1000, 0),
+        ),
+      );
+      const saved = base.map((ms, i) => 100 * (1 - candidate[i] / ms));
+      sessions.push(
+        `| ${modes[1]} vs ${modes[0]} | ${delay} | ${median(base).toFixed(1)} | ${median(candidate).toFixed(1)} | ${median(saved).toFixed(1)}% |`,
+      );
       for (const reopen of [false, true]) {
         const phase = reopen ? "reopen" : "empty";
         const arms = modes.map((mode) =>
@@ -108,6 +121,71 @@ function replicas(trials: Trial[]) {
   );
   console.log("|---|---:|---|---:|---:|---:|");
   console.log(effects.join("\n"));
+  console.log(
+    "\nTotal time for both passes including startup and cache fill.\n",
+  );
+  console.log(
+    "| Comparison | Delay ms | Without disk cache ms | With disk cache ms | Paired reduction |",
+  );
+  console.log("|---|---:|---:|---:|---:|");
+  console.log(sessions.join("\n"));
+}
+
+async function paired() {
+  console.log("\n## Primary on the PR base and candidate\n");
+  console.log(
+    "Eight pairs in alternating order. Each request reads or writes 16 rows. Positive p95 reductions indicate faster responses.\n",
+  );
+  console.log(
+    "| Path | Base rows/s | Head rows/s | Base p95 ms | Head p95 ms | Paired p95 reduction | Wins | ≥10% slower |",
+  );
+  console.log("|---|---:|---:|---:|---:|---:|---:|---:|");
+  for (const [file, engines] of [
+    ["paired.csv", ["limebase", "limebase-turso-all", "limebase-turso-batch"]],
+    ["paired-writes.csv", ["two-node-local"]],
+  ] as const) {
+    const [header, ...data] = await lines(file);
+    const columns = header.split(",");
+    const rows = data.map((s) => s.split(",")).filter((r) => r[2] === "timed");
+    assert.equal(rows.length, 16 * engines.length);
+    for (const engine of engines) {
+      const trials = rows.filter(
+        (r) => r[1] === "base-" + engine || r[1] === "head-" + engine,
+      );
+      assert.equal(trials.length, 16);
+      type Measurement = { rate: number; p95: number };
+      const base: Measurement[] = [];
+      const head: Measurement[] = [];
+      for (const [i, r] of trials.entries()) {
+        const pair = Math.floor(i / 2) + 1;
+        const isBase = pair % 2 !== i % 2;
+        assert.equal(r[0], String(pair));
+        assert.equal(r[1], (isBase ? "base-" : "head-") + engine);
+        const count =
+          engine === "two-node-local"
+            ? 4096
+            : engine === "limebase-turso-all"
+              ? 512
+              : 16_384;
+        assert.equal(Number(r[3]), count);
+        if (file === "paired.csv") assert.equal(Number(r[4]), 16 * count);
+        const rate = Number(r[columns.indexOf("rows_per_sec")]);
+        const p95 = Number(r[columns.indexOf("p95_ms")]);
+        assert(rate > 0 && p95 > 0);
+        (isBase ? base : head).push({ rate, p95 });
+      }
+      const gains = base.map((t, i) => 100 * (1 - head[i].p95 / t.p95));
+      const rates = [base, head].map((group) =>
+        median(group.map((t) => t.rate)).toFixed(0),
+      );
+      const latencies = [base, head].map((group) =>
+        median(group.map((t) => t.p95)).toFixed(3),
+      );
+      console.log(
+        `| ${engine} | ${[...rates, ...latencies].join(" | ")} | ${median(gains).toFixed(1)}% | ${gains.filter((g) => g > 0).length}/8 | ${gains.filter((g) => g <= -10).length}/8 |`,
+      );
+    }
+  }
 }
 
 async function primary() {
@@ -130,8 +208,16 @@ async function primary() {
       ],
     ],
     ["cluster", ["two-node-local", "turso"]],
-    ["controls", ["libsql", "postgres"]],
+    ["postgres", ["postgres"]],
+    ["libsql", ["libsql"]],
   ] as const) {
+    if (
+      file === "libsql" &&
+      (await Bun.file(join(directory, "libsql-timeout.txt")).exists())
+    ) {
+      console.log("| Write | libsql | unavailable | timed out |");
+      continue;
+    }
     // The benchmark writers emit simple unquoted numeric and identifier columns.
     const [header, ...data] = await lines(file + ".csv");
     const names = header.split(",");
@@ -158,8 +244,13 @@ async function primary() {
 }
 
 const part = Bun.argv[3];
-assert(!part || part === "--replicas" || part === "--primary");
-if (part !== "--primary") {
+assert(!part || ["--replicas", "--paired", "--primary"].includes(part));
+if (!part || part === "--replicas") {
   replicas((await lines("replicas.jsonl")).map((s) => JSON.parse(s)));
 }
-if (part !== "--replicas") await primary();
+if (
+  part === "--paired" ||
+  (!part && (await Bun.file(join(directory, "paired.csv")).exists()))
+)
+  await paired();
+if (!part || part === "--primary") await primary();

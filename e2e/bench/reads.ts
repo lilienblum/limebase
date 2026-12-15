@@ -1,5 +1,6 @@
 // bun e2e/bench/reads.ts /path/to/sqld /path/to/postgres/bin
 // bun e2e/bench/reads.ts --limebase
+// bun e2e/bench/reads.ts --compare /absolute/path/to/baseline
 import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -29,11 +30,13 @@ import {
 } from "./shopping";
 
 const [sqld, pgBin] = Bun.argv.slice(2);
+const baseline = sqld === "--compare" ? pgBin : undefined;
+let arm = "";
 const limebaseOnly = sqld === "--limebase" && pgBin === undefined;
 const sdkOnly = sqld === "--turso-sdk" && pgBin === undefined;
 assert(
   limebaseOnly || sdkOnly || (sqld && pgBin),
-  "pass --limebase, --turso-sdk, or the sqld executable and PostgreSQL bin directory",
+  "pass --limebase, --turso-sdk, --compare <baseline>, or <sqld> <PostgreSQL bin directory>",
 );
 const release = join(
   Bun.env.CARGO_TARGET_DIR ?? join(repo, "target"),
@@ -46,16 +49,18 @@ async function measure(
   engine: string,
   query: (i: number) => Promise<void>,
 ) {
+  // Keep the comparison bounded even when each cursor stalls on a delayed ACK.
+  const cursor = engine === "limebase-turso-all";
   for (const [stage, count] of [
-    ["warmup", 2048],
-    ["timed", 65_536],
+    ["warmup", baseline && cursor ? 128 : 2048],
+    ["timed", baseline ? (cursor ? 512 : 16_384) : 65_536],
   ] as const) {
     const result = await load(count, readers, query);
     assert.equal(result.rejected.length, 0);
     console.log(
       [
         trial,
-        engine,
+        arm + engine,
         stage,
         count,
         result.completed_rows,
@@ -133,13 +138,13 @@ async function httpReads(
   }
 }
 
-async function limebase(trial: number) {
+async function limebase(trial: number, binary = join(release, "limebase")) {
   await using room = await clusterWorkspace(
     "read-bench",
     ["main"],
     undefined,
     "",
-    join(release, "limebase"),
+    binary,
   );
   const [primary, replica] = nodeAddresses(2, "main");
   const env = { PATH: Bun.env.PATH };
@@ -196,10 +201,19 @@ async function turso(trial: number) {
 console.log(
   "trial,engine,stage,queries,returned_rows,seconds,rows_per_sec,p95_ms",
 );
-const engines =
-  limebaseOnly || sdkOnly ? [limebase] : [limebase, turso, libsql, postgres];
-for (let trial = 0; trial < 3; trial++) {
-  for (let i = 0; i < engines.length; i++) {
-    await engines[(trial + i) % engines.length](trial + 1);
+if (baseline) {
+  for (let pair = 1; pair <= 8; pair++) {
+    for (const name of pair % 2 ? ["base", "head"] : ["head", "base"]) {
+      arm = name + "-";
+      await limebase(pair, name === "base" ? baseline : undefined);
+    }
+  }
+} else {
+  const engines =
+    limebaseOnly || sdkOnly ? [limebase] : [limebase, turso, libsql, postgres];
+  for (let trial = 0; trial < 3; trial++) {
+    for (let i = 0; i < engines.length; i++) {
+      await engines[(trial + i) % engines.length](trial + 1);
+    }
   }
 }

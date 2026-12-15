@@ -31,6 +31,7 @@ export async function clusterWritePath(
   trial: number,
   executable: string,
   mode: CliMode = "two-node-local",
+  label: string = mode,
 ) {
   await using room = await clusterWorkspace(
     "native-write-bench",
@@ -148,7 +149,7 @@ export async function clusterWritePath(
       console.log(
         [
           trial,
-          mode,
+          label,
           stage,
           count,
           result.seconds.toFixed(6),
@@ -169,5 +170,25 @@ export async function clusterWritePath(
   } finally {
     reader?.close();
     db.close();
+  }
+}
+
+// bun e2e/bench/cluster-write-path.ts /path/to/base /path/to/head
+if (import.meta.main) {
+  const [base, head] = Bun.argv.slice(2);
+  assert(base && head, "pass both server executables");
+  console.log(
+    "trial,engine,stage,transactions,seconds,rows_per_sec,p95_ms,mean_begin_ms,mean_sql_ms,mean_commit_ms," +
+      clusterColumns,
+  );
+  for (let pair = 1; pair <= 8; pair++) {
+    for (const arm of pair % 2 ? ["base", "head"] : ["head", "base"]) {
+      await clusterWritePath(
+        pair,
+        arm === "base" ? base : head,
+        "two-node-local",
+        arm + "-two-node-local",
+      );
+    }
   }
 }
