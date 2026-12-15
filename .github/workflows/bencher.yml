@@ -1,0 +1,111 @@
+name: Publish OLTP benchmarks
+
+# This workflow runs from master, even for results from a fork. Never check out
+# the measured revision, restore its caches or execute anything in its artifact.
+on:
+  workflow_run:
+    workflows: [OLTP benchmarks]
+    types: [completed]
+
+permissions:
+  actions: read
+  contents: read
+  pull-requests: read
+
+jobs:
+  publish:
+    if: >-
+      github.ref == 'refs/heads/master' &&
+      github.event.workflow_run.path == '.github/workflows/benchmarks.yml' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      (github.event.workflow_run.event == 'pull_request' ||
+       (github.event.workflow_run.event == 'push' &&
+        github.event.workflow_run.head_branch == 'master' &&
+        github.event.workflow_run.head_repository.id == github.event.repository.id))
+    environment: bencher
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Identify the revision and validate the measurements
+        id: results
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 -I - <<'PY'
+          import io, json, os, subprocess, zipfile
+
+          def api(path):
+              return subprocess.check_output(["gh", "api", f"repos/{os.environ['GITHUB_REPOSITORY']}/{path}"])
+
+          with open(os.environ["GITHUB_EVENT_PATH"]) as event:
+              run = json.load(event)["workflow_run"]
+          if run["event"] == "pull_request":
+              # workflow_run.pull_requests can be empty for forks. Resolve the
+              # exact head using GitHub metadata, never a name from the artifact.
+              pulls = run["pull_requests"] or json.loads(api(f"commits/{run['head_sha']}/pulls"))
+              matches = [pr["number"] for pr in pulls
+                         if pr["head"]["sha"] == run["head_sha"]
+                         and pr["head"]["ref"] == run["head_branch"]
+                         and (pr["head"]["repo"] or {}).get("id") == run["head_repository"]["id"]]
+              if len(matches) != 1:
+                  print("No unique matching PR head. Skipping publication.")
+                  raise SystemExit(0)
+              branch = f"pr-{matches[0]}"
+          elif run["event"] == "push":
+              branch = "master"
+          else:
+              raise ValueError("Unexpected event")
+
+          # Read only the small numeric summary for this run attempt. Do not
+          # extract files or accept arbitrary benchmark names or parameters.
+          name = f"oltp-{run['run_attempt']}"
+          artifacts = json.loads(api(f"actions/runs/{run['id']}/artifacts?name={name}"))
+          artifact, = artifacts["artifacts"]
+          if artifact["name"] != name or artifact["size_in_bytes"] > 1024 * 1024:
+              raise ValueError("Unexpected benchmark artifact")
+          with zipfile.ZipFile(io.BytesIO(api(f"actions/artifacts/{artifact['id']}/zip"))) as archive:
+              entry = archive.getinfo("metrics.json")
+              if entry.file_size > 8192:
+                  raise ValueError("Oversized metrics")
+              metrics = json.loads(archive.read(entry))
+
+          measures = {"rows-per-second", "p95-ms", "throughput-ratio", "p95-ratio"}
+          expected = {key: measures for key in ("limebase", "limebase-turso-all", "limebase-turso-batch")}
+          expected["two-node-local"] = measures | {"replica-catchup-ms", "archive-catchup-ms"}
+          if metrics.keys() != expected.keys():
+              raise ValueError("Unexpected benchmark set")
+          bmf = {}
+          for benchmark, names in expected.items():
+              values = metrics[benchmark]
+              if values.keys() != names or not all(type(x) in (int, float) and 0 < x < 1e12 for x in values.values()):
+                  raise ValueError("Invalid benchmark measures")
+              bmf[benchmark] = [{"measures": {key: {"median": x} for key, x in values.items()}}]
+          with open("bencher.json", "w") as file:
+              json.dump(bmf, file)
+          with open(os.environ["GITHUB_OUTPUT"], "a") as file:
+              print(f"branch={branch}", file=file)
+          PY
+
+      - name: Install verified Bencher CLI
+        if: steps.results.outputs.branch
+        run: |
+          curl -fsSL --retry 3 https://github.com/bencherdev/bencher/releases/download/v0.6.19/bencher-v0.6.19-linux-x86-64 -o bencher
+          echo '157e2b7632c77ebebacfcd0f8da229fcb5fd8490f2e326b5bd657dcc38b1c1e7  bencher' | sha256sum -c -
+          chmod +x bencher
+
+      - name: Track medians and flag regressions against this run's base
+        if: steps.results.outputs.branch
+        env:
+          BENCHER_PROJECT: ${{ vars.BENCHER_PROJECT }}
+          BENCHER_API_KEY: ${{ secrets.BENCHER_API_KEY }}
+          BRANCH: ${{ steps.results.outputs.branch }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          : "${BENCHER_PROJECT:?Set the BENCHER_PROJECT variable in the bencher environment}"
+          : "${BENCHER_API_KEY:?Set the BENCHER_API_KEY secret in the bencher environment}"
+          ./bencher run --branch "$BRANCH" --hash "$HEAD_SHA" --testbed ubuntu-24-04-x64 \
+            --adapter json --file bencher.json \
+            --threshold-measure throughput-ratio --threshold-metric median --threshold-test static \
+            --threshold-lower-boundary 0.95 --threshold-upper-boundary _ \
+            --threshold-measure p95-ratio --threshold-metric median --threshold-test static \
+            --threshold-lower-boundary _ --threshold-upper-boundary 1.05

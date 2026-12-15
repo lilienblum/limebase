@@ -1,5 +1,5 @@
 //! Read-only point lookups against one immutable receipt per backend.
-//! See docs/benchmarks/replica-reads.md for the protocol and limitations.
+//! Reopen keeps the OS cache warm. GET delay is simulated on an in-memory origin.
 #[path = "replica_reads/store.rs"]
 mod store;
 

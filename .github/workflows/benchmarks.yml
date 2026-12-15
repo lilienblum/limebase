@@ -2,17 +2,24 @@ name: OLTP benchmarks
 
 on:
   workflow_dispatch:
-  pull_request:
-    paths:
+  push:
+    branches: [master]
+    paths: &performance-paths
+      - .cargo/**
       - .github/workflows/benchmarks.yml
+      - .github/workflows/bencher.yml
       - e2e/bench/**
-      - limebase/examples/replica_reads.rs
-      - limebase/examples/replica_reads/**
-      - limebase/examples/write_paths.rs
-      - limebase/examples/write_paths/**
-      - limebase-server/Cargo.toml
-      - limebase-server/src/main.rs
+      - e2e/helpers/**
+      - e2e/bun.lock
+      - e2e/package.json
+      - limebase/**
+      - limebase-server/**
+      - Cargo.toml
+      - Cargo.lock
+      - mise.toml
       - scripts/benchmarks.sh
+  pull_request:
+    paths: *performance-paths
 
 permissions:
   contents: read
@@ -22,6 +29,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
+      # For a PR, measure the proposed merge against the exact base it used.
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
@@ -29,8 +37,22 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-bin: false
-          save-if: ${{ github.ref == 'refs/heads/master' }}
-      - name: Run release benchmarks sequentially
+          workspaces: |
+            . -> target/bench-base
+            . -> target/bench-candidate
+          save-if: ${{ github.event_name == 'push' }}
+      - name: Check out the base revision
+        if: github.event_name != 'workflow_dispatch'
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.base.sha || github.event.before }}
+          path: target/base-src
+          persist-credentials: false
+      - name: Compare revisions on this runner
+        if: github.event_name != 'workflow_dispatch'
+        run: bash scripts/benchmarks.sh "$RUNNER_TEMP/measurements" target/base-src
+      - name: Run cache, socket and external database experiments
+        if: github.event_name == 'workflow_dispatch'
         run: bash scripts/benchmarks.sh "$RUNNER_TEMP/measurements"
       - name: Show results
         if: always()
@@ -41,6 +63,7 @@ jobs:
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: oltp-${{ github.sha }}-${{ github.run_attempt }}
+          name: oltp-${{ github.run_attempt }}
           path: ${{ runner.temp }}/measurements/
+          retention-days: 90
           if-no-files-found: error

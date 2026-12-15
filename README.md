@@ -97,8 +97,6 @@ Writes newer than both the surviving replica and the last confirmed backup can b
 
 ## Performance
 
-[Run the primary and replica benchmarks](docs/benchmarks/replica-reads.md) locally or in GitHub Actions.
-
 The benchmark used eight concurrent clients connected to the Limebase release server over loopback HTTP, with a live replica and a background filesystem backup. Read and write tests ran separately.
 
 **Hot reads.** Each query fetched one customer's 16 latest orders. Read p95 includes receiving and checking all 16 rows.

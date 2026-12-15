@@ -1,6 +1,6 @@
 // bun e2e/bench/reads.ts /path/to/sqld /path/to/postgres/bin
 // bun e2e/bench/reads.ts --limebase
-// bun e2e/bench/reads.ts --compare /path/to/stock /path/to/nodelay
+// bun e2e/bench/reads.ts --compare /path/to/base /path/to/candidate
 import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -42,7 +42,7 @@ assert(
     : limebaseOnly ||
         sdkOnly ||
         (sqld && pgBin && args.length === (shortCursor ? 3 : 2)),
-  "pass --limebase, --turso-sdk, --compare <stock> <nodelay>, or <sqld> <PostgreSQL bin directory> [--short-cursor]",
+  "pass --limebase, --turso-sdk, --compare <base> <candidate>, or <sqld> <PostgreSQL bin directory> [--short-cursor]",
 );
 const release = join(
   Bun.env.CARGO_TARGET_DIR ?? join(repo, "target"),
@@ -208,11 +208,13 @@ console.log(
   "trial,engine,stage,queries,returned_rows,seconds,rows_per_sec,p95_ms",
 );
 if (compare) {
-  const [, stock, nodelay] = args;
+  const [, base, candidate] = args;
   for (let pair = 1; pair <= 8; pair++) {
-    for (const name of pair % 2 ? ["stock", "nodelay"] : ["nodelay", "stock"]) {
+    for (const name of pair % 2
+      ? ["base", "candidate"]
+      : ["candidate", "base"]) {
       arm = name + "-";
-      await limebase(pair, name === "stock" ? stock : nodelay);
+      await limebase(pair, name === "base" ? base : candidate);
     }
   }
 } else {

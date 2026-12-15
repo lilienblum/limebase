@@ -173,19 +173,21 @@ export async function clusterWritePath(
   }
 }
 
-// bun e2e/bench/cluster-write-path.ts /path/to/stock /path/to/nodelay
+// bun e2e/bench/cluster-write-path.ts /path/to/base /path/to/candidate
 if (import.meta.main) {
-  const [stock, nodelay] = Bun.argv.slice(2);
-  assert(stock && nodelay, "pass both server executables");
+  const [base, candidate] = Bun.argv.slice(2);
+  assert(base && candidate, "pass both server executables");
   console.log(
     "trial,engine,stage,transactions,seconds,rows_per_sec,p95_ms,mean_begin_ms,mean_sql_ms,mean_commit_ms," +
       clusterColumns,
   );
   for (let pair = 1; pair <= 8; pair++) {
-    for (const arm of pair % 2 ? ["stock", "nodelay"] : ["nodelay", "stock"]) {
+    for (const arm of pair % 2
+      ? ["base", "candidate"]
+      : ["candidate", "base"]) {
       await clusterWritePath(
         pair,
-        arm === "stock" ? stock : nodelay,
+        arm === "base" ? base : candidate,
         "two-node-local",
         arm + "-two-node-local",
       );

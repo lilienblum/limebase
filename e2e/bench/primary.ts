@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { join } from "node:path";
 import { createClient } from "@libsql/client";
+import { localComparison } from "./local-comparison";
 import {
   load,
   read,
@@ -293,5 +294,24 @@ for (const row of rows) {
       process.platform,
       commitSync,
     ].join(","),
+  );
+}
+
+// Keep stdout as CSV. Only a fully verified local run can advance the baseline.
+if (!Bun.env.CI && !Bun.env.GITHUB_ACTIONS) {
+  console.error(
+    await localComparison(
+      join(repo, "target/benchmarks/local"),
+      {
+        commitSync,
+        growingLedger,
+        offeredRate,
+        transactions,
+        stress,
+        seeded,
+        rowsPerRequest,
+      },
+      rows,
+    ),
   );
 }

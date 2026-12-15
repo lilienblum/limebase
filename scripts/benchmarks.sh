@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Run from the repository root with the pinned mise toolchain on x86-64 Linux.
+# Actions on x86-64 Linux. An optional base checkout selects the revision check.
+# The separate local workload lives in e2e/bench/primary.ts (mise run bench).
 set -euo pipefail
 out=${1:?supply a new output directory}
 mkdir -p "$(dirname "$out")"
@@ -17,14 +18,6 @@ fetch() {
   tar -xf "$tools/$2" -C "$tools"
 }
 
-fetch https://github.com/tursodatabase/libsql/releases/download/libsql-server-v0.24.32/libsql-server-x86_64-unknown-linux-gnu.tar.xz \
-  sqld.tar.xz 71720fc8648c19efef416efebd47145ef59b62e198770533530a858e1336879f
-fetch https://registry.npmjs.org/@embedded-postgres/linux-x64/-/linux-x64-18.7.0-beta.19.tgz \
-  postgres.tgz 0b7fc353709292f0b24548caf18fc98af0642efdc79ccedd5393c938a1439351
-bun "$tools/package/scripts/hydrate-symlinks.js"
-sqld="$tools/libsql-server-x86_64-unknown-linux-gnu/sqld"
-pg="$tools/package/native/bin"
-
 {
   git rev-parse HEAD
   git status --short --untracked-files=no
@@ -34,11 +27,41 @@ pg="$tools/package/native/bin"
   df -Th "$tools"
   rustc -Vv
   bun --version
-  "$sqld" --version
-  "$pg/postgres" --version
 } > "$out/host.txt"
 
 bun install --cwd e2e --frozen-lockfile
+
+compare() {
+  sha256sum "$1" "$2" >> "$out/host.txt"
+  timeout -k 10s 8m bun e2e/bench/reads.ts --compare "$1" "$2" > "$out/paired.csv"
+  timeout -k 10s 8m bun e2e/bench/cluster-write-path.ts "$1" "$2" > "$out/paired-writes.csv"
+  bun e2e/bench/report.ts "$out" --paired | tee -a "$out/report.md"
+}
+
+if [[ -n ${2:-} ]]; then
+  # Build two stock servers, using one copy of the client and alternating order.
+  git -C "$2" rev-parse HEAD > "$out/revisions.txt"
+  git rev-parse HEAD >> "$out/revisions.txt"
+  build=(cargo build --release --locked --no-default-features -p limebase-server --bin limebase)
+  "${build[@]}" --manifest-path "$2/Cargo.toml" --target-dir target/bench-base
+  "${build[@]}" --target-dir target/bench-candidate
+  compare "$PWD/target/bench-base/release/limebase" "$PWD/target/bench-candidate/release/limebase"
+  exit 0
+fi
+
+fetch https://github.com/tursodatabase/libsql/releases/download/libsql-server-v0.24.32/libsql-server-x86_64-unknown-linux-gnu.tar.xz \
+  sqld.tar.xz 71720fc8648c19efef416efebd47145ef59b62e198770533530a858e1336879f
+fetch https://registry.npmjs.org/@embedded-postgres/linux-x64/-/linux-x64-18.7.0-beta.19.tgz \
+  postgres.tgz 0b7fc353709292f0b24548caf18fc98af0642efdc79ccedd5393c938a1439351
+bun "$tools/package/scripts/hydrate-symlinks.js"
+sqld="$tools/libsql-server-x86_64-unknown-linux-gnu/sqld"
+pg="$tools/package/native/bin"
+
+{
+  "$sqld" --version
+  "$pg/postgres" --version
+} >> "$out/host.txt"
+
 cargo build --release --locked --no-default-features --features limebase/http \
   -p limebase-server --bin limebase -p limebase --example write_paths --example replica_reads
 release=${CARGO_TARGET_DIR:-target}/release
@@ -54,14 +77,11 @@ build=(cargo rustc -p limebase-server --bin limebase --release --locked --no-def
 cp target/bench-http/release/limebase "$tools/nodelay"
 "${build[@]}"
 cp target/bench-http/release/limebase "$tools/stock"
-sha256sum "$tools/stock" "$tools/nodelay" >> "$out/host.txt"
 if cmp -s "$tools/stock" "$tools/nodelay"; then
   echo "The TCP comparison requires distinct server binaries" >&2
   exit 1
 fi
-timeout -k 10s 6m bun e2e/bench/reads.ts --compare "$tools/stock" "$tools/nodelay" > "$out/paired.csv"
-timeout -k 10s 8m bun e2e/bench/cluster-write-path.ts "$tools/stock" "$tools/nodelay" > "$out/paired-writes.csv"
-bun e2e/bench/report.ts "$out" --paired | tee -a "$out/report.md"
+compare "$tools/stock" "$tools/nodelay"
 
 timeout -k 10s 6m bun e2e/bench/write-paths.ts --cluster > "$out/cluster.csv"
 timeout -k 10s 8m bun e2e/bench/reads.ts "$sqld" "$pg" --short-cursor > "$out/reads.csv"

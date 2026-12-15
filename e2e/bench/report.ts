@@ -41,7 +41,10 @@ function replicas(trials: Trial[]) {
   ];
   console.log("## Replica point reads\n");
   console.log(
-    "Eight paired trials, eight readers. Delay is simulated per origin GET. Startup includes opening all readers and verifying one row. Other metrics cover the next 256 lookups.\n",
+    "Eight paired trials, eight readers. The origin is in memory with a simulated delay per GET. The OS cache stays warm across reopens. Startup includes opening all readers and verifying one row. Other metrics cover the next 256 lookups.\n",
+  );
+  console.log(
+    "Bypass and Sparse use the paged reader without and with its range cache. Cold, Disk and Installed use on-demand native reads, a prototype disk cache and a full native install, respectively.\n",
   );
   console.log(
     "| Path | Delay ms | Directory | Startup ms | Reads/s | p50 ms | p95 ms | p99 ms | GETs |",
@@ -131,15 +134,26 @@ function replicas(trials: Trial[]) {
   console.log(sessions.join("\n"));
 }
 
-async function paired() {
-  console.log("\n## Primary with stock TCP settings and TCP_NODELAY\n");
+async function paired(revisions: boolean) {
+  const metrics: Record<string, Record<string, number>> = {};
+  const warnings: string[] = [];
+  const [a, b] = revisions ? ["Base", "Candidate"] : ["Stock", "NODELAY"];
+  if (revisions) {
+    const shas = await lines("revisions.txt");
+    assert.equal(shas.length, 2);
+    assert(shas.every((sha) => /^[a-f0-9]{40}$/.test(sha)));
+    console.log("## OLTP performance\n");
+    console.log(`Base \`${shas[0]}\` → candidate \`${shas[1]}\`.\n`);
+  } else {
+    console.log("\n## Primary with stock TCP settings and TCP_NODELAY\n");
+  }
   console.log(
-    "Eight pairs in alternating order. Each request reads or writes 16 rows. Positive p95 reductions indicate faster responses.\n",
+    "Eight pairs in alternating order on one runner. Eight clients, 16 rows per request. Changes are medians of paired changes. Higher throughput and lower p95 are better.\n",
   );
   console.log(
-    "| Path | Stock rows/s | NODELAY rows/s | Stock p95 ms | NODELAY p95 ms | Paired p95 reduction | Wins | ≥10% slower |",
+    `| Path | ${a} rows/s | ${b} rows/s | Change | ${a} p95 ms | ${b} p95 ms | Change | p95 wins | ≥10% slower |`,
   );
-  console.log("|---|---:|---:|---:|---:|---:|---:|---:|");
+  console.log("|---|---:|---:|---:|---:|---:|---:|---:|---:|");
   for (const [file, engines] of [
     ["paired.csv", ["limebase", "limebase-turso-all", "limebase-turso-batch"]],
     ["paired-writes.csv", ["two-node-local"]],
@@ -150,7 +164,7 @@ async function paired() {
     assert.equal(rows.length, 16 * engines.length);
     for (const engine of engines) {
       const trials = rows.filter(
-        (r) => r[1] === "stock-" + engine || r[1] === "nodelay-" + engine,
+        (r) => r[1] === "base-" + engine || r[1] === "candidate-" + engine,
       );
       assert.equal(trials.length, 16);
       const base: string[][] = [];
@@ -159,7 +173,7 @@ async function paired() {
         const pair = Math.floor(i / 2) + 1;
         const isBase = pair % 2 !== i % 2;
         assert.equal(r[0], String(pair));
-        assert.equal(r[1], (isBase ? "stock-" : "nodelay-") + engine);
+        assert.equal(r[1], (isBase ? "base-" : "candidate-") + engine);
         const count =
           engine === "two-node-local"
             ? 4096
@@ -183,42 +197,77 @@ async function paired() {
           }),
         );
       }
-      function latency(name: string) {
+      function compare(name: string, digits: number) {
         const [before, after] = series(name);
-        const gains = before.map((ms, i) => 100 * (1 - after[i] / ms));
-        return [
-          median(before).toFixed(3),
-          median(after).toFixed(3),
-          median(gains).toFixed(1) + "%",
-          gains.filter((g) => g > 0).length + "/8",
-          gains.filter((g) => g <= -10).length + "/8",
-        ].join(" | ");
+        const ratios = after.map((value, i) => value / before[i]);
+        const ratio = median(ratios);
+        const change = ((ratio - 1) * 100).toFixed(1) + "%";
+        const value = median(after);
+        return {
+          value,
+          ratio,
+          change,
+          cells: [
+            median(before).toFixed(digits),
+            value.toFixed(digits),
+            change,
+          ],
+          wins: ratios.filter((r) => r < 1).length + "/8",
+          losses: ratios.filter((r) => r >= 1.1).length + "/8",
+        };
       }
-      const rates = series("rows_per_sec").map((group) =>
-        median(group).toFixed(0),
-      );
+      const rate = compare("rows_per_sec", 0);
+      const p95 = compare("p95_ms", 3);
       console.log(
-        `| ${engine} | ${rates.join(" | ")} | ${latency("p95_ms")} |`,
+        `| ${engine} | ${[...rate.cells, ...p95.cells, p95.wins, p95.losses].join(" | ")} |`,
       );
+      metrics[engine] = {
+        "rows-per-second": rate.value,
+        "p95-ms": p95.value,
+        "throughput-ratio": rate.ratio,
+        "p95-ratio": p95.ratio,
+      };
+      if (rate.ratio < 0.95)
+        warnings.push(`${engine} throughput ${rate.change}`);
+      if (p95.ratio > 1.05) warnings.push(`${engine} p95 +${p95.change}`);
       if (file === "paired-writes.csv") {
         console.log(
-          "\nTime from the last write acknowledgment until the final revision is observed. Each trial supplies one observation per destination.\n",
+          "\nTime from the last write acknowledgment until the final revision is observed. One observation per trial per destination. These waits depend on background worker timing.\n",
         );
         console.log(
-          "| Destination | Stock ms | NODELAY ms | Paired reduction | Wins | ≥10% slower |",
+          `| Destination | ${a} ms | ${b} ms | Change | Wins | ≥10% slower |`,
         );
         console.log("|---|---:|---:|---:|---:|---:|");
-        console.log(`| Replica | ${latency("replica_catchup_ms")} |`);
-        console.log(`| Archive | ${latency("archive_catchup_ms")} |`);
+        for (const destination of ["replica", "archive"]) {
+          const wait = compare(destination + "_catchup_ms", 3);
+          metrics[engine][destination + "-catchup-ms"] = wait.value;
+          console.log(
+            `| ${destination} | ${[...wait.cells, wait.wins, wait.losses].join(" | ")} |`,
+          );
+        }
       }
     }
+  }
+  if (revisions) {
+    console.log(
+      "\nAdvisory check for throughput drops or p95 increases over 5%. Repeat on a fresh runner to confirm a regression.\n",
+    );
+    if (!warnings.length) console.log("No regressions above the threshold.");
+    for (const warning of warnings) {
+      console.log("- **Review** " + warning);
+      if (Bun.env.GITHUB_ACTIONS) console.error("::warning::" + warning);
+    }
+    await Bun.write(
+      join(directory, "metrics.json"),
+      JSON.stringify(metrics, null, 2),
+    );
   }
 }
 
 async function primary() {
   console.log("\n## Primary controls\n");
   console.log(
-    "Stock servers. Median of three timed trials, eight clients, 16 rows per request. The streaming all() control uses 512 timed requests. Protocols, encryption and background work differ. See docs/benchmarks/replica-reads.md.\n",
+    "Stock servers. Median of three timed trials, eight clients, 16 rows per request. The streaming all() control uses 512 timed requests. Protocols, encryption and background work differ.\n",
   );
   console.log("| Workload | Engine | Rows/s | p95 ms |");
   console.log("|---|---|---:|---:|");
@@ -272,12 +321,9 @@ async function primary() {
 
 const part = Bun.argv[3];
 assert(!part || ["--replicas", "--paired", "--primary"].includes(part));
-if (!part || part === "--replicas") {
+const revisions = await Bun.file(join(directory, "revisions.txt")).exists();
+if (part === "--replicas" || (!part && !revisions)) {
   replicas((await lines("replicas.jsonl")).map((s) => JSON.parse(s)));
 }
-if (
-  part === "--paired" ||
-  (!part && (await Bun.file(join(directory, "paired.csv")).exists()))
-)
-  await paired();
-if (!part || part === "--primary") await primary();
+if (!part || part === "--paired") await paired(revisions);
+if (part === "--primary" || (!part && !revisions)) await primary();
