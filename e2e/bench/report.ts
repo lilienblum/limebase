@@ -153,9 +153,8 @@ async function paired() {
         (r) => r[1] === "base-" + engine || r[1] === "head-" + engine,
       );
       assert.equal(trials.length, 16);
-      type Measurement = { rate: number; p95: number };
-      const base: Measurement[] = [];
-      const head: Measurement[] = [];
+      const base: string[][] = [];
+      const head: string[][] = [];
       for (const [i, r] of trials.entries()) {
         const pair = Math.floor(i / 2) + 1;
         const isBase = pair % 2 !== i % 2;
@@ -169,21 +168,49 @@ async function paired() {
               : 16_384;
         assert.equal(Number(r[3]), count);
         if (file === "paired.csv") assert.equal(Number(r[4]), 16 * count);
-        const rate = Number(r[columns.indexOf("rows_per_sec")]);
-        const p95 = Number(r[columns.indexOf("p95_ms")]);
-        assert(rate > 0 && p95 > 0);
-        (isBase ? base : head).push({ rate, p95 });
+        (isBase ? base : head).push(r);
       }
-      const gains = base.map((t, i) => 100 * (1 - head[i].p95 / t.p95));
-      const rates = [base, head].map((group) =>
-        median(group.map((t) => t.rate)).toFixed(0),
-      );
-      const latencies = [base, head].map((group) =>
-        median(group.map((t) => t.p95)).toFixed(3),
+      function series(name: string) {
+        const index = columns.indexOf(name);
+        return [base, head].map((group) =>
+          group.map((r) => {
+            const value = Number(r[index]);
+            assert(
+              value > 0 && Number.isFinite(value),
+              `Invalid ${name} for ${engine}`,
+            );
+            return value;
+          }),
+        );
+      }
+      function latency(name: string) {
+        const [before, after] = series(name);
+        const gains = before.map((ms, i) => 100 * (1 - after[i] / ms));
+        return [
+          median(before).toFixed(3),
+          median(after).toFixed(3),
+          median(gains).toFixed(1) + "%",
+          gains.filter((g) => g > 0).length + "/8",
+          gains.filter((g) => g <= -10).length + "/8",
+        ].join(" | ");
+      }
+      const rates = series("rows_per_sec").map((group) =>
+        median(group).toFixed(0),
       );
       console.log(
-        `| ${engine} | ${[...rates, ...latencies].join(" | ")} | ${median(gains).toFixed(1)}% | ${gains.filter((g) => g > 0).length}/8 | ${gains.filter((g) => g <= -10).length}/8 |`,
+        `| ${engine} | ${rates.join(" | ")} | ${latency("p95_ms")} |`,
       );
+      if (file === "paired-writes.csv") {
+        console.log(
+          "\nTime from the last write acknowledgment until the final revision is observed. Each trial supplies one observation per destination.\n",
+        );
+        console.log(
+          "| Destination | Base ms | Head ms | Paired reduction | Wins | ≥10% slower |",
+        );
+        console.log("|---|---:|---:|---:|---:|---:|");
+        console.log(`| Replica | ${latency("replica_catchup_ms")} |`);
+        console.log(`| Archive | ${latency("archive_catchup_ms")} |`);
+      }
     }
   }
 }
