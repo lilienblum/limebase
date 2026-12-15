@@ -17,7 +17,6 @@ on:
       - Cargo.toml
       - Cargo.lock
       - mise.toml
-      - scripts/benchmarks.sh
   pull_request:
     paths: *performance-paths
 
@@ -29,7 +28,6 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
-      # For a PR, measure the proposed merge against the exact base it used.
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
@@ -37,29 +35,13 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-bin: false
-          workspaces: |
-            . -> target/bench-base
-            . -> target/bench-candidate
           save-if: ${{ github.event_name == 'push' }}
-      - name: Check out the base revision
-        if: github.event_name != 'workflow_dispatch'
-        uses: actions/checkout@v7
-        with:
-          ref: ${{ github.event.pull_request.base.sha || github.event.before }}
-          path: target/base-src
-          persist-credentials: false
-      - name: Compare revisions on this runner
-        if: github.event_name != 'workflow_dispatch'
-        run: bash scripts/benchmarks.sh "$RUNNER_TEMP/measurements" target/base-src
-      - name: Run cache, socket and external database experiments
-        if: github.event_name == 'workflow_dispatch'
-        run: bash scripts/benchmarks.sh "$RUNNER_TEMP/measurements"
-      - name: Show results
-        if: always()
+      - name: Run the OLTP suite
+        env:
+          BENCHMARK_METRICS: ${{ runner.temp }}/measurements/metrics.json
         run: |
-          if [[ -f "$RUNNER_TEMP/measurements/report.md" ]]; then
-            cat "$RUNNER_TEMP/measurements/report.md" >> "$GITHUB_STEP_SUMMARY"
-          fi
+          mkdir "$RUNNER_TEMP/measurements"
+          mise run bench > "$RUNNER_TEMP/measurements/trials.csv"
       - uses: actions/upload-artifact@v7
         if: always()
         with:

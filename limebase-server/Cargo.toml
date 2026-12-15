@@ -21,10 +21,6 @@ replication-tls = [
 ]
 s3 = ["limebase/s3", "object_store/aws", "replication-tls"]
 
-# Only scripts/benchmarks.sh opts into this private rustc configuration.
-[lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(bench_tcp_nodelay)"] }
-
 [dependencies]
 tempfile = "3"
 anyhow = "1"

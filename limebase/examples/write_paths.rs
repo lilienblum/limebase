@@ -39,7 +39,6 @@ async fn engine_connection(db: &turso::Database) -> Result<Connection> {
     c.busy_timeout(Duration::from_secs(30))?;
     for sql in [
         "PRAGMA temp_store=MEMORY",
-        #[cfg(target_vendor = "apple")]
         "PRAGMA fullfsync=1",
         "PRAGMA synchronous=FULL",
         "PRAGMA mvcc_group_commit=1",
@@ -65,25 +64,19 @@ impl Backend {
             .await?;
         let anchor = db.connect()?;
         pragma(&anchor, "PRAGMA temp_store=MEMORY").await?;
-        #[cfg(target_vendor = "apple")]
         pragma(&anchor, "PRAGMA fullfsync=1").await?;
         pragma(&anchor, "PRAGMA journal_mode=mvcc").await?;
         pragma(&anchor, "PRAGMA mvcc_checkpoint_threshold=-1").await?;
         let c = engine_connection(&db).await?;
         for (name, expected) in [
             ("temp_store", 2),
-            #[cfg(target_vendor = "apple")]
             ("fullfsync", 1),
             ("synchronous", 2),
             ("mvcc_group_commit", 1),
         ] {
             let mut rows = c.query(&format!("PRAGMA {name}"), ()).await?;
             ensure!(
-                rows.next()
-                    .await?
-                    .with_context(|| format!("missing PRAGMA {name}"))?
-                    .get::<i64>(0)?
-                    == expected,
+                rows.next().await?.unwrap().get::<i64>(0)? == expected,
                 "unexpected {name}"
             );
         }

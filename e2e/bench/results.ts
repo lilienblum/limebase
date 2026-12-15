@@ -23,14 +23,10 @@ function delta(value: number, previous: number) {
   return (change >= 0 ? "+" : "") + change.toFixed(1) + "%";
 }
 
-export async function localComparison(
-  directory: string,
-  options: Record<string, unknown>,
-  rows: Sample[],
-) {
+export function summarize(rows: Sample[]) {
   const groups = new Map<string, Sample[]>();
   for (const row of rows) {
-    if (row.rejected) return "Rejected requests. Local baseline unchanged.";
+    if (row.rejected) return "Rejected requests.";
     if (row.stage !== "timed") continue;
     const name = `${row.engine} ${row.phase} (${row.clients} clients)`;
     const group = groups.get(name) ?? [];
@@ -49,14 +45,26 @@ export async function localComparison(
           !valid(r.rows_per_sec),
       )
     ) {
-      return `Incomplete measurements in ${name}. Local baseline unchanged.`;
+      return `Incomplete measurements in ${name}.`;
     }
     const median = (key: "rows_per_sec" | "p95_ms") =>
       group.map((r) => r[key]).sort((a, b) => a - b)[1];
     results[name] = { rate: median("rows_per_sec"), p95: median("p95_ms") };
     counts[name] = group[0].count;
   }
-  if (!groups.size) return "No timed samples. Local baseline unchanged.";
+  if (!groups.size) return "No timed samples.";
+  return { results, counts };
+}
+
+export async function localComparison(
+  directory: string,
+  options: Record<string, unknown>,
+  rows: Sample[],
+) {
+  const summary = summarize(rows);
+  if (typeof summary === "string")
+    return summary + " Local baseline unchanged.";
+  const { results, counts } = summary;
 
   const profile = JSON.stringify([
     hostname(),

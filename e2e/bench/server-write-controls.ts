@@ -16,8 +16,7 @@ import {
   writeTransaction,
 } from "./shopping";
 
-const [sqld, pgBin, only] = Bun.argv.slice(2);
-assert(!only || only === "libsql" || only === "postgres");
+const [sqld, pgBin] = Bun.argv.slice(2);
 assert(sqld && pgBin, "pass the sqld executable and PostgreSQL bin directory");
 const writers = 8;
 
@@ -107,12 +106,7 @@ console.log(
   "trial,engine,stage,transactions,seconds,rows_per_sec,p95_ms,ledger_rows",
 );
 for (const trial of [1, 2, 3]) {
-  const engines = only
-    ? [only === "libsql" ? libsql : postgres]
-    : trial % 2
-      ? [postgres, libsql]
-      : [libsql, postgres];
-  for (const run of engines) {
+  for (const run of trial % 2 ? [postgres, libsql] : [libsql, postgres]) {
     await run(trial);
   }
 }

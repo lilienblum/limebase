@@ -9,6 +9,7 @@ on:
 
 permissions:
   actions: read
+  checks: write
   contents: read
   pull-requests: read
 
@@ -39,18 +40,21 @@ jobs:
 
           with open(os.environ["GITHUB_EVENT_PATH"]) as event:
               run = json.load(event)["workflow_run"]
+          base = ""
           if run["event"] == "pull_request":
               # workflow_run.pull_requests can be empty for forks. Resolve the
               # exact head using GitHub metadata, never a name from the artifact.
               pulls = run["pull_requests"] or json.loads(api(f"commits/{run['head_sha']}/pulls"))
-              matches = [pr["number"] for pr in pulls
+              matches = [pr for pr in pulls
                          if pr["head"]["sha"] == run["head_sha"]
                          and pr["head"]["ref"] == run["head_branch"]
                          and (pr["head"]["repo"] or {}).get("id") == run["head_repository"]["id"]]
               if len(matches) != 1:
                   print("No unique matching PR head. Skipping publication.")
                   raise SystemExit(0)
-              branch = f"pr-{matches[0]}"
+              branch = f"pr-{matches[0]['number']}"
+              if matches[0]["base"]["ref"] == "master":
+                  base = matches[0]["base"]["sha"]
           elif run["event"] == "push":
               branch = "master"
           else:
@@ -69,21 +73,27 @@ jobs:
                   raise ValueError("Oversized metrics")
               metrics = json.loads(archive.read(entry))
 
-          measures = {"rows-per-second", "p95-ms", "throughput-ratio", "p95-ratio"}
-          expected = {key: measures for key in ("limebase", "limebase-turso-all", "limebase-turso-batch")}
-          expected["two-node-local"] = measures | {"replica-catchup-ms", "archive-catchup-ms"}
-          if metrics.keys() != expected.keys():
+          expected = {"Limebase read (64 clients)", "Limebase replica_read (64 clients)"}
+          expected.update(f"Limebase write ({n} clients)" for n in (2, 4, 8))
+          expected.update(f"Limebase sparse_{phase}_{ms}ms (8 clients)"
+                          for phase in ("cold", "reopen") for ms in (0, 10))
+          if metrics.keys() != expected:
               raise ValueError("Unexpected benchmark set")
           bmf = {}
-          for benchmark, names in expected.items():
-              values = metrics[benchmark]
-              if values.keys() != names or not all(type(x) in (int, float) and 0 < x < 1e12 for x in values.values()):
+          for benchmark, values in metrics.items():
+              if values.keys() != {"rate", "p95"} or not all(
+                  type(x) in (int, float) and 0 < x < 1e12 for x in values.values()
+              ):
                   raise ValueError("Invalid benchmark measures")
-              bmf[benchmark] = [{"measures": {key: {"median": x} for key, x in values.items()}}]
+              bmf[benchmark] = [{"measures": {
+                  "rows-per-second": {"median": values["rate"]},
+                  "p95-ms": {"median": values["p95"]},
+              }}]
           with open("bencher.json", "w") as file:
               json.dump(bmf, file)
           with open(os.environ["GITHUB_OUTPUT"], "a") as file:
               print(f"branch={branch}", file=file)
+              print(f"base={base}", file=file)
           PY
 
       - name: Install verified Bencher CLI
@@ -93,19 +103,29 @@ jobs:
           echo '157e2b7632c77ebebacfcd0f8da229fcb5fd8490f2e326b5bd657dcc38b1c1e7  bencher' | sha256sum -c -
           chmod +x bencher
 
-      - name: Track medians and flag regressions against this run's base
+      - name: Compare with master history in Bencher
         if: steps.results.outputs.branch
         env:
           BENCHER_PROJECT: ${{ vars.BENCHER_PROJECT }}
           BENCHER_API_KEY: ${{ secrets.BENCHER_API_KEY }}
           BRANCH: ${{ steps.results.outputs.branch }}
+          BASE_SHA: ${{ steps.results.outputs.base }}
+          GH_TOKEN: ${{ github.token }}
           HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
         run: |
           : "${BENCHER_PROJECT:?Set the BENCHER_PROJECT variable in the bencher environment}"
           : "${BENCHER_API_KEY:?Set the BENCHER_API_KEY secret in the bencher environment}"
+          if [[ "$BRANCH" == master ]]; then
+            options=(
+              --threshold-measure rows-per-second --threshold-metric median --threshold-test percentage
+              --threshold-max-sample-size 5 --threshold-lower-boundary 0.05 --threshold-upper-boundary _
+              --threshold-measure p95-ms --threshold-metric median --threshold-test percentage
+              --threshold-max-sample-size 5 --threshold-lower-boundary _ --threshold-upper-boundary 0.05
+            )
+          else
+            # Reset to master so earlier revisions of this PR never become its baseline.
+            options=(--start-point master --start-point-reset --start-point-clone-thresholds)
+            if [[ -n "$BASE_SHA" ]]; then options+=(--start-point-hash "$BASE_SHA"); fi
+          fi
           ./bencher run --branch "$BRANCH" --hash "$HEAD_SHA" --testbed ubuntu-24-04-x64 \
-            --adapter json --file bencher.json \
-            --threshold-measure throughput-ratio --threshold-metric median --threshold-test static \
-            --threshold-lower-boundary 0.95 --threshold-upper-boundary _ \
-            --threshold-measure p95-ratio --threshold-metric median --threshold-test static \
-            --threshold-lower-boundary _ --threshold-upper-boundary 1.05
+            --adapter json --file bencher.json --github-actions "$GH_TOKEN" "${options[@]}"

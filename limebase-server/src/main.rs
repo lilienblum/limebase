@@ -6,8 +6,6 @@ mod tools;
 mod transfer;
 
 use anyhow::{Context, Result, ensure};
-#[cfg(bench_tcp_nodelay)]
-use axum::serve::ListenerExt;
 use base64::prelude::{BASE64_STANDARD, Engine as _};
 use clap::{Parser, Subcommand};
 use limebase::{
@@ -418,14 +416,6 @@ async fn serve(args: Serve) -> Result<()> {
     let mut servers = JoinSet::new();
     for (bound, listener) in listeners {
         let routes = routes.clone();
-        // Benchmark only. Small cursor chunks can wait for a delayed ACK.
-        // Also measure how disabling Nagle affects writes and replica lag.
-        #[cfg(bench_tcp_nodelay)]
-        let listener = listener.tap_io(|stream| {
-            if let Err(err) = stream.set_nodelay(true) {
-                eprintln!("Cannot set TCP_NODELAY: {err}");
-            }
-        });
         servers.spawn(async move { axum::serve(listener, routes).await });
         eprintln!("Serving limebase on http://{bound}");
     }
