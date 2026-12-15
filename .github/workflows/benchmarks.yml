@@ -8,6 +8,8 @@ on:
       - e2e/bench/**
       - limebase/examples/replica_reads.rs
       - limebase/examples/replica_reads/**
+      - limebase/examples/write_paths.rs
+      - limebase/examples/write_paths/**
       - scripts/benchmarks.sh
 
 permissions:
