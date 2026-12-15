@@ -136,7 +136,7 @@ mod tests {
     async fn indexed_cold_read_needs_only_touched_pages_and_replays_verified_schema_and_rows()
     -> Result<()> {
         let root = tempfile::tempdir()?;
-        let key = [0x32; 32];
+        let key = crate::tests::test_key();
         let primary = Database::open(root.path(), key).await?;
         primary
             .execute(
@@ -262,7 +262,7 @@ mod tests {
         use object_store::throttle::{ThrottleConfig, ThrottledStore};
         use std::time::Duration;
         let root = tempfile::tempdir()?;
-        let key = [0x55; 32];
+        let key = crate::tests::test_key();
         let writer = Database::open(root.path().join("primary"), key).await?;
         let objects = Database::new(Arc::new(InMemory::new()), "shop".into(), key);
         let database = root.path().join("replica");
@@ -305,7 +305,7 @@ mod tests {
         use object_store::throttle::{ThrottleConfig, ThrottledStore};
         use std::time::Duration;
         let root = tempfile::tempdir()?;
-        let key = [19; 32];
+        let key = crate::tests::test_key();
         let writer = Database::open(root.path().join("primary"), key).await?;
         let storage: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
         let objects = Database::new(storage.clone(), "orders".into(), key);

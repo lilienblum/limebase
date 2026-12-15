@@ -303,7 +303,7 @@ async fn fresh_writer_reads_native_ranges_without_activating() -> Result<()> {
 async fn configured_node_refuses_an_embedded_primary_directory_without_touching_it()
 -> anyhow::Result<()> {
     let disk = tempfile::tempdir()?;
-    let key = [23; 32];
+    let key = crate::tests::test_key();
     let primary = Database::open(disk.path(), key).await?;
     let committed = primary
         .execute("CREATE TABLE ledger AS SELECT 47 AS id", ())

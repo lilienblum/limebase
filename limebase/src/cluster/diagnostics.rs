@@ -291,14 +291,14 @@ mod tests {
         Ok(())
     }
 
-    fn memory_db(key: u8) -> Database {
-        Database::new(Arc::new(InMemory::new()), "orders".into(), [key; 32])
+    fn memory_db(key: [u8; 32]) -> Database {
+        Database::new(Arc::new(InMemory::new()), "orders".into(), key)
     }
 
-    async fn unrelated_writer() -> Result<(Url, JoinHandle<std::io::Result<()>>)> {
+    async fn unrelated_writer(key: [u8; 32]) -> Result<(Url, JoinHandle<std::io::Result<()>>)> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let writer = Url::parse(&format!("http://{}/", listener.local_addr()?))?;
-        let other_disk = memory_db(3);
+        let other_disk = memory_db(key);
         fixed::activate_restored(&other_disk, None, Uuid::new_v4()).await?;
         let proof = archive::writer_proof(&other_disk, None).await?;
         let body = serde_json::json!({
@@ -319,10 +319,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_cold_replica_rejects_a_ready_writer_from_another_database() -> Result<()> {
-        let (writer, server) = unrelated_writer().await?;
+        let (writer, server) = unrelated_writer(crate::tests::test_key()).await?;
         let dir = tempfile::tempdir()?;
         let replica = Cluster::open_configured(
-            memory_db(4),
+            memory_db(crate::tests::test_key()),
             ClusterConfig::fixed(dir.path().to_path_buf(), "token")?.follow(writer.clone()),
         )?;
         replica.stop_workers().await;
@@ -345,9 +345,10 @@ mod tests {
     #[tokio::test]
     async fn reused_writer_credentials_cannot_replace_a_cold_or_retained_replicas_history()
     -> Result<()> {
-        let (writer, server) = unrelated_writer().await?;
-        let archive = memory_db(3);
-        let original_disk = memory_db(3);
+        let key = crate::tests::test_key();
+        let (writer, server) = unrelated_writer(key).await?;
+        let archive = memory_db(key);
+        let original_disk = memory_db(key);
         let disk = tempfile::tempdir()?;
         let primary = Database::open(disk.path(), archive.key).await?;
         primary.backup(&archive).await?;
@@ -381,7 +382,7 @@ mod tests {
         let proof = archive::writer_proof(&original_disk, None).await?;
         let expected = archive::bind_stream(&cold.local_database(), None, &proof).await?;
         drop(cold);
-        let restarted = Cluster::open_configured(memory_db(3), config)?;
+        let restarted = Cluster::open_configured(memory_db(key), config)?;
         restarted.stop_workers().await;
         assert!(restarted.status().archive_id.is_none());
         let report = restarted.diagnostics().await;
