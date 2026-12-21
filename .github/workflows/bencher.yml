@@ -117,11 +117,15 @@ jobs:
           : "${BENCHER_PROJECT:?Set the BENCHER_PROJECT variable in the bencher environment}"
           : "${BENCHER_API_KEY:?Set the BENCHER_API_KEY secret in the bencher environment}"
           if [[ "$BRANCH" == master ]]; then
+            # Allow for runner variability without letting one slow run skew the baseline.
+            # Flag regressions more than two interquartile ranges from the median.
             options=(
-              --threshold-measure rows-per-second --threshold-metric median --threshold-test percentage
-              --threshold-max-sample-size 5 --threshold-lower-boundary 0.05 --threshold-upper-boundary _
-              --threshold-measure p95-ms --threshold-metric median --threshold-test percentage
-              --threshold-max-sample-size 5 --threshold-lower-boundary _ --threshold-upper-boundary 0.05
+              --threshold-measure rows-per-second --threshold-metric median --threshold-test iqr
+              --threshold-min-sample-size 8 --threshold-max-sample-size 20
+              --threshold-lower-boundary 2.0 --threshold-upper-boundary _
+              --threshold-measure p95-ms --threshold-metric median --threshold-test iqr
+              --threshold-min-sample-size 8 --threshold-max-sample-size 20
+              --threshold-lower-boundary _ --threshold-upper-boundary 2.0
             )
           else
             # Reset to master so earlier revisions of this PR never become its baseline.
