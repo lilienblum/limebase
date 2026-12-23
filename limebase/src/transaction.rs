@@ -219,29 +219,32 @@ impl Transaction {
     }
 
     pub async fn query(&self, sql: &str, params: impl IntoParams) -> Result<Rows<'_>> {
-        #[cfg(not(target_arch = "wasm32"))]
-        self.check_concurrent_statement(sql)?;
-        Ok(Rows {
-            inner: self.open_rows(sql, params, false, false).await?,
-            transaction: self,
-        })
+        self.query_for_sink(sql, None, params, false).await
     }
 
-    // The SQL service has already parsed this exact text with parse_one.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) async fn query_for_sink(
         &self,
         sql: &str,
-        cmd: &turso::core::ast::Cmd,
+        parsed: Option<&turso::core::ast::Cmd>,
         params: impl IntoParams,
         streams_rows: bool,
     ) -> Result<Rows<'_>> {
+        #[cfg(not(target_arch = "wasm32"))]
         let reusable = if self.db.is_native() {
-            self.check_native_command(cmd, true)?
-                && self.db.native_primary.is_some()
-                && self.db.is_read_only()
+            // The SQL service already parsed this exact text. Direct callers
+            // such as KV still need to parse and validate it here.
+            let select = match parsed {
+                Some(cmd) => self.check_native_command(cmd, true)?,
+                None => self.check_native_statement(sql, true)?,
+            };
+            select && self.db.native_primary.is_some() && self.db.is_read_only()
         } else {
             self.check_concurrent_statement(sql)?;
+            false
+        };
+        #[cfg(target_arch = "wasm32")]
+        let reusable = {
+            let _ = parsed;
             false
         };
         Ok(Rows {

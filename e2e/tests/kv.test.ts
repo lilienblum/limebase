@@ -47,6 +47,24 @@ async function waitForBackup(origin: string, name: string) {
   return applied_revision;
 }
 
+test("pooled KV reads reuse the lookup program across keys", async () => {
+  const { start } = await workspace("kv-cache", null);
+  const { origin } = await start([]);
+  const kv = storage(origin + "/kv/sessions/");
+  const stats = async () =>
+    (await fetch(origin + "/v1/statement-cache", { headers })).json();
+  await kv.setItem("a", "first");
+  await kv.setItem("b", "second");
+  expect(await kv.getItem("a")).toBe("first");
+  expect(await kv.getItem("a")).toBe("first");
+  const warm = await stats();
+  expect(await kv.getItem("b")).toBe("second");
+  const hot = await stats();
+  // BEGIN, snapshot pin, the KV lookup and ROLLBACK.
+  expect(hot.hits - warm.hits).toBeGreaterThanOrEqual(4);
+  expect(hot.misses).toBe(warm.misses);
+});
+
 test("stock HTTP clients share KV items and isolate named stores from SQL", async () => {
   const { start, root } = await workspace("kv");
   const flags = ["--dir", join(root, "disk")];
