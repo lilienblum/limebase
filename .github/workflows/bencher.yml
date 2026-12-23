@@ -11,7 +11,7 @@ permissions:
   actions: read
   checks: write
   contents: read
-  pull-requests: read
+  pull-requests: write
 
 jobs:
   publish:
@@ -27,75 +27,23 @@ jobs:
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     steps:
+      # Use only the publisher from this workflow's trusted master revision.
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: e2e/bench
+          persist-credentials: false
+      - uses: jdx/mise-action@v5
+        with:
+          cache: false
+          install: false
+      - run: mise install bun
+
       - name: Identify the revision and validate the measurements
         id: results
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          python3 -I - <<'PY'
-          import io, json, os, subprocess, zipfile
-
-          def api(path):
-              return subprocess.check_output(["gh", "api", f"repos/{os.environ['GITHUB_REPOSITORY']}/{path}"])
-
-          with open(os.environ["GITHUB_EVENT_PATH"]) as event:
-              run = json.load(event)["workflow_run"]
-          base = ""
-          if run["event"] == "pull_request":
-              # workflow_run.pull_requests can be empty for forks. Resolve the
-              # exact head using GitHub metadata, never a name from the artifact.
-              pulls = run["pull_requests"] or json.loads(api(f"commits/{run['head_sha']}/pulls"))
-              matches = [pr for pr in pulls
-                         if pr["head"]["sha"] == run["head_sha"]
-                         and pr["head"]["ref"] == run["head_branch"]
-                         and (pr["head"]["repo"] or {}).get("id") == run["head_repository"]["id"]]
-              if len(matches) != 1:
-                  print("No unique matching PR head. Skipping publication.")
-                  raise SystemExit(0)
-              branch = f"pr-{matches[0]['number']}"
-              if matches[0]["base"]["ref"] == "master":
-                  base = matches[0]["base"]["sha"]
-          elif run["event"] == "push":
-              branch = "master"
-          else:
-              raise ValueError("Unexpected event")
-
-          # Read only the small numeric summary for this run attempt. Do not
-          # extract files or accept arbitrary benchmark names or parameters.
-          name = f"oltp-{run['run_attempt']}"
-          artifacts = json.loads(api(f"actions/runs/{run['id']}/artifacts?name={name}"))
-          artifact, = artifacts["artifacts"]
-          if artifact["name"] != name or artifact["size_in_bytes"] > 1024 * 1024:
-              raise ValueError("Unexpected benchmark artifact")
-          with zipfile.ZipFile(io.BytesIO(api(f"actions/artifacts/{artifact['id']}/zip"))) as archive:
-              entry = archive.getinfo("metrics.json")
-              if entry.file_size > 8192:
-                  raise ValueError("Oversized metrics")
-              metrics = json.loads(archive.read(entry))
-
-          expected = {"Limebase read (64 clients)", "Limebase replica_read (64 clients)"}
-          expected.add("Limebase cursor_read (8 clients)")
-          expected.update(f"Limebase write ({n} clients)" for n in (2, 4, 8))
-          expected.update(f"Limebase sparse_{phase}_{ms}ms (8 clients)"
-                          for phase in ("cold", "reopen") for ms in (0, 10))
-          if metrics.keys() != expected:
-              raise ValueError("Unexpected benchmark set")
-          bmf = {}
-          for benchmark, values in metrics.items():
-              if values.keys() != {"rate", "p95"} or not all(
-                  type(x) in (int, float) and 0 < x < 1e12 for x in values.values()
-              ):
-                  raise ValueError("Invalid benchmark measures")
-              bmf[benchmark] = [{"measures": {
-                  "rows-per-second": {"median": values["rate"]},
-                  "p95-ms": {"median": values["p95"]},
-              }}]
-          with open("bencher.json", "w") as file:
-              json.dump(bmf, file)
-          with open(os.environ["GITHUB_OUTPUT"], "a") as file:
-              print(f"branch={branch}", file=file)
-              print(f"base={base}", file=file)
-          PY
+        run: mise exec bun -- bun e2e/bench/bencher.ts prepare
 
       - name: Install verified Bencher CLI
         if: steps.results.outputs.branch
@@ -116,21 +64,30 @@ jobs:
         run: |
           : "${BENCHER_PROJECT:?Set the BENCHER_PROJECT variable in the bencher environment}"
           : "${BENCHER_API_KEY:?Set the BENCHER_API_KEY secret in the bencher environment}"
+          run=(./bencher run --branch "$BRANCH" --hash "$HEAD_SHA" --testbed ubuntu-26-04-x64
+               --adapter json --file bencher.json)
           if [[ "$BRANCH" == master ]]; then
             # Allow for runner variability without letting one slow run skew the baseline.
             # Flag regressions more than two interquartile ranges from the median.
-            options=(
-              --threshold-measure rows-per-second --threshold-metric median --threshold-test iqr
-              --threshold-min-sample-size 8 --threshold-max-sample-size 20
-              --threshold-lower-boundary 2.0 --threshold-upper-boundary _
-              --threshold-measure p95-ms --threshold-metric median --threshold-test iqr
-              --threshold-min-sample-size 8 --threshold-max-sample-size 20
+            "${run[@]}" --github-actions "$GH_TOKEN" \
+              --threshold-measure rows-per-second --threshold-metric median --threshold-test iqr \
+              --threshold-min-sample-size 8 --threshold-max-sample-size 20 \
+              --threshold-lower-boundary 2.0 --threshold-upper-boundary _ \
+              --threshold-measure p95-ms --threshold-metric median --threshold-test iqr \
+              --threshold-min-sample-size 8 --threshold-max-sample-size 20 \
               --threshold-lower-boundary _ --threshold-upper-boundary 2.0
-            )
           else
             # Reset to master so earlier revisions of this PR never become its baseline.
             options=(--start-point master --start-point-reset --start-point-clone-thresholds)
             if [[ -n "$BASE_SHA" ]]; then options+=(--start-point-hash "$BASE_SHA"); fi
+            # Bencher's built-in GitHub check fails on any alert.
+            "${run[@]}" "${options[@]}" --format json --quiet > report.json
           fi
-          ./bencher run --branch "$BRANCH" --hash "$HEAD_SHA" --testbed ubuntu-26-04-x64 \
-            --adapter json --file bencher.json --github-actions "$GH_TOKEN" "${options[@]}"
+
+      - name: Publish advisory benchmark results on the PR
+        if: startsWith(steps.results.outputs.branch, 'pr-')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ steps.results.outputs.branch }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: mise exec bun -- bun e2e/bench/bencher.ts publish
