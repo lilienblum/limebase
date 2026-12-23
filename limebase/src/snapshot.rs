@@ -1,5 +1,6 @@
 //! Opening private SQL snapshots from the durable commit log.
 
+use bytes::Bytes;
 use object_store::ObjectStoreExt;
 use std::sync::Mutex;
 
@@ -59,7 +60,7 @@ impl Database {
         self.canonical_group(self.store.as_ref(), revision).await
     }
 
-    pub(super) async fn record_bytes(&self, revision: u64) -> Result<Option<bytes::Bytes>> {
+    pub(super) async fn record_bytes(&self, revision: u64) -> Result<Option<Bytes>> {
         self.record_group(revision)
             .await?
             .map(|group| group.member(revision).cloned())
@@ -73,7 +74,7 @@ impl Database {
         Ok(Some(self.decode_record(&bytes, revision)?))
     }
 
-    pub(super) fn decode_record(&self, bytes: &[u8], revision: u64) -> Result<Record> {
+    pub(super) fn decode_record(&self, bytes: &Bytes, revision: u64) -> Result<Record> {
         let record = Record::decode(bytes, revision)?;
         if let Some(base) = self.replica_base.get() {
             base.check_record(&record)?;
