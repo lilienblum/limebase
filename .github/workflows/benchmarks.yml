@@ -8,6 +8,7 @@ on:
       - .cargo/**
       - .github/workflows/benchmarks.yml
       - .github/workflows/bencher.yml
+      - .github/benchmarks/**
       - e2e/bench/**
       - e2e/helpers/**
       - e2e/bun.lock
@@ -31,6 +32,8 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      - name: Test PR benchmark reporting
+        run: python3 -B -m unittest discover -s .github/benchmarks
       - uses: jdx/mise-action@v5
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:

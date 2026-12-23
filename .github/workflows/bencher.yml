@@ -11,7 +11,7 @@ permissions:
   actions: read
   checks: write
   contents: read
-  pull-requests: read
+  pull-requests: write
 
 jobs:
   publish:
@@ -97,6 +97,15 @@ jobs:
               print(f"base={base}", file=file)
           PY
 
+      # Only load the reporter from the same trusted master revision as this workflow.
+      - uses: actions/checkout@v7
+        if: startsWith(steps.results.outputs.branch, 'pr-')
+        with:
+          ref: ${{ github.sha }}
+          path: publisher
+          sparse-checkout: .github/benchmarks
+          persist-credentials: false
+
       - name: Install verified Bencher CLI
         if: steps.results.outputs.branch
         run: |
@@ -116,21 +125,30 @@ jobs:
         run: |
           : "${BENCHER_PROJECT:?Set the BENCHER_PROJECT variable in the bencher environment}"
           : "${BENCHER_API_KEY:?Set the BENCHER_API_KEY secret in the bencher environment}"
+          run=(./bencher run --branch "$BRANCH" --hash "$HEAD_SHA" --testbed ubuntu-26-04-x64
+               --adapter json --file bencher.json)
           if [[ "$BRANCH" == master ]]; then
             # Allow for runner variability without letting one slow run skew the baseline.
             # Flag regressions more than two interquartile ranges from the median.
-            options=(
-              --threshold-measure rows-per-second --threshold-metric median --threshold-test iqr
-              --threshold-min-sample-size 8 --threshold-max-sample-size 20
-              --threshold-lower-boundary 2.0 --threshold-upper-boundary _
-              --threshold-measure p95-ms --threshold-metric median --threshold-test iqr
-              --threshold-min-sample-size 8 --threshold-max-sample-size 20
+            "${run[@]}" --github-actions "$GH_TOKEN" \
+              --threshold-measure rows-per-second --threshold-metric median --threshold-test iqr \
+              --threshold-min-sample-size 8 --threshold-max-sample-size 20 \
+              --threshold-lower-boundary 2.0 --threshold-upper-boundary _ \
+              --threshold-measure p95-ms --threshold-metric median --threshold-test iqr \
+              --threshold-min-sample-size 8 --threshold-max-sample-size 20 \
               --threshold-lower-boundary _ --threshold-upper-boundary 2.0
-            )
           else
             # Reset to master so earlier revisions of this PR never become its baseline.
             options=(--start-point master --start-point-reset --start-point-clone-thresholds)
             if [[ -n "$BASE_SHA" ]]; then options+=(--start-point-hash "$BASE_SHA"); fi
+            # Bencher's built-in GitHub check fails on any alert.
+            "${run[@]}" "${options[@]}" --format json --quiet > report.json
           fi
-          ./bencher run --branch "$BRANCH" --hash "$HEAD_SHA" --testbed ubuntu-26-04-x64 \
-            --adapter json --file bencher.json --github-actions "$GH_TOKEN" "${options[@]}"
+
+      - name: Publish advisory benchmark results on the PR
+        if: startsWith(steps.results.outputs.branch, 'pr-')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ steps.results.outputs.branch }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: python3 -I publisher/.github/benchmarks/report.py < report.json
