@@ -121,7 +121,6 @@ impl NativeRead {
             connection: conn,
             image: None,
             concurrent: None,
-            selects: None,
             parent: head,
             receipt: Receipt {
                 revision: head

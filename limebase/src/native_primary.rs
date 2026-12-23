@@ -20,8 +20,7 @@ use turso::{Builder, Connection, EncryptionOpts};
 use uuid::Uuid;
 
 mod read_pool;
-pub(crate) use read_pool::SelectCache;
-use read_pool::{ReadPool, Reader};
+use read_pool::ReadPool;
 
 const GROUP_SIZE: usize = 16;
 const GROUP_LINGER: Duration = Duration::from_millis(3);
@@ -421,9 +420,7 @@ impl Transaction {
     /// Called only after a successful standalone SELECT on a native read handle.
     /// Cancellation or an unsuccessful reset drops the connection.
     pub(super) async fn finish_primary_read(self, foreign_keys: bool) -> Result<()> {
-        if let Some(primary) = &self.db.native_primary
-            && let Some(selects) = self.selects
-        {
+        if let Some(primary) = &self.db.native_primary {
             debug_assert!(self.db.is_read_only());
             self.connection
                 .prepare_cached("ROLLBACK")
@@ -434,10 +431,7 @@ impl Transaction {
                 if foreign_keys {
                     pragma(&self.connection, "PRAGMA foreign_keys=OFF").await?;
                 }
-                primary.readers.put(Reader {
-                    connection: self.connection,
-                    selects,
-                });
+                primary.readers.put(self.connection);
             }
         }
         Ok(())
@@ -489,8 +483,8 @@ impl NativePrimary {
         } else {
             None
         };
-        let (conn, selects) = if let Some(reader) = idle {
-            (reader.connection, Some(reader.selects))
+        let conn = if let Some(conn) = idle {
+            conn
         } else {
             let conn = connect_native_sql(&self.engine).await?;
             if handle.is_read_only() {
@@ -499,7 +493,7 @@ impl NativePrimary {
                 pragma(&conn, "PRAGMA fullfsync=1").await?;
                 pragma(&conn, "PRAGMA synchronous=OFF").await?;
             }
-            (conn, matches!(mode, Begin::Read).then(Box::default))
+            conn
         };
         if foreign_keys {
             pragma(&conn, "PRAGMA foreign_keys=ON").await?;
@@ -525,7 +519,6 @@ impl NativePrimary {
         Ok(Transaction {
             db: handle,
             connection: conn,
-            selects,
             image: None,
             concurrent: None,
             parent: state.head,

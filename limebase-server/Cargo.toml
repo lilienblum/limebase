@@ -25,6 +25,7 @@ s3 = ["limebase/s3", "object_store/aws", "replication-tls"]
 tempfile = "3"
 anyhow = "1"
 axum = "0.8"
+turso_sdk_kit.workspace = true
 base64.workspace = true
 clap = { version = "4", features = ["derive", "env"] }
 limebase = { path = "../limebase", default-features = false, features = [

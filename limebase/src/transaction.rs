@@ -43,7 +43,9 @@ impl Database {
         } else {
             false
         };
-        let rows = snapshot.open_rows(sql, params, false).await?;
+        #[cfg(target_arch = "wasm32")]
+        let reusable = false;
+        let rows = snapshot.open_rows(sql, params, false, reusable).await?;
         Ok(QueryRows {
             rows,
             snapshot: Some(snapshot),
@@ -217,19 +219,33 @@ impl Transaction {
     }
 
     pub async fn query(&self, sql: &str, params: impl IntoParams) -> Result<Rows<'_>> {
-        self.query_for_sink(sql, params, false).await
-    }
-
-    pub(crate) async fn query_for_sink(
-        &self,
-        sql: &str,
-        params: impl IntoParams,
-        streams_rows: bool,
-    ) -> Result<Rows<'_>> {
         #[cfg(not(target_arch = "wasm32"))]
         self.check_concurrent_statement(sql)?;
         Ok(Rows {
-            inner: self.open_rows(sql, params, streams_rows).await?,
+            inner: self.open_rows(sql, params, false, false).await?,
+            transaction: self,
+        })
+    }
+
+    // The SQL service has already parsed this exact text with parse_one.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) async fn query_for_sink(
+        &self,
+        sql: &str,
+        cmd: &turso::core::ast::Cmd,
+        params: impl IntoParams,
+        streams_rows: bool,
+    ) -> Result<Rows<'_>> {
+        let reusable = if self.db.is_native() {
+            self.check_native_command(cmd, true)?
+                && self.db.native_primary.is_some()
+                && self.db.is_read_only()
+        } else {
+            self.check_concurrent_statement(sql)?;
+            false
+        };
+        Ok(Rows {
+            inner: self.open_rows(sql, params, streams_rows, reusable).await?,
             transaction: self,
         })
     }
@@ -239,6 +255,7 @@ impl Transaction {
         sql: &str,
         params: impl IntoParams,
         streams_rows: bool,
+        reusable: bool,
     ) -> Result<SqlRows> {
         #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
         if self.db.has_cold_reader() {
@@ -254,14 +271,11 @@ impl Transaction {
             }
             return Ok(SqlRows::Cold(crate::ArchiveRows::cold(rows)));
         }
-        #[cfg(not(target_arch = "wasm32"))]
-        let cached = self.cached_select(sql);
-        #[cfg(target_arch = "wasm32")]
-        let cached = false;
-        let mut rows = if cached {
+        let mut rows = if reusable && sql.len() <= 4096 {
             self.connection
                 .prepare_cached(sql)
-                .await?
+                .await
+                .inspect_err(|err| self.note_sql_error(err))?
                 .query(params)
                 .await
         } else {

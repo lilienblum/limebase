@@ -305,7 +305,7 @@ pub(super) async fn run_statement(
     let mut delivering = false;
     let response = async {
         let streams_rows = want_rows && output.sink.streams_rows();
-        let mut rows = tx.query_for_sink(sql, params, streams_rows).await?;
+        let mut rows = tx.query_for_sink(sql, cmd, params, streams_rows).await?;
         let cols = columns(&rows.columns());
         // Step once before exposing metadata. A preparation/initial step error
         // (including the imported-sequence retry) emits no partial step.
