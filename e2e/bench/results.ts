@@ -18,7 +18,7 @@ function valid(value: number) {
   return value > 0 && Number.isFinite(value);
 }
 
-function delta(value: number, previous: number) {
+export function delta(value: number, previous: number) {
   const change = 100 * (value / previous - 1);
   return (change >= 0 ? "+" : "") + change.toFixed(1) + "%";
 }

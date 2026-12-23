@@ -1,0 +1,265 @@
+import { execFileSync } from "node:child_process";
+import { appendFileSync, writeFileSync } from "node:fs";
+import { delta } from "./results";
+
+const marker = "<!-- limebase-oltp -->";
+
+function api(path: string, args: string[] = [], data?: object) {
+  return execFileSync(
+    "gh",
+    [
+      "api",
+      `repos/${Bun.env.GITHUB_REPOSITORY}/${path}`,
+      ...args,
+      ...(data ? ["--input", "-", "--silent"] : []),
+    ],
+    {
+      input: JSON.stringify(data),
+      maxBuffer: 1024 * 1024,
+    },
+  );
+}
+
+type Pull = {
+  number: number;
+  head: { sha: string; ref: string; repo: { id: number } | null };
+  base: { sha: string; ref: string };
+};
+
+type Run = {
+  id: number;
+  run_attempt: number;
+  event: string;
+  head_sha: string;
+  head_branch: string;
+  head_repository: { id: number };
+  pull_requests: Pull[];
+};
+
+export function revision(run: Run, github = api) {
+  if (run.event === "push") return { branch: "master", base: "" };
+  if (run.event !== "pull_request") throw new Error("Unexpected event");
+
+  // Fork runs can omit pull_requests. Only trust an exact match from GitHub.
+  const pulls: Pull[] = run.pull_requests.length
+    ? run.pull_requests
+    : JSON.parse(github(`commits/${run.head_sha}/pulls`).toString());
+  const matches = pulls.filter(
+    ({ head }) =>
+      head.sha === run.head_sha &&
+      head.ref === run.head_branch &&
+      head.repo?.id === run.head_repository.id,
+  );
+  if (matches.length !== 1) return;
+  const { number, base } = matches[0];
+  return {
+    branch: `pr-${number}`,
+    base: base.ref === "master" ? base.sha : "",
+  };
+}
+
+const workloads = [
+  "read (64 clients)",
+  "replica_read (64 clients)",
+  "cursor_read (8 clients)",
+  ...[2, 4, 8].map((n) => `write (${n} clients)`),
+  ...["cold", "reopen"].flatMap((phase) =>
+    [0, 10].map((ms) => `sparse_${phase}_${ms}ms (8 clients)`),
+  ),
+].map((name) => `Limebase ${name}`);
+
+function valid(value: unknown): value is number {
+  return typeof value === "number" && value > 0 && value < 1e12;
+}
+
+export function bencherMetrics(
+  metrics: Record<string, Record<string, unknown>>,
+) {
+  if (Object.keys(metrics).length !== workloads.length)
+    throw new Error("Unexpected benchmark set");
+  return Object.fromEntries(
+    workloads.map((name) => {
+      const values = metrics[name];
+      if (
+        !values ||
+        Object.keys(values).length !== 2 ||
+        !valid(values.rate) ||
+        !valid(values.p95)
+      ) {
+        throw new Error(`Invalid measurements for ${name}`);
+      }
+      const measures = {
+        "rows-per-second": { median: values.rate },
+        "p95-ms": { median: values.p95 },
+      };
+      return [name, [{ measures }]];
+    }),
+  );
+}
+
+async function prepare() {
+  const { workflow_run: run }: { workflow_run: Run } = await Bun.file(
+    Bun.env.GITHUB_EVENT_PATH!,
+  ).json();
+  const target = revision(run);
+  if (!target) {
+    console.log("No unique matching PR head. Skipping publication.");
+    return;
+  }
+
+  const name = `oltp-${run.run_attempt}`;
+  const { artifacts } = JSON.parse(
+    api(`actions/runs/${run.id}/artifacts?name=${name}`).toString(),
+  );
+  if (
+    artifacts.length !== 1 ||
+    artifacts[0].name !== name ||
+    artifacts[0].size_in_bytes > 1024 * 1024
+  )
+    throw new Error("Unexpected benchmark artifact");
+
+  // Stream only the bounded summary to stdout. Never unpack PR files into the workspace.
+  writeFileSync("oltp.zip", api(`actions/artifacts/${artifacts[0].id}/zip`));
+  const metrics = execFileSync("unzip", ["-p", "oltp.zip", "metrics.json"], {
+    maxBuffer: 8192,
+    encoding: "utf8",
+  });
+  await Bun.write(
+    "bencher.json",
+    JSON.stringify(bencherMetrics(JSON.parse(metrics))),
+  );
+  appendFileSync(
+    Bun.env.GITHUB_OUTPUT!,
+    `branch=${target.branch}\nbase=${target.base}\n`,
+  );
+}
+
+type Benchmark = { name: string };
+type Measure = { slug: string };
+type Metric = {
+  value: number;
+  boundaries: { boundary: { baseline: number | null } }[];
+};
+export type Report = {
+  uuid: string;
+  project: { slug: string };
+  alerts: {
+    benchmark: Benchmark;
+    threshold: { measure: Measure };
+    value: number;
+    boundary: {
+      baseline: number;
+      upper_limit: number | null;
+      lower_limit: number | null;
+    };
+  }[];
+  results: {
+    benchmark: Benchmark;
+    measures: { measure: Measure; metrics: Metric[] }[];
+  }[][];
+};
+
+const rate = (n: number) => Math.round(n).toLocaleString("en-US");
+const ms = (n: number) => n.toFixed(2);
+
+export function render(report: Report, sha: string) {
+  const count = report.alerts.length;
+  const title = count
+    ? `⚠️ ${count} performance warning${count === 1 ? "" : "s"}`
+    : "No performance warnings";
+  const lines = [
+    marker,
+    `### OLTP benchmarks · ${title}`,
+    "",
+    `Compared \`${sha.slice(0, 7)}\` with recent \`master\` medians. Higher rows/s and lower p95 latency are better.`,
+    "",
+  ];
+  for (const { benchmark, threshold, value, boundary } of report.alerts) {
+    const change =
+      threshold.measure.slug === "p95-ms"
+        ? `p95 rose from ${ms(boundary.baseline)} to ${ms(value)} ms (limit ${ms(boundary.upper_limit!)} ms)`
+        : `throughput fell from ${rate(boundary.baseline)} to ${rate(value)} rows/s (limit ${rate(boundary.lower_limit!)} rows/s)`;
+    lines.push(
+      `- **${benchmark.name.replace(/^Limebase /, "")}** — ${change}.`,
+    );
+  }
+  if (count)
+    lines.push(
+      "",
+      "These warnings are advisory. If the tradeoff is expected, explain it in the PR. Otherwise, compare both revisions on the same machine with `mise run bench`. Hosted runners vary between runs.",
+      "",
+    );
+
+  lines.push(
+    "| Workload | Rows/s | vs master | p95 (ms) | vs master |",
+    "| --- | ---: | ---: | ---: | ---: |",
+  );
+  const [results] = report.results;
+  if (report.results.length !== 1 || !results.length)
+    throw new Error("Expected one set of Bencher results");
+  let missingBaseline = false;
+  for (const { benchmark, measures } of results) {
+    const cells = [benchmark.name.replace(/^Limebase /, "")];
+    for (const slug of ["rows-per-second", "p95-ms"]) {
+      const metric = measures.find((m) => m.measure.slug === slug)?.metrics[0];
+      if (!metric) throw new Error(`Missing ${slug} for ${benchmark.name}`);
+      const baseline = metric.boundaries[0]?.boundary.baseline;
+      if (!baseline) missingBaseline = true;
+      cells.push(
+        slug === "p95-ms" ? ms(metric.value) : rate(metric.value),
+        baseline ? delta(metric.value, baseline) : "—",
+      );
+    }
+    lines.push(`| ${cells.join(" | ")} |`);
+  }
+  if (missingBaseline) lines.push("", "A dash means there is no baseline yet.");
+  lines.push(
+    "",
+    `[Full Bencher report](https://bencher.dev/console/projects/${report.project.slug}/reports/${report.uuid})`,
+  );
+  return { title, summary: lines.join("\n") };
+}
+
+export function publish(report: Report, pr: number, sha: string, github = api) {
+  const output = render(report, sha);
+  github("check-runs", ["--method", "POST"], {
+    name: "Bencher Report (Limebase)",
+    head_sha: sha,
+    status: "completed",
+    conclusion: report.alerts.length ? "neutral" : "success",
+    output,
+  });
+
+  const path = `issues/${pr}/comments`;
+  const ids = github(path, [
+    "--paginate",
+    "--jq",
+    `.[] | select(.user.login == "github-actions[bot]" and (.body | startswith("${marker}"))) | .id`,
+  ])
+    .toString()
+    .trim();
+  // A newer revision may have superseded this result.
+  if (github(`pulls/${pr}`, ["--jq", ".head.sha"]).toString().trim() !== sha)
+    return output;
+  const id = ids.split("\n")[0];
+  github(
+    id ? `issues/comments/${id}` : path,
+    ["--method", id ? "PATCH" : "POST"],
+    { body: output.summary },
+  );
+  return output;
+}
+
+if (import.meta.main) {
+  if (Bun.argv[2] === "prepare") await prepare();
+  else if (Bun.argv[2] === "publish") {
+    const report: Report = await Bun.file("report.json").json();
+    const pr = Number(Bun.env.BRANCH!.slice(3));
+    const { title, summary } = publish(report, pr, Bun.env.HEAD_SHA!);
+    appendFileSync(Bun.env.GITHUB_STEP_SUMMARY!, summary + "\n");
+    if (report.alerts.length)
+      console.log(
+        `::warning::${title} on PR #${pr}. See the benchmark report for details.`,
+      );
+  } else throw new Error("Expected prepare or publish");
+}

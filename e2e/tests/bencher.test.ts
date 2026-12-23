@@ -1,0 +1,156 @@
+import assert from "node:assert/strict";
+import { test } from "bun:test";
+import {
+  bencherMetrics,
+  publish,
+  revision,
+  type Report,
+} from "../bench/bencher";
+
+test("fork results require one exact PR head from GitHub", () => {
+  const run = {
+    id: 1,
+    run_attempt: 1,
+    event: "pull_request",
+    head_sha: "abc",
+    head_branch: "foo",
+    head_repository: { id: 5 },
+    pull_requests: [],
+  };
+  const pr = {
+    number: 42,
+    head: { sha: "abc", ref: "foo", repo: { id: 5 } },
+    base: { ref: "master", sha: "def" },
+  };
+  const lookup = (pulls: unknown[]) => (path: string) => {
+    assert.equal(path, "commits/abc/pulls");
+    return Buffer.from(JSON.stringify(pulls));
+  };
+  assert.deepEqual(revision(run, lookup([pr])), {
+    branch: "pr-42",
+    base: "def",
+  });
+  assert.equal(revision(run, lookup([pr, pr])), undefined);
+  for (const change of [{ sha: "old" }, { ref: "bar" }, { repo: { id: 6 } }]) {
+    assert.equal(
+      revision(run, lookup([{ ...pr, head: { ...pr.head, ...change } }])),
+      undefined,
+    );
+  }
+  assert.deepEqual(revision({ ...run, event: "push" }), {
+    branch: "master",
+    base: "",
+  });
+});
+
+test("only the expected numeric OLTP measures reach Bencher", () => {
+  const names = [
+    "read (64 clients)",
+    "replica_read (64 clients)",
+    "cursor_read (8 clients)",
+    "write (2 clients)",
+    "write (4 clients)",
+    "write (8 clients)",
+    "sparse_cold_0ms (8 clients)",
+    "sparse_cold_10ms (8 clients)",
+    "sparse_reopen_0ms (8 clients)",
+    "sparse_reopen_10ms (8 clients)",
+  ];
+  const metrics = Object.fromEntries(
+    names.map((name) => [`Limebase ${name}`, { rate: 900, p95: 12 }]),
+  );
+  const read = "Limebase read (64 clients)";
+  assert.deepEqual(bencherMetrics(metrics)[read], [
+    {
+      measures: {
+        "rows-per-second": { median: 900 },
+        "p95-ms": { median: 12 },
+      },
+    },
+  ]);
+  for (const rate of [0, -1, 1e12, Infinity, "123", true]) {
+    const invalid = { ...metrics, [read]: { rate, p95: 12 } };
+    assert.throws(() => bencherMetrics(invalid));
+  }
+  assert.throws(() =>
+    bencherMetrics({ ...metrics, [read]: { ...metrics[read], other: 1 } }),
+  );
+  assert.throws(() => bencherMetrics({ ...metrics, other: metrics[read] }));
+  delete metrics[read];
+  assert.throws(() => bencherMetrics(metrics));
+});
+
+const benchmark = { name: "Limebase read (64 clients)" };
+function measurement(slug: string, value: number, baseline: number | null) {
+  const boundaries = baseline ? [{ boundary: { baseline } }] : [];
+  return { measure: { slug }, metrics: [{ value, boundaries }] };
+}
+
+function simulate(alerts: Report["alerts"], comment = "", head = "abc") {
+  const measures = [
+    measurement("p95-ms", 12, alerts.length ? 10 : null),
+    measurement("rows-per-second", 900, 1000),
+  ];
+  const report = {
+    uuid: "example",
+    project: { slug: "limebase" },
+    results: [[{ benchmark, measures }]],
+    alerts,
+  };
+  const writes: { path: string; args: string[]; data: object }[] = [];
+  const output = publish(report, 42, "abc", (path, args = [], data) => {
+    if (data) writes.push({ path, args, data });
+    return Buffer.from(path === "pulls/42" ? head : comment);
+  });
+  return { writes, output };
+}
+
+test("performance warnings produce a neutral check and update the PR comment", () => {
+  const { writes, output } = simulate(
+    [
+      {
+        benchmark,
+        threshold: { measure: { slug: "p95-ms" } },
+        value: 12,
+        boundary: { baseline: 10, upper_limit: 11, lower_limit: null },
+      },
+    ],
+    "123",
+  );
+  assert.match(output.summary, /limit 11.00 ms/);
+  assert(output.summary.includes("| 900 | -10.0% | 12.00 | +20.0% |"));
+  assert.deepEqual(writes[0].data, {
+    name: "Bencher Report (Limebase)",
+    head_sha: "abc",
+    status: "completed",
+    conclusion: "neutral",
+    output,
+  });
+  assert.deepEqual(writes[1], {
+    path: "issues/comments/123",
+    args: ["--method", "PATCH"],
+    data: { body: output.summary },
+  });
+});
+
+test("a clean run posts results even without a baseline", () => {
+  const { writes, output } = simulate([]);
+  assert.equal(
+    (writes[0].data as { conclusion: string }).conclusion,
+    "success",
+  );
+  assert(output.summary.includes("| 12.00 | — |"));
+  assert.deepEqual(writes[1], {
+    path: "issues/42/comments",
+    args: ["--method", "POST"],
+    data: { body: output.summary },
+  });
+});
+
+test("a superseded commit only receives its own check", () => {
+  const { writes } = simulate([], "123", "new");
+  assert.deepEqual(
+    writes.map((w) => w.path),
+    ["check-runs"],
+  );
+});
