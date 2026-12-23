@@ -456,6 +456,8 @@ impl SnapshotEngine {
             connection,
             #[cfg(not(target_arch = "wasm32"))]
             concurrent: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            selects: None,
             image: Some(self.image.clone()),
             parent: history.last().map(|record| record.receipt),
             receipt,

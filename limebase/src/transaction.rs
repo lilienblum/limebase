@@ -254,11 +254,20 @@ impl Transaction {
             }
             return Ok(SqlRows::Cold(crate::ArchiveRows::cold(rows)));
         }
-        let mut rows = self
-            .connection
-            .query(sql, params)
-            .await
-            .inspect_err(|err| self.note_sql_error(err))?;
+        #[cfg(not(target_arch = "wasm32"))]
+        let cached = self.cached_select(sql);
+        #[cfg(target_arch = "wasm32")]
+        let cached = false;
+        let mut rows = if cached {
+            self.connection
+                .prepare_cached(sql)
+                .await?
+                .query(params)
+                .await
+        } else {
+            self.connection.query(sql, params).await
+        }
+        .inspect_err(|err| self.note_sql_error(err))?;
         if streams_rows {
             rows.pause_timeout_between_rows()?;
         }

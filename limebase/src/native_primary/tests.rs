@@ -664,3 +664,63 @@ async fn final_commit_notification_releases_the_writer_for_immediate_reopen() ->
     assert_eq!(reopened.receipt_at(receipt.revision).await?, Some(receipt));
     Ok(())
 }
+
+#[tokio::test]
+async fn repeated_selects_rebind_parameters_and_follow_schema_changes() -> anyhow::Result<()> {
+    let dir = tempdir()?;
+    let db = Database::open(dir.path(), test_key()).await?;
+    db.execute("CREATE TABLE notes(id INTEGER PRIMARY KEY)", ())
+        .await?;
+    db.execute("INSERT INTO notes VALUES (1), (2)", ()).await?;
+    let sql = "SELECT * FROM notes WHERE id=?";
+    for id in [1_i64, 2, 1] {
+        let mut rows = db.query(sql, [id]).await?;
+        assert_eq!(rows.columns().len(), 1);
+        assert_eq!(rows.next().await?.unwrap().get::<i64>(0)?, id);
+        assert!(rows.next().await?.is_none());
+    }
+
+    db.execute("ALTER TABLE notes ADD COLUMN body TEXT", ())
+        .await?;
+    db.execute("UPDATE notes SET body='new' WHERE id=1", ())
+        .await?;
+    let mut rows = db.query(sql, [1]).await?;
+    assert_eq!(rows.columns()[1].name(), "body");
+    assert_eq!(rows.next().await?.unwrap().get::<String>(1)?, "new");
+    assert!(rows.next().await?.is_none());
+    db.execute("DROP TABLE notes", ()).await?;
+    assert!(db.query(sql, [1]).await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn cached_select_obeys_current_query_limits_and_exact_sql() -> anyhow::Result<()> {
+    use crate::sql::{Engine, QueryError, QueryLimits, Session, proto::Stmt};
+
+    let dir = tempdir()?;
+    let db = Database::open(dir.path(), test_key()).await?;
+    let sql = "SELECT zeroblob(128)";
+    for _ in 0..2 {
+        let mut rows = db.query(sql, ()).await?;
+        assert!(rows.next().await?.is_some());
+        assert!(rows.next().await?.is_none());
+    }
+    assert!(db.query(&format!("{sql}; COMMIT"), ()).await.is_err());
+
+    // Invalid SQL discards its reader. Warm the replacement before changing limits.
+    for _ in 0..2 {
+        let mut rows = db.query(sql, ()).await?;
+        while rows.next().await?.is_some() {}
+    }
+    let engine = Engine::new(db.clone().with_query_limits(QueryLimits {
+        max_value_bytes: 64,
+        ..Default::default()
+    }));
+    let err = Session::default()
+        .execute(&engine, Stmt::new(sql, true))
+        .await
+        .unwrap_err();
+    assert_eq!(err.downcast_ref(), Some(&QueryError::TooBig));
+
+    Ok(())
+}

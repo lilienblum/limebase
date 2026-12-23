@@ -110,7 +110,9 @@ The benchmark used eight concurrent clients connected to the Limebase release se
 | libSQL         | `@libsql/client` · `execute()`                      |          74,733 |  2.39 ms |
 | PostgreSQL     | Bun SQL · native protocol                           |         858,728 |  0.21 ms |
 
-The SDK's HTTP path accounts for part of the read gap. Turso's `all()` streams rows through `/v3/cursor`. Its `batch()` returns the same 16 rows in one buffered `/v3/pipeline` response. Both use one HTTP request per customer. The cursor request also includes a check of the transaction state. Embedded Turso runs in-process with prepared statements. Limebase reuses up to eight idle read connections per primary for 60 seconds. Each standalone read pins a fresh snapshot at the acknowledged commit boundary.
+The SDK's HTTP path accounts for part of the read gap. Turso's `all()` streams rows through `/v3/cursor`. Its `batch()` returns the same 16 rows in one buffered `/v3/pipeline` response. Both use one HTTP request per customer. The cursor request also includes a check of the transaction state. Embedded Turso runs in-process with prepared statements.
+
+Limebase reuses up to eight idle read connections per primary for 60 seconds. Each connection can cache compiled programs for up to 16 repeated SELECTs of at most 4 KiB each. Use bound parameters to reuse the same SQL text across requests. Each standalone read binds its own arguments and pins a fresh snapshot at the acknowledged commit boundary.
 
 **Writes.** Each transaction inserted 16 distinct indexed orders. Write p95 includes the wait for commit acknowledgment.
 

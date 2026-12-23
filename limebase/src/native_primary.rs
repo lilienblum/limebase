@@ -20,7 +20,8 @@ use turso::{Builder, Connection, EncryptionOpts};
 use uuid::Uuid;
 
 mod read_pool;
-use read_pool::ReadPool;
+pub(crate) use read_pool::SelectCache;
+use read_pool::{ReadPool, Reader};
 
 const GROUP_SIZE: usize = 16;
 const GROUP_LINGER: Duration = Duration::from_millis(3);
@@ -420,14 +421,23 @@ impl Transaction {
     /// Called only after a successful standalone SELECT on a native read handle.
     /// Cancellation or an unsuccessful reset drops the connection.
     pub(super) async fn finish_primary_read(self, foreign_keys: bool) -> Result<()> {
-        if let Some(primary) = &self.db.native_primary {
+        if let Some(primary) = &self.db.native_primary
+            && let Some(selects) = self.selects
+        {
             debug_assert!(self.db.is_read_only());
-            self.connection.execute("ROLLBACK", ()).await?;
+            self.connection
+                .prepare_cached("ROLLBACK")
+                .await?
+                .execute(())
+                .await?;
             if self.connection.is_autocommit()? {
                 if foreign_keys {
                     pragma(&self.connection, "PRAGMA foreign_keys=OFF").await?;
                 }
-                primary.readers.put(self.connection);
+                primary.readers.put(Reader {
+                    connection: self.connection,
+                    selects,
+                });
             }
         }
         Ok(())
@@ -479,8 +489,8 @@ impl NativePrimary {
         } else {
             None
         };
-        let conn = if let Some(conn) = idle {
-            conn
+        let (conn, selects) = if let Some(reader) = idle {
+            (reader.connection, Some(reader.selects))
         } else {
             let conn = connect_native_sql(&self.engine).await?;
             if handle.is_read_only() {
@@ -489,7 +499,7 @@ impl NativePrimary {
                 pragma(&conn, "PRAGMA fullfsync=1").await?;
                 pragma(&conn, "PRAGMA synchronous=OFF").await?;
             }
-            conn
+            (conn, matches!(mode, Begin::Read).then(Box::default))
         };
         if foreign_keys {
             pragma(&conn, "PRAGMA foreign_keys=ON").await?;
@@ -503,21 +513,19 @@ impl NativePrimary {
             .map_or(0, |r| r.revision)
             .checked_add(1)
             .ok_or_else(|| Error::Invalid("revision overflow".into()))?;
-        conn.execute(
-            match mode {
-                Begin::Concurrent => "BEGIN CONCURRENT",
-                Begin::Exclusive => "BEGIN IMMEDIATE",
-                _ => "BEGIN",
-            },
-            (),
-        )
-        .await?;
+        match mode {
+            Begin::Read => conn.prepare_cached("BEGIN").await?.execute(()).await?,
+            Begin::Concurrent => conn.execute("BEGIN CONCURRENT", ()).await?,
+            Begin::Exclusive => conn.execute("BEGIN IMMEDIATE", ()).await?,
+            Begin::Deferred => conn.execute("BEGIN", ()).await?,
+        };
         if !matches!(mode, Begin::Exclusive) {
             crate::mvcc::pin_snapshot(&conn).await?;
         }
         Ok(Transaction {
             db: handle,
             connection: conn,
+            selects,
             image: None,
             concurrent: None,
             parent: state.head,

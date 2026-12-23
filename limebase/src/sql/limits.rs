@@ -171,12 +171,21 @@ impl Budget {
         self.charge(24)?;
         for value in &row.values {
             self.charge(1)?;
-            if let p::Value::Blob { value } = value {
-                // Hrana serializes blobs into a temporary base64 string. Reject
-                // over-budget rows before constructing that string.
-                self.charge(27 + value.len().saturating_mul(4).div_ceil(3))?;
-            } else {
-                self.json(value)?;
+            match value {
+                // Hrana serializes integers as decimal strings. Count digits
+                // without allocating a temporary String for every integer.
+                p::Value::Integer { value } => {
+                    let digits = value.unsigned_abs().checked_ilog10().unwrap_or(0) as usize + 1;
+                    self.charge(
+                        r#"{"type":"integer","value":""}"#.len() + digits + usize::from(*value < 0),
+                    )?;
+                }
+                p::Value::Null => self.charge(r#"{"type":"null"}"#.len())?,
+                p::Value::Blob { value } => {
+                    // Reject over-budget blobs before allocating a base64 string.
+                    self.charge(27 + value.len().saturating_mul(4).div_ceil(3))?;
+                }
+                _ => self.json(value)?,
             }
         }
         Ok(())
@@ -214,5 +223,35 @@ impl<R: ResultRows> Output<'_, R> {
         let before = budget.remaining;
         budget.row(&row)?;
         self.sink.row(row, before - budget.remaining).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn integer_and_null_row_charges_match_hrana_json() {
+        let mut values = vec![p::Value::Null];
+        for value in [i64::MIN, i64::MAX, 0, -1, 1, -10, 10, 99, 100, -100] {
+            values.push(p::Value::Integer { value });
+        }
+        for value in values {
+            let bytes = 24 + 1 + serde_json::to_vec(&value).unwrap().len();
+            let row = p::Row {
+                values: vec![value],
+            };
+            let mut budget = Budget::new(QueryLimits {
+                max_result_bytes: bytes,
+                ..Default::default()
+            });
+            budget.row(&row).unwrap();
+            assert_eq!(budget.remaining, 0);
+            budget.remaining = bytes - 1;
+            assert_eq!(
+                budget.row(&row).unwrap_err().downcast_ref(),
+                Some(&QueryError::ResultTooBig)
+            );
+        }
     }
 }

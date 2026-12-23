@@ -418,6 +418,8 @@ pub struct Transaction {
     connection: Connection,
     #[cfg(not(target_arch = "wasm32"))]
     concurrent: Option<Arc<mvcc::Writer>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    selects: Option<Box<std::sync::Mutex<native_primary::SelectCache>>>,
     image: Option<image::WorkingImage>,
     parent: Option<Receipt>,
     receipt: Receipt,

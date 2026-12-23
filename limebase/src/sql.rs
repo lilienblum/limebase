@@ -40,10 +40,19 @@ pub(crate) fn validate_snapshot_query(sql: &str) -> Result<()> {
 }
 
 impl Transaction {
+    pub(super) fn cached_select(&self, sql: &str) -> bool {
+        self.selects
+            .as_ref()
+            .is_some_and(|cache| cache.lock().unwrap().contains(sql))
+    }
+
     /// Validate native SQL and identify a standalone SELECT eligible for reader reuse.
     pub(super) fn check_native_statement(&self, sql: &str, execute: bool) -> crate::Result<bool> {
         if !self.is_active()? {
             return Err(crate::Error::Invalid("native transaction has ended".into()));
+        }
+        if self.cached_select(sql) {
+            return Ok(true);
         }
         let invalid = |err: anyhow::Error| crate::Error::Invalid(err.to_string());
         let cmd = parse_one(sql).map_err(invalid)?;
@@ -69,7 +78,14 @@ impl Transaction {
         if execute && !cmd.is_explain() && access != Access::Snapshot && self.db.is_read_only() {
             return Err(crate::Error::ReadOnly);
         }
-        Ok(matches!(cmd, Cmd::Stmt(Stmt::Select(_))))
+        let select = matches!(cmd, Cmd::Stmt(Stmt::Select(_)));
+        if select
+            && execute
+            && let Some(cache) = &self.selects
+        {
+            cache.lock().unwrap().remember(sql);
+        }
+        Ok(select)
     }
 }
 

@@ -331,6 +331,7 @@ impl Writer {
                 id: uuid::Uuid::new_v4(),
             },
             concurrent: Some(self.clone()),
+            selects: None,
             connection,
             image: Some(self.image.clone()),
             parent: None,
