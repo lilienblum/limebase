@@ -171,7 +171,12 @@ impl VerifiedChange {
         after: Option<Receipt>,
         change: PublishedChange,
     ) -> Result<Self> {
-        Self::from_parts(db, after, change.header_and_record, change.payload)
+        Self::verify_header(db, after, &change.header_and_record)?;
+        Self::from_verified_slot(
+            after,
+            change.header_and_record.slice(HEADER..),
+            change.payload,
+        )
     }
 
     pub(crate) fn from_frame(db: &Database, after: Option<Receipt>, frame: Bytes) -> Result<Self> {
@@ -183,21 +188,30 @@ impl VerifiedChange {
             .checked_add(len)
             .filter(|end| *end <= frame.len())
             .ok_or_else(invalid)?;
-        Self::from_parts(db, after, frame.slice(..end), frame.slice(end..))
+        Self::verify_header(db, after, &frame[..end])?;
+        // Cached record fields share the slot. Don't pin an entire external
+        // checkpoint or patch in history when it follows the slot in this frame.
+        let slot = if end == frame.len() {
+            frame.slice(HEADER..)
+        } else {
+            Bytes::copy_from_slice(&frame[HEADER..end])
+        };
+        Self::from_verified_slot(after, slot, frame.slice(end..))
     }
 
-    fn from_parts(
+    fn verify_header(
         db: &Database,
         after: Option<Receipt>,
-        header_and_record: Bytes,
-        payload: Bytes,
-    ) -> Result<Self> {
-        let slot = header_and_record.slice(HEADER..);
-        authenticator(db, after, RECORD_DOMAIN, &slot)
+        header_and_record: &[u8],
+    ) -> Result<()> {
+        authenticator(db, after, RECORD_DOMAIN, &header_and_record[HEADER..])
             .verify_slice(&header_and_record[8..HEADER])
             .map_err(|_| {
                 Error::Invalid("replication key, prefix, predecessor or record mismatch".into())
-            })?;
+            })
+    }
+
+    fn from_verified_slot(after: Option<Receipt>, slot: Bytes, payload: Bytes) -> Result<Self> {
         let record = Record::decode(&slot, next(after)?)?;
         Ok(Self {
             record,

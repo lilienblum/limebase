@@ -20,8 +20,8 @@ struct Commit {
 pub(crate) struct ProtoReceipt {
     #[prost(uint64, tag = "1")]
     revision: u64,
-    #[prost(bytes = "vec", tag = "2")]
-    id: Vec<u8>,
+    #[prost(bytes = "bytes", tag = "2")]
+    id: Bytes,
 }
 
 #[derive(Clone, PartialEq, prost::Oneof)]
@@ -72,7 +72,7 @@ impl From<Receipt> for ProtoReceipt {
     fn from(receipt: Receipt) -> Self {
         Self {
             revision: receipt.revision,
-            id: receipt.id.as_bytes().to_vec(),
+            id: Bytes::copy_from_slice(receipt.id.as_bytes()),
         }
     }
 }
@@ -162,8 +162,9 @@ impl Record {
         .encode_to_vec())
     }
 
-    pub fn decode(bytes: &[u8], revision: u64) -> Result<Self> {
-        let commit = Commit::decode(bytes).map_err(|err| invalid(&err.to_string()))?;
+    pub fn decode(bytes: &Bytes, revision: u64) -> Result<Self> {
+        // Give prost a shared cursor so byte fields can slice the slot without copying.
+        let commit = Commit::decode(bytes.clone()).map_err(|err| invalid(&err.to_string()))?;
         let (payload, ranges) = match commit.payload.ok_or_else(|| invalid("missing payload"))? {
             WirePayload::Checkpoint(checkpoint) => (
                 Payload::Checkpoint,
@@ -236,8 +237,13 @@ mod tests {
             Record::MAX_INLINE_BYTES,
         ] {
             let record = slot(vec![0; size].into(), size / page);
-            let decoded = Record::decode(&record.encode()?, 2)?;
+            let encoded = Bytes::from(record.encode()?);
+            let decoded = Record::decode(&encoded, 2)?;
             assert_eq!(decoded.inline_payload(), record.inline_payload());
+            if size > 0 {
+                let payload = decoded.inline_payload().unwrap();
+                assert!(encoded.as_ptr_range().contains(&payload.as_ptr()));
+            }
         }
         for (size, pages) in [
             (1, 1),
@@ -247,11 +253,11 @@ mod tests {
             ),
         ] {
             let record = slot(vec![0; size].into(), pages);
-            assert!(Record::decode(&record.encode()?, 2).is_err());
+            assert!(Record::decode(&record.encode()?.into(), 2).is_err());
         }
         let mut record = slot(vec![1; page].into(), 1);
         record.sha256[0] ^= 1;
-        assert!(Record::decode(&record.encode()?, 2).is_err());
+        assert!(Record::decode(&record.encode()?.into(), 2).is_err());
         Ok(())
     }
 

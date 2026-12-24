@@ -32,6 +32,14 @@ async fn authenticated_changes_resume_after_partial_delivery() -> Result<()> {
         .await?;
     let initial = frame(&source, None).await?;
     let update = frame(&source, Some(first)).await?;
+    // Keeping the decoded checkpoint in history must release the large frame.
+    let checkpoint = VerifiedChange::from_frame(&source, None, initial.clone())?.record;
+    assert!(checkpoint.ranges.is_some());
+    assert!(initial.is_unique());
+    let patch = VerifiedChange::from_frame(&source, Some(first), update.clone())?.record;
+    let inline = patch.inline_payload().expect("inline patch");
+    assert!(update.as_ptr_range().contains(&inline.as_ptr()));
+
     let destination = db("notes", 3).with_paged_checkpoints();
     let mut follower = ReadReplica::open(destination.clone()).await?;
     let empty = follower.database().begin().await?;
