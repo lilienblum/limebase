@@ -161,9 +161,25 @@ export type Report = {
 
 const rate = (n: number) => Math.round(n).toLocaleString("en-US");
 const ms = (n: number) => n.toFixed(2);
+const minimumRegression = 0.2;
 
 export function render(report: Report, sha: string) {
-  const count = report.alerts.length;
+  // Bencher already applied the statistical threshold. Compare unrounded
+  // ratios so exactly 20% qualifies in either direction.
+  const warnings = report.alerts.filter(({ threshold, value, boundary }) => {
+    const ratio = value / boundary.baseline;
+    switch (threshold.measure.slug) {
+      case "rows-per-second":
+        return ratio <= 1 - minimumRegression;
+      case "p95-ms":
+        return ratio >= 1 + minimumRegression;
+      default:
+        throw new Error(
+          `Unexpected Bencher measure: ${threshold.measure.slug}`,
+        );
+    }
+  });
+  const count = warnings.length;
   const title = count
     ? `⚠️ ${count} performance warning${count === 1 ? "" : "s"}`
     : "No performance warnings";
@@ -172,9 +188,10 @@ export function render(report: Report, sha: string) {
     `### OLTP benchmarks · ${title}`,
     "",
     `Compared \`${sha.slice(0, 7)}\` with recent \`master\` medians. Higher rows/s and lower p95 latency are better.`,
+    `GitHub warns when Bencher flags a throughput drop or p95 increase of at least ${minimumRegression * 100}%.`,
     "",
   ];
-  for (const { benchmark, threshold, value, boundary } of report.alerts) {
+  for (const { benchmark, threshold, value, boundary } of warnings) {
     const percent = (100 * (value / boundary.baseline - 1)).toFixed(2);
     const change =
       threshold.measure.slug === "p95-ms"
@@ -218,7 +235,7 @@ export function render(report: Report, sha: string) {
     "",
     `[Full Bencher report](https://bencher.dev/console/projects/${report.project.slug}/reports/${report.uuid})`,
   );
-  return { title, summary: lines.join("\n") };
+  return { title, summary: lines.join("\n"), warningCount: count };
 }
 
 export function publish(
@@ -235,8 +252,8 @@ export function publish(
     name: "Bencher Report (Limebase)",
     head_sha: sha,
     status: "completed",
-    conclusion: report.alerts.length ? "neutral" : "success",
-    output,
+    conclusion: output.warningCount ? "neutral" : "success",
+    output: { title: output.title, summary: output.summary },
   });
   if (!pr) return output;
 
@@ -265,9 +282,13 @@ if (import.meta.main) {
   else if (Bun.argv[2] === "publish") {
     const report: Report = await Bun.file("report.json").json();
     const branch = Bun.env.BRANCH!;
-    const { title, summary } = publish(report, branch, Bun.env.HEAD_SHA!);
+    const { title, summary, warningCount } = publish(
+      report,
+      branch,
+      Bun.env.HEAD_SHA!,
+    );
     appendFileSync(Bun.env.GITHUB_STEP_SUMMARY!, summary + "\n");
-    if (report.alerts.length)
+    if (warningCount)
       console.log(
         `::warning::${title} on ${branch}. See the benchmark report for details.`,
       );

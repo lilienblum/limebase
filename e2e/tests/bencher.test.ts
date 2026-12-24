@@ -3,6 +3,7 @@ import { test } from "bun:test";
 import {
   bencherMetrics,
   publish,
+  render,
   revision,
   type Report,
 } from "../bench/bencher";
@@ -105,7 +106,7 @@ function simulate(alerts: Report["alerts"], comment = "", head = "abc") {
   return { writes, output };
 }
 
-test("master alerts are neutral and never access PR comments", () => {
+test("master keeps a 6.64% alert in the table without warning or accessing PR comments", () => {
   const benchmark = { name: "Limebase sparse_cold_10ms (8 clients)" };
   const measures = [
     measurement("rows-per-second", 397.86, 426.15),
@@ -130,19 +131,55 @@ test("master alerts are neutral and never access PR comments", () => {
     assert.deepEqual(args, ["--method", "POST"]);
     assert.partialDeepStrictEqual(data, {
       head_sha: "abc",
-      conclusion: "neutral",
+      conclusion: "success",
     });
     return Buffer.alloc(0);
   });
   assert.deepEqual(calls, ["check-runs"]);
   assert.match(output.summary, /sparse_cold_10ms/);
-  assert.match(output.summary, /426\.15 to 397\.86 rows\/s/);
-  assert.match(output.summary, /-6\.64%/);
+  assert.match(output.summary, /-6\.6%/);
+  assert.equal(output.warningCount, 0);
+  assert.equal(output.title, "No performance warnings");
+  assert.doesNotMatch(output.summary, /throughput fell/);
 });
 
-test("performance warnings produce a neutral check and update the PR comment", () => {
+test("warnings require a Bencher alert and at least 20% regression before rounding", () => {
+  function warnings(rate: number, p95: number, flagged = true) {
+    const measures = [
+      measurement("rows-per-second", rate, 100),
+      measurement("p95-ms", p95, 100),
+    ];
+    const alerts = measures.map(({ measure, metrics }) => ({
+      benchmark,
+      threshold: { measure },
+      value: metrics[0].value,
+      boundary: { baseline: 100, lower_limit: 90, upper_limit: 110 },
+    }));
+    return render(
+      {
+        uuid: "example",
+        project: { slug: "limebase" },
+        results: [[{ benchmark, measures }]],
+        alerts: flagged ? alerts : [],
+      },
+      "abc",
+    ).warningCount;
+  }
+  assert.equal(warnings(80.001, 119.999), 0);
+  assert.equal(warnings(80, 120), 2);
+  assert.equal(warnings(70, 130, false), 0);
+  assert.equal(warnings(130, 70), 0);
+});
+
+test("only qualifying warnings appear in the neutral check and PR comment", () => {
   const { writes, output } = simulate(
     [
+      {
+        benchmark,
+        threshold: { measure: { slug: "rows-per-second" } },
+        value: 900,
+        boundary: { baseline: 1000, lower_limit: 950, upper_limit: null },
+      },
       {
         benchmark,
         threshold: { measure: { slug: "p95-ms" } },
@@ -152,6 +189,9 @@ test("performance warnings produce a neutral check and update the PR comment", (
     ],
     "123",
   );
+  assert.equal(output.warningCount, 1);
+  assert.equal(output.title, "⚠️ 1 performance warning");
+  assert.doesNotMatch(output.summary, /throughput fell/);
   assert.match(output.summary, /limit 11.00 ms/);
   assert(output.summary.includes("| 900 | -10.0% | 12.00 | +20.0% |"));
   assert.deepEqual(writes[0].data, {
@@ -159,7 +199,7 @@ test("performance warnings produce a neutral check and update the PR comment", (
     head_sha: "abc",
     status: "completed",
     conclusion: "neutral",
-    output,
+    output: { title: output.title, summary: output.summary },
   });
   assert.deepEqual(writes[1], {
     path: "issues/comments/123",
