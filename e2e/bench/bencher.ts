@@ -175,18 +175,19 @@ export function render(report: Report, sha: string) {
     "",
   ];
   for (const { benchmark, threshold, value, boundary } of report.alerts) {
+    const percent = (100 * (value / boundary.baseline - 1)).toFixed(2);
     const change =
       threshold.measure.slug === "p95-ms"
         ? `p95 rose from ${ms(boundary.baseline)} to ${ms(value)} ms (limit ${ms(boundary.upper_limit!)} ms)`
-        : `throughput fell from ${rate(boundary.baseline)} to ${rate(value)} rows/s (limit ${rate(boundary.lower_limit!)} rows/s)`;
+        : `throughput fell from ${boundary.baseline.toFixed(2)} to ${value.toFixed(2)} rows/s (limit ${boundary.lower_limit!.toFixed(2)} rows/s)`;
     lines.push(
-      `- **${benchmark.name.replace(/^Limebase /, "")}** — ${change}.`,
+      `- **${benchmark.name.replace(/^Limebase /, "")}** (${percent}%) — ${change}.`,
     );
   }
   if (count)
     lines.push(
       "",
-      "These warnings are advisory. If the tradeoff is expected, explain it in the PR. Otherwise, compare both revisions on the same machine with `mise run bench`. Hosted runners vary between runs.",
+      "These warnings are advisory. Hosted runners vary between runs. For an unexpected slowdown, compare both revisions on the same machine with `mise run bench`.",
       "",
     );
 
@@ -220,7 +221,15 @@ export function render(report: Report, sha: string) {
   return { title, summary: lines.join("\n") };
 }
 
-export function publish(report: Report, pr: number, sha: string, github = api) {
+export function publish(
+  report: Report,
+  branch: string,
+  sha: string,
+  github = api,
+) {
+  const pr = /^pr-(\d+)$/.exec(branch)?.[1];
+  if (!pr && branch !== "master")
+    throw new Error("Unexpected benchmark branch");
   const output = render(report, sha);
   github("check-runs", ["--method", "POST"], {
     name: "Bencher Report (Limebase)",
@@ -229,6 +238,7 @@ export function publish(report: Report, pr: number, sha: string, github = api) {
     conclusion: report.alerts.length ? "neutral" : "success",
     output,
   });
+  if (!pr) return output;
 
   const path = `issues/${pr}/comments`;
   const ids = github(path, [
@@ -254,12 +264,12 @@ if (import.meta.main) {
   if (Bun.argv[2] === "prepare") await prepare();
   else if (Bun.argv[2] === "publish") {
     const report: Report = await Bun.file("report.json").json();
-    const pr = Number(Bun.env.BRANCH!.slice(3));
-    const { title, summary } = publish(report, pr, Bun.env.HEAD_SHA!);
+    const branch = Bun.env.BRANCH!;
+    const { title, summary } = publish(report, branch, Bun.env.HEAD_SHA!);
     appendFileSync(Bun.env.GITHUB_STEP_SUMMARY!, summary + "\n");
     if (report.alerts.length)
       console.log(
-        `::warning::${title} on PR #${pr}. See the benchmark report for details.`,
+        `::warning::${title} on ${branch}. See the benchmark report for details.`,
       );
   } else throw new Error("Expected prepare or publish");
 }

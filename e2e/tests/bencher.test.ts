@@ -98,12 +98,47 @@ function simulate(alerts: Report["alerts"], comment = "", head = "abc") {
     alerts,
   };
   const writes: { path: string; args: string[]; data: object }[] = [];
-  const output = publish(report, 42, "abc", (path, args = [], data) => {
+  const output = publish(report, "pr-42", "abc", (path, args = [], data) => {
     if (data) writes.push({ path, args, data });
     return Buffer.from(path === "pulls/42" ? head : comment);
   });
   return { writes, output };
 }
+
+test("master alerts are neutral and never access PR comments", () => {
+  const benchmark = { name: "Limebase sparse_cold_10ms (8 clients)" };
+  const measures = [
+    measurement("rows-per-second", 397.86, 426.15),
+    measurement("p95-ms", 34.42, 34.13),
+  ];
+  const report = {
+    uuid: "example",
+    project: { slug: "limebase" },
+    results: [[{ benchmark, measures }]],
+    alerts: [
+      {
+        benchmark,
+        threshold: { measure: { slug: "rows-per-second" } },
+        value: 397.86,
+        boundary: { baseline: 426.15, lower_limit: 405.66, upper_limit: null },
+      },
+    ],
+  };
+  const calls: string[] = [];
+  const output = publish(report, "master", "abc", (path, args, data) => {
+    calls.push(path);
+    assert.deepEqual(args, ["--method", "POST"]);
+    assert.partialDeepStrictEqual(data, {
+      head_sha: "abc",
+      conclusion: "neutral",
+    });
+    return Buffer.alloc(0);
+  });
+  assert.deepEqual(calls, ["check-runs"]);
+  assert.match(output.summary, /sparse_cold_10ms/);
+  assert.match(output.summary, /426\.15 to 397\.86 rows\/s/);
+  assert.match(output.summary, /-6\.64%/);
+});
 
 test("performance warnings produce a neutral check and update the PR comment", () => {
   const { writes, output } = simulate(
