@@ -110,7 +110,9 @@ The benchmark used eight concurrent clients connected to the Limebase release se
 | libSQL         | `@libsql/client` · `execute()`                      |          74,733 |  2.39 ms |
 | PostgreSQL     | Bun SQL · native protocol                           |         858,728 |  0.21 ms |
 
-The SDK's HTTP path accounts for part of the read gap. Turso's `all()` streams rows through `/v3/cursor`. Its `batch()` returns the same 16 rows in one buffered `/v3/pipeline` response. Both use one HTTP request per customer. The cursor request also includes a check of the transaction state. Embedded Turso runs in-process with prepared statements. Limebase reuses up to eight idle read connections per primary for 60 seconds. Each standalone read pins a fresh snapshot at the acknowledged commit boundary.
+The SDK's HTTP path accounts for part of the read gap. Turso's `all()` streams rows through `/v3/cursor`. Its `batch()` returns the same 16 rows in one buffered `/v3/pipeline` response. Both use one HTTP request per customer. The cursor request also includes a check of the transaction state. Embedded Turso runs in-process with prepared statements.
+
+Limebase reuses up to eight idle read connections per primary for 60 seconds. Each reader can reuse compiled programs for repeated SELECTs of at most 4 KiB. Use bound parameters to reuse the same SQL text across requests. Each standalone read binds its own arguments and pins a fresh snapshot at the acknowledged commit boundary.
 
 **Writes.** Each transaction inserted 16 distinct indexed orders. Write p95 includes the wait for commit acknowledgment.
 
@@ -172,6 +174,16 @@ config.set_databases([DatabaseConfig::primary("main", database)])?;
 let service = Limebase::open(config).await?;
 let app: axum::Router = axum::Router::new().nest("/db", service.router());
 ```
+
+### Prepared statement cache
+
+A primary reader remembers fingerprints of up to 128 recent candidates. The second successful prepare on that connection admits the program if it fits. A hit requires the exact SQL text and compatible connection settings. Each connection evicts its least recently used programs to stay within 64 entries and an estimated 512 KiB, including `BEGIN`, the snapshot query and `ROLLBACK`. Idle connections release their programs after 60 seconds.
+
+The server shares a 64 MiB budget across databases. Set `--statement-cache-bytes` or `LIMEBASE_STATEMENT_CACHE_BYTES` to change it. Zero disables retention. When the budget is full, a reader can replace its own entries or execute without caching. The estimate includes SQL text, program arrays and an allowance for nested allocations. Active queries, allocator overhead and other database memory can raise process memory above this setting.
+
+Send `GET /v1/statement-cache` to the server with the service bearer token for process-wide `max_bytes`, `retained_bytes`, `hits`, `misses`, `evictions` and `compile_nanos` (cumulative time preparing successful misses). These counters include internal statements. The response contains no SQL, arguments or rows.
+
+Run `bun e2e/bench/statement-cache.ts target/release/limebase` to measure rotating and mixed queries against a release build. Supply a second binary path to compare builds on the same workloads.
 
 ### SQL limits and streaming
 

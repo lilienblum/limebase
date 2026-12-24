@@ -422,7 +422,11 @@ impl Transaction {
     pub(super) async fn finish_primary_read(self, foreign_keys: bool) -> Result<()> {
         if let Some(primary) = &self.db.native_primary {
             debug_assert!(self.db.is_read_only());
-            self.connection.execute("ROLLBACK", ()).await?;
+            self.connection
+                .prepare_cached("ROLLBACK")
+                .await?
+                .execute(())
+                .await?;
             if self.connection.is_autocommit()? {
                 if foreign_keys {
                     pragma(&self.connection, "PRAGMA foreign_keys=OFF").await?;
@@ -503,15 +507,12 @@ impl NativePrimary {
             .map_or(0, |r| r.revision)
             .checked_add(1)
             .ok_or_else(|| Error::Invalid("revision overflow".into()))?;
-        conn.execute(
-            match mode {
-                Begin::Concurrent => "BEGIN CONCURRENT",
-                Begin::Exclusive => "BEGIN IMMEDIATE",
-                _ => "BEGIN",
-            },
-            (),
-        )
-        .await?;
+        match mode {
+            Begin::Read => conn.prepare_cached("BEGIN").await?.execute(()).await?,
+            Begin::Concurrent => conn.execute("BEGIN CONCURRENT", ()).await?,
+            Begin::Exclusive => conn.execute("BEGIN IMMEDIATE", ()).await?,
+            Begin::Deferred => conn.execute("BEGIN", ()).await?,
+        };
         if !matches!(mode, Begin::Exclusive) {
             crate::mvcc::pin_snapshot(&conn).await?;
         }

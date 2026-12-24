@@ -43,7 +43,9 @@ impl Database {
         } else {
             false
         };
-        let rows = snapshot.open_rows(sql, params, false).await?;
+        #[cfg(target_arch = "wasm32")]
+        let reusable = false;
+        let rows = snapshot.open_rows(sql, params, false, reusable).await?;
         Ok(QueryRows {
             rows,
             snapshot: Some(snapshot),
@@ -217,19 +219,36 @@ impl Transaction {
     }
 
     pub async fn query(&self, sql: &str, params: impl IntoParams) -> Result<Rows<'_>> {
-        self.query_for_sink(sql, params, false).await
+        self.query_for_sink(sql, None, params, false).await
     }
 
     pub(crate) async fn query_for_sink(
         &self,
         sql: &str,
+        parsed: Option<&turso::core::ast::Cmd>,
         params: impl IntoParams,
         streams_rows: bool,
     ) -> Result<Rows<'_>> {
         #[cfg(not(target_arch = "wasm32"))]
-        self.check_concurrent_statement(sql)?;
+        let reusable = if self.db.is_native() {
+            // The SQL service already parsed this exact text. Direct callers
+            // such as KV still need to parse and validate it here.
+            let select = match parsed {
+                Some(cmd) => self.check_native_command(cmd, true)?,
+                None => self.check_native_statement(sql, true)?,
+            };
+            select && self.db.native_primary.is_some() && self.db.is_read_only()
+        } else {
+            self.check_concurrent_statement(sql)?;
+            false
+        };
+        #[cfg(target_arch = "wasm32")]
+        let reusable = {
+            let _ = parsed;
+            false
+        };
         Ok(Rows {
-            inner: self.open_rows(sql, params, streams_rows).await?,
+            inner: self.open_rows(sql, params, streams_rows, reusable).await?,
             transaction: self,
         })
     }
@@ -239,6 +258,7 @@ impl Transaction {
         sql: &str,
         params: impl IntoParams,
         streams_rows: bool,
+        reusable: bool,
     ) -> Result<SqlRows> {
         #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
         if self.db.has_cold_reader() {
@@ -254,11 +274,17 @@ impl Transaction {
             }
             return Ok(SqlRows::Cold(crate::ArchiveRows::cold(rows)));
         }
-        let mut rows = self
-            .connection
-            .query(sql, params)
-            .await
-            .inspect_err(|err| self.note_sql_error(err))?;
+        let mut rows = if reusable && sql.len() <= 4096 {
+            self.connection
+                .prepare_cached(sql)
+                .await
+                .inspect_err(|err| self.note_sql_error(err))?
+                .query(params)
+                .await
+        } else {
+            self.connection.query(sql, params).await
+        }
+        .inspect_err(|err| self.note_sql_error(err))?;
         if streams_rows {
             rows.pause_timeout_between_rows()?;
         }

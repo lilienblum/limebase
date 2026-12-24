@@ -16,6 +16,7 @@ use limebase::{
 use object_store::{local::LocalFileSystem, path::Path};
 use std::{borrow::Cow, env, path::PathBuf, sync::Arc};
 use tokio::{net::TcpListener, task::JoinSet};
+use turso_sdk_kit::rsapi::statement_cache;
 
 #[derive(Parser)]
 #[command(
@@ -135,6 +136,9 @@ impl StoreSelector {
 
 #[derive(clap::Args)]
 struct Serve {
+    /// Process-wide estimated byte budget for cached SQL programs. Zero disables retention.
+    #[arg(long, env = "LIMEBASE_STATEMENT_CACHE_BYTES", default_value_t = statement_cache::DEFAULT_MAX_BYTES)]
+    statement_cache_bytes: usize,
     /// Maximum bytes in a single SQL text or blob value.
     #[arg(long, env = "LIMEBASE_MAX_VALUE_BYTES", default_value_t = QueryLimits::default().max_value_bytes)]
     max_value_bytes: usize,
@@ -384,7 +388,7 @@ impl Serve {
         }
         let mut kv_config = LimebaseConfig::new().with_client_token(token.clone());
         if replicated {
-            let mut peer = ClusterConfig::fixed(&disk_dir, token)?;
+            let mut peer = ClusterConfig::fixed(&disk_dir, token.clone())?;
             peer.transport = Some(cli_peer_transport()?);
             let role = match self.primary_url {
                 Some(url) => peer.clone().follow(url),
@@ -399,11 +403,30 @@ impl Serve {
         } else {
             Limebase::open(config).await?.router()
         };
-        Ok(sql.merge(kv))
+        let diagnostics = axum::routing::get(statement_cache_stats).route_layer(
+            axum::middleware::from_fn_with_state(Arc::new(token), limebase::http::authorize),
+        );
+        Ok(sql.merge(kv).route("/v1/statement-cache", diagnostics))
     }
 }
 
+async fn statement_cache_stats() -> axum::Json<serde_json::Value> {
+    let stats = statement_cache::stats();
+    axum::Json(serde_json::json!({
+        "max_bytes": stats.max_bytes,
+        "retained_bytes": stats.retained_bytes,
+        "hits": stats.hits,
+        "misses": stats.misses,
+        "evictions": stats.evictions,
+        "compile_nanos": stats.compile_nanos,
+    }))
+}
+
 async fn serve(args: Serve) -> Result<()> {
+    ensure!(
+        statement_cache::configure(args.statement_cache_bytes),
+        "statement cache already initialized"
+    );
     let mut listeners = Vec::with_capacity(args.listen.len());
     for address in &args.listen {
         let listener = TcpListener::bind(listen_address(address).as_ref())

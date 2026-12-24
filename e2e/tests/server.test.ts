@@ -86,6 +86,67 @@ describe("Server configuration", () => {
     }
   });
 
+  test("recurring SELECTs share the server cache budget across databases", async () => {
+    const { start } = await workspace("statement-cache", null);
+    const limit = 256 * 1024;
+    const { origin, url } = await start([
+      "--statement-cache-bytes",
+      String(limit),
+    ]);
+    const endpoint = origin + "/v1/statement-cache";
+    expect((await fetch(endpoint)).status).toBe(401);
+    const stats = async () => {
+      const response = await fetch(endpoint, {
+        headers: { authorization: `Bearer ${authToken}` },
+      });
+      expect(response.status).toBe(200);
+      return response.json();
+    };
+
+    // The old admission window could never warm a rotation of 17 queries.
+    const rotate = async () => {
+      for (let i = 0; i < 32; i++) {
+        const { result } = await execute(url, `SELECT ${i} AS item`);
+        expect(result.rows[0][0].value).toBe(String(i));
+      }
+    };
+    await rotate();
+    await rotate();
+    const warm = await stats();
+    expect(warm.retained_bytes).toBeGreaterThan(0);
+    expect(warm.compile_nanos).toBeGreaterThan(0);
+    await rotate();
+    const hot = await stats();
+    expect(hot.misses).toBe(warm.misses);
+    expect(hot.hits - warm.hits).toBeGreaterThanOrEqual(32);
+
+    const reports = origin + "/sql/reports";
+    const cols = Array.from({ length: 64 }, (_, i) => `1 AS col_${i}`).join(
+      ",",
+    );
+    for (let i = 0; i < 12; i++) {
+      const sql = `SELECT ${cols}, ${i}`;
+      await execute(reports, sql);
+      await execute(reports, sql);
+    }
+    const full = await stats();
+    expect(full.max_bytes).toBe(limit);
+    expect(full.retained_bytes).toBeLessThanOrEqual(limit);
+    expect(full.evictions).toBeGreaterThan(0);
+  });
+
+  test("zero statement budget compiles reads without retaining programs", async () => {
+    const { start } = await workspace("no-statement-cache", null);
+    const { origin, url } = await start(["--statement-cache-bytes", "0"]);
+    for (let i = 0; i < 3; i++) await execute(url, "SELECT 42");
+    const response = await fetch(origin + "/v1/statement-cache", {
+      headers: { authorization: `Bearer ${authToken}` },
+    });
+    const stats = await response.json();
+    expect(stats).toMatchObject({ max_bytes: 0, retained_bytes: 0, hits: 0 });
+    expect(stats.misses).toBeGreaterThanOrEqual(3);
+  });
+
   test("standalone SQL reopens the same local data across archive prefix changes", async () => {
     const { root, start } = await workspace("standalone-disk", null);
     const dir = join(root, "retained");
