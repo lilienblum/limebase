@@ -2,7 +2,7 @@
 bun = "1.5.0"
 node = "26"
 hk = "2.18.0"
-rust = { version = "1.100.1", profile = "minimal", components = "rustfmt,clippy" }
+rust = { version = "1.101.0", profile = "minimal", components = "rustfmt,clippy" }
 
 [tasks.test]
 description = "Run formatting, lint, type, and test checks, including RustFS"
