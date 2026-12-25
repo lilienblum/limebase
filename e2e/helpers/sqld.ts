@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { createClient } from "@libsql/client";
+import { createClient } from "@libsql/client/http";
 import { nodeAddresses } from "./cluster-scenarios";
 import { eventually } from "./workspace";
 

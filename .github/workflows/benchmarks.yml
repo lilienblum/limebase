@@ -1,16 +1,32 @@
-name: OLTP benchmarks
+name: Build OLTP benchmarks
 
-# Keep measurements manual until we have a consistent runner for comparisons.
 on:
   workflow_dispatch:
+  push:
+    branches: [master]
+    paths: &performance-paths
+      - .cargo/**
+      - .github/workflows/benchmarks.yml
+      - .github/workflows/bencher.yml
+      - e2e/bench/**
+      - e2e/helpers/**
+      - e2e/bun.lock
+      - e2e/package.json
+      - limebase/**
+      - limebase-server/**
+      - Cargo.toml
+      - Cargo.lock
+      - mise.toml
+  pull_request:
+    paths: *performance-paths
 
 permissions:
   contents: read
 
 jobs:
-  measure:
+  build:
     runs-on: ubuntu-26.04
-    timeout-minutes: 45
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
         with:
@@ -19,17 +35,20 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-bin: false
-          save-if: ${{ github.ref == 'refs/heads/master' }}
-      - name: Run the OLTP suite
-        env:
-          BENCHMARK_METRICS: ${{ runner.temp }}/measurements/metrics.json
+          save-if: ${{ github.event_name == 'push' }}
+      # Keep compilation and dependency downloads outside the five-minute job.
+      # This workflow has no access to the Bencher environment.
+      - name: Build the offline benchmark
         run: |
-          mkdir "$RUNNER_TEMP/measurements"
-          mise run bench > "$RUNNER_TEMP/measurements/trials.csv"
+          mkdir "$RUNNER_TEMP/oltp"
+          cargo build --release --locked -p limebase-server --bin limebase -p limebase --example replica_reads
+          cp target/release/limebase target/release/examples/replica_reads "$RUNNER_TEMP/oltp/"
+          bun install --cwd e2e --frozen-lockfile
+          # SSH's optional native CPU probe is unused by the local RustFS process.
+          bun build --target=bun --external=cpu-features e2e/bench/primary.ts --outfile "$RUNNER_TEMP/oltp/primary.js"
       - uses: actions/upload-artifact@v7
-        if: always()
         with:
-          name: oltp-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/measurements/
-          retention-days: 90
+          name: oltp-build-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/oltp/
+          retention-days: 2
           if-no-files-found: error

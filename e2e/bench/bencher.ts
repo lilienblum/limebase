@@ -1,10 +1,17 @@
 import { execFileSync } from "node:child_process";
-import { appendFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";
 import { delta } from "./results";
 
 const marker = "<!-- limebase-oltp -->";
 
-function api(path: string, args: string[] = [], data?: object) {
+const maxBuildBytes = 128 * 1024 * 1024;
+
+function api(
+  path: string,
+  args: string[] = [],
+  data?: object,
+  maxBuffer = 1024 * 1024,
+) {
   return execFileSync(
     "gh",
     [
@@ -15,7 +22,7 @@ function api(path: string, args: string[] = [], data?: object) {
     ],
     {
       input: JSON.stringify(data),
-      maxBuffer: 1024 * 1024,
+      maxBuffer,
     },
   );
 }
@@ -37,7 +44,10 @@ type Run = {
 };
 
 export function revision(run: Run, github = api) {
-  if (run.event === "push") return { branch: "master", base: "" };
+  if (run.event === "push" || run.event === "workflow_dispatch")
+    return run.head_branch === "master"
+      ? { branch: "master", base: "" }
+      : undefined;
   if (run.event !== "pull_request") throw new Error("Unexpected event");
 
   // Fork runs can omit pull_requests. Only trust an exact match from GitHub.
@@ -107,27 +117,36 @@ async function prepare() {
     return;
   }
 
-  const name = `oltp-${run.run_attempt}`;
+  const name = `oltp-build-${run.run_attempt}`;
   const { artifacts } = JSON.parse(
     api(`actions/runs/${run.id}/artifacts?name=${name}`).toString(),
   );
   if (
     artifacts.length !== 1 ||
     artifacts[0].name !== name ||
-    artifacts[0].size_in_bytes > 1024 * 1024
+    artifacts[0].size_in_bytes > maxBuildBytes
   )
     throw new Error("Unexpected benchmark artifact");
 
-  // Stream only the bounded summary to stdout. Never unpack PR files into the workspace.
-  writeFileSync("oltp.zip", api(`actions/artifacts/${artifacts[0].id}/zip`));
-  const metrics = execFileSync("unzip", ["-p", "oltp.zip", "metrics.json"], {
-    maxBuffer: 8192,
-    encoding: "utf8",
-  });
-  await Bun.write(
-    "bencher.json",
-    JSON.stringify(bencherMetrics(JSON.parse(metrics))),
+  // The archive may come from a fork. Ignore its paths, permissions and links.
+  // Only copy bounded bytes into the trusted Dockerfile's fixed COPY sources.
+  mkdirSync("oltp");
+  writeFileSync(
+    "oltp.zip",
+    api(
+      `actions/artifacts/${artifacts[0].id}/zip`,
+      [],
+      undefined,
+      maxBuildBytes,
+    ),
   );
+  for (const file of ["limebase", "replica_reads", "primary.js"]) {
+    const bytes = execFileSync("unzip", ["-p", "oltp.zip", file], {
+      maxBuffer: maxBuildBytes,
+    });
+    if (!bytes.length) throw new Error(`Empty benchmark input: ${file}`);
+    writeFileSync(`oltp/${file}`, bytes);
+  }
   appendFileSync(
     Bun.env.GITHUB_OUTPUT!,
     `branch=${target.branch}\nbase=${target.base}\n`,
@@ -204,7 +223,7 @@ export function render(report: Report, sha: string) {
   if (count)
     lines.push(
       "",
-      "These warnings are advisory. Hosted runners vary between runs. For an unexpected slowdown, compare both revisions on the same machine with `mise run bench`.",
+      "These warnings are advisory. For an unexpected slowdown, compare both revisions on the same machine with `mise run bench`.",
       "",
     );
 
@@ -236,6 +255,33 @@ export function render(report: Report, sha: string) {
     `[Full Bencher report](https://bencher.dev/console/projects/${report.project.slug}/reports/${report.uuid})`,
   );
   return { title, summary: lines.join("\n"), warningCount: count };
+}
+
+// A fork controls the program that generated the remote report. Accept only
+// the expected workloads and measurements before writing anything to GitHub.
+export function validateReport(report: Report) {
+  const [rows] = report.results;
+  if (
+    report.results.length !== 1 ||
+    rows.length !== workloads.length ||
+    report.alerts.some(
+      ({ benchmark, value }) =>
+        !workloads.includes(benchmark.name) || !valid(value),
+    )
+  ) {
+    throw new Error("Unexpected benchmark report");
+  }
+  const metrics = Object.fromEntries(
+    rows.map(({ benchmark, measures }) => {
+      const median = (slug: string) =>
+        measures.find((m) => m.measure.slug === slug)?.metrics[0]?.value;
+      return [
+        benchmark.name,
+        { rate: median("rows-per-second"), p95: median("p95-ms") },
+      ];
+    }),
+  );
+  bencherMetrics(metrics);
 }
 
 export function publish(
@@ -281,6 +327,7 @@ if (import.meta.main) {
   if (Bun.argv[2] === "prepare") await prepare();
   else if (Bun.argv[2] === "publish") {
     const report: Report = await Bun.file("report.json").json();
+    validateReport(report);
     const branch = Bun.env.BRANCH!;
     const { title, summary, warningCount } = publish(
       report,

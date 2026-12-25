@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { join } from "node:path";
-import { createClient } from "@libsql/client";
+import { createClient } from "@libsql/client/http";
+import { bencherMetrics } from "./bencher";
 import { localComparison, summarize } from "./results";
 import {
   load,
@@ -26,9 +27,11 @@ import { authToken, eventually, repo } from "../helpers/workspace";
 
 // Keep the existing libSQL control available locally, outside the CI history.
 const metricsPath = Bun.env.BENCHMARK_METRICS;
-const sqld = metricsPath
-  ? undefined
-  : (Bun.env.LIBSQL_BENCH_BINARY ?? Bun.which("sqld"));
+const bareMetal = Bun.argv.includes("--bencher");
+const sqld =
+  bareMetal || metricsPath
+    ? undefined
+    : (Bun.env.LIBSQL_BENCH_BINARY ?? Bun.which("sqld"));
 if (!sqld && Bun.argv.includes("--libsql-fullfsync"))
   throw new Error(
     "Install sqld on PATH or set LIBSQL_BENCH_BINARY to its executable.",
@@ -76,12 +79,13 @@ const standardSuite =
 const examples = standardSuite
   ? ["-p", "limebase", "--example", "replica_reads"]
   : [];
-await Bun.$`cargo build --release --locked -p limebase-server --bin limebase ${examples} ${fsyncFeatures} --target-dir ${targetDir}`
-  .cwd(repo)
-  .env({
-    ...Bun.env,
-    LIMEBASE_BENCH_JOURNAL_SYNC: ordinaryFsync ? "fsync" : "default",
-  });
+if (!bareMetal)
+  await Bun.$`cargo build --release --locked -p limebase-server --bin limebase ${examples} ${fsyncFeatures} --target-dir ${targetDir}`
+    .cwd(repo)
+    .env({
+      ...Bun.env,
+      LIMEBASE_BENCH_JOURNAL_SYNC: ordinaryFsync ? "fsync" : "default",
+    });
 console.error(
   `Write benchmark: platform=${process.platform} commit_sync=${commitSync}`,
 );
@@ -294,7 +298,10 @@ for (let trial = 1; trial <= trials; trial++) {
         { fullfsync },
       );
     if (trial % 2 === 1) await libsql();
-    await withRustFS((env) => limebase(trial, writers, env));
+    await withRustFS(
+      (env) => limebase(trial, writers, env),
+      bareMetal ? "/usr/bin/rustfs" : undefined,
+    );
     if (trial % 2 === 0) await libsql();
   }
 }
@@ -348,10 +355,17 @@ for (const row of rows) {
 }
 
 // Keep stdout as CSV. Only a fully verified local run can advance the baseline.
-if (metricsPath) {
+if (bareMetal || metricsPath) {
   const summary = summarize(rows);
   if (typeof summary === "string") throw new Error(summary);
-  await Bun.write(metricsPath, JSON.stringify(summary.results, null, 2));
+  if (bareMetal) {
+    await Bun.write(
+      "bencher.json",
+      JSON.stringify(bencherMetrics(summary.results)),
+    );
+  } else if (metricsPath) {
+    await Bun.write(metricsPath, JSON.stringify(summary.results, null, 2));
+  }
 } else if (!Bun.env.CI && !Bun.env.GITHUB_ACTIONS) {
   console.error(
     await localComparison(
