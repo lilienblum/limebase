@@ -14,8 +14,7 @@ permissions:
   pull-requests: write
 
 jobs:
-  check-plan:
-    permissions: {}
+  publish:
     if: >-
       github.ref == 'refs/heads/master' &&
       github.event.workflow_run.path == '.github/workflows/benchmarks.yml' &&
@@ -26,43 +25,7 @@ jobs:
         github.event.workflow_run.head_repository.id == github.event.repository.id))
     environment: bencher
     runs-on: ubuntu-26.04
-    timeout-minutes: 2
-    outputs:
-      free: ${{ steps.plan.outputs.free }}
-      project: ${{ steps.plan.outputs.project }}
-    steps:
-      # Public projects can belong to paid organizations. Fail closed on
-      # missing credentials, an unreadable plan, or a trial/subscription.
-      - name: Require a claimed public project on Bencher Cloud Free
-        id: plan
-        env:
-          PROJECT: ${{ vars.BENCHER_PROJECT }}
-          USAGE_KEY: ${{ secrets.BENCHER_USAGE_API_KEY || secrets.BENCHER_API_KEY }}
-        run: |
-          set -euo pipefail
-          [[ "$PROJECT" =~ ^[a-z0-9-]+$ ]]
-          api=https://api.bencher.dev/v0
-          project=$(curl -fsS "$api/projects/$PROJECT")
-          org=$(jq -er 'select(.visibility == "public" and .claimed != null) | .organization' <<< "$project")
-          slug=$(jq -er '.slug' <<< "$project")
-          [[ "$org" =~ ^[a-f0-9-]{36}$ && "$slug" =~ ^[a-z0-9-]+$ ]]
-          if [[ -n "$USAGE_KEY" ]] &&
-             curl -fsS -H "Authorization: Bearer $USAGE_KEY" "$api/organizations/$org/usage" |
-             jq -e --arg org "$org" '.organization == $org and .kind == "cloud_free" and .plan == null' >/dev/null; then
-            echo "project=$slug" >> "$GITHUB_OUTPUT"
-            echo "free=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "::warning::Could not verify Bencher Cloud Free. Skipping runner submission. Check the plan and organization usage access."
-          fi
-
-  publish:
-    needs: check-plan
-    if: needs.check-plan.outputs.free == 'true'
-    environment: bencher
-    runs-on: ubuntu-26.04
     timeout-minutes: 30
-    env:
-      BENCHER_PROJECT: ${{ needs.check-plan.outputs.project }}
     steps:
       # Use only the publisher from this workflow's trusted master revision.
       - uses: actions/checkout@v7
@@ -95,14 +58,16 @@ jobs:
           cp "$(mise which bun)" oltp/bun
           docker build --network=none -f e2e/bench/Dockerfile -t limebase-oltp oltp
 
-      - name: Run on the free Intel runner
+      - name: Run on the Intel runner
         if: steps.results.outputs.branch
         env:
+          BENCHER_PROJECT: ${{ vars.BENCHER_PROJECT }}
           BENCHER_API_KEY: ${{ secrets.BENCHER_API_KEY }}
           BRANCH: ${{ steps.results.outputs.branch }}
           BASE_SHA: ${{ steps.results.outputs.base }}
           HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
         run: |
+          : "${BENCHER_PROJECT:?Set the BENCHER_PROJECT variable in the bencher environment}"
           : "${BENCHER_API_KEY:?Set the BENCHER_API_KEY secret in the bencher environment}"
           image="$BENCHER_PROJECT:oltp-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           export DOCKER_CONFIG="$RUNNER_TEMP/bencher-docker"
