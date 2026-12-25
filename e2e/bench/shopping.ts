@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { connect } from "@tursodatabase/serverless";
-import { LibsqlError, type Client } from "@libsql/client";
+import { LibsqlError, type Client } from "@libsql/client/http";
 
 export const rowsPerRequest = 16;
 const customers = 1_024;

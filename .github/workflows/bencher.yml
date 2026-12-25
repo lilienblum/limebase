@@ -1,10 +1,10 @@
-name: Publish OLTP benchmarks
+name: Run OLTP benchmarks on Bencher
 
-# This workflow runs from master, even for results from a fork. Never check out
-# the measured revision, restore its caches or execute anything in its artifact.
+# Only master supplies the Dockerfile and publisher. Fork binaries run solely
+# inside Bencher's isolated VM, with no registry or GitHub credentials.
 on:
   workflow_run:
-    workflows: [OLTP benchmarks]
+    workflows: [Build OLTP benchmarks]
     types: [completed]
 
 permissions:
@@ -14,18 +14,55 @@ permissions:
   pull-requests: write
 
 jobs:
-  publish:
+  check-plan:
+    permissions: {}
     if: >-
       github.ref == 'refs/heads/master' &&
       github.event.workflow_run.path == '.github/workflows/benchmarks.yml' &&
       github.event.workflow_run.conclusion == 'success' &&
       (github.event.workflow_run.event == 'pull_request' ||
-       (github.event.workflow_run.event == 'push' &&
+       (contains(fromJSON('["push","workflow_dispatch"]'), github.event.workflow_run.event) &&
         github.event.workflow_run.head_branch == 'master' &&
         github.event.workflow_run.head_repository.id == github.event.repository.id))
     environment: bencher
     runs-on: ubuntu-26.04
-    timeout-minutes: 5
+    timeout-minutes: 2
+    outputs:
+      free: ${{ steps.plan.outputs.free }}
+      project: ${{ steps.plan.outputs.project }}
+    steps:
+      # Public projects can belong to paid organizations. Fail closed on
+      # missing credentials, an unreadable plan, or a trial/subscription.
+      - name: Require a claimed public project on Bencher Cloud Free
+        id: plan
+        env:
+          PROJECT: ${{ vars.BENCHER_PROJECT }}
+          USAGE_KEY: ${{ secrets.BENCHER_USAGE_API_KEY || secrets.BENCHER_API_KEY }}
+        run: |
+          set -euo pipefail
+          [[ "$PROJECT" =~ ^[a-z0-9-]+$ ]]
+          api=https://api.bencher.dev/v0
+          project=$(curl -fsS "$api/projects/$PROJECT")
+          org=$(jq -er 'select(.visibility == "public" and .claimed != null) | .organization' <<< "$project")
+          slug=$(jq -er '.slug' <<< "$project")
+          [[ "$org" =~ ^[a-f0-9-]{36}$ && "$slug" =~ ^[a-z0-9-]+$ ]]
+          if [[ -n "$USAGE_KEY" ]] &&
+             curl -fsS -H "Authorization: Bearer $USAGE_KEY" "$api/organizations/$org/usage" |
+             jq -e --arg org "$org" '.organization == $org and .kind == "cloud_free" and .plan == null' >/dev/null; then
+            echo "project=$slug" >> "$GITHUB_OUTPUT"
+            echo "free=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::Could not verify Bencher Cloud Free. Skipping runner submission. Check the plan and organization usage access."
+          fi
+
+  publish:
+    needs: check-plan
+    if: needs.check-plan.outputs.free == 'true'
+    environment: bencher
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    env:
+      BENCHER_PROJECT: ${{ needs.check-plan.outputs.project }}
     steps:
       # Use only the publisher from this workflow's trusted master revision.
       - uses: actions/checkout@v7
@@ -39,7 +76,7 @@ jobs:
           install: false
       - run: mise install bun
 
-      - name: Identify the revision and validate the measurements
+      - name: Identify the revision and stage the prebuilt files
         id: results
         env:
           GH_TOKEN: ${{ github.token }}
@@ -48,21 +85,32 @@ jobs:
       - name: Install verified Bencher CLI
         if: steps.results.outputs.branch
         run: |
-          curl -fsSL --retry 3 https://github.com/bencherdev/bencher/releases/download/v0.6.19/bencher-v0.6.19-linux-x86-64 -o bencher
-          echo '157e2b7632c77ebebacfcd0f8da229fcb5fd8490f2e326b5bd657dcc38b1c1e7  bencher' | sha256sum -c -
+          curl -fsSL --retry 3 https://github.com/bencherdev/bencher/releases/download/v0.6.22/bencher-v0.6.22-linux-x86-64 -o bencher
+          echo '7383f3dd92b77b014bee84440580c174662eddd7119dce7a5f37f5894ba97f59  bencher' | sha256sum -c -
           chmod +x bencher
 
-      - name: Compare with master history in Bencher
+      - name: Package the benchmark without executing it
+        if: steps.results.outputs.branch
+        run: |
+          cp "$(mise which bun)" oltp/bun
+          docker build --network=none -f e2e/bench/Dockerfile -t limebase-oltp oltp
+
+      - name: Run on the free Intel runner
         if: steps.results.outputs.branch
         env:
-          BENCHER_PROJECT: ${{ vars.BENCHER_PROJECT }}
           BENCHER_API_KEY: ${{ secrets.BENCHER_API_KEY }}
           BRANCH: ${{ steps.results.outputs.branch }}
           BASE_SHA: ${{ steps.results.outputs.base }}
           HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
         run: |
-          : "${BENCHER_PROJECT:?Set the BENCHER_PROJECT variable in the bencher environment}"
           : "${BENCHER_API_KEY:?Set the BENCHER_API_KEY secret in the bencher environment}"
+          image="$BENCHER_PROJECT:oltp-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          export DOCKER_CONFIG="$RUNNER_TEMP/bencher-docker"
+          mkdir -m 700 "$DOCKER_CONFIG"
+          echo "$BENCHER_API_KEY" | docker login registry.bencher.dev --username "$BENCHER_PROJECT" --password-stdin
+          trap 'docker logout registry.bencher.dev' EXIT
+          docker tag limebase-oltp "registry.bencher.dev/$image"
+          docker push "registry.bencher.dev/$image"
           if [[ "$BRANCH" == master ]]; then
             # Allow for runner variability without letting one slow run skew the baseline.
             # Flag regressions more than two interquartile ranges from the median.
@@ -81,7 +129,8 @@ jobs:
           fi
           # Bencher's built-in GitHub check fails on any alert. Use the same
           # advisory publisher for both master and pull requests.
-          ./bencher run --branch "$BRANCH" --hash "$HEAD_SHA" --testbed ubuntu-26-04-x64 \
+          ./bencher run --branch "$BRANCH" --hash "$HEAD_SHA" --testbed oltp-intel-v1 \
+            --image "$image" --spec intel-v1 --job-timeout 300 --artifact trials.csv \
             --adapter json --file bencher.json "${options[@]}" --format json --quiet > report.json
 
       - name: Publish advisory benchmark results

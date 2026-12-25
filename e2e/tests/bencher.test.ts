@@ -5,6 +5,7 @@ import {
   publish,
   render,
   revision,
+  validateReport,
   type Report,
 } from "../bench/bencher";
 
@@ -38,10 +39,13 @@ test("fork results require one exact PR head from GitHub", () => {
       undefined,
     );
   }
-  assert.deepEqual(revision({ ...run, event: "push" }), {
-    branch: "master",
-    base: "",
-  });
+  for (const event of ["push", "workflow_dispatch"]) {
+    assert.equal(revision({ ...run, event }), undefined);
+    assert.deepEqual(revision({ ...run, event, head_branch: "master" }), {
+      branch: "master",
+      base: "",
+    });
+  }
 });
 
 test("only the expected numeric OLTP measures reach Bencher", () => {
@@ -60,6 +64,27 @@ test("only the expected numeric OLTP measures reach Bencher", () => {
   const metrics = Object.fromEntries(
     names.map((name) => [`Limebase ${name}`, { rate: 900, p95: 12 }]),
   );
+  const report: Report = {
+    uuid: "example",
+    project: { slug: "limebase" },
+    alerts: [],
+    results: [
+      Object.keys(metrics).map((name) => ({
+        benchmark: { name },
+        measures: [
+          measurement("p95-ms", 12, null),
+          measurement("rows-per-second", 900, null),
+        ],
+      })),
+    ],
+  };
+  validateReport(report);
+  const first = report.results[0][0];
+  first.measures[0].metrics[0].value = 0;
+  assert.throws(() => validateReport(report));
+  first.measures[0].metrics[0].value = 12;
+  first.benchmark.name = "foreign";
+  assert.throws(() => validateReport(report));
   const read = "Limebase read (64 clients)";
   assert.deepEqual(bencherMetrics(metrics)[read], [
     {
