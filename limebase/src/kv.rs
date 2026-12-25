@@ -48,7 +48,8 @@ pub(crate) async fn read(
     };
     let expires = row.get::<i64>(0)?;
     // Round up to whole seconds so an extant item never reports an expired TTL.
-    let ttl = (expires != 0).then(|| ((i128::from(expires) - i128::from(now) + 999) / 1000) as i64);
+    let ttl =
+        (expires != 0).then_some(((i128::from(expires) - i128::from(now) + 999) / 1000) as i64);
     let (value, length) = if with_value {
         let bytes: Vec<u8> = row.get(1)?;
         let length = bytes.len() as i64;
