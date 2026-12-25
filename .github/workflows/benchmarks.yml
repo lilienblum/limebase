@@ -1,24 +1,8 @@
 name: OLTP benchmarks
 
+# Keep measurements manual until we have a consistent runner for comparisons.
 on:
   workflow_dispatch:
-  push:
-    branches: [master]
-    paths: &performance-paths
-      - .cargo/**
-      - .github/workflows/benchmarks.yml
-      - .github/workflows/bencher.yml
-      - e2e/bench/**
-      - e2e/helpers/**
-      - e2e/bun.lock
-      - e2e/package.json
-      - limebase/**
-      - limebase-server/**
-      - Cargo.toml
-      - Cargo.lock
-      - mise.toml
-  pull_request:
-    paths: *performance-paths
 
 permissions:
   contents: read
@@ -35,7 +19,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-bin: false
-          save-if: ${{ github.event_name == 'push' }}
+          save-if: ${{ github.ref == 'refs/heads/master' }}
       - name: Run the OLTP suite
         env:
           BENCHMARK_METRICS: ${{ runner.temp }}/measurements/metrics.json
