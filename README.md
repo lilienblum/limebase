@@ -2,182 +2,136 @@
 
 # Limebase
 
-Limebase is a self-hosted SQL and KV server built on [Turso](https://github.com/tursodatabase/turso). A cluster has **one or three voters, one elected leader and any number of non-voting read replicas**. [Set up voters and readers](docs/ha.md).
+Limebase is a self-hosted SQL and key-value database built on [Turso MVCC](https://github.com/tursodatabase/turso). Run it as a server or embed it in Rust.
 
-**Use fresh v1 disks.** The CLI keeps S3 backups under `limebase/v1/` inside your optional parent prefix. An older bucket is safe to reuse if that subtree is empty. Use a fresh filesystem archive. There is no in-place migration.
+One Raft group serves all databases in a cluster. **Three voters elect one leader** and can keep serving writes if one voter fails. A single voter works when you can tolerate downtime. Add non-voting read replicas wherever you want local reads.
 
-Use three voters for automatic failover. One voter can serve local readers and make backups but cannot fail over. A plain `limebase --dir ./dev` starts a standalone development database.
-
-## Goals
-
-- **Automatic backups.** Limebase saves writes to disk. With an archive configured, SQL streams committed changes and KV takes full backups of changed stores hourly by default.
-- **Fast reads and writes.** Turso's row-level MVCC lets transactions update different rows at the same time. [Performance](#performance)
-- **Reads close to users.** Replicas keep serving their local copy even if the leader goes down.
-- **Many databases on one server.** Give each customer or project its own named database on demand.
-- **Easy to integrate.** Import a Turso database, connect with Turso or libSQL clients, or embed Limebase in Rust. [Rust embedding](#embed-limebase-in-rust)
+[Cluster setup](docs/ha.md) · [KV API](docs/kv.md) · [Storage and recovery](docs/storage-format.md) · [Q&A](#qa)
 
 ## Quickstart
 
-Build v1 from this checkout and use the same build on every host, including recovery machines.
-
-The CLI puts S3 archives under `limebase/v1/sql/<name>/` and `limebase/v1/kv/<name>/`. With `--storage-prefix prod`, the SQL database `main` uses `prod/limebase/v1/sql/main/`. Use the same parent prefix for backup and recovery. Limebase leaves older keys alone.
+Build from this checkout. Generate the secrets once and keep them for restarts. Save the encryption key separately from the backups.
 
 ```sh
 cargo build --locked --release -p limebase-server --bin limebase
 export PATH="$PWD/target/release:$PATH"
-limebase --version
-```
-
-Use a private network or encrypted tunnel. Set the same client token and encryption key on every node. Save the key separately for recovery.
-
-```sh
-export LIMEBASE_STORAGE_BUCKET=your-bucket-name
-export LIMEBASE_STORAGE_REGION=us-east-1
 export LIMEBASE_AUTH_TOKEN="$(openssl rand -base64 32)"
 export LIMEBASE_ENCRYPTION_KEY="$(openssl rand -base64 32)"
+export LIMEBASE_URL=http://127.0.0.1:8080
 
-# Start one voter with SQL interval recovery and full KV backups
-limebase --listen :8080 --bucket --dir /mnt/limebase
+# One voter with a local filesystem archive
+limebase --dir ./node --archive-dir ./backups &
 ```
 
-For static S3 credentials, set `LIMEBASE_STORAGE_ACCESS_KEY_ID` and `LIMEBASE_STORAGE_SECRET_ACCESS_KEY` on voters. Temporary credentials also take `LIMEBASE_STORAGE_SESSION_TOKEN`. For a custom provider set `LIMEBASE_STORAGE_ENDPOINT`. Store the encryption key separately from your backups. Journal metadata such as database names and commit positions is visible on disk.
-
-To add read replicas, start with explicit voter addresses and a fresh cluster UUID. Follow the [reader setup](docs/ha.md#non-voting-read-replicas). Clients can connect to any reachable node.
+Once the voter has elected itself, run these commands in the same shell.
 
 ```sh
-# Export the confirmed revision to an unencrypted file. Keep it private.
-limebase dump ./snapshot.db --database main --bucket
-tursodb ./snapshot.db "SELECT name FROM sqlite_schema"
-
-# Replace the main database on a stopped standalone development node
-limebase import ./snapshot.db --database main --dir ./dev
+limebase query --url "$LIMEBASE_URL" "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)"
+limebase query --url "$LIMEBASE_URL" "INSERT INTO notes (body) VALUES ('hello')"
+limebase query --url "$LIMEBASE_URL" "SELECT * FROM notes"
 ```
 
-Connect your app to Limebase the same way you'd connect it to Turso Cloud.
+This example keeps both copies on one host. For failover, [start three voters](docs/ha.md#try-three-voters-on-one-machine) on independent hosts. Use a private network with encrypted transport.
+
+**Start v1 with fresh data directories and an empty archive location.** There is no in-place upgrade. [Moving data from an older release](docs/storage-format.md#starting-v1)
+
+## Connect an application
+
+Use `@tursodatabase/serverless` or `@libsql/client` with the server URL and bearer token. The CLI uses `main` as the default SQL database.
 
 ```ts
 import { connect } from "@tursodatabase/serverless";
 
-const url = `${process.env.LIMEBASE_URL}/sql/main`;
+const url = process.env.LIMEBASE_URL + "/sql/main";
 const authToken = process.env.LIMEBASE_AUTH_TOKEN;
-
 const db = connect({ url, authToken });
-const dbReplica = connect({ url: `${url}-replica`, authToken });
+console.log(await db.all("SELECT * FROM notes"));
+db.close();
 ```
 
-Set `LIMEBASE_URL` to a server URL without a trailing slash. Use `/sql/<name>/` for writes and strongly consistent reads. Use `/sql/<name>-replica/` for read-only queries that can tolerate lag.
+| Route                                       | Behavior                                                           |
+| ------------------------------------------- | ------------------------------------------------------------------ |
+| `/sql/<name>`, `/kv/<name>`                 | Any node routes writes and consistent reads to the elected leader. |
+| `/sql/<name>-replica`, `/kv/<name>-replica` | Read-only access to a local copy that can lag behind the leader.   |
 
-Install `unstorage` and use its HTTP driver to write a session with a 60-second TTL. Use `/kv/sessions-replica/` for read-only access on a replica. [KV API](docs/kv.md)
+For KV, use HTTP or [Unstorage](https://unstorage.unjs.io/drivers/http). This session expires after 60 seconds.
 
-```ts
-import { createStorage } from "unstorage";
-import httpDriver from "unstorage/drivers/http";
-
-const base = `${process.env.LIMEBASE_URL}/kv/sessions`;
-const headers = { authorization: `Bearer ${process.env.LIMEBASE_AUTH_TOKEN}` };
-
-const kvSessions = createStorage({
-  driver: httpDriver({ base, headers }),
-});
-// Read-only; values may lag behind the leader.
-const kvSessionsReplica = createStorage({
-  driver: httpDriver({ base: `${base}-replica`, headers }),
-});
-await kvSessions.setItem("session:42", { user: "alice" }, { ttl: 60 });
-console.log(await kvSessions.getItem("session:42"));
+```sh
+curl -fsS -X PUT "$LIMEBASE_URL/kv/sessions/42" \
+  -H "Authorization: Bearer $LIMEBASE_AUTH_TOKEN" -H "x-ttl: 60" --data 'alice'
+curl -fsS "$LIMEBASE_URL/kv/sessions/42" -H "Authorization: Bearer $LIMEBASE_AUTH_TOKEN"
 ```
-
-## What happens when a server goes down?
-
-**Three voters** acknowledge a write after two have stored it durably. Either surviving pair can elect a leader. Clients must reach a surviving endpoint. [Voter guards](docs/ha.md#automatic-repair-after-one-voter-loses-its-disk) let a lost voter disk rebuild from the surviving pair.
-
-A read replica keeps its last verified data through a disconnection. It cannot take leadership or satisfy quorum. If it falls behind log cleanup, it installs a fresh committed image from the leader.
 
 ## Backups and recovery
 
-With a bucket or filesystem archive, the leader publishes SQL recovery points asynchronously. Each interval combines repeated changes to the same pages. KV publishes full backups only. Changed SQL databases default to a daily full backup, KV to hourly. Idle databases skip scheduled backups.
+The leader uploads backups asynchronously. Idle databases skip scheduled uploads.
 
-A confirmed backup can lag acknowledged writes. Monitor the leader and use a fresh directory to restore.
+| Data | Recovery points                                                            | Default full backup for changed data |
+| ---- | -------------------------------------------------------------------------- | ------------------------------------ |
+| SQL  | Initial full image, then compressed changes to each page once per interval | Daily                                |
+| KV   | Full images only                                                           | Hourly                               |
+
+SQL export runs roughly once a second. If a page changes several times in an interval, only its final contents go into that recovery point. Check the confirmed position before a risky operation.
 
 ```sh
-limebase status --url http://127.0.0.1:8080 --database main --json
-limebase backup --url http://127.0.0.1:8080 --database main
-limebase recover --database main --dir ./restored
-limebase --dir ./restored --listen :8181
+limebase backup --url "$LIMEBASE_URL" --database main
+limebase status --url "$LIMEBASE_URL" --database main --json
+limebase recover --database main --archive-dir ./backups --dir ./restored
+limebase query --dir ./restored "SELECT * FROM notes"
 ```
 
-Use `recover --at` to select a retained SQL point. The result is an independent standalone copy. Keep it separate from voter disks and the original backup chain. See [recovery and retention](docs/ha.md#recover-a-sql-point).
+`recover` creates an independent standalone copy in a fresh directory. Use [`--at` for SQL](docs/ha.md#recover-a-sql-point) to select the last confirmed point at or before a time within retained history. Keep the copy separate from the original cluster and archive.
 
-## Performance
+### S3-compatible storage
 
-Adding readers leaves quorum size unchanged. Each reader costs leader bandwidth and disk reads, especially during bootstrap. A single voting group covers all databases. See [performance tests and operating limits](docs/ha.md#operating-limits).
+For a new deployment, replace `--archive-dir ./backups` with `--bucket`. Set `LIMEBASE_STORAGE_BUCKET` and `LIMEBASE_STORAGE_REGION` on each voter. For static credentials, set `LIMEBASE_STORAGE_ACCESS_KEY_ID` and `LIMEBASE_STORAGE_SECRET_ACCESS_KEY`. Temporary credentials also take `LIMEBASE_STORAGE_SESSION_TOKEN`. Set `LIMEBASE_STORAGE_ENDPOINT` for a custom provider.
+
+The CLI adds `limebase/v1/` under your optional `--storage-prefix`. For example, `--storage-prefix prod` puts `main` under `prod/limebase/v1/sql/main/`. Earlier unversioned objects stay untouched. To recover from S3, omit `--archive-dir` and use the same bucket, parent prefix and encryption key.
 
 ## Embed Limebase in Rust
 
-Use `Database::open(directory, key).await?` for a standalone encrypted database. For a cluster, enable the `ha` feature and call `limebase::ha::Config::router()` for a voter or `limebase::ha::ReplicaConfig::router()` for a read replica in a Tokio runtime.
-
-To [reload voter addresses, leader preference and replica discovery](docs/ha.md#live-routing-in-embedded-rust) without restarting the app, keep a `ha::Topology` handle and use `router_with_topology`.
-
-To [promote and demote machines or switch between one and three voters](docs/ha.md#changing-votes-in-embedded-rust), provision the eligible machines with `router_with_membership`. Call `membership.reload(revision, &voter_ids).await?` on the elected leader.
-
-To use this checkout, point your project at the checkout. Cargo resolves the pinned Turso fork from crates.io. Replace `../limebase` with the path to the checkout.
+Use `Database::open(directory, key).await?` for standalone SQL and [`Kv::open`](docs/kv.md#embed-kv-in-rust) for KV. To serve a cluster from a Tokio application, enable the `ha` feature.
 
 ```toml
 [dependencies]
-limebase = { path = "../limebase/limebase", features = ["http"] }
+limebase = { path = "../limebase/limebase", features = ["ha"] }
 ```
 
-```rust
-use limebase::{DatabaseConfig, Limebase, LimebaseConfig};
+`ha::Config::router()` and `ha::ReplicaConfig::router()` return Axum routers for a voter and a reader respectively. The embedded API can [reload addresses and leader preference](docs/ha.md#live-routing-in-embedded-rust) and [promote or demote eligible machines](docs/ha.md#changing-votes-in-embedded-rust) without restarting the application.
 
-let mut config = LimebaseConfig::new().with_client_token(client_token);
-config.set_databases([DatabaseConfig::new("main", database)])?;
-let service = Limebase::open(config).await?;
-let app: axum::Router = axum::Router::new().nest("/db", service.router());
-```
+## Q&A
 
-### Prepared statement cache
+### What happens if the leader fails?
 
-A leader reader remembers fingerprints of up to 128 recent candidates. The second successful prepare on that connection admits the program if it fits. A hit requires the exact SQL text and compatible connection settings. Each connection evicts its least recently used programs to stay within 64 entries and an estimated 512 KiB, including `BEGIN`, the snapshot query and `ROLLBACK`. Idle connections release their programs after 60 seconds.
+With three voters, the other two can elect a leader and continue. Clients must reach a surviving node. Check the outcome of an interrupted write before retrying it. A lone survivor of a three-voter group cannot accept writes.
 
-The server shares a 64 MiB budget across databases. Set `--statement-cache-bytes` or `LIMEBASE_STATEMENT_CACHE_BYTES` to change it. Zero disables retention. When the budget is full, a reader can replace its own entries or execute without caching. The estimate includes SQL text, program arrays and an allowance for nested allocations. Active queries, allocator overhead and other database memory can raise process memory above this setting.
+### Can I choose the leader?
 
-Send `GET /v1/statement-cache` to the server with the service bearer token for process-wide `max_bytes`, `retained_bytes`, `hits`, `misses`, `evictions` and `compile_nanos` (cumulative time preparing successful misses). These counters include internal statements. The response contains no SQL, arguments or rows.
+Set `--preferred-leader` to a voter ID. Once that voter is reachable and caught up, the group can transfer leadership back to it.
 
-Run `bun e2e/bench/statement-cache.ts target/release/limebase` to measure rotating and mixed queries against a release build. Supply a second binary path to compare builds on the same workloads.
+### How do read replicas catch up?
 
-### SQL limits and streaming
+[Read replicas](docs/ha.md#non-voting-read-replicas) follow committed changes from the leader. A reader that misses too much history installs a fresh copy. Readers never count toward quorum. Use the regular route when you need to see your last write.
 
-The SQL service and embedded `sql::Session` now default to a 30-second statement timeout and 64 MiB each for a value, a raw row and a buffered result. Configure `sql::QueryLimits` with `Database::with_query_limits`, `DatabaseConfig::with_query_limits` or a service-wide `LimebaseConfig::with_query_limits` override. These settings leave KV and low-level transactions unchanged.
+### Does a write wait for the bucket?
 
-Before upgrading, check the largest values, rows and encoded responses your clients use. For example, to return a 100 MiB blob, allow room for the raw value, the row and the larger base64 response. The server accepts these overrides for both named and on-demand SQL databases. Flags take precedence over environment variables.
+No. A successful write requires durable storage on a majority of voters. If the whole group is lost, writes newer than the last confirmed backup can be lost too. A bucket outage can block opening a new store and delay journal cleanup.
 
-| Server flag           | Environment variable         | Default    |
-| --------------------- | ---------------------------- | ---------- |
-| `--max-value-bytes`   | `LIMEBASE_MAX_VALUE_BYTES`   | 67108864   |
-| `--max-row-bytes`     | `LIMEBASE_MAX_ROW_BYTES`     | 67108864   |
-| `--max-result-bytes`  | `LIMEBASE_MAX_RESULT_BYTES`  | 67108864   |
-| `--statement-timeout` | `LIMEBASE_STATEMENT_TIMEOUT` | 30 seconds |
+### How do I limit backup storage?
 
-The timeout takes whole seconds. Zero disables the deadline. Live cursors and streaming sinks pause the deadline during row delivery. All fetches share the remaining time. Hosts should set a separate idle timeout for slow clients.
+Set `--full-backup-interval` in seconds and add `--prune-backups` on every voter. The interval applies to both SQL and KV. Limebase keeps two verified full generations and their dependent changes. Without pruning, history keeps growing.
 
-`Session::execute` collects rows. `Session::execute_to` awaits a `sql::ResultRows` consumer for each row. A streaming consumer can read a report larger than the buffer limit while keeping each row within the limit. [Run the example](limebase/examples/limited_sql.rs) with `cargo run --locked -p limebase --example limited_sql`. See [SQL execution limits](docs/storage-format.md#sql-execution-limits) for error codes, timing and memory accounting.
+### How do I create another database?
 
-For standalone mounts, `DatabaseConfig::with_client_token` sets the only bearer token accepted for the named database. Mounts without an override use the service token.
+Use a new name in the URL. Limebase opens databases on demand. Repeat `--database <name>` on each node to restrict access to a list. Every node stores all databases in the group.
 
-## Common questions
+### Where can I configure SQL limits?
 
-**Does a write wait for the bucket?**
+See the [query limits](docs/storage-format.md#sql-execution-limits) and [statement cache](docs/storage-format.md#sql-statement-cache) settings.
 
-The leader acknowledges a durable quorum commit. Backups run asynchronously. Opening a new store checks archive ownership. An unavailable archive delays cleanup and can eventually exhaust local disk.
+### What does the encryption key protect?
 
-**How do I limit backup storage?**
-
-Use `--full-backup-interval 21600 --prune-backups` on every voter for a six-hour schedule and two verified full generations plus their dependent changes. Without pruning, history continues to grow.
-
-**How do I create a database?**
-
-The first request opens a name on demand. Use repeated `--database <name>` options on all nodes for an explicit allowlist. Every voter and read replica stores the whole group.
+It protects database pages, log payloads and backups. Journal metadata such as database names and revisions remains visible on disk. [Files exported with `limebase dump`](docs/storage-format.md#database-transfers) are unencrypted.
 
 ## License
 

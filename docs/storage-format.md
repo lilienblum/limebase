@@ -2,7 +2,9 @@
 
 For server configuration, quorum writes, read replicas and SQL recovery points see [Raft and point-in-time recovery](ha.md).
 
-In voter format v2, `raft.sqlite` holds hard state, ordered entries and the folded encrypted base in `checkpoint_pages`. Advancing the journal floor, installing pages and deleting superseded records share one fully synchronous SQLite transaction. The final record of each folded checkpoint anchors subsequent page changes. A complete checkpoint cites its predecessor and declares the file length in pages and number of changed records. Records contain a little-endian 32-bit zero-based page index followed by 4096 ciphertext bytes. Staged Turso files under `working/` are disposable. Keep each voter’s identity and durable journal together, including any SQLite WAL. Do not copy a live database file in isolation.
+On each voter, `raft.sqlite` holds hard state, ordered entries and the folded encrypted base in `checkpoint_pages`. Advancing the journal floor, installing pages and deleting superseded records share one fully synchronous SQLite transaction. The final record of each folded checkpoint anchors subsequent page changes. A complete checkpoint cites its predecessor and declares the file length in pages and number of changed records. Records contain a little-endian 32-bit zero-based page index followed by 4096 ciphertext bytes. Staged Turso files under `working/` are disposable. Keep each voter’s identity and durable journal together, including any SQLite WAL. Do not copy a live database file in isolation.
+
+For [live voting changes](ha.md#changing-votes-in-embedded-rust), the journal retains the last committed membership at the trim boundary. Restart and repair use committed entries, including both voter sets during a transition. Keep the original roster and bootstrap votes when reopening a group.
 
 With [voter guards](ha.md#automatic-repair-after-one-voter-loses-its-disk),
 the independent `vote` file authenticates the voter ID, disk generation,
@@ -35,8 +37,7 @@ loose copies.
 Retention protects pinned generations and the signed predecessor of the oldest
 retained generation, including any bundle containing that predecessor.
 
-Use the same build for recovery as for the voters. Earlier release candidates cannot safely read
-these archives. See [what goes into the bucket](ha.md#what-goes-into-the-bucket).
+Use the same build for recovery as for the voters. See [what goes into the bucket](ha.md#what-goes-into-the-bucket).
 
 ## Starting v1
 
@@ -57,7 +58,7 @@ The import starts a new history. To populate a new voting group, write through i
 
 A signed `storage-owner` marker identifies the format, namespace and owner. The leader checks ownership before creating a database and will refuse an existing archive at a fresh journal location.
 
-Each database has its own archive prefix and a 32-byte encryption key. Keep the key separately from the bucket. Object storage must support strongly consistent reads and atomic create-if-absent writes. [Storage configuration](../README.md#quickstart)
+Each database has a separate archive prefix. The CLI uses the same 32-byte encryption key across the group. Keep the key separately from the bucket. Object storage must support strongly consistent reads and atomic create-if-absent writes. [Storage configuration](../README.md#s3-compatible-storage)
 
 ## Commits and recovery
 
@@ -74,6 +75,8 @@ Use a unique cluster UUID. Readers discover the current leader over HTTP/2 using
 Use `recover` to create an independent standalone copy of an archived database. A read replica cannot be promoted or used as a voter disk.
 
 ## SQL execution limits
+
+The CLI accepts `--max-value-bytes`, `--max-row-bytes`, `--max-result-bytes` and `--statement-timeout` (seconds). Their environment variables are `LIMEBASE_MAX_VALUE_BYTES`, `LIMEBASE_MAX_ROW_BYTES`, `LIMEBASE_MAX_RESULT_BYTES` and `LIMEBASE_STATEMENT_TIMEOUT`. Flags take precedence.
 
 Use `limebase::sql::Engine::new(db.with_query_limits(limits))` for embedded Hrana sessions. The same handle policy applies to `sql::query_once` and to `sql::query_archive` through the archive handle used to open the replica. HTTP mounts inherit their database policy unless the service sets an override. Unmount a running database before changing its limits. [Runnable streaming example](../limebase/examples/limited_sql.rs)
 
@@ -93,6 +96,10 @@ The response budget counts JSON escaping, base64 expansion, column metadata and 
 Return `true` from `ResultRows::streams_rows` only when the sink releases rows as it goes. Await any downstream capacity in the row callback and return an error to stop. Treat rows as provisional until the final result succeeds. A rejected `RETURNING` response rolls back that statement. A live cursor can deliver rows before a later step error.
 
 The SQL service supports `BEGIN IMMEDIATE`, `PRAGMA user_version`, `PRAGMA foreign_keys` and `PRAGMA foreign_key_check` on the main database. Native recovery reserves `application_id`. Clients can read it. Auto-vacuum is off, and MVCC requires rowid tables. The service rejects `ATTACH`, `VACUUM INTO` and extension loading.
+
+## SQL statement cache
+
+The server shares a 64 MiB prepared statement cache across databases. Set `--statement-cache-bytes` or `LIMEBASE_STATEMENT_CACHE_BYTES` to change the budget. Zero disables retention. The budget estimates retained programs and excludes active queries and allocator overhead. Send an authenticated `GET /v1/statement-cache` to inspect usage and hit counts.
 
 ## Cleaning up uploads
 

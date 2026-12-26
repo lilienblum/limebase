@@ -108,7 +108,3 @@ required-features = ["http"]
 [[example]]
 name = "replica_reads"
 required-features = ["cluster"]
-
-[[example]]
-name = "backup_churn"
-required-features = ["cluster"]

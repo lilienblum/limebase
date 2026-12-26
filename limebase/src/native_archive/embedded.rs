@@ -165,37 +165,6 @@ impl Database {
             .receipt())
     }
 
-    #[cfg(test)]
-    // Check the signed base rather than process-local time or a cached head.
-    // This skips idle writers and handles a restart with an outstanding tail.
-    pub(crate) async fn scheduled_checkpoint(&self, archive: &Database) -> Result<Option<Receipt>> {
-        let owner = self.native_source_id()?;
-        ensure!(
-            archive.checked_owner().await? == Some(owner),
-            "wrong scheduled archive"
-        );
-        let native = NativeArchive::new(archive, owner);
-        let tip = native.tip().await?.context("missing scheduled backup")?;
-        if tip.receipt() == self.committed_head().await? {
-            if tip.is_checkpoint() {
-                return Ok(tip.receipt());
-            }
-            // A maintenance commit goes through the stream, but on its own
-            // must never trigger another checkpoint and a new prune forever.
-            if let Some(primary) = self.native_primary.as_ref() {
-                let base = native.read(tip.manifest.checkpoint).await?;
-                if primary
-                    .last_application_write()
-                    .await
-                    .is_some_and(|last| last <= base.receipt().map_or(0, |r| r.revision))
-                {
-                    return Ok(tip.receipt());
-                }
-            }
-        }
-        self.backup_full(archive).await
-    }
-
     pub(crate) async fn prune_scheduled_backups(&self, archive: &Database) -> Result<()> {
         let primary = self
             .native_primary

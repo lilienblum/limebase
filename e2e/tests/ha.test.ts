@@ -342,6 +342,27 @@ test("a warm exporter rejects a damaged owner or predecessor before publishing",
   }
 }, 90_000);
 
+test("restart schedules a full backup for an idle database with pending changes", async () => {
+  await using lab = await raftFixture(1);
+  await lab.boot();
+  await lab.sql(1, table);
+  await lab.sql(1, "INSERT INTO jobs VALUES(1,'pending')");
+  await lab.point();
+  const tail = markers(lab).at(-1)!;
+  assert(tail.sequence > tail.checkpoint);
+  await lab.kill(1);
+
+  // The new leader must discover pending work without a client opening the store.
+  await lab.boot(retentionFlags);
+  await until(() =>
+    markers(lab).some(
+      (m) => m.sequence > tail.sequence && m.sequence === m.checkpoint,
+    ),
+  );
+  await lab.restore();
+  assert.equal(await lab.count(lab.copy), 1);
+}, 120_000);
+
 test("retention expires old history and skips idle SQL and KV databases", async () => {
   await using lab = await raftFixture(1);
   await lab.boot(retentionFlags);

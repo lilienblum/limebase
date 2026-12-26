@@ -279,7 +279,7 @@ mod tests {
 
 #[cfg(test)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn automatic_pruning_stops_at_the_previous_base_and_does_not_feed_the_timer() -> Result<()> {
+async fn automatic_pruning_is_idempotent_and_stops_at_the_previous_base() -> Result<()> {
     use object_store::memory::InMemory;
     use std::sync::Arc;
     let dir = tempfile::tempdir()?;
@@ -309,7 +309,6 @@ async fn automatic_pruning_stops_at_the_previous_base_and_does_not_feed_the_time
     let remote = NativeArchive::new(&archive, db.native_source_id()?);
     let position = remote.tip().await?;
     for _ in 0..2 {
-        db.scheduled_checkpoint(&archive).await?;
         db.prune_scheduled_backups(&archive).await?;
         assert_eq!(remote.tip().await?, position);
         assert_eq!(db.latest_receipt().await?, Some(maintenance));
@@ -323,7 +322,7 @@ async fn automatic_pruning_stops_at_the_previous_base_and_does_not_feed_the_time
         Some(tail)
     );
     let next = insert().await?;
-    assert_eq!(db.scheduled_checkpoint(&archive).await?, Some(next));
+    assert_eq!(db.backup_full(&archive).await?, Some(next));
     assert_ne!(remote.tip().await?, position);
     Ok(())
 }

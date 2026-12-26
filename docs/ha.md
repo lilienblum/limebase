@@ -1,20 +1,18 @@
 # Raft and point-in-time recovery
 
-Limebase v1 requires new directories and an empty v1 archive location.
-Use the same build on all nodes. Each journal has a persistent role and identity.
-Use a unique cluster ID for every new group, including after a disaster.
-Never point a retained reader at a new group with a reused cluster ID.
+All databases share a Raft group. Each node stores a copy of every database.
+Run the same build on every host and start v1 with fresh directories. Use a
+unique cluster ID for each new group, including after disaster recovery.
 
-| Deployment   | Durable acknowledgement    | Backups       |
-| ------------ | -------------------------- | ------------- |
-| Standalone   | Local database             | Manual export |
-| One voter    | Local database and journal | Optional      |
-| Three voters | Two voters                 | Optional      |
-| Read replica | Forwards to elected leader | None locally  |
+| Deployment                                   | Durable write acknowledgement   | When a host fails                     |
+| -------------------------------------------- | ------------------------------- | ------------------------------------- |
+| Standalone (no voters or archive configured) | Local database                  | Restart with the same disk            |
+| One voter                                    | Local database and Raft journal | Restart the voter or restore a backup |
+| Three voters                                 | Two voters                      | The surviving pair can elect a leader |
 
-The three voters form **one election group** for all names. They each hold all
-databases. Either pair can elect a leader. A single survivor cannot accept
-writes. One voter is a separate deployment choice and has no failover.
+Add [read replicas](#non-voting-read-replicas) to either Raft deployment.
+The CLI uses a fixed voting set. The embedded Rust API also supports
+[live changes to voting membership](#changing-votes-in-embedded-rust).
 
 ## Try three voters on one machine
 
@@ -50,7 +48,7 @@ public traffic. Voters send protobuf over pooled HTTP/2 connections. A proxy
 must support HTTP/2 to the backend and large request bodies.
 
 Replace `--archive-dir ./shared-archive` with `--bucket --storage-prefix <parent>`
-on **every voter** and configure the same [object store](../README.md#quickstart).
+on **every voter** and configure the same [object store](../README.md#s3-compatible-storage).
 S3 backups use `<parent>/limebase/v1/`. Omit `--storage-prefix` for
 `limebase/v1/` at the bucket root. An existing v0 bucket is fine if the v1
 subtree is unused. Filesystem archives keep their original layout.
@@ -82,7 +80,7 @@ limebase --read-replica --dir ./reader-a --listen 127.0.0.1:8110 \
 ```
 
 For one voter with readers, configure its reachable origin explicitly
-**on first boot**. Give the pair a fresh, unique UUID.
+**on first boot**. Give the group a fresh UUID.
 
 ```sh
 GROUP="$(bun -e 'console.log(crypto.randomUUID())')"
@@ -161,7 +159,8 @@ Enable `replication-tls` for HTTPS. Guarded voters use
 
 Provision a fresh group with at least three trusted machines. Give each one
 a permanent one-based ID, a durable disk, the same ordered `Config.peers`
-and the same distinct Raft secret. Configure the archive on all of them.
+and a shared Raft secret distinct from the encryption key. If using backups,
+configure the same archive on every eligible machine.
 In this mode `Endpoints.voters` contains the whole eligible roster, including
 learners. Use `Endpoints.replicas` for independent read endpoints.
 
@@ -183,7 +182,7 @@ let one = membership.reload(three.revision, &[2]).await?;
 Use `initialize = true` only when first provisioning each member. On restart
 use `false`, the same original roster, original preference and original
 bootstrap votes. The journal restores the latest committed voting set. For
-guarded disks use `router_with_guard_and_membership(path, initialize, &routes, &[1])`.
+guarded disks use `router_with_guard_and_membership(path, initialize, &routes, &[1]).await?`.
 The CLI and ordinary `router()` retain fixed membership. An existing fixed
 group cannot opt in by changing flags or reopening its disks.
 
@@ -234,57 +233,25 @@ surviving pair online and plan recovery into a fresh cluster.
 
 ## Routing and failover
 
-Use any reachable voter for `/sql/shop` or `/kv/jobs`. It forwards leader
-requests to the leader. Configure the client or load balancer to use another
-live address when a host disappears. A dead endpoint cannot reroute a client.
-If the voter has no known leader or loses its quorum check before dispatch,
-it can wait up to two seconds for leadership to settle. Each voter allows
-128 such waiters. A new local leader must pass a fresh quorum check. A
-remote leader receives the original request in a single forwarding hop.
-The server never retries after forwarding or starting the handler. A full
-queue, prolonged election or second handoff can still yield HTTP 503.
-Gate each endpoint on its own status and allow transient failures during elections.
-The preferred voter gets an initial election opportunity and a leadership
-transfer after it returns, stays reachable and catches up. There can be a
-short interruption during either election. In-flight transactions, cursors
-and sessions may need to restart. An interrupted write can have committed.
-Check application state or use an idempotency key before retrying.
+Send regular SQL and KV requests to any live node. It forwards them to
+the elected leader. Configure your client or load balancer with multiple
+addresses so it can reach a survivor when a host goes down.
 
-The leader checks current quorum authority with Raft ReadIndex. Concurrent
-requests can share a check if they arrived before the leader issued it.
-Later requests need a new check. A change of term invalidates outstanding
-checks. A paused leader can miss an entire election, so the service never
-uses local heartbeat ticks as a lease for new leader reads.
+- **Consistent reads.** The leader checks its authority with Raft ReadIndex.
+  Concurrent requests can share a check. Without quorum, regular requests fail.
+- **Local reads.** Use `/sql/shop-replica` or `/kv/jobs-replica` when stale
+  reads are acceptable. A disconnected reader can serve its last installed view.
+- **Writes.** The leader executes SQL once and replicates the encrypted Turso
+  log, including generated values and receipts. It waits for a local flush
+  and durable quorum commitment. During a failure, the surviving pair sets
+  the replication latency.
+- **Elections.** A request can wait up to two seconds for leadership to settle.
+  The preferred voter can regain leadership after it catches up. Sessions,
+  transactions and cursors can break during either handoff. Limebase never
+  retries a forwarded write. If the response is lost, check application state
+  or an idempotency key before retrying.
 
-The leader executes SQL once and replicates the resulting encrypted Turso
-log bytes, including generated values and commit receipts. A SQL mount can
-admit up to 64 finite write requests. The writer groups up to 32 commits
-based on current and recent contention. A lone writer in a quiet database
-has no batching delay. The group can wait up to 3 ms to fill. During staging,
-transactions that already pinned their snapshots can take remaining slots
-as they become ready. The writer never waits for them under the write lock.
-
-In a stable term, the leader can start sending new entries while syncing
-its own Raft journal. Followers acknowledge entries after persisting them.
-Every successful write requires a local flush and a durable Raft majority.
-The next group on the same database still waits for publication. Each peer
-uses separate HTTP/2 connections for appends and control messages so a slow
-upload can leave room for heartbeats. Each connection allows up to four
-requests in flight. After sending an append with entries, the sender waits
-for the outstanding append requests to finish before sending more appends.
-A stalled disk or saturated link can still cause a timeout or an election.
-
-A preferred node near a second voter usually avoids
-waiting for the distant voter. The surviving pair determines latency during
-an outage. The leader request barrier and write replication can cost separate
-round trips.
-
-Use `/sql/shop-replica` or `/kv/jobs-replica` for read-only local access when
-staleness is acceptable. A follower opens its latest known committed view.
-It reuses the checkpoint file and appends missing log bytes within a generation.
-A new generation needs a fresh local copy. Opening a changed view still costs
-engine startup and replay. Local reads can lag during a partition. Leader
-requests fail without quorum.
+## Monitor the cluster
 
 ```sh
 curl -fsS -H "Authorization: Bearer $LIMEBASE_AUTH_TOKEN" \
@@ -294,35 +261,16 @@ limebase backup --url http://127.0.0.1:8102 --database shop
 limebase backup --url http://127.0.0.1:8102 --kv jobs
 ```
 
-The cluster status reports the local voter ID, last known leader, term,
-committed index and whether this node is the elected leader with a committed
-entry in its current term. Check write availability with a real leader request.
-On the leader, `voter_lag_entries` lists the committed entries each voter
-has yet to acknowledge, in voter ID order. `archive_lag_entries` counts
-committed entries the exporter has yet to process. These are journal entries,
-so a single transaction can span several and KV edits can be skipped until a
-full backup. Lag is null on followers. Archive lag is also null without an
-archive. `journal_bytes` is the combined local journal and WAL file length,
-or null if unavailable. Alert on sustained lag and low free disk space.
+The Raft status endpoint reports the local ID, role, term, known leader and
+committed index. A leader with a committed entry in its term reports `ready`.
+Use a regular request to check current quorum availability.
 
-`latency` reports lifetime counters by stage on this voter. For each stage,
-track deltas of `count`, `total_us`, `over_10ms` and `over_100ms` between
-samples. The thresholds include equality. `max_us` is the largest observed
-duration since startup. `read_index` covers quorum barriers, `native_sync`
-covers grouped Turso flushes, `replication` covers submitting a group and
-waiting for commitment, and `journal_sync` times local journal commits.
-Stages can overlap and count different operations. Measure request percentiles
-at the client.
-
-The `routing` counters track requests waiting for leadership (`election_waits`),
-remote leader selections after a wait (`election_redirects`), and local
-dispatch errors returned as 503 (`unavailable`). If a timestamp lookup
-fails after a successful write, `timestamp_errors` increases and the client
-keeps its commit revision. The optional `x-limebase-commit-micros` header
-may be absent. Do not repeat a write to obtain the timestamp.
-
-Database status includes the local and archived revision and timestamp.
-A null archive position means no confirmed position could be read.
+On the leader, `voter_lag_entries` reports lag in voter ID order.
+`archive_lag_entries` counts journal entries the exporter has yet to process.
+A single transaction can span several entries. KV can show zero archive lag
+between full backups even when the latest writes are absent from the archive.
+Check `archived_revision` and `archived_micros` for the actual recovery point.
+Monitor `journal_bytes` and free space on every member.
 
 ## Claiming workflow jobs
 
@@ -374,9 +322,9 @@ Rust applications can enable the `ha` feature, use
 `limebase::ha::Config::router` inside a Tokio runtime and call
 `Database::latest_recovery_time` and `Database::restore_at` on a SQL archive
 handle. The latter takes a fresh database directory and Unix microseconds.
-Set `Config::peer_secret` to `None` for a single voter. Three voters require
-`Some(secret)` with the same 32 random bytes on all three nodes. Generate
-this secret separately from the database key.
+Use `Config::peer_secret = None` only with a single configured machine.
+A roster with multiple machines requires the same independent 32-byte
+secret on all members, even when only one has a vote.
 
 ## How voters checkpoint
 
@@ -402,59 +350,26 @@ private view of the committed Raft journal. Repeated overwrites contribute
 only the final contents of each changed page. The voter journal still keeps
 the native MVCC log for replication. Only recovery points go to the bucket.
 
-The exporter compresses groups of up to 32 changed 4 KiB pages using the
-preceding page contents as a Zstandard dictionary. It carries the last two
-dictionary pages across frame boundaries so a row moved by a page split can
-still compress. It encrypts the frames and signs a compact confirmation.
-Payloads up to 256 KiB fit inside the confirmation. Larger payloads use separate parts of up to 4 MiB plus range
-authentication tags. A fresh full image starts an independent chain.
+The exporter compresses changed pages against the preceding contents,
+encrypts them and signs a confirmation. Small changes fit in the confirmation.
+Larger payloads use separate parts of up to 4 MiB. After uploading a batch
+that includes SQL interval changes, the exporter checks quorum again before
+marking that batch as archived.
 
-When a leader has the previous SQL image and position from the same term,
-a small interval normally takes two GETs and a conditional PUT. It verifies
-the remote owner and signed predecessor before publishing. After uploading
-a batch of intervals the exporter confirms leadership with one Raft ReadIndex
-before advancing the journal trim watermark or completing a manual backup.
-This shares one quorum round trip across the batch on three voters. Normal
-writes do not wait for it. A restart, election, failed batch or cache miss
-requires fresh discovery. Reads for recovery always use the archive.
+**Compaction** combines closed runs of 64 SQL confirmations. The exporter
+verifies the bundle against its signed successor before deleting the loose
+copies. Every confirmed interval stays recoverable. This runs even when
+history pruning is off. Grant delete permission within the archive prefix.
+Custom endpoints that support bulk deletes can set
+`LIMEBASE_STORAGE_DISABLE_BULK_DELETE=false`. In versioned buckets, expire
+only noncurrent versions. Deleting live objects by age can break recovery.
 
-The leader compacts closed runs of 64 SQL confirmations in the background.
-It waits for the next confirmed point, verifies the exact original chain,
-publishes one immutable bundle, and reads it back before removing the loose
-copies. Recovery can still select **every** confirmed interval in the bundle.
-A run spanning independent full backups stays loose. The latest point always
-has a loose copy. Large external parts stay in place. An interruption can
-leave both copies in storage until cleanup resumes.
-
-Compaction is automatic even when history pruning is off. It reduces stored
-object count and the GETs needed for long restores. Each bundle costs an
-extra PUT. To avoid downloading recently uploaded objects, each node stages
-up to 1,024 sealed confirmations within a shared 4 MiB budget. A single
-record must fit within one sixty-fifth of that budget so a full run and its
-successor can fit together.
-The compactor fetches missing entries from storage and verifies the stored
-bundle against its signed successor before deleting the originals.
-
-AWS S3 uses one DeleteObjects request per bundle. Custom endpoints default
-to individual deletes for compatibility. On a service with DeleteObjects
-support, set `LIMEBASE_STORAGE_DISABLE_BULK_DELETE=false` in the server
-environment or call `.with_disable_bulk_delete(false)` on the Rust S3 builder.
-Grant the exporter permission to delete objects in its own prefix. An archive
-that denies deletions can accumulate duplicate copies. For versioned buckets,
-configure lifecycle expiration of **noncurrent** versions if desired. Expiring
-live objects by age can break the chain. A single corrupt bundle can prevent
-access to any point that needs it. Each bundle belongs to one generation.
-
-Recovery verifies the signed chain, applies the page changes and checks
-the resulting database, native cursor and receipt before installation.
-Missing or corrupt objects can prevent recovery until a later independent
-full image. The one-second wakeup is a scheduling target. Outages, backlog,
-large checkpoints and upload time can all widen the gap between points.
-
-SQL schedules a fresh full image after 24 hours of pending changes by
-default. KV only takes full images, hourly by default or on manual request.
-`--full-backup-interval` overrides **both** defaults in seconds. Idle stores
-skip uploads. Leadership changes restart the timer.
+**Full backups** start an independent recovery chain. Changed SQL databases
+default to a daily full image. KV uses hourly full images with no intermediate
+points. `--full-backup-interval` overrides both defaults in seconds. After an
+election or restart, the leader scans committed records and starts a fresh
+timer for each store with pending changes. An idle, fully backed-up store
+skips the upload. Repeated leadership changes can postpone full backups.
 
 ## Operating limits
 
@@ -464,23 +379,13 @@ skip uploads. Leadership changes restart the timer.
   history keeps growing. The window depends on the timing of full images
   and has no guaranteed length in days. Restore time grows with the number
   and volume of changes since the selected full image.
-- **Large databases.** At about 16 MiB of native log, the current voter
-  implementation tries to checkpoint. A busy checkpoint can defer this.
-  A broad rewrite can still send nearly the entire database through Raft.
-  The triggering group can be acknowledged first. Further operations on that
-  database can wait during checkpointing and transfer. Folding pages into
-  the journal adds disk I/O and can delay the Raft worker. The interval worker
-  replays the current native log on a private base. It uses sparse scratch
-  files to track changed pages. A new base or a cold cache can require a full
-  local scan. The worker keeps up to 16 recent SQL views for two minutes of
-  inactivity. After eviction or failover, it verifies the previous point
-  against the journal or rebuilds from the archive. Budget for temporary
-  disk copies, local I/O, decompression and network bandwidth.
-- **Large writes.** A transaction larger than 4 MiB travels in multiple Raft
-  entries. Only the final entry publishes the group. Turso still exports a
-  whole verified transaction in memory before splitting it. Budget for this
-  buffer, network transfer and checkpoint I/O. Prefer bounded transactions
-  for bulk work. A timeout can leave the client uncertain about the outcome.
+- **Large databases.** A checkpoint can delay requests to that database.
+  A broad rewrite can send most pages through Raft. A cold exporter may
+  need to scan a full local image. Allow temporary disk space and I/O for
+  checkpoints, backup staging and restore.
+- **Large writes.** Raft splits a large transaction into entries of up to
+  4 MiB of payload. Turso still buffers a complete transaction during export.
+  Use bounded transactions for bulk work.
 - **Disk and archive health.** The journal uses SQLite with full synchronous
   durability. Database and log payloads use Turso encryption. Metadata such
   as database names, revisions and timestamps is visible on disk. Protect the
@@ -495,56 +400,3 @@ skip uploads. Leadership changes restart the timer.
   Fence a lost cluster before disaster recovery. A complete
   quorum loss may require restoring standalone copies from the archive and
   rebuilding a fresh cluster through application-level import.
-- **Testing.** Install the test dependencies with `bun install --cwd e2e --frozen-lockfile`.
-  Run `bun test ./e2e/tests/ha.test.ts ./e2e/tests/ha-readers.test.ts` for integration tests.
-  Run `mise run e2e scale` for 3 voters and 97 independent readers on one host.
-  After `cargo build --release --locked -p limebase-server`, run
-  `bun e2e/manual/ha.ts` on Linux for process failures, minority isolation,
-  checkpoint folding, bundle recovery and retention. Run `bun e2e/bench/ha.ts`
-  for serial latency or add `--concurrent --rtt-ms 12` for a three-voter
-  write benchmark that also verifies failover. Add `--baseline /path/to/limebase`
-  to compare builds and `--with-archive` to measure the same candidate with a
-  filesystem archive. That run restores the post-failover write as well.
-  Add `--guarded` to enable voter guards on the candidate. The baseline
-  always runs without guards. Stage counters include setup and warmup.
-  The GitHub benchmark job on pull requests also checks disk replacement
-  and a stalled leader, then runs with and without a local archive at
-  12 ms of added round-trip latency. This uses three processes on one host.
-  On Linux, `--disk-io` also samples the kernel's `write_bytes` counters
-  for all three voter processes during the measured writes. This includes
-  local checkpoint activity. It excludes S3 traffic and device-level
-  write amplification.
-
-## Measuring backup costs
-
-For a repeatable comparison, build the release server and set
-`LITESTREAM_BIN` to a Litestream 0.5.21 executable. These commands use
-Docker, Bun and a disposable RustFS bucket.
-
-```sh
-cargo build --release --locked -p limebase-server
-bun e2e/bench/interval-day.ts --batches 1152
-bun e2e/bench/interval-day.ts --hot --batches 1152
-bun e2e/bench/interval-day.ts --hot --hot-updates 16 --batches 144
-bun e2e/bench/interval-day.ts --hot --hot-updates 16 --batches 144 --atomic
-```
-
-The first workload mixes inserts, updates and deletes. The others overwrite
-one row once or sixteen times per batch. Each run skips idle time and flushes
-both engines at the same batch boundaries. Background timers can create
-additional points. This measures an accelerated schedule on one node.
-It does not measure a whole day of retention, remote latency or Raft throughput.
-
-The last two runs execute the same updates. By default each update commits
-independently. With `--atomic`, both engines execute all sixteen in a single
-transaction. The output reports SQL writes and commits separately. The latency
-percentiles measure one transaction, including all of its statements. Only
-group application updates when they can succeed or roll back together. A
-backup interval alone never changes their transaction boundaries.
-
-Compare live bytes and objects against cumulative PUT bytes, response bytes
-and request counts in the `archive` event. Bundling saves objects but uploads
-data again. A tiny overwrite still carries signed metadata and MVCC receipts.
-For a workload dominated by such writes, the archive can cost more than
-Litestream. Check for the final `verified` event after latest restores on
-both engines and three historical restores on Limebase.

@@ -852,31 +852,6 @@ async fn cancelled_packed_publication_keeps_the_old_tip_and_retry_can_win() -> R
     Ok(())
 }
 
-#[tokio::test]
-async fn scheduled_checkpoint_reconciles_existing_stream_after_restart() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    let db = Database::new(Arc::new(InMemory::new()), "scheduled".into(), KEY);
-    let path = root.path().join("writer");
-    let source = Database::open(&path, KEY).await?;
-    let archive = NativeArchive::new(&db, source.native_source_id()?);
-    source.backup(&db).await?;
-    assert_eq!(source.scheduled_checkpoint(&db).await?, None);
-    assert_eq!(archive.tip().await?.unwrap().manifest.sequence, 1);
-    let last = source
-        .execute("CREATE TABLE jobs(id INTEGER PRIMARY KEY)", ())
-        .await?;
-    source.backup(&db).await?;
-    assert!(archive.tip().await?.unwrap().manifest.after.is_some());
-    drop(source);
-    let reopened = Database::open(&path, KEY).await?;
-    assert_eq!(reopened.scheduled_checkpoint(&db).await?, Some(last));
-    let full = archive.tip().await?.unwrap();
-    assert!(full.manifest.after.is_none());
-    assert_eq!(reopened.scheduled_checkpoint(&db).await?, Some(last));
-    assert_eq!(archive.tip().await?.unwrap().tag, full.tag);
-    Ok(())
-}
-
 #[cfg(feature = "ha")]
 #[tokio::test]
 async fn bundles_survive_interrupted_collection_and_respect_floor_and_pins() -> Result<()> {

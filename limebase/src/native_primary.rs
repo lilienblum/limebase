@@ -39,8 +39,6 @@ struct State {
     copy_pressure: Option<tokio::sync::watch::Receiver<()>>,
     #[cfg(feature = "cluster")]
     checkpoint_retries: u32,
-    #[cfg(all(test, feature = "cluster"))]
-    last_application_write: Option<u64>,
     head: Option<Receipt>,
     available: bool,
 }
@@ -435,8 +433,6 @@ impl Database {
                 copy_pressure: None,
                 #[cfg(feature = "cluster")]
                 checkpoint_retries: 0,
-                #[cfg(all(test, feature = "cluster"))]
-                last_application_write: None,
                 head,
                 available: true,
             }),
@@ -581,12 +577,6 @@ impl NativePrimary {
             return Err(unavailable());
         }
         Ok(state.head)
-    }
-
-    #[cfg(all(test, feature = "cluster"))]
-    /// Reopening a writer and pruning receipts do not start a new backup interval.
-    pub(crate) async fn last_application_write(&self) -> Option<u64> {
-        self.state.read().await.last_application_write
     }
 
     pub(super) async fn receipt_at(&self, revision: u64) -> Result<Option<Receipt>> {
@@ -857,10 +847,6 @@ impl NativePrimary {
             return;
         }
         if let Some((request, receipt)) = pending.last() {
-            #[cfg(all(test, feature = "cluster"))]
-            {
-                state.last_application_write = Some(receipt.revision);
-            }
             state.head = Some(*receipt);
             request
                 .db
