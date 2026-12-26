@@ -9,7 +9,8 @@ use turso::core::{CipherMode, EncryptionContext, EncryptionKey};
 
 pub(crate) const PAGE: usize = 4096;
 pub(crate) const GROUP: usize = 32;
-const MAGIC: &[u8; 8] = b"LBPOINT3";
+const MAGIC: &[u8; 8] = b"LBPOINT4";
+const UNFILTERED: &[u8; 8] = b"LBPOINT3";
 const FRAME_MAX: usize = GROUP * (PAGE + 4) + 2048;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -27,10 +28,56 @@ fn keep_overlap(dict: &mut Vec<u8>) {
     dict.drain(..drop_len);
 }
 
+// Turso writes each receipt ID as 32 upper-case hex digits. Swap that
+// alphabet with 16 raw bytes followed by 16 zeroes before compression.
+// These sets are disjoint. Swapping BOTH ways and always skipping the
+// full slot makes the operation its own inverse even for user blobs and
+// nested lookalikes. Neither the page size nor the database format changes.
+fn filter_receipts(mut page: &mut [u8]) {
+    const KEY: &[u8] = b"commit_receipt:";
+    while let Some(i) = page.iter().position(|&b| b == b':') {
+        let (prefix, rest) = page.split_at_mut(i + 1);
+        page = rest;
+        if !prefix.ends_with(KEY) {
+            continue;
+        }
+        let Some((id, rest)) = page.split_at_mut_checked(32) else {
+            break;
+        };
+        page = rest;
+        let mut tmp = [0u8; 16];
+        if id[16..] == [0; 16] {
+            tmp.copy_from_slice(&id[..16]);
+            hex::encode_to_slice(tmp, &mut *id).expect("fixed receipt size");
+            id.make_ascii_uppercase();
+        } else if id.iter().all(|b| matches!(b,b'0'..=b'9'|b'A'..=b'F')) {
+            hex::decode_to_slice(&*id, &mut tmp).expect("checked receipt digits");
+            id[..16].copy_from_slice(&tmp);
+            id[16..].fill(0);
+        }
+    }
+}
+
 // Most small objects are a single signed confirmation. Avoid representing
 // every hash and every byte of the cursor as an array of decimal numbers.
 // Full images and non-voter manifests keep their existing encoding.
 const POINT: &[u8; 4] = b"LBP3";
+// In LBP3 the parent tag and payload digest follow the seven varints
+// and the two UUIDs. Never rewrite JSON or an unknown interval version.
+pub(super) fn parent_and_digest(body: &mut [u8]) -> Result<Option<&mut [u8]>> {
+    let Some(mut rest) = body.strip_prefix(POINT) else {
+        return Ok(None);
+    };
+    for _ in 0..7 {
+        decode_varint(&mut rest)?;
+    }
+    let start = body.len() - rest.len() + 32;
+    Ok(Some(
+        body.get_mut(start..start + 64)
+            .context("truncated interval hashes")?,
+    ))
+}
+
 pub(super) fn serialize(m: &Manifest) -> Result<Vec<u8>> {
     let (Some(p), Some(d), Some(receipt)) = (&m.point, m.delta(), m.receipt) else {
         return Ok(serde_json::to_vec(m)?);
@@ -277,16 +324,18 @@ pub(crate) mod encode {
             }
             let mut h = Sha256::new();
             for i in g * GROUP..count.min((g + 1) * GROUP) {
-                let data = ctx.decrypt_page(&new.page(i)?, i + 1)?;
+                let mut data = ctx.decrypt_page(&new.page(i)?, i + 1)?;
                 h.update(&data);
                 if i < prior {
-                    let before = ctx.decrypt_page(&old.page(i)?, i + 1)?;
+                    let mut before = ctx.decrypt_page(&old.page(i)?, i + 1)?;
                     if before == data {
                         continue;
                     }
+                    filter_receipts(&mut before);
                     frame.dict.extend_from_slice(&before);
                 }
                 frame.ids.push(i as u32);
+                filter_receipts(&mut data);
                 frame.data.extend_from_slice(&data);
                 if frame.ids.len() == GROUP {
                     frame.flush(&mut out, &secret)?;
@@ -323,7 +372,8 @@ fn apply_stream(
     let secret = interval_key(key)?;
     let mut word = [0; 8];
     input.read_exact(&mut word)?;
-    ensure!(&word == MAGIC, "unknown interval format");
+    let filtered = &word == MAGIC;
+    ensure!(filtered || &word == UNFILTERED, "unknown interval format");
     let mut left = size.checked_sub(8).context("short interval payload")?;
     let mut next = 0;
     let mut growth = prior;
@@ -344,7 +394,7 @@ fn apply_stream(
         let frame = secret
             .open_in_place(
                 aead::Nonce::assume_unique_for_key(header[4..].try_into()?),
-                aead::Aad::from(MAGIC),
+                aead::Aad::from(&word),
                 &mut buf,
             )
             .map_err(|_| anyhow::anyhow!("interval authentication failed"))?;
@@ -360,7 +410,11 @@ fn apply_stream(
             let i = usize::try_from(decode_varint(&mut payload)?)?;
             ensure!(i >= next && i < count, "invalid interval page order");
             if i < prior {
-                dict.extend(read_page(image, i, &ctx)?);
+                let mut before = read_page(image, i, &ctx)?;
+                if filtered {
+                    filter_receipts(&mut before);
+                }
+                dict.extend(before);
             } else {
                 ensure!(i == growth, "missing new interval page");
                 growth += 1;
@@ -369,9 +423,12 @@ fn apply_stream(
             next = i + 1;
         }
         let mut decoder = zstd::bulk::Decompressor::with_dictionary(&dict)?;
-        let data = decoder.decompress(payload, k * PAGE)?;
+        let mut data = decoder.decompress(payload, k * PAGE)?;
         ensure!(data.len() == k * PAGE, "incomplete interval pages");
-        for (i, plain) in ids.into_iter().zip(data.as_chunks::<PAGE>().0) {
+        for (i, plain) in ids.into_iter().zip(data.as_chunks_mut::<PAGE>().0) {
+            if filtered {
+                filter_receipts(plain);
+            }
             image.seek(SeekFrom::Start(i as u64 * PAGE as u64))?;
             image.write_all(&ctx.encrypt_page(plain, i + 1)?)?;
         }
@@ -444,6 +501,40 @@ mod tests {
     use crate::ha::projection::Image;
     use std::sync::Arc;
     const KEY: [u8; 32] = [42; 32];
+
+    #[test]
+    fn receipt_filter_is_an_involution_even_on_user_data() {
+        let prefix = b"commit_receipt:";
+        let id = b"000102030405060708090A0B0C0D0E0F";
+        let mut sample = [prefix.as_slice(), id].concat();
+        filter_receipts(&mut sample);
+        assert_eq!(
+            &sample[prefix.len()..],
+            &[(0..16).collect::<Vec<u8>>(), vec![0; 16]].concat()
+        );
+        let mut blob = Vec::new();
+        for slot in [
+            id.to_vec(),
+            id.to_ascii_lowercase(),
+            vec![0; 32],
+            (0..32).collect(),
+            [prefix.as_slice(), b":", &[0; 16]].concat(),
+            [prefix.as_slice(), b":", &[1; 16]].concat(),
+        ] {
+            blob.extend_from_slice(prefix);
+            blob.extend(slot);
+        }
+        blob.extend((0..=255).rev());
+        for split in 0..=blob.len() {
+            let mut page = blob.clone();
+            let (a, b) = page.split_at_mut(split);
+            for piece in [a, b] {
+                filter_receipts(piece);
+                filter_receipts(piece);
+            }
+            assert_eq!(page, blob);
+        }
+    }
 
     fn fixture(count: usize, edit: Option<usize>) -> Result<Arc<TempDir>> {
         let dir = Arc::new(tempfile::tempdir()?);

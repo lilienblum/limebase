@@ -120,6 +120,7 @@ export async function workspace(
     try {
       const origin = await ready.promise;
       return {
+        pid: child.pid,
         origin,
         url: `${origin}/sql/${testDatabase}`,
         stop,

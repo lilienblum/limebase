@@ -1,19 +1,490 @@
 import { test } from "bun:test";
-import { binary, buildTestServer, repo } from "../helpers/fixtures";
+import assert from "node:assert/strict";
+import {
+  readFileSync,
+  readdirSync,
+  writeFileSync,
+  renameSync,
+  mkdirSync,
+} from "node:fs";
+import { join } from "node:path";
+import { buildTestServer } from "../helpers/fixtures";
 import { withRustFS } from "../helpers/rustfs-container";
+import { backupPath, raftFixture, until } from "../helpers/ha";
+import {
+  archiveRoot,
+  flipped,
+  key,
+  markers,
+  outage,
+  retentionFlags,
+} from "../helpers/ha-archive";
 
 buildTestServer();
+const table = "CREATE TABLE jobs (id INTEGER PRIMARY KEY, data TEXT)";
 
-test("Raft failover, concurrent SQL recovery and idle retention", async () => {
-  await Bun.$`python3 scripts/test-ha.py`
-    .env({ ...Bun.env, LIMEBASE_BIN: binary })
-    .cwd(repo);
-}, 240_000);
+test("a guarded follower recovers without a backup and can form a new majority", async () => {
+  await using lab = await raftFixture(3, { noArchive: true, guarded: true });
+  await lab.boot();
+  await lab.sql(1, table);
+  await lab.kill(3);
+  const volume = join(lab.root, "3");
+  const guard = join(lab.root, "guard-3", "vote");
+  renameSync(volume, join(lab.root, "lost"));
+  const vote = readFileSync(guard);
+  writeFileSync(guard, vote.subarray(0, 17));
+  await assert.rejects(lab.start(3), /incomplete voter guard/);
+  await assert.rejects(lab.start(3, ["--init-voter-guard"]), /fresh guard/);
+  writeFileSync(guard, vote);
+  writeFileSync(join(volume, "identity"), "partial");
+  await assert.rejects(lab.start(3), /partial voter disk/);
+  renameSync(volume, join(lab.root, "partial"));
+  mkdirSync(join(volume, "working", ".repair-aborted"), { recursive: true });
+  await lab.sql(1, "INSERT INTO jobs VALUES(1,'saved')");
+  await lab.request(1, "/kv/jobs/work", "saved", "PUT", 204);
+  const times = (await lab.status(1)).latency;
+  assert(times && times.journal_sync.count > 0 && times.replication.count > 0);
+  await lab.start(3);
+  await lab.preferred();
+  await lab.kill(1);
+  const live = await lab.leader([2, 3]);
+  await lab.sql(live, "INSERT INTO jobs VALUES(2,'new')");
+  const result = await lab.sql(live, "SELECT data FROM jobs ORDER BY id");
+  assert.deepEqual(result.rows, [["saved"], ["new"]]);
+  assert.equal(
+    await (await lab.request(live, "/kv/jobs/work")).text(),
+    "saved",
+  );
+}, 60_000);
 
-test("Raft SQL recovery and full-only KV backups on RustFS", async () => {
-  await withRustFS(async (env) => {
-    await Bun.$`python3 scripts/test-ha.py --rustfs`
-      .env({ ...env, LIMEBASE_BIN: binary })
-      .cwd(repo);
+async function failover(voters: 1 | 3, rustfs?: NodeJS.ProcessEnv) {
+  await using lab = await raftFixture(voters, { rustfs });
+  await lab.boot();
+  const peer = voters;
+  assert("max_bytes" in (await lab.read<object>(1, "/v1/statement-cache")));
+  await lab.request(peer, "/cluster/v1/raft/step", "", "POST", 401);
+  await lab.sql(peer, table);
+  const { stamp } = await lab.sql(
+    peer,
+    "INSERT INTO jobs VALUES(1,hex(randomblob(20)))",
+  );
+  assert(stamp > 0);
+  const point = await lab.point(peer, stamp);
+  await lab.sql(peer, "DELETE FROM jobs");
+  await lab.flush(peer);
+  assert.equal(await lab.count(peer), 0);
+  const kv = "/kv/jobs/work";
+  const revision = async () =>
+    (
+      await lab.read<{ archived_revision: number }>(
+        1,
+        "/cluster/v1/kv/jobs/diagnostics",
+      )
+    ).archived_revision;
+  await lab.request(peer, kv, "scheduled", "PUT", 204);
+  await lab.request(peer, "/cluster/v1/kv/jobs/backup", "");
+  await lab.request(peer, "/kv/jobs-replica/work", "forbidden", "PUT", 405);
+  const before = await revision();
+  await lab.request(peer, kv, "running", "PUT", 204);
+  await until(async () => {
+    const status = await lab.status(1);
+    return (
+      status.archive_lag_entries === 0 &&
+      status.journal_bytes > 0 &&
+      status.voter_lag_entries?.length === voters &&
+      status.voter_lag_entries.every((n) => n === 0)
+    );
   });
-}, 240_000);
+  if (voters === 3) {
+    const follower = await lab.status(2);
+    assert.equal(follower.voter_lag_entries, null);
+    assert.equal(follower.archive_lag_entries, null);
+    await until(
+      async () =>
+        (await (await lab.request(2, "/kv/jobs-replica/work")).text()) ===
+        "running",
+    );
+    await until(async () => (await lab.count(3, true)) === 0);
+    assert.equal(await revision(), before);
+    await lab.kill(1);
+    const live = await lab.leader();
+    assert([2, 3].includes(live));
+    await lab.sql(live, "INSERT INTO jobs VALUES(2,'after failover')");
+    assert.equal(await (await lab.request(live, kv)).text(), "running");
+    await lab.request(live, kv, "done", "PUT", 204);
+    await lab.kill(5 - live);
+    await Bun.sleep(2000);
+    await lab.request(live, kv, "minority", "PUT", 503);
+    await lab.start(5 - live);
+    await lab.leader();
+    await lab.start(1);
+    await lab.preferred();
+    assert.equal(await (await lab.request(1, kv)).text(), "done");
+    assert.equal(await lab.count(1), 1);
+  } else {
+    await lab.kill(1);
+    await lab.boot();
+    assert.equal(await lab.count(1), 0);
+    assert.equal(await (await lab.request(1, kv)).text(), "running");
+  }
+  await lab.flush();
+  await lab.restore(point);
+  assert.deepEqual((await lab.sql(lab.copy, "SELECT id FROM jobs")).rows, [
+    ["1"],
+  ]);
+  await lab.kill(lab.copy);
+  for (const target of ["1", "9999999999999999"])
+    await lab.recover(target, false, /./);
+  await lab.restore(undefined, true);
+  assert.equal(await (await lab.request(lab.copy, kv)).text(), "scheduled");
+}
+
+test(
+  "one voter restarts with local writes and restores only confirmed history",
+  () => failover(1),
+  120_000,
+);
+test(
+  "three voters fail over, fence the minority and hand back to the preferred voter",
+  () => failover(3),
+  180_000,
+);
+test(
+  "Raft SQL recovery and full-only KV backups on RustFS",
+  () => withRustFS((env) => failover(3, env)),
+  240_000,
+);
+
+test("the new primary reconciles a workflow claim and fences a late worker", async () => {
+  await using lab = await raftFixture(3);
+  await lab.boot();
+  await lab.sql(
+    1,
+    "CREATE TABLE jobs(id INTEGER PRIMARY KEY, token TEXT, expires INTEGER, done INTEGER)",
+  );
+  await lab.sql(
+    1,
+    "INSERT INTO jobs VALUES(1,NULL,0,0),(2,NULL,0,0),(3,NULL,0,0)",
+  );
+  // Deterministic lease times, independent of the election clock. One
+  // dispatcher claims two jobs and hands them to separate workers.
+  const claim = (token: string, now: number) =>
+    `UPDATE jobs SET token='${token}',expires=${now + 10}
+      WHERE id IN (SELECT id FROM jobs WHERE done=0 AND expires<=${now} ORDER BY id LIMIT 2)
+      RETURNING id`;
+  const owned = async (id: number, token: string) =>
+    (
+      await lab.sql(
+        id,
+        `SELECT id FROM jobs WHERE token='${token}' AND done=0 ORDER BY id`,
+      )
+    ).rows;
+  const finish = async (id: number, job: number, token: string) =>
+    (
+      await lab.sql(
+        id,
+        `UPDATE jobs SET done=1 WHERE id=${job} AND token='${token}' AND done=0 RETURNING id`,
+      )
+    ).rows;
+  // Discard the claim result. Reconcile by token after losing the leader.
+  await lab.sql(1, claim("first", 1));
+  await lab.kill(1);
+  const live = await lab.leader();
+  assert.deepEqual(await owned(live, "first"), [["1"], ["2"]]);
+  const before = await lab.point(live);
+  assert.deepEqual(await finish(live, 1, "first"), [["1"]]);
+  const next = await lab.sql(live, claim("next", 11));
+  assert.deepEqual(next.rows.sort(), [["2"], ["3"]]);
+  assert.deepEqual(await finish(live, 2, "first"), []);
+  assert.deepEqual(await finish(live, 2, "next"), [["2"]]);
+  assert.deepEqual(await finish(live, 2, "next"), []);
+  const after = await lab.point(live);
+  await lab.restore(before);
+  assert.deepEqual(await owned(lab.copy, "first"), [["1"], ["2"]]);
+  await lab.kill(lab.copy);
+  await lab.restore(after);
+  assert.deepEqual(await owned(lab.copy, "first"), []);
+  assert.deepEqual(await owned(lab.copy, "next"), [["3"]]);
+  assert.deepEqual(
+    (await lab.sql(lab.copy, "SELECT id FROM jobs WHERE done=1 ORDER BY id"))
+      .rows,
+    [["1"], ["2"]],
+  );
+}, 120_000);
+
+test("concurrent commits recover exactly the rows in the preceding interval", async () => {
+  await using lab = await raftFixture(3);
+  await lab.boot();
+  await lab.sql(2, table);
+  await lab.flush();
+  const stamps: number[] = [];
+  await Promise.all(
+    Array.from({ length: 6 }, async (_, lane) => {
+      for (let i = lane; i < 36; i += 6) {
+        const { stamp } = await lab.sql(
+          1 + (i % 3),
+          "INSERT INTO jobs VALUES(" + i + ",'value')",
+        );
+        assert(stamp > 0);
+        stamps[i] = stamp;
+      }
+    }),
+  );
+  await lab.flush(2);
+  const points = markers(lab).map((m) => m.point.micros);
+  const times = [...new Set(stamps)].sort((a, b) => a - b);
+  for (
+    let i = 0;
+    i < times.length;
+    i += Math.max(1, Math.floor(times.length / 4))
+  ) {
+    const target = times[i];
+    const point = points.findLast((t) => t <= target);
+    assert(point);
+    const expected = stamps.flatMap((t, j) =>
+      t <= point ? [[String(j)]] : [],
+    );
+    await lab.restore(target);
+    assert.deepEqual(
+      (await lab.sql(lab.copy, "SELECT id FROM jobs ORDER BY id")).rows,
+      expected,
+    );
+    await lab.kill(lab.copy);
+  }
+}, 120_000);
+
+test("coalesced intervals round down and reject corrupt inline data and headers", async () => {
+  await using lab = await raftFixture(1);
+  await lab.boot();
+  await lab.sql(1, table);
+  await lab.sql(1, table, false, "other");
+  await lab.flush();
+  let middle = 0,
+    last = 0;
+  await outage(lab, async () => {
+    for (let i = 0; i < 50; i++) {
+      const sql = "INSERT INTO jobs VALUES(" + i + ",'test')";
+      last = (await lab.sql(1, sql)).stamp;
+      if (i === 24) middle = last;
+      await lab.sql(1, sql, false, "other");
+    }
+  });
+  await lab.flush();
+  const history = markers(lab);
+  assert(history.every((m) => m.after == null));
+  const end = history.at(-1)!;
+  assert.equal(end.point.micros, last);
+  assert(end.point.delta && end.size < 16384);
+  const root = archiveRoot(lab);
+  assert(
+    !readdirSync(join(root, "data")).some((n) =>
+      n.startsWith(key(end.sequence) + "-"),
+    ),
+  );
+  for (const [target, count] of [
+    [middle, 0],
+    [last, 50],
+  ]) {
+    await lab.restore(target);
+    assert.equal(await lab.count(lab.copy), count);
+    await lab.kill(lab.copy);
+  }
+  const other = await lab.diagnostics(1, "other");
+  assert.equal(other.archived_revision, other.applied_revision);
+  const file = join(root, "through", key(end.sequence));
+  const body = readFileSync(file);
+  assert.equal(body.toString("ascii", 34, 38), "LBP3");
+  assert(body.readUInt16LE() < 384);
+  writeFileSync(file, flipped(body));
+  const { stamp } = await lab.sql(1, "DELETE FROM jobs");
+  await lab.flush();
+  await lab.recover(stamp, false, /digest/);
+  writeFileSync(file, flipped(body, 40));
+  await lab.recover(stamp - 1, false, /signature/);
+  writeFileSync(file, body);
+}, 120_000);
+
+test("a warm exporter rejects a damaged owner or predecessor before publishing", async () => {
+  await using lab = await raftFixture(1);
+  await lab.boot();
+  await lab.sql(1, table);
+  await lab.flush();
+  for (const id of [1, 2]) {
+    const latest = markers(lab).at(-1)!.sequence;
+    const file =
+      id === 1
+        ? join(lab.archive, "sql/shop/storage-owner")
+        : join(archiveRoot(lab), "through", key(latest));
+    const original = readFileSync(file);
+    writeFileSync(file, flipped(original, 4));
+    const { stamp } = await lab.sql(
+      1,
+      "INSERT INTO jobs VALUES(" + id + ",'job')",
+    );
+    const pending = lab.request(1, backupPath, "");
+    try {
+      assert.equal(
+        await Promise.race([
+          pending.then(() => true),
+          Bun.sleep(1300).then(() => false),
+        ]),
+        false,
+      );
+      assert.equal(markers(lab).at(-1)!.sequence, latest);
+    } finally {
+      writeFileSync(file, original);
+      await pending;
+    }
+    await lab.restore(stamp);
+    assert.equal(await lab.count(lab.copy), id);
+    await lab.kill(lab.copy);
+  }
+}, 90_000);
+
+test("retention expires old history and skips idle SQL and KV databases", async () => {
+  await using lab = await raftFixture(1);
+  await lab.boot(retentionFlags);
+  await lab.sql(1, table);
+  const images = () =>
+    lab.journal<[string, number]>(
+      "SELECT name,count(*) FROM log WHERE image=1 AND final=1 AND export=1 GROUP BY name ORDER BY name",
+    );
+  let first = 0;
+  for (let i = 0; i < 4; i++) {
+    const { stamp } = await lab.sql(
+      1,
+      "INSERT INTO jobs VALUES(" + i + ",'test')",
+    );
+    if (!i) first = stamp;
+    await lab.request(1, "/kv/jobs/first", String(i), "PUT", 204);
+    await until(() => {
+      const rows = images();
+      return rows.length === 2 && rows.every(([, count]) => count >= i + 2);
+    });
+    await Bun.sleep(700);
+  }
+  const before = images();
+  await Bun.sleep(3000);
+  assert.deepEqual(images(), before);
+  await lab.recover(first, false, /precedes retained history/);
+  await lab.restore(markers(lab).at(-1)!.point.micros);
+  assert.equal(await lab.count(lab.copy), 4);
+}, 120_000);
+
+test("warm backups bound reads and recheck leadership after storage acknowledges", async () => {
+  await withRustFS(async (env, endpoint) => {
+    let headerBytes = 0;
+    let measuring = false,
+      ambiguous = false,
+      stall = false;
+    let range: string | null = null;
+    const calls: string[] = [];
+    const both = Promise.withResolvers<void>();
+    const stored = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    let overlap = false,
+      active = 0;
+    const proxy = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      idleTimeout: 60,
+      async fetch(req) {
+        const u = new URL(req.url);
+        const marker = u.pathname.includes("/through/");
+        if (measuring) {
+          calls.push(
+            req.method +
+              " " +
+              (marker
+                ? "marker"
+                : u.pathname.endsWith("/storage-owner")
+                  ? "owner"
+                  : "other"),
+          );
+          if (req.method === "GET") {
+            if (marker) range = req.headers.get("range");
+            if (++active === 2) {
+              overlap = true;
+              both.resolve();
+            }
+            await Promise.race([both.promise, Bun.sleep(2000)]);
+            active--;
+          }
+        }
+        const body = req.body && (await req.arrayBuffer());
+        const response = await fetch(endpoint + u.pathname + u.search, {
+          method: req.method,
+          headers: req.headers,
+          body,
+          decompress: false,
+          redirect: "manual",
+        });
+        if (response.ok && marker && req.method === "PUT") {
+          if (!measuring && body)
+            headerBytes = 2 + new DataView(body).getUint16(0, true);
+          if (ambiguous) {
+            ambiguous = false;
+            await response.arrayBuffer();
+            return new Response(
+              "<Error><Code>PreconditionFailed</Code></Error>",
+              { status: 412 },
+            );
+          }
+          if (stall) {
+            stored.resolve();
+            await release.promise;
+          }
+        }
+        return response;
+      },
+    });
+    try {
+      await using lab = await raftFixture(3, {
+        rustfs: { ...env, LIMEBASE_STORAGE_ENDPOINT: proxy.url.origin },
+      });
+      await lab.boot();
+      await lab.sql(1, table);
+      await lab.flush();
+      await lab.sql(1, "CREATE INDEX jobs_idx ON jobs(id)");
+      await lab.flush();
+      measuring = true;
+      await lab.sql(1, "INSERT INTO jobs VALUES(1,'first')");
+      await lab.flush();
+      measuring = false;
+      assert.deepEqual(calls.slice(0, 2).sort(), ["GET marker", "GET owner"]);
+      assert.deepEqual(calls.slice(2), ["PUT marker"]);
+      assert(overlap && headerBytes > 2);
+      assert.equal(range, "bytes=0-" + (headerBytes - 1));
+      // The store succeeded, but the publisher sees a duplicate-create response.
+      ambiguous = true;
+      await lab.sql(1, "INSERT INTO jobs VALUES(2,'second')");
+      await lab.restore(await lab.point());
+      assert(!ambiguous);
+      assert.equal(await lab.count(lab.copy), 2);
+      await lab.kill(lab.copy);
+      stall = true;
+      await lab.sql(1, "INSERT INTO jobs VALUES(3,'third')");
+      const pending = lab.request(1, backupPath, "", "POST", 503);
+      try {
+        await Promise.race([
+          stored.promise,
+          Bun.sleep(15000).then(() => {
+            throw Error("No upload observed");
+          }),
+        ]);
+        await lab.pause(2, 3);
+        release.resolve();
+        await pending;
+      } finally {
+        release.resolve();
+        lab.resume(2, 3);
+      }
+      await lab.preferred();
+      await lab.restore(await lab.point());
+      assert.equal(await lab.count(lab.copy), 3);
+    } finally {
+      release.resolve();
+      await proxy.stop(true);
+    }
+  });
+}, 180_000);

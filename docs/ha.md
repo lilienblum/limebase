@@ -1,10 +1,12 @@
 # Raft and point-in-time recovery
 
-This is a v1 release candidate. Use new directories and an empty archive prefix.
+Limebase v1 requires new directories and an empty archive prefix.
 All members must run the same build. The default fixed-primary service and the
 Raft service have separate disk formats. This build uses voter format v2.
-It rejects earlier voter identities on disk and on peer connections. There is
-no rolling upgrade or in-place conversion from the previous candidate.
+It rejects pre-v2 voter identities on disk and on peer connections. There is
+no supported rolling upgrade or in-place conversion from earlier candidates.
+Earlier candidates also used voter format v2. The identity check alone cannot detect
+mixed builds.
 
 | Mode                    | Successful write                 | SQL backup                                           | KV backup                                       |
 | ----------------------- | -------------------------------- | ---------------------------------------------------- | ----------------------------------------------- |
@@ -27,7 +29,7 @@ umask 077
 export LIMEBASE_AUTH_TOKEN="$(openssl rand -base64 32)"
 export LIMEBASE_ENCRYPTION_KEY="$(openssl rand -base64 32)"
 export LIMEBASE_RAFT_TOKEN="$(openssl rand -base64 32)"
-export CLUSTER_ID="$(python3 -c 'import uuid; print(uuid.uuid4())')"
+export CLUSTER_ID="$(bun -e 'console.log(crypto.randomUUID())')"
 
 start_voter() {
   limebase --dir "./node-$1" --node-id "$1" --listen "127.0.0.1:810$1" \
@@ -64,15 +66,43 @@ limebase --pitr --dir ./solo --archive-dir ./solo-archive \
   --full-backup-interval 86400 --prune-backups
 ```
 
+## Automatic repair after one voter loses its disk
+
+For a fresh three-voter cluster, provision a small **separate durable volume**
+for each voter. Mount it before starting the server. Add
+`--voter-guard /mnt/guard/limebase --init-voter-guard` to each voter's first
+start. Remove **only** `--init-voter-guard` for subsequent starts. Each guard
+belongs to exactly one voter. Rust callers use
+`config.router_with_guard(path, initialize).await?`. Guarded voters use
+separate peer authentication and cannot join an unguarded cluster.
+
+After one data disk fails, stop and fence the old process. Mount a blank
+replacement at `--dir`, keep the original guard and restart normally.
+The node stays off the network as a voter until both survivors commit a
+new Raft entry. It streams the leader's committed SQL and KV journal into
+staging, verifies it, switches disk identity and joins. No archive is
+required. An interrupted transfer retries from a fresh point. The surviving
+pair can keep serving. Allow space for the replacement journal and temporary
+WAL growth on the donor while it holds a read snapshot.
+
+Never clone or roll back the guard, reinitialize a failed member, or run
+two instances of one identity. An absent or invalid guard, a partially
+lost disk or a previously replaced volume requires operator attention.
+If the guard is also lost, automatic repair is unavailable. Keep the
+surviving pair online and plan recovery into a fresh cluster.
+
 ## Routing and failover
 
 Use any reachable voter for `/sql/shop` or `/kv/jobs`. It forwards primary
 requests to the leader. Configure the client or load balancer to use another
 live address when a host disappears. A dead endpoint cannot reroute a client.
-At startup a majority can elect a leader before the third node has heard
-from it. That node returns HTTP 503 for primary requests while its local
-leader ID is zero. Gate each endpoint on its own status and allow transient
-failures during elections.
+If the voter has no known leader or loses its quorum check before dispatch,
+it can wait up to two seconds for leadership to settle. Each voter allows
+128 such waiters. A new local leader must pass a fresh quorum check. A
+remote leader receives the original request in a single forwarding hop.
+The server never retries after forwarding or starting the handler. A full
+queue, prolonged election or second handoff can still yield HTTP 503.
+Gate each endpoint on its own status and allow transient failures during elections.
 The preferred voter gets an initial election opportunity and a leadership
 transfer after it returns, stays reachable and catches up. There can be a
 short interruption during either election. In-flight transactions, cursors
@@ -133,6 +163,22 @@ so a single transaction can span several and KV edits can be skipped until a
 full backup. Lag is null on followers. Archive lag is also null without an
 archive. `journal_bytes` is the combined local journal and WAL file length,
 or null if unavailable. Alert on sustained lag and low free disk space.
+
+`latency` reports lifetime counters by stage on this voter. For each stage,
+track deltas of `count`, `total_us`, `over_10ms` and `over_100ms` between
+samples. The thresholds include equality. `max_us` is the largest observed
+duration since startup. `read_index` covers quorum barriers, `native_sync`
+covers grouped Turso flushes, `replication` covers submitting a group and
+waiting for commitment, and `journal_sync` times local journal commits.
+Stages can overlap and count different operations. Measure request percentiles
+at the client.
+
+The `routing` counters track requests waiting for leadership (`election_waits`),
+remote leader selections after a wait (`election_redirects`), and local
+dispatch errors returned as 503 (`unavailable`). If a timestamp lookup
+fails after a successful write, `timestamp_errors` increases and the client
+keeps its commit revision. The optional `x-limebase-commit-micros` header
+may be absent. Do not repeat a write to obtain the timestamp.
 
 Database status includes the local and archived revision and timestamp.
 A null archive position means no confirmed position could be read.
@@ -298,31 +344,44 @@ skip uploads. Leadership changes restart the timer.
   One failed export can delay later databases. Monitor disk space and archive
   lag. Existing stores can keep committing with a majority during an archive
   outage. Opening a new store requires an archive ownership check.
-- **Fixed membership.** Restart each voter with its original directory and
-  configuration. Never run a second copy of a voter, reuse a lost identity
-  with an empty disk, or change membership in place. This release candidate
-  has no lost-disk voter replacement protocol or additional nonvoting readers
-  in Raft mode. Fence a lost cluster before disaster recovery. A complete
+- **Fixed membership.** Restart each voter with its original configuration.
+  Only a cluster provisioned with [voter guards](#automatic-repair-after-one-voter-loses-its-disk)
+  can replace a lost disk. Never start an unguarded voter on an empty
+  replacement. Membership changes and additional nonvoting readers are
+  unsupported in Raft mode. Fence a lost cluster before disaster recovery. A complete
   quorum loss may require restoring standalone copies from the archive and
   rebuilding a fresh cluster through application-level import.
-- **Testing.** Run `cargo build --locked -p limebase-server` and
-  `python3 scripts/test-ha.py --stress` on Linux for real process failures,
-  minority isolation, concurrent recovery, checkpoint folding, bundled history
-  and retention. The Bun test
-  `e2e/tests/ha.test.ts` also uses a temporary RustFS bucket. For a local
-  latency comparison run `python3 scripts/bench-ha.py` after a release build.
+- **Testing.** Install the test dependencies with `bun install --cwd e2e --frozen-lockfile`.
+  Run `bun test ./e2e/tests/ha.test.ts` for local and RustFS integration tests.
+  After `cargo build --release --locked -p limebase-server`, run
+  `bun e2e/manual/ha.ts` on Linux for process failures, minority isolation,
+  checkpoint folding, bundle recovery and retention. Run `bun e2e/bench/ha.ts`
+  for serial latency or add `--concurrent --rtt-ms 12` for a three-voter
+  write benchmark that also verifies failover. Add `--baseline /path/to/limebase`
+  to compare builds and `--with-archive` to measure the same candidate with a
+  filesystem archive. That run restores the post-failover write as well.
+  Add `--guarded` to enable voter guards on the candidate. The baseline
+  always runs without guards. Stage counters include setup and warmup.
+  The GitHub benchmark job on pull requests also checks disk replacement
+  and a stalled primary, then runs with and without a local archive at
+  12 ms of added round-trip latency. This uses three processes on one host.
+  On Linux, `--disk-io` also samples the kernel's `write_bytes` counters
+  for all three voter processes during the measured writes. This includes
+  local checkpoint activity. It excludes S3 traffic and device-level
+  write amplification.
 
 ## Measuring backup costs
 
 For a repeatable comparison, build the release server and set
 `LITESTREAM_BIN` to a Litestream 0.5.21 executable. These commands use
-Docker, Python 3, Bun and a disposable RustFS bucket.
+Docker, Bun and a disposable RustFS bucket.
 
 ```sh
 cargo build --release --locked -p limebase-server
 bun e2e/bench/interval-day.ts --batches 1152
 bun e2e/bench/interval-day.ts --hot --batches 1152
 bun e2e/bench/interval-day.ts --hot --hot-updates 16 --batches 144
+bun e2e/bench/interval-day.ts --hot --hot-updates 16 --batches 144 --atomic
 ```
 
 The first workload mixes inserts, updates and deletes. The others overwrite
@@ -330,6 +389,13 @@ one row once or sixteen times per batch. Each run skips idle time and flushes
 both engines at the same batch boundaries. Background timers can create
 additional points. This measures an accelerated schedule on one node.
 It does not measure a whole day of retention, remote latency or Raft throughput.
+
+The last two runs execute the same updates. By default each update commits
+independently. With `--atomic`, both engines execute all sixteen in a single
+transaction. The output reports SQL writes and commits separately. The latency
+percentiles measure one transaction, including all of its statements. Only
+group application updates when they can succeed or roll back together. A
+backup interval alone never changes their transaction boundaries.
 
 Compare live bytes and objects against cumulative PUT bytes, response bytes
 and request counts in the `archive` event. Bundling saves objects but uploads

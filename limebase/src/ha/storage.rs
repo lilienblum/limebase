@@ -18,9 +18,16 @@ use std::{fs::File, io::Write, sync::Mutex};
 #[derive(Clone)]
 pub(super) struct Journal {
     sql: Arc<Mutex<Connection>>,
-    points: Arc<Mutex<Connection>>,
+    points: Arc<Mutex<Points>>,
+    pub timing: Arc<Timing>,
     path: PathBuf,
     voters: u64,
+    guard: Option<Arc<repair::Guard>>,
+}
+
+struct Points {
+    reader: Connection,
+    recent: Option<(String, std::ops::RangeInclusive<u64>, u64)>,
 }
 
 fn storage(e: impl std::fmt::Display) -> raft::Error {
@@ -65,6 +72,12 @@ impl Journal {
     pub fn open(root: &Path, voters: u64, identity: &[u8]) -> Result<Self> {
         let path = root.join("raft.sqlite");
         let mut sql = Connection::open(&path)?;
+        // Ordinary, single-entry commits are read directly from the log.
+        // Keep them out of both checkpoint and multipart lookup indexes so
+        // their inserts do not dirty two extra index pages on every voter.
+        // Keep image and final in the bases key even though they are fixed.
+        // Otherwise SQLite prefers names and walks every newer commit to
+        // find the last checkpoint when there are no planner statistics.
         sql.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA fullfsync=ON;
             CREATE TABLE IF NOT EXISTS state(singleton INTEGER PRIMARY KEY CHECK(singleton=1),
                 identity BLOB NOT NULL, hard BLOB NOT NULL, floor INTEGER NOT NULL DEFAULT 0, floor_term INTEGER NOT NULL DEFAULT 0);
@@ -73,10 +86,10 @@ impl Journal {
             CREATE TABLE IF NOT EXISTS checkpoint_pages(name TEXT NOT NULL,page INTEGER NOT NULL,data BLOB NOT NULL,
                 PRIMARY KEY(name,page)) WITHOUT ROWID;
             CREATE INDEX IF NOT EXISTS revisions ON log(name,final,rev,i);
-            CREATE INDEX IF NOT EXISTS bases ON log(name,image,final,i);
+            CREATE INDEX IF NOT EXISTS bases ON log(name,image,final,i) WHERE image=1 AND final=1;
             CREATE INDEX IF NOT EXISTS names ON log(name,final,i);
-            CREATE INDEX IF NOT EXISTS batches ON log(batch,part);
-            CREATE INDEX IF NOT EXISTS uploads ON log(export,i);")?;
+            CREATE INDEX IF NOT EXISTS batches ON log(batch,part) WHERE image=1 OR final=0 OR part>0;
+            CREATE INDEX IF NOT EXISTS uploads ON log(i) WHERE export=1;")?;
         let tx = sql.transaction()?;
         tx.execute(
             "INSERT OR IGNORE INTO state(singleton,identity,hard) VALUES(1,?,x'')",
@@ -91,12 +104,17 @@ impl Journal {
         crate::local_publication::open_directory(root)?.sync_all()?;
         let this = Self {
             sql: Arc::new(Mutex::new(sql)),
-            points: Arc::new(Mutex::new(Connection::open_with_flags(
-                &path,
-                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-            )?)),
+            timing: Default::default(),
+            points: Arc::new(Mutex::new(Points {
+                recent: None,
+                reader: Connection::open_with_flags(
+                    &path,
+                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+                )?,
+            })),
             path,
             voters,
+            guard: None,
         };
         let committed = this.initial_state()?.hard_state.commit;
         ensure!(
@@ -104,6 +122,15 @@ impl Journal {
             "invalid committed Raft range"
         );
         Ok(this)
+    }
+
+    pub fn attach_guard(&mut self, guard: repair::Guard) -> Result<()> {
+        guard.observe(&self.hard()?)?;
+        self.guard = Some(Arc::new(guard));
+        Ok(())
+    }
+    pub fn guarded(&self) -> bool {
+        self.guard.is_some()
     }
 
     pub fn reader(&self) -> Result<Connection> {
@@ -139,35 +166,10 @@ impl Journal {
                 first.index > old.commit,
                 "cannot overwrite committed Raft history"
             );
-            tx.execute("DELETE FROM log WHERE i>=?", [first.index])?;
+            tx.prepare_cached("DELETE FROM log WHERE i>=?")?
+                .execute([first.index])?;
             for e in entries {
-                let raw = e.write_to_bytes()?;
-                if e.data.is_empty() {
-                    tx.execute(
-                        "INSERT INTO log(i,term,entry) VALUES(?,?,?)",
-                        params![e.index, e.term, raw],
-                    )?;
-                } else {
-                    let (m, _) = split(&e.data)?;
-                    tx.execute(
-                        "INSERT INTO log VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                        params![
-                            e.index,
-                            e.term,
-                            raw,
-                            m.name,
-                            m.stamp,
-                            m.after.is_none(),
-                            m.last,
-                            m.part,
-                            m.batch.as_bytes(),
-                            m.export && m.last,
-                            m.trim,
-                            serde_json::to_vec(&m)?,
-                            m.receipt.map(|r| r.revision)
-                        ],
-                    )?;
-                }
+                insert_entry(&tx, e)?;
             }
         }
         if let Some(h) = hard {
@@ -175,31 +177,47 @@ impl Journal {
                 h.term >= old.term && h.commit >= old.commit,
                 "Raft hard state regressed"
             );
-            tx.execute("UPDATE state SET hard=?", [h.write_to_bytes()?])?;
+            tx.prepare_cached("UPDATE state SET hard=?")?
+                .execute([h.write_to_bytes()?])?;
             if h.commit > old.commit {
-                let floor: u64 = tx.query_row(
-                    "SELECT coalesce(max(trim_to),0) FROM log WHERE i>? AND i<=?",
-                    params![old.commit, h.commit],
-                    |r| r.get(0),
-                )?;
-                let prior: u64 = tx.query_row("SELECT floor FROM state", [], |r| r.get(0))?;
+                let floor: u64 = tx
+                    .prepare_cached("SELECT coalesce(max(trim_to),0) FROM log WHERE i>? AND i<=?")?
+                    .query_row(params![old.commit, h.commit], |r| r.get(0))?;
+                let prior: u64 = tx
+                    .prepare_cached("SELECT floor FROM state")?
+                    .query_row([], |r| r.get(0))?;
                 if floor > prior {
                     ensure!(floor < h.commit, "unsafe journal boundary");
-                    checkpoint::fold(&tx, prior, floor)?;
+                    let heads = checkpoint::fold(&tx, prior, floor)?;
                     tx.execute(
                         "UPDATE state SET floor=?1, floor_term=(SELECT term FROM log WHERE i=?1)",
                         [floor],
                     )?;
-                    // Retain the folded head's metadata and everything after
-                    // it, including parts whose final record is above floor.
-                    tx.execute("DELETE FROM log WHERE i<=?1 AND (name IS NULL OR i < (
-                        SELECT max(i) FROM log AS b WHERE b.name=log.name AND b.final=1 AND b.image=1
-                          AND b.i<=?1))",[floor])?;
+                    // Only a newly folded image can retire an older prefix.
+                    // Never rescan all retained databases on every trim.
+                    tx.execute(
+                        "DELETE FROM log WHERE i>? AND i<=? AND name IS NULL",
+                        params![prior, floor],
+                    )?;
+                    for (name, head) in heads {
+                        tx.prepare_cached("DELETE FROM log WHERE name=? AND i<?")?
+                            .execute(params![name, head])?;
+                    }
                 }
             }
         }
         before_sync();
-        tx.commit()?;
+        let started = std::time::Instant::now();
+        let result = tx.commit();
+        self.timing.journal_sync.record(started);
+        result?;
+        // Publish no vote until both stores agree. No extra guard I/O on ordinary commits.
+        if let Some(h) = hard
+            && (h.term, h.vote) != (old.term, old.vote)
+            && let Some(guard) = &self.guard
+        {
+            guard.observe(h)?;
+        }
         Ok(())
     }
 
@@ -220,17 +238,29 @@ impl Journal {
     // Each proposal may contain a group of SQL commits. Return the point
     // for this receipt, never a later write that raced the HTTP response.
     pub fn point(&self, name: &str, revision: u64) -> Result<Option<u64>> {
-        // Reuse one read handle across the group's responses. Each lookup
-        // still gets a fresh snapshot covering both hard state and receipt.
+        // A committed entry is immutable. Cache only the range proved by
+        // this lower-bound query, never the intervening base or a later group.
         let mut points = self.points.lock().unwrap();
-        let c = points.transaction()?;
-        let first: Option<(bool, u64)> = c.prepare_cached(
-            "SELECT image,stamp FROM log WHERE name=? AND final=1 AND rev>=? AND i<=? ORDER BY rev,i LIMIT 1"
+        if let Some((store, range, stamp)) = &points.recent
+            && name == store
+            && range.contains(&revision)
+        {
+            return Ok(Some(*stamp));
+        }
+        let c = points.reader.transaction()?;
+        let first: Option<(bool, u64,u64)> = c.prepare_cached(
+            "SELECT image,stamp,rev FROM log WHERE name=? AND final=1 AND rev>=? AND i<=? ORDER BY rev,i LIMIT 1"
         )?.query_row(
-            params![name,revision,hard_state(&c)?.commit], |r| Ok((r.get(0)?,r.get(1)?))
+            params![name,revision,hard_state(&c)?.commit], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))
         ).optional()?;
-        // A covering base means the original record has already been compacted.
-        Ok(first.and_then(|(image, t)| (!image).then_some(t)))
+        drop(c);
+        let Some((false, stamp, end)) = first else {
+            return Ok(None);
+        };
+        if end > revision {
+            points.recent = Some((name.into(), revision..=end, stamp));
+        }
+        Ok(Some(stamp))
     }
 
     // A new leader scans the last record per database once. Subsequent
@@ -363,8 +393,39 @@ impl Journal {
     }
 }
 
+pub(super) fn insert_entry(tx: &Connection, e: &Entry) -> Result<()> {
+    let raw = e.write_to_bytes()?;
+    if e.data.is_empty() {
+        tx.execute(
+            "INSERT INTO log(i,term,entry) VALUES(?,?,?)",
+            params![e.index, e.term, raw],
+        )?;
+    } else {
+        let (m, _) = split(&e.data)?;
+        tx.prepare_cached("INSERT INTO log VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)")?
+            .execute(params![
+                e.index,
+                e.term,
+                raw,
+                m.name,
+                m.stamp,
+                m.after.is_none(),
+                m.last,
+                m.part,
+                m.batch.as_bytes(),
+                m.export && m.last,
+                m.trim,
+                serde_json::to_vec(&m)?,
+                m.receipt.map(|r| r.revision)
+            ])?;
+    }
+    Ok(())
+}
+
 pub(super) fn hard_state(c: &Connection) -> Result<HardState> {
-    let bytes: Vec<u8> = c.query_row("SELECT hard FROM state", [], |r| r.get(0))?;
+    let bytes: Vec<u8> = c
+        .prepare_cached("SELECT hard FROM state")?
+        .query_row([], |r| r.get(0))?;
     Ok(HardState::parse_from_bytes(&bytes)?)
 }
 fn latest(c: &Connection, name: &str, end: u64) -> Result<Option<(u64, Meta)>> {
@@ -391,7 +452,12 @@ pub(super) fn visit_batch(
     m: &Meta,
     mut visit: impl FnMut(&[u8]) -> Result<()>,
 ) -> Result<()> {
-    let mut q = c.prepare("SELECT entry FROM log WHERE batch=? AND part<=? ORDER BY part")?;
+    // Match the batches index. The first part of a multipart delta has
+    // part=0 and final=0, while the last has final=1 and part>0.
+    let mut q = c.prepare(
+        "SELECT entry FROM log WHERE batch=? AND part<=?
+         AND (image=1 OR final=0 OR part>0) ORDER BY part",
+    )?;
     let mut rows = q.query(params![m.batch.as_bytes(), m.part])?;
     let mut part = 0;
     while let Some(row) = rows.next()? {
@@ -504,8 +570,47 @@ impl Storage for Journal {
             .ok_or(StorageError::Unavailable.into())
     }
     fn snapshot(&self, _: u64, _: u64) -> raft::Result<Snapshot> {
-        // Fixed voters retain each missing peer's suffix. Never bootstrap
-        // a voter with lost hard state under the same identity.
+        // Fixed voters retain each missing peer's suffix. Guarded disk
+        // replacement completes before this voter's RawNode starts.
         Err(StorageError::SnapshotTemporarilyUnavailable.into())
     }
+}
+
+#[test]
+fn grouped_receipt_cache_stops_at_group_and_database_boundaries() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let journal = Journal::open(root.path(), 3, &[0; 32])?;
+    {
+        let c = journal.sql.lock().unwrap();
+        c.execute_batch(
+            "INSERT INTO log(i,term,entry,name,stamp,image,final,rev) VALUES
+            (1,1,x'00','a',1,1,1,1),
+            (2,1,x'00','a',2,0,1,4),
+            (3,1,x'00','a',3,0,1,9),
+            (4,1,x'00','b',4,0,1,9),
+            (5,1,x'00','a',5,0,1,12)",
+        )?;
+        c.execute(
+            "UPDATE state SET hard=?",
+            [HardState {
+                term: 1,
+                commit: 4,
+                ..Default::default()
+            }
+            .write_to_bytes()?],
+        )?;
+    }
+    for (name, revision, expected) in [
+        ("a", 6, Some(3)),
+        ("a", 9, Some(3)),
+        ("a", 10, None),
+        ("a", 4, Some(2)),
+        ("a", 1, None),
+        ("a", 2, Some(2)),
+        ("b", 3, Some(4)),
+        ("a", 5, Some(3)),
+    ] {
+        assert_eq!(journal.point(name, revision)?, expected);
+    }
+    Ok(())
 }

@@ -155,6 +155,12 @@ struct Serve {
     /// Prefer this caught-up voter for leadership. Defaults to the first voter.
     #[arg(long, requires = "voter")]
     preferred_primary: Option<u64>,
+    /// Independent durable directory for automatic repair of a lost voter volume.
+    #[arg(long, requires = "voter")]
+    voter_guard: Option<PathBuf>,
+    /// Provision a new guard on first boot only. Never use this to replace a disk.
+    #[arg(long, requires = "voter_guard")]
+    init_voter_guard: bool,
     /// Process-wide estimated byte budget for cached SQL programs. Zero disables retention.
     #[arg(long, env = "LIMEBASE_STATEMENT_CACHE_BYTES", default_value_t = statement_cache::DEFAULT_MAX_BYTES)]
     statement_cache_bytes: usize,
@@ -442,8 +448,11 @@ impl Serve {
                 prune: self.prune_backups,
                 limits,
                 databases: self.databases,
-            }
-            .router()?;
+            };
+            let raft = match self.voter_guard {
+                Some(path) => raft.router_with_guard(path, self.init_voter_guard).await?,
+                None => raft.router()?,
+            };
             return Ok(raft.route("/v1/statement-cache", diagnostics));
         }
         let mut config = LimebaseConfig::new()
