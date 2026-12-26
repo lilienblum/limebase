@@ -1,7 +1,13 @@
 import assert from "node:assert/strict";
 import { join } from "node:path";
 import { describe, test } from "bun:test";
+import {
+  GetObjectCommand,
+  ListObjectsV2Command,
+  PutObjectCommand,
+} from "@aws-sdk/client-s3";
 import { withArchive } from "../helpers/archive-fixture";
+import { withRustFS } from "../helpers/rustfs-container";
 import { execute, nodeAddresses } from "../helpers/cluster-scenarios";
 import {
   clusterWorkspace,
@@ -15,6 +21,74 @@ import {
 
 describe("Database management", () => {
   buildTestServer();
+
+  test("bucket backup, cleanup and recovery leave unversioned SQL and KV objects alone", async () => {
+    await withRustFS(async (env, _endpoint, client) => {
+      const Bucket = env.LIMEBASE_STORAGE_BUCKET!;
+      const legacy = [
+        "sql/main/storage-owner",
+        "sql/main/archive/native-v1/through/00000000000000000001",
+        "kv/jobs/storage-owner",
+        "limebase/v10/sql/main/storage-owner",
+      ];
+      for (const Key of legacy) {
+        await client.send(
+          new PutObjectCommand({ Bucket, Key, Body: "preserve " + Key }),
+        );
+      }
+      const { start, root } = await workspace("bucket-layout", null, env);
+      const cli = (...args: string[]) =>
+        Bun.$`${binary} ${args}`
+          .env({
+            ...env,
+            LIMEBASE_ENCRYPTION_KEY: encryptionKey,
+            LIMEBASE_AUTH_TOKEN: authToken,
+          })
+          .quiet();
+      const writer = await start(["--bucket", "--dir", join(root, "writer")]);
+      await execute(writer.url, "CREATE TABLE notes AS SELECT 42 AS id");
+      await cli("backup", "--url", writer.url);
+      const put = await fetch(writer.origin + "/kv/jobs/work", {
+        method: "PUT",
+        headers: { authorization: "Bearer " + authToken },
+        body: "queued",
+      });
+      assert.equal(put.ok, true);
+      await cli("backup", "--url", writer.origin, "--kv", "jobs");
+      await writer.stop();
+      for (const store of [
+        ["--database", "main"],
+        ["--kv", "jobs"],
+      ]) {
+        await cli("cleanup", "--bucket", "--apply", ...store);
+        await cli("recover", "--dir", join(root, store[1]), ...store);
+      }
+      const query = "SELECT id FROM notes";
+      assert.deepEqual(
+        await cli("query", query, "--bucket").json(),
+        await cli("query", query, "--dir", join(root, "main")).json(),
+      );
+      const listed = await client.send(new ListObjectsV2Command({ Bucket }));
+      assert(!listed.IsTruncated);
+      const keys = listed.Contents?.map(({ Key }) => Key!) ?? [];
+      for (const name of ["sql/main", "kv/jobs"]) {
+        assert(keys.includes("limebase/v1/" + name + "/storage-owner"));
+      }
+      assert.deepEqual(
+        keys.filter((k) => !k.startsWith("limebase/v1/")).sort(),
+        legacy.sort(),
+      );
+      for (const Key of legacy) {
+        const original = await client.send(
+          new GetObjectCommand({ Bucket, Key }),
+        );
+        assert.equal(
+          await original.Body?.transformToString(),
+          "preserve " + Key,
+        );
+      }
+    });
+  }, 120_000);
 
   function management(url: string, database?: string, token = authToken) {
     const target = ["--url", url];

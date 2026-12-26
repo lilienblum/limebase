@@ -4,7 +4,7 @@
 
 Limebase is a self-hosted SQL database built on top of [Turso](https://github.com/tursodatabase/turso). Run one server, configure a fixed primary with asynchronous readers, or use [three Raft voters](docs/ha.md) for automatic failover. SQL supports streaming backups and point-in-time recovery. KV stores use full backups.
 
-**v1.0.0 requires fresh storage.** Use a fresh writer directory and a new archive prefix. Existing primary disks and backup chains cannot be upgraded in place. To keep SQL data, use the old binary for export and v1 for import. See [starting v1](docs/storage-format.md#starting-v1).
+**Start v1 with a fresh writer directory.** You can reuse a v0 bucket and its `--storage-prefix` if the `limebase/v1/` subdirectory is unused. Use a fresh location for filesystem archives. Existing primary disks and backup chains cannot be upgraded in place. To keep SQL data, use the old binary for export and v1 for import. See [starting v1](docs/storage-format.md#starting-v1).
 
 **Choosing a deployment.** The quickstart uses a fixed primary. Add `--pitr` with a fresh disk and archive for a one-voter SQL timeline. For HA use three `--voter` origins with a shared archive. [Setup, recovery and operating limits](docs/ha.md)
 
@@ -19,6 +19,8 @@ Limebase is a self-hosted SQL database built on top of [Turso](https://github.co
 ## Quickstart
 
 Build v1 from this checkout and use the same build on every host, including recovery machines.
+
+The CLI puts S3 archives under `limebase/v1/sql/<name>/` and `limebase/v1/kv/<name>/`. With `--storage-prefix prod`, the SQL database `main` uses `prod/limebase/v1/sql/main/`. Use the same parent prefix for backup and recovery. Limebase leaves older keys alone.
 
 ```sh
 cargo build --locked --release -p limebase-server --bin limebase

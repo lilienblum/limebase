@@ -56,7 +56,8 @@ describe("Archiving multiple databases", () => {
               await waitForArchive(mount, Number(schema.revision));
             }),
           );
-          access.blockedPrefix = hosts.prefix + "/sql/" + names[0] + "/";
+          access.blockedPrefix =
+            hosts.prefix + "/limebase/v1/sql/" + names[0] + "/";
           for (let id = 1; id <= 48; id++) {
             await execute(delayed, "INSERT INTO ledger VALUES (" + id + ")");
           }

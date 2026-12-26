@@ -34,7 +34,7 @@ pub(crate) use stream::serve_duplex;
 mod transport;
 #[cfg(feature = "http")]
 pub(crate) use databases::Primitive;
-pub use databases::{DatabaseName, check_server_storage_paths};
+pub use databases::{DatabaseName, check_server_storage_paths, s3_archive_prefix};
 
 pub use stream::ARCHIVE_PROOF;
 pub use transport::PeerTransport;

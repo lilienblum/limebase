@@ -91,7 +91,9 @@ describe("Fixed primary recovery", () => {
           );
           assert(!listed.IsTruncated);
           const keys = listed.Contents?.map(({ Key }) => Key ?? "") ?? [];
-          assert(keys.some((key) => key.endsWith("/storage-owner")));
+          const root = room.prefix + "/limebase/v1/sql/main/";
+          assert(keys.includes(root + "storage-owner"));
+          assert(keys.every((key) => key.startsWith(root)));
           assert(
             keys.every(
               (key) =>
