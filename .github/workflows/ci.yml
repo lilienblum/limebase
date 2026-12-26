@@ -36,10 +36,6 @@ jobs:
             platform: linux-x86_64-gnu
           - runner: ubuntu-22.04-arm
             platform: linux-aarch64-gnu
-          - runner: macos-15
-            platform: darwin-aarch64
-          - runner: macos-15-intel
-            platform: darwin-x86_64
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v7
