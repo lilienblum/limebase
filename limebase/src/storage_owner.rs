@@ -243,7 +243,7 @@ mod tests {
     #[tokio::test]
     async fn storage_format_is_required_and_authenticated() -> anyhow::Result<()> {
         let store = Arc::new(InMemory::new());
-        let db = Database::new(store.clone(), "shop".into(), [37; 32]);
+        let db = Database::new(store.clone(), "shop".into(), crate::tests::test_key());
         let path = db.storage_owner_path();
         let owner = Uuid::new_v4();
         let signed = db.sign_owner(owner);

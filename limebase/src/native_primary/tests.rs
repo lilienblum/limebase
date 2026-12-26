@@ -983,14 +983,16 @@ async fn checkpoint_drain_allows_inflight_commit_and_releases_admissions_on_canc
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn workflow_workers_fence_late_completion_after_process_crash() -> anyhow::Result<()> {
     const CHILD: &str = "LIMEBASE_TEST_CRASHED_JOB_DIR";
-    const KEY: [u8; 32] = [43; 32];
+    const CHILD_KEY: &str = "LIMEBASE_TEST_CRASHED_JOB_KEY";
     // Logical times make expiry independent of CI scheduling. Each claim
     // increments a fencing token. Only its owner can commit the result.
     const CLAIM: &str = "UPDATE jobs SET lease=?1, attempt=attempt+1
         WHERE id=?2 AND done=0 AND lease<=?3";
     const FINISH: &str = "UPDATE jobs SET done=1 WHERE id=?1 AND attempt=?2 AND done=0";
     if let Some(path) = std::env::var_os(CHILD) {
-        let db = Database::open(path, KEY).await?;
+        let mut key = [0; 32];
+        hex::decode_to_slice(std::env::var(CHILD_KEY)?, &mut key)?;
+        let db = Database::open(path, key).await?;
         db.execute(
             "CREATE TABLE jobs(id INTEGER PRIMARY KEY, lease INT, attempt INT, done INT)",
             (),
@@ -1017,6 +1019,7 @@ async fn workflow_workers_fence_late_completion_after_process_crash() -> anyhow:
     }
 
     let root = tempdir()?;
+    let key = test_key();
     let output = Command::new(std::env::current_exe()?)
         .args([
             "--exact",
@@ -1024,6 +1027,7 @@ async fn workflow_workers_fence_late_completion_after_process_crash() -> anyhow:
             "--nocapture",
         ])
         .env(CHILD, root.path())
+        .env(CHILD_KEY, hex::encode(key))
         .output()?;
     anyhow::ensure!(
         output.status.code() == Some(73),
@@ -1031,7 +1035,7 @@ async fn workflow_workers_fence_late_completion_after_process_crash() -> anyhow:
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    let db = Database::open(root.path(), KEY).await?;
+    let db = Database::open(root.path(), key).await?;
     let early = db.begin().await?;
     assert_eq!(early.execute(CLAIM, [20_i64, 1, 9]).await?, 0);
     drop(early);

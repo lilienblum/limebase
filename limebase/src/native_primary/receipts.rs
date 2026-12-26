@@ -95,7 +95,12 @@ impl NativePrimary {
             .context("revision overflow")?;
         let receipt = Receipt {
             revision,
-            id: Uuid::new_v4(),
+            // Keep all 122 random bits. Reserve the custom UUID version for
+            // maintenance so a restarted scheduler can distinguish it from
+            // application writes without a second durable file.
+            id: uuid::Builder::from_bytes(Uuid::new_v4().into_bytes())
+                .with_version(uuid::Version::Custom)
+                .into_uuid(),
         };
         if let Err(e) = conn.stage_mvcc_commit_receipt(revision, *receipt.id.as_bytes()) {
             let _ = conn.execute("ROLLBACK");

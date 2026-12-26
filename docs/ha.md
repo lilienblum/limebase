@@ -233,6 +233,9 @@ Rust applications can enable the `ha` feature, use
 `limebase::ha::Config::router` inside a Tokio runtime and call
 `Database::latest_recovery_time` and `Database::restore_at` on a SQL archive
 handle. The latter takes a fresh database directory and Unix microseconds.
+Set `Config::peer_secret` to `None` for a single voter. Three voters require
+`Some(secret)` with the same 32 random bytes on all three nodes. Generate
+this secret separately from the database key.
 
 ## How voters checkpoint
 

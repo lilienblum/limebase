@@ -417,11 +417,11 @@ impl Serve {
                 "--pitr requires --bucket or --archive-dir"
             );
             let peer_secret = if solo {
-                [0u8; 32]
+                None
             } else {
                 let secret = env_setting("LIMEBASE_RAFT_TOKEN")?;
                 ensure!(secret != token, "use a separate Raft token");
-                decode_secret("LIMEBASE_RAFT_TOKEN", &secret)?
+                Some(decode_secret("LIMEBASE_RAFT_TOKEN", &secret)?)
             };
             let limits = self.query_limits();
             let raft = limebase::ha::Config {

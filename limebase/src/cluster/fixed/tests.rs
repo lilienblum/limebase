@@ -59,6 +59,55 @@ async fn kv_waits_for_a_dirty_interval_or_manual_backup_and_never_streams() -> R
 }
 
 #[tokio::test]
+async fn restarted_sql_schedules_the_first_outstanding_full_without_another_writer() -> Result<()> {
+    for (streamed, prune) in [(false, false), (true, false), (true, true)] {
+        let disk = tempfile::tempdir()?;
+        let bucket = archive("scheduled-restart");
+        let (remote, last) = {
+            let (_lock, metadata) = open_disk(disk.path(), &bucket, None, true)?;
+            let db = prepare_primary(&metadata, &bucket, disk.path(), None).await?;
+            db.execute("CREATE TABLE jobs(id INTEGER PRIMARY KEY)", ())
+                .await?;
+            if prune {
+                db.execute("INSERT INTO jobs VALUES(100)", ()).await?;
+                db.backup_full(&bucket).await?;
+                db.execute("INSERT INTO jobs VALUES(200)", ()).await?;
+            }
+            db.backup_full(&bucket).await?;
+            let mut last = db.execute("INSERT INTO jobs VALUES(1)", ()).await?;
+            if streamed {
+                db.backup(&bucket).await?;
+            }
+            if prune {
+                db.prune_scheduled_backups(&bucket).await?;
+                let tail = db.backup(&bucket).await?.unwrap();
+                assert!(tail.revision > last.revision);
+                last = tail;
+            }
+            (NativeArchive::new(&bucket, db.native_source_id()?), last)
+        };
+        let interval = Duration::from_millis(100);
+        let config = ClusterConfig::fixed(disk.path(), "peers")?
+            .with_backup_schedule(BackupSchedule::new(interval)?);
+        let _cluster = Cluster::open_configured(bucket.clone(), config)?;
+        // No client query, explicit backup or subsequent write may be needed.
+        let full = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let tip = remote.tip().await?.unwrap();
+                if tip.is_checkpoint() && tip.receipt() == Some(last) {
+                    return anyhow::Ok(tip);
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await??;
+        tokio::time::sleep(interval * 3).await;
+        assert_eq!(remote.tip().await?, Some(full));
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn idle_reopen_streams_maintenance_without_scheduling_full_backups() -> Result<()> {
     let disk = tempfile::tempdir()?;
     let bucket = archive("idle");

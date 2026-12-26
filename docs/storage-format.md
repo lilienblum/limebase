@@ -186,7 +186,9 @@ After a successful pass the archive keeps the two generations, one predecessor c
 
 Limebase v1 pins [the Limebase Turso fork at `0.9.0-limebase.4`](https://crates.io/crates/limebase-turso/0.9.0-limebase.4). The server and the Rust library use the same checkpoint guard and receipt pruning APIs. The scheduler selects the two generations once and uses that same pair for both cleanup operations.
 
-The scheduler verifies the source identity, the confirmed head and the exact receipt at the start of the older retained full backup. It prunes only receipts strictly before that base, in transactions of at most 512 rows. The boundary stays fixed for one pass. Each batch gets a new durable receipt. SQL streams it immediately. KV includes it in the next full checkpoint. A busy reservation can retry later. An uncertain commit fences the writer until reopen. Maintenance alone does not trigger a new scheduled full backup while the writer remains open. Reclaimed space can be reused after checkpointing.
+The scheduler verifies the source identity, the confirmed head and the exact receipt at the start of the older retained full backup. It prunes only receipts strictly before that base, in transactions of at most 512 rows. The boundary stays fixed for one pass. Each batch gets a new durable receipt. SQL streams it immediately. KV includes it in the next full checkpoint. A busy reservation can retry later. An uncertain commit fences the writer until reopen. Reclaimed space can be reused after checkpointing.
+
+When a fixed SQL primary restarts, it checks the confirmed stream against the last full checkpoint. If application writes are outstanding, it starts a fresh full backup interval even if no more queries arrive. Repeated restarts can postpone that deadline. Application receipts use random UUIDv4 identifiers. Pruning receipts use UUIDv8 with a random payload so the scheduler can recognize trailing maintenance after a restart. Pruning alone leaves the full backup timer idle.
 
 An embedded writer can preview or apply one batch at a time. This is available on `Database` and `Kv`. A configured `Cluster` uses its own archive.
 
