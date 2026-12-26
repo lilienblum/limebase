@@ -40,9 +40,12 @@ describe("Primary address reuse", () => {
         await first.stop("SIGKILL");
         assert.equal(await readiness(), 204);
 
-        // An independent deployment legitimately uses the same keys and prefix at
-        // the former address. Its signed archive UUID differs from the retained disk.
-        const other = await workspace("independent-primary", room.prefix);
+        // Match the S3 writer's full signed path on this filesystem archive.
+        // Only the archive UUID should differ at the reused address.
+        const other = await workspace(
+          "independent-primary",
+          room.prefix + "/limebase/v1",
+        );
         const unrelated = await other.start(
           ["--archive-dir", join(other.root, "bucket")],
           {
