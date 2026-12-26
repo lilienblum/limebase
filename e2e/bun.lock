@@ -10,7 +10,7 @@
         "@tursodatabase/serverless": "1.4.1",
         "@types/bun": "^1.4.5",
         "@types/node": "26",
-        "testcontainers": "12.2.3",
+        "testcontainers": "12.2.4",
         "unstorage": "1.17.6",
       },
     },
@@ -306,7 +306,7 @@
 
     "teex": ["teex@1.0.1", "", { "dependencies": { "streamx": "^2.12.5" } }, "sha512-eYE6iEI62Ni1H8oIa7KlDU6uQBtqr4Eajni3wX7rpfXD8ysFx8z0+dri+KWEPWpBsxXfxu58x/0jvTVT1ekOSg=="],
 
-    "testcontainers": ["testcontainers@12.2.3", "", { "dependencies": { "@balena/dockerignore": "^1.0.2", "@types/dockerode": "^4.0.2", "async-lock": "^1.5.0", "byline": "^5.0.0", "debug": "^4.4.3", "docker-compose": "^1.5.0", "dockerode": "^5.0.1", "get-port": "^5.1.1", "proper-lockfile": "^4.1.2", "properties-reader": "^3.0.1", "ssh2": "^1.17.0", "tar-fs": "^3.1.4", "tar-stream": "^3.2.2", "tmp": "^0.2.7", "undici": "^8.14.1" } }, "sha512-Ajh9tYyO7NAV8b56YawJp5O8xW9YQ34oPyhe1z5IkR4XbWalwDB6MzjGyDNsGnk2cywDOp4VTES0WLjCZ1RA9w=="],
+    "testcontainers": ["testcontainers@12.2.4", "", { "dependencies": { "@balena/dockerignore": "^1.0.2", "@types/dockerode": "^4.0.2", "async-lock": "^1.5.0", "byline": "^5.0.0", "debug": "^4.4.3", "docker-compose": "^1.5.0", "dockerode": "^5.0.1", "get-port": "^5.1.1", "proper-lockfile": "^4.1.2", "properties-reader": "^3.0.1", "ssh2": "^1.17.0", "tar-fs": "^3.1.4", "tar-stream": "^3.2.2", "tmp": "^0.2.7", "undici": "^8.14.1" } }, "sha512-rBurXxYGoE/WGaUKy1oPG3g2pmbQ2ompWxmJN/gOJV1enXi8m24mFoI1N+1PEqqYPx2vZgiCcteaiM7oxTvvKQ=="],
 
     "text-decoder": ["text-decoder@1.2.7", "", { "dependencies": { "b4a": "^1.6.4" } }, "sha512-vlLytXkeP4xvEq2otHeJfSQIRyWxo/oZGEbXrtEEF9Hnmrdly59sUbzZ/QgyWuLYHctCHxFF4tRQZNQ9k60ExQ=="],
 
