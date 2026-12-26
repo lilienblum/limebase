@@ -254,6 +254,7 @@ impl Database {
         self
     }
 
+    #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
     #[track_caller]
     fn warn(&self, target: &'static str, message: std::fmt::Arguments<'_>) {
         if let Some(logger) = &self.logger {

@@ -806,7 +806,13 @@ impl NativePrimary {
             }
         }
         if !pending.is_empty() && failure.is_none() {
+            #[cfg(feature = "ha")]
+            let started = Instant::now();
             failure = self.flush_group().err().map(|e| e.to_string());
+            #[cfg(feature = "ha")]
+            if let Some(feed) = self.quorum.get() {
+                feed.timing().native_sync.record(started);
+            }
             if previous == 0 && failure.is_none() {
                 failure = crate::local_publication::open_directory(&self.directory)
                     .and_then(|f| f.sync_all())
@@ -823,7 +829,10 @@ impl NativePrimary {
             && let Some(feed) = self.quorum.get()
             && let Some((_, receipt)) = pending.last()
         {
-            match feed.append(&self.flush, *receipt, true).await {
+            let started = Instant::now();
+            let result = feed.append(&self.flush, *receipt, true).await;
+            feed.timing().replication.record(started);
+            match result {
                 Ok(due) => rotate = due,
                 Err(e) => failure = Some(e.to_string()),
             }

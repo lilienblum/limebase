@@ -144,7 +144,12 @@ fn apply(
 
 // Called inside the transaction that advances the durable Raft floor and
 // deletes obsolete entries. Never rewrite an entry that a peer could request.
-pub(super) fn fold(c: &Connection, prior: u64, floor: u64) -> Result<()> {
+pub(super) fn fold(
+    c: &Connection,
+    prior: u64,
+    floor: u64,
+) -> Result<std::collections::BTreeMap<String, u64>> {
+    let mut heads = std::collections::BTreeMap::new();
     let mut images =
         c.prepare("SELECT i,meta FROM log WHERE image=1 AND final=1 AND i>? AND i<=? ORDER BY i")?;
     let mut rows = images.query(params![prior, floor])?;
@@ -162,8 +167,9 @@ pub(super) fn fold(c: &Connection, prior: u64, floor: u64) -> Result<()> {
             "DELETE FROM checkpoint_pages WHERE name=? AND page>=?",
             params![m.name, pages],
         )?;
+        heads.insert(m.name, i);
     }
-    Ok(())
+    Ok(heads)
 }
 
 pub(super) fn materialize(

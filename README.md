@@ -4,7 +4,7 @@
 
 Limebase is a self-hosted SQL database built on top of [Turso](https://github.com/tursodatabase/turso). Run one server, configure a fixed primary with asynchronous readers, or use [three Raft voters](docs/ha.md) for automatic failover. SQL supports streaming backups and point-in-time recovery. KV stores use full backups.
 
-**v1.0.0-rc.1 starts a new storage format.** Use a fresh writer directory and a new archive prefix. Existing primary disks and backup chains cannot be upgraded in place. To keep SQL data, use the old binary for export and the RC for import. See [starting v1](docs/storage-format.md#starting-v1).
+**v1.0.0 requires fresh storage.** Use a fresh writer directory and a new archive prefix. Existing primary disks and backup chains cannot be upgraded in place. To keep SQL data, use the old binary for export and v1 for import. See [starting v1](docs/storage-format.md#starting-v1).
 
 **Choosing a deployment.** The quickstart uses a fixed primary. Add `--pitr` with a fresh disk and archive for a one-voter SQL timeline. For HA use three `--voter` origins with a shared archive. [Setup, recovery and operating limits](docs/ha.md)
 
@@ -18,7 +18,7 @@ Limebase is a self-hosted SQL database built on top of [Turso](https://github.co
 
 ## Quickstart
 
-Build the RC from this checkout and use the same build on every host, including recovery machines.
+Build v1 from this checkout and use the same build on every host, including recovery machines.
 
 ```sh
 cargo build --locked --release -p limebase-server --bin limebase
@@ -88,7 +88,9 @@ console.log(await kvSessions.getItem("session:42"));
 
 ## What happens when a server goes down?
 
-**Raft mode** acknowledges writes after a durable majority. If one node fails, the other two can elect a leader and continue. Clients must reach a surviving voter. A minority can serve stale local reads. Off-host backups run asynchronously. With one voter (`--pitr`) or three voters, SQL saves a compressed recovery point for each active interval between full backups. Background compaction bundles up to 64 confirmations while preserving the original recovery points. Recovery rounds down to the last confirmed point at or before the target. See [Raft and point-in-time recovery](docs/ha.md).
+**Raft mode** acknowledges writes after a durable majority. If one node fails, the other two can elect a leader and continue. Clients must reach a surviving voter. A minority can serve stale local reads. Optional [voter guards](docs/ha.md#automatic-repair-after-one-voter-loses-its-disk) allow one lost data disk to rebuild from the surviving pair after restart.
+
+Off-host backups run asynchronously. With one voter (`--pitr`) or three voters, SQL saves a compressed recovery point for each active interval between full backups. Background compaction bundles up to 64 confirmations while preserving the original recovery points. Recovery rounds down to the last confirmed point at or before the target. See [Raft and point-in-time recovery](docs/ha.md).
 
 **Fixed-primary mode** uses one operator-selected writer per database. A successful write to `/sql/<name>/` has reached its persistent disk. Replication and backup run asynchronously. The table describes this mode.
 
@@ -172,7 +174,7 @@ For a filesystem archive, pass its original `--archive-dir` to `recover`. Use th
 
 Open an encrypted Turso database with `Database::open(directory, key).await?`. Its Rust SQL methods and HTTP service share the primary's commit path. A configured cluster streams the same durable log to replicas and object storage. [Storage and backup](docs/storage-format.md#native-turso-commit-stream)
 
-For this RC, point your project at the checkout. Cargo resolves the pinned Turso fork from crates.io. Replace `../limebase` with the path to the checkout.
+To use this checkout, point your project at the checkout. Cargo resolves the pinned Turso fork from crates.io. Replace `../limebase` with the path to the checkout.
 
 ```toml
 [dependencies]

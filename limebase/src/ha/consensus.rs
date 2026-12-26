@@ -18,6 +18,7 @@ pub(super) enum Event {
     Retire(u64),
     Propose(u64, Box<Meta>, Bytes, Reply),
     Read(u64, Reply),
+    Fence(u64, Reply),
 }
 #[derive(Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
 pub(super) struct Status {
@@ -123,7 +124,15 @@ impl Group {
             .context("leader changed or proposal rejected")
     }
     pub async fn barrier(&self, term: u64) -> Result<u64> {
-        self.request(|tx| Event::Read(term, tx)).await
+        let start = Instant::now();
+        let result = self.request(|tx| Event::Read(term, tx)).await;
+        self.journal.timing.read_index.record(start);
+        result
+    }
+    // A new marker requires a durable acknowledgment from the surviving
+    // follower. A stale match index from the failed disk cannot cover it.
+    pub async fn fence(&self, term: u64) -> Result<u64> {
+        self.request(|tx| Event::Fence(term, tx)).await
     }
     pub async fn propose(&self, term: u64, m: Meta, payload: Bytes) -> Result<u64> {
         self.request(|tx| Event::Propose(term, Box::new(m), payload, tx))
@@ -292,6 +301,12 @@ impl Worker {
                     Event::Read(term, reply) if self.ready() && self.raft.raft.term == term => {
                         self.reads.enqueue(reply);
                     }
+                    Event::Fence(term, reply) if self.ready() && self.raft.raft.term == term => {
+                        let key = Uuid::new_v4().as_bytes().to_vec();
+                        if self.raft.propose(key.clone(), Vec::new()).is_ok() {
+                            self.writes.insert(key, reply);
+                        }
+                    }
                     Event::Propose(term, mut m, bytes, reply)
                         if self.ready() && self.raft.raft.term == term =>
                     {
@@ -357,6 +372,7 @@ impl Worker {
                     self.raft.store().save(rd.entries(), rd.hs())?;
                     self.send(messages);
                 }
+
                 self.send(rd.take_persisted_messages());
                 for read in rd.take_read_states() {
                     pending.push((read.index, read.request_ctx.to_vec()));

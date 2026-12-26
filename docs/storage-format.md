@@ -4,30 +4,43 @@ For the separate Raft voter layout, quorum writes, backup schedule and SQL timel
 
 In voter format v2, `raft.sqlite` holds hard state, ordered entries and the folded encrypted base in `checkpoint_pages`. Advancing the journal floor, installing pages and deleting superseded records share one fully synchronous SQLite transaction. The final record of each folded checkpoint anchors subsequent page changes. A complete checkpoint cites its predecessor and declares the file length in pages and number of changed records. Records contain a little-endian 32-bit zero-based page index followed by 4096 ciphertext bytes. Staged Turso files under `working/` are disposable. Keep each voter’s identity and durable journal together, including any SQLite WAL. Do not copy a live database file in isolation.
 
+With [voter guards](ha.md#automatic-repair-after-one-voter-loses-its-disk),
+the independent `vote` file authenticates the voter ID, disk generation,
+term and vote. Changes to term or vote must reach both the journal and
+guard before a reply. Ordinary commits require no guard write. A replacement
+keeps its own election state, verifies a fresh authenticated stream of the
+committed prefix, and persists a new generation before installing the journal.
+
 One-voter `--pitr` and three-voter SQL archives use signed, encrypted page changes
 between independent full backups. An interval preserves its final committed
 state. Intermediate commits within that interval have no separate restore point.
 Only independent images start new retention generations. SQL interval headers
 use `LBP3`, unsigned variable-length fields and a losslessly compressed Turso
 cursor. The signed predecessor tag commits to the preceding image. The
-encrypted `LBPOINT3` frames contain ordered variable-length page numbers.
+encrypted `LBPOINT4` frames contain ordered variable-length page numbers.
+Before compression, a reversible filter packs uppercase hexadecimal receipt
+IDs on each page and its dictionary page. Recovery reverses the filter
+before encryption and verification. The database bytes and image hashes
+are unchanged. `LBPOINT3` frames omit this filter.
 
 Every complete, single-generation group of 64 confirmations can move from
 `archive/v1/through/<sequence>` into `archive/v1/intervals/<first-sequence>`
-after a successor is published. The bundle contains length-prefixed original
-confirmations, compressed with Zstandard and authenticated separately. Recovery
-verifies the bundle, individual signatures, inline digests, sequence numbers
-and continuity. A published bundle takes priority over stray loose copies.
+after a successor is published. Each `LBB2` bundle commits to a SHA-256 digest
+of the original length-prefixed confirmations. After the first entry, inline
+intervals can omit redundant parent tags, payload hashes and signatures.
+Recovery authenticates the compressed bundle, reconstructs these fields,
+then checks the original byte digest, individual signatures, inline digests,
+sequence numbers and continuity. A published bundle takes priority over stray
+loose copies.
 Retention protects pinned generations and the signed predecessor of the oldest
 retained generation, including any bundle containing that predecessor.
 
-Use the same build
-for recovery as for the voters. Earlier release candidates cannot safely read
+Use the same build for recovery as for the voters. Earlier release candidates cannot safely read
 these archives. See [what goes into the bucket](ha.md#what-goes-into-the-bucket).
 
 ## Starting v1
 
-Release 1.0.0-rc.1 starts a new storage format. Use fresh primary directories and empty object-store prefixes. Use the same version for the primary, replicas, backup jobs and recovery tools. Never mix versions within a live deployment. There is no in-place upgrade or automatic conversion of older archives.
+Version 1.0.0 uses the v1 storage format. Use fresh primary directories and empty object-store prefixes. Use the same version for the primary, replicas, backup jobs and recovery tools. Never mix versions within a live deployment. There is no in-place upgrade or automatic conversion of older archives.
 
 For SQL data, stop writes and use the matching older executable and encryption key to export each database from its original disk. Keep the old disk and archive until you verify the new database. The dump is an unencrypted Turso file. Use a private directory on an encrypted volume.
 
@@ -171,7 +184,7 @@ After a successful pass the archive keeps the two generations, one predecessor c
 
 ### Receipt retention and replica recovery
 
-The RC pins [the Limebase Turso fork at `0.9.0-limebase.4`](https://crates.io/crates/limebase-turso/0.9.0-limebase.4). The server and the Rust library use the same checkpoint guard and receipt pruning APIs. The scheduler selects the two generations once and uses that same pair for both cleanup operations.
+Limebase v1 pins [the Limebase Turso fork at `0.9.0-limebase.4`](https://crates.io/crates/limebase-turso/0.9.0-limebase.4). The server and the Rust library use the same checkpoint guard and receipt pruning APIs. The scheduler selects the two generations once and uses that same pair for both cleanup operations.
 
 The scheduler verifies the source identity, the confirmed head and the exact receipt at the start of the older retained full backup. It prunes only receipts strictly before that base, in transactions of at most 512 rows. The boundary stays fixed for one pass. Each batch gets a new durable receipt. SQL streams it immediately. KV includes it in the next full checkpoint. A busy reservation can retry later. An uncertain commit fences the writer until reopen. Maintenance alone does not trigger a new scheduled full backup while the writer remains open. Reclaimed space can be reused after checkpointing.
 

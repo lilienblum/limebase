@@ -5,6 +5,8 @@ use super::*;
 use std::sync::atomic::Ordering;
 
 const WIDTH: u64 = 64;
+const PACKED: &[u8; 4] = b"LBB2";
+const PREFIX: usize = PACKED.len() + 32;
 const RAW_LIMIT: usize = WIDTH as usize * (4 + MAX_CONFIRMATION);
 const LIMIT: usize = RAW_LIMIT + RAW_LIMIT / 64 + 1024;
 const DOMAIN: &[u8] = b"limebase/archive/v1/interval-bundle";
@@ -100,6 +102,48 @@ impl NativeArchive {
         }
     }
 
+    // Zero fields that are exact functions of other bytes in the run. The
+    // first record anchors the chain. Keep the original serialized body,
+    // including the engine cursor, independent of future codec versions.
+    fn transform(&self, mut raw: &mut [u8], restore: bool) -> Result<()> {
+        let mut previous: Option<[u8; 32]> = None;
+        for _ in 0..WIDTH {
+            ensure!(raw.len() >= 4, "short bundled length");
+            let n = u32::from_le_bytes(raw[..4].try_into()?) as usize;
+            ensure!(
+                (2 + TAG_SIZE..=MAX_CONFIRMATION).contains(&n) && raw.len() - 4 >= n,
+                "invalid bundled length"
+            );
+            let (record, rest) = raw[4..].split_at_mut(n);
+            raw = rest;
+            let end = 2 + u16::from_le_bytes(record[..2].try_into()?) as usize;
+            ensure!((2 + TAG_SIZE..=n).contains(&end), "invalid bundled header");
+            let (header, payload) = record[2..].split_at_mut(end - 2);
+            let (tag, body) = header.split_at_mut(TAG_SIZE);
+            let current: [u8; 32] = tag[..].try_into()?;
+            if let Some(parent) = previous
+                && !payload.is_empty()
+                && let Some(fields) = incremental::parent_and_digest(body)?
+            {
+                if restore {
+                    fields[..32].copy_from_slice(&parent);
+                    fields[32..].copy_from_slice(&Sha256::digest(payload));
+                    tag.copy_from_slice(&signature(&self.db, MANIFEST_DOMAIN, body));
+                } else {
+                    fields.fill(0);
+                    tag.fill(0);
+                }
+            }
+            previous = Some(if restore {
+                tag[..].try_into()?
+            } else {
+                current
+            });
+        }
+        ensure!(raw.is_empty(), "trailing bundle data");
+        Ok(())
+    }
+
     fn decode_bundle(&self, first: u64, wire: Bytes) -> Result<Vec<Confirmation>> {
         let end = Self::bundle_last(first)?;
         ensure!(
@@ -110,7 +154,20 @@ impl NativeArchive {
         signature_mac(&self.db, DOMAIN, compressed)
             .verify_slice(tag)
             .context("invalid interval bundle signature")?;
-        let mut raw = Bytes::from(zstd::bulk::decompress(compressed, RAW_LIMIT)?);
+        // Only interpret the compact layout after verifying the bundle MAC.
+        let mut decoded = zstd::bulk::decompress(compressed, RAW_LIMIT + PREFIX)?;
+        let mut raw = if decoded.starts_with(PACKED) {
+            ensure!(decoded.len() >= PREFIX, "short compact bundle");
+            let (header, records) = decoded.split_at_mut(PREFIX);
+            self.transform(records, true)?;
+            ensure!(
+                Sha256::digest(&*records)[..] == header[4..],
+                "changed interval bundle bytes"
+            );
+            Bytes::from(decoded).slice(PREFIX..)
+        } else {
+            Bytes::from(decoded)
+        };
         let mut entries: Vec<Confirmation> = Vec::with_capacity(WIDTH as usize);
         for sequence in first..=end {
             ensure!(raw.len() >= 4, "truncated bundle");
@@ -331,7 +388,7 @@ impl NativeArchive {
                 }
                 let objects = stream::iter(first..last).map(load).buffered(PART_DOWNLOADS);
                 tokio::pin!(objects);
-                let mut raw = Vec::new();
+                let mut raw = vec![0; PREFIX];
                 while let Some(wire) = objects.try_next().await? {
                     raw.extend((wire.len() as u32).to_le_bytes());
                     raw.extend_from_slice(&wire);
@@ -344,6 +401,13 @@ impl NativeArchive {
                     // Small runs benefit from matching repeated metadata more
                     // carefully. Large runs are mostly encrypted payloads.
                     let level = if raw.len() <= INLINE_LOG { 3 } else { 1 };
+                    // Bind the original bytes as well as the packed representation.
+                    // A damaged loose header or payload cannot be repaired by
+                    // recomputing its tag. Decoding must reproduce this digest.
+                    let (header, records) = raw.split_at_mut(PREFIX);
+                    header[..4].copy_from_slice(PACKED);
+                    header[4..].copy_from_slice(&Sha256::digest(&*records));
+                    archive.transform(records, false)?;
                     let compressed = zstd::bulk::compress(&raw, level)?;
                     let mut wire = signature(&archive.db, DOMAIN, &compressed).to_vec();
                     wire.extend(compressed);

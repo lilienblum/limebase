@@ -20,6 +20,7 @@ mod checkpoint;
 mod consensus;
 pub(crate) mod projection;
 mod reads;
+mod repair;
 mod service;
 mod storage;
 mod tracking;
@@ -99,6 +100,38 @@ fn split(data: &[u8]) -> Result<(Meta, &[u8])> {
     Ok((serde_json::from_slice(header)?, body))
 }
 
+// Lifetime counters remain readable even if the journal is stalled.
+// Each stage has its own population. The phases overlap across voters.
+#[derive(Default, Serialize)]
+pub(crate) struct Stage {
+    count: AtomicU64,
+    total_us: AtomicU64,
+    max_us: AtomicU64,
+    over_10ms: AtomicU64,
+    over_100ms: AtomicU64,
+}
+impl Stage {
+    pub(crate) fn record(&self, start: std::time::Instant) {
+        let us = start.elapsed().as_micros() as u64;
+        self.total_us.fetch_add(us, Ordering::Relaxed);
+        self.max_us.fetch_max(us, Ordering::Relaxed);
+        if us >= 10_000 {
+            self.over_10ms.fetch_add(1, Ordering::Relaxed);
+        }
+        if us >= 100_000 {
+            self.over_100ms.fetch_add(1, Ordering::Relaxed);
+        }
+        self.count.fetch_add(1, Ordering::Relaxed);
+    }
+}
+#[derive(Default, Serialize)]
+pub(crate) struct Timing {
+    read_index: Stage,
+    pub(crate) native_sync: Stage,
+    pub(crate) replication: Stage,
+    journal_sync: Stage,
+}
+
 pub(crate) struct Feed {
     tracking: Arc<tracking::Tracking>,
     group: Group,
@@ -111,6 +144,9 @@ pub(crate) struct Feed {
     _temp: Arc<tempfile::TempDir>,
 }
 impl Feed {
+    pub(crate) fn timing(&self) -> &Timing {
+        &self.group.journal.timing
+    }
     fn meta(&self, receipt: Option<Receipt>, end: &MvccLogCursor) -> Meta {
         Meta {
             name: self.name.clone(),
@@ -300,6 +336,10 @@ async fn multipart_commits_are_invisible_until_complete() -> Result<()> {
     let (end, last) = journal.latest(&feed.name)?.unwrap();
     assert_eq!(last.part, 9); // five frames, two entries each
     assert_eq!(end, first + last.part + 1);
+    assert!(journal.exports(first, end - 1)?.is_empty());
+    let exported = journal.exports(0, end)?;
+    assert_eq!(exported.len(), 2);
+    assert_eq!((exported[0].index, exported[1].index), (first, end));
     let (_, prior) = journal.materialize_at(&feed.name, root.path(), None, end - 1)?;
     let (index, prior) = prior.unwrap();
     assert_eq!((index, prior.receipt), (first, Some(seed)));
@@ -343,5 +383,21 @@ async fn multipart_commits_are_invisible_until_complete() -> Result<()> {
     let row = rows.next().await?.unwrap();
     assert_eq!(row.get::<i64>(0)?, 11);
     assert_eq!(row.get::<i64>(1)?, 10 * 7340032);
+
+    // A single-entry delta bypasses the multipart index. It must still
+    // follow both large commits in the archive, receipt and replay paths.
+    let small = db
+        .execute("DELETE FROM jobs WHERE data IS NULL", ())
+        .await?;
+    feed.append(&conn, small, true).await?;
+    let (single, meta) = journal.latest(&feed.name)?.unwrap();
+    assert_eq!((single, meta.part), (final_index + 1, 0));
+    assert_eq!(journal.point(&feed.name, small.revision)?, Some(meta.stamp));
+    let exported = journal.exports(final_index, single)?;
+    assert_eq!(exported.len(), 1);
+    assert_eq!(exported[0].meta.receipt, Some(small));
+    let (out, _) = journal.materialize(&feed.name, root.path(), None)?;
+    let restored = Database::open_restored(&out, cfg.key).await?;
+    assert_eq!(restored.committed_head().await?, Some(small));
     Ok(())
 }

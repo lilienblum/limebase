@@ -16,12 +16,23 @@ use tower::ServiceExt;
 
 type Slot = Arc<Mutex<Option<Mount>>>;
 
+#[derive(Default, Serialize)]
+struct Routing {
+    election_waits: AtomicU64,
+    election_redirects: AtomicU64,
+    unavailable: AtomicU64,
+    timestamp_errors: AtomicU64,
+}
+
 pub(super) struct Node {
     pub cfg: Config,
     pub group: Group,
     pub(super) flush: tokio::sync::Notify,
-    auth: String,
+    pub(super) auth: String,
+    pub(super) rebuilding: Arc<tokio::sync::Semaphore>,
     client: reqwest::Client,
+    elections: tokio::sync::Semaphore,
+    routing: Routing,
     slots: Mutex<HashMap<(String, bool), Slot>>,
     pub(super) recent: crate::native_archive::RecentPoints,
     pub(super) archives: std::sync::Mutex<HashMap<String, Database>>,
@@ -58,6 +69,25 @@ pub(super) fn name_of(path: &str) -> Result<DatabaseName> {
 impl Config {
     /// Start one election group and return its application and peer routes.
     pub fn router(self) -> Result<Router> {
+        let (lock, auth) = self.prepare(false)?;
+        let identity = repair::identity(&auth, self.id, None);
+        self.activate(lock, auth, identity, None)
+    }
+
+    /// Keep the voter identity and votes on a separate persistent volume.
+    /// Initialize only on the first boot of a new three-voter cluster.
+    pub async fn router_with_guard(
+        self,
+        directory: impl AsRef<Path>,
+        initialize: bool,
+    ) -> Result<Router> {
+        ensure!(self.peers.len() == 3, "a voter guard requires three voters");
+        let (lock, auth) = self.prepare(true)?;
+        let guard = repair::Guard::open(&self, &auth, directory.as_ref(), initialize).await?;
+        self.activate(lock, auth, guard.identity(), Some(guard))
+    }
+
+    fn prepare(&self, guarded: bool) -> Result<(std::fs::File, String)> {
         let n = self.peers.len() as u64;
         ensure!(
             matches!(n, 1 | 3) && (1..=n).contains(&self.id) && (1..=n).contains(&self.preferred),
@@ -93,6 +123,9 @@ impl Config {
         crate::open_local_store(&self.directory)?;
         let mut mac = Hmac::<sha2::Sha256>::new_from_slice(&self.peer_secret)?;
         mac.update(b"limebase/voter/v2");
+        if guarded {
+            mac.update(b"/guarded/v1");
+        }
         mac.update(self.cluster_id.as_bytes());
         mac.update(&self.key);
         mac.update(&serde_json::to_vec(&(
@@ -107,8 +140,6 @@ impl Config {
                 .collect::<Vec<_>>(),
         ))?);
         let auth = hex::encode(mac.finalize().into_bytes());
-        use sha2::Digest;
-        let identity = sha2::Sha256::digest(format!("{auth}:{}", self.id));
         let root = &self.directory;
         let lock = std::fs::OpenOptions::new()
             .read(true)
@@ -134,6 +165,17 @@ impl Config {
                 "Raft requires a dedicated voter directory"
             );
         }
+        Ok((lock, auth))
+    }
+    fn activate(
+        self,
+        lock: std::fs::File,
+        auth: String,
+        identity: [u8; 32],
+        guard: Option<repair::Guard>,
+    ) -> Result<Router> {
+        let root = &self.directory;
+        let n = self.peers.len() as u64;
         let mark = root.join("identity");
         if mark.try_exists()? {
             ensure!(
@@ -141,21 +183,30 @@ impl Config {
                 "voter identity changed or journal was lost"
             );
         }
-        let journal = Journal::open(root, n, &identity)?;
-        if !mark.try_exists()? {
-            use std::io::Write;
-            let mut f = std::fs::File::create_new(mark)?;
-            f.write_all(&identity)?;
-            f.sync_all()?;
-            crate::local_publication::open_directory(root)?.sync_all()?;
+        let mut journal = Journal::open(root, n, &identity)?;
+        if let Some(guard) = guard {
+            journal.attach_guard(guard)?;
         }
         let scratch = root.join("working");
         std::fs::create_dir_all(&scratch)?;
+        if !mark.try_exists()? {
+            use std::io::Write;
+            let mut f = tempfile::NamedTempFile::new_in(&scratch)?;
+            f.write_all(&identity)?;
+            f.as_file().sync_all()?;
+            f.persist_noclobber(mark)?;
+            crate::local_publication::open_directory(root)?.sync_all()?;
+        }
         for item in std::fs::read_dir(&scratch)? {
             let item = item?;
-            if item.file_type()?.is_dir() && item.file_name().to_string_lossy().starts_with(".tmp")
+            let name = item.file_name();
+            let name = name.to_string_lossy();
+            if item.file_type()?.is_dir()
+                && (name.starts_with(".tmp") || name.starts_with(".repair-"))
             {
                 std::fs::remove_dir_all(item.path())?;
+            } else if item.file_type()?.is_file() && name.starts_with(".tmp") {
+                std::fs::remove_file(item.path())?;
             }
         }
         let group = Group::start(&self, journal, auth.clone(), lock)?;
@@ -171,7 +222,10 @@ impl Config {
             group,
             flush: Default::default(),
             auth,
+            rebuilding: Arc::new(tokio::sync::Semaphore::new(1)),
             client,
+            elections: tokio::sync::Semaphore::new(128),
+            routing: Routing::default(),
             slots: Mutex::default(),
             recent: Default::default(),
             archives: Default::default(),
@@ -182,6 +236,10 @@ impl Config {
         Ok(Router::new()
             .route("/cluster/v1/raft/step", post(step))
             .route("/cluster/v1/raft/status", get(status))
+            .route(
+                "/cluster/v1/raft/rebuild/{target}/{nonce}",
+                post(repair::serve),
+            )
             .fallback(route)
             .with_state(node))
     }
@@ -192,7 +250,9 @@ async fn status(State(node): State<Arc<Node>>, req: Request) -> Response {
         return unauthorized();
     }
     #[derive(serde::Serialize)]
-    struct Diagnostics {
+    struct Diagnostics<'a> {
+        latency: &'a Timing,
+        routing: &'a Routing,
         #[serde(flatten)]
         status: consensus::Status,
         voter_lag_entries: Option<Vec<u64>>,
@@ -211,6 +271,8 @@ async fn status(State(node): State<Arc<Node>>, req: Request) -> Response {
     };
     let status = *node.group.status.borrow();
     Json(Diagnostics {
+        latency: &node.group.journal.timing,
+        routing: &node.routing,
         status,
         voter_lag_entries: status.ready.then(|| {
             status.matched[..node.cfg.peers.len()]
@@ -428,6 +490,47 @@ impl Node {
             .filter(|m| status.ready && m.term == status.term)
             .map(|m| m.db.clone())
     }
+    // The request still belongs to this voter. Neither a handler nor a
+    // forwarding connection has seen its body. Only this step can be retried.
+    async fn admit(&self, status: consensus::Status) -> Result<consensus::Status> {
+        if status.ready {
+            if self.group.barrier(status.term).await.is_ok() {
+                return Ok(status);
+            }
+        } else if status.leader != 0 && status.leader != self.cfg.id {
+            return Ok(status);
+        }
+
+        // Bound election waiters independently of Raft's ReadIndex queue.
+        // Never reuse the authority of a failed round in the same term.
+        let _permit = self
+            .elections
+            .try_acquire()
+            .context("election queue full")?;
+        self.routing.election_waits.fetch_add(1, Ordering::Relaxed);
+        let mut state = self.group.status.clone();
+        let next = *tokio::time::timeout(
+            Duration::from_secs(2),
+            state.wait_for(|s| {
+                if s.ready {
+                    !status.ready || s.term != status.term
+                } else {
+                    s.leader != 0 && s.leader != self.cfg.id
+                }
+            }),
+        )
+        .await
+        .context("election in progress")??;
+        if next.ready {
+            self.group.barrier(next.term).await?;
+        } else {
+            self.routing
+                .election_redirects
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(next)
+    }
+
     async fn forward(&self, request: Request, leader: u64) -> Result<Response> {
         ensure!(
             leader != 0 && !request.headers().contains_key("x-limebase-hop"),
@@ -466,9 +569,10 @@ async fn route(State(node): State<Arc<Node>>, req: Request) -> Response {
     if !authorized(req.headers(), &node.cfg.client_token) {
         return unauthorized();
     }
-    match dispatch(node, req).await {
+    match dispatch(node.clone(), req).await {
         Ok(r) => r,
         Err(err) => {
+            node.routing.unavailable.fetch_add(1, Ordering::Relaxed);
             log::warn!("Raft request failed: {err:#}");
             (StatusCode::SERVICE_UNAVAILABLE, "database unavailable").into_response()
         }
@@ -514,13 +618,15 @@ async fn dispatch(node: Arc<Node>, request: Request) -> Result<Response> {
     {
         return node.diagnostics(&name).await;
     }
-    if !replica && !status.ready {
-        ensure!(status.leader != node.cfg.id, "electing leader");
-        return node.forward(request, status.leader).await;
-    }
-    if !replica {
-        node.group.barrier(status.term).await?;
-    }
+    let status = if replica {
+        status
+    } else {
+        let admitted = node.admit(status).await?;
+        if !admitted.ready {
+            return node.forward(request, admitted.leader).await;
+        }
+        admitted
+    };
     if let Some(action) = control {
         if !replica && action == "backup" && *request.method() == Method::POST {
             return node.backup(&name, status.term).await;
@@ -537,16 +643,50 @@ async fn dispatch(node: Arc<Node>, request: Request) -> Result<Response> {
         "leadership changed"
     );
     let mut response = opened.router.oneshot(request).await?;
-    if !replica
-        && response.status().is_success()
-        && kind == "sql"
-        && let Some(revision) = response.headers().get(crate::http::COMMIT_REVISION)
-        && let Ok(rev) = revision.to_str()?.parse::<u64>()
-        && let Some(stamp) = node.group.journal.point(&name.mount_path(), rev)?
-    {
-        response
-            .headers_mut()
-            .insert("x-limebase-commit-micros", stamp.into());
+    if !replica && response.status().is_success() && kind == "sql" {
+        add_timestamp(&node.routing, response.headers_mut(), |revision| {
+            node.group.journal.point(&name.mount_path(), revision)
+        });
     }
     Ok(response)
+}
+
+// A successful commit is final. Failure to enrich its response must
+// not become a 503 that could prompt a duplicate client write.
+fn add_timestamp(
+    routing: &Routing,
+    headers: &mut axum::http::HeaderMap,
+    lookup: impl FnOnce(u64) -> Result<Option<u64>>,
+) {
+    let Some(revision) = headers.get(crate::http::COMMIT_REVISION) else {
+        return;
+    };
+    let point = || lookup(revision.to_str()?.parse()?);
+    match point() {
+        Ok(Some(stamp)) => {
+            headers.insert("x-limebase-commit-micros", stamp.into());
+        }
+        Ok(None) => {}
+        Err(err) => {
+            routing.timestamp_errors.fetch_add(1, Ordering::Relaxed);
+            log::warn!("Could not resolve timestamp for committed revision: {err:#}");
+        }
+    }
+}
+
+#[test]
+fn timestamp_failure_preserves_the_commit_revision() {
+    use crate::http::COMMIT_REVISION;
+    let routing = Routing::default();
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(COMMIT_REVISION, 42.into());
+    add_timestamp(&routing, &mut headers, |_| anyhow::bail!("journal busy"));
+    assert_eq!(headers[COMMIT_REVISION], "42");
+    assert!(!headers.contains_key("x-limebase-commit-micros"));
+    assert_eq!(routing.timestamp_errors.load(Ordering::Relaxed), 1);
+    add_timestamp(&routing, &mut headers, |rev| {
+        assert_eq!(rev, 42);
+        Ok(Some(1234))
+    });
+    assert_eq!(headers["x-limebase-commit-micros"], "1234");
 }
