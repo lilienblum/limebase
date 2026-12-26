@@ -198,31 +198,42 @@ fn apply(
     Ok((h, head - index))
 }
 
-pub(super) fn follow(cfg: &Config, journal: Journal, auth: String) -> Result<Group> {
+pub(super) fn follow(
+    cfg: &Config,
+    journal: Journal,
+    auth: String,
+    topology: &Topology,
+) -> Result<Group> {
     let h = journal.hard()?;
     let (state, status) = watch::channel(Status {
         term: h.term,
         committed: h.commit,
         ..Default::default()
     });
-    let client = peer_client(&cfg.peers)
-        .read_timeout(Duration::from_secs(30))
-        .build()?;
-    let peers = cfg.peers.clone();
+    let mut routes = topology.subscribe();
+    let n = cfg.peers.len();
     let secret = cfg.key;
     let disk = journal.clone();
     tokio::spawn(async move {
-        let mut i = 0;
+        let mut i = routes.borrow().endpoints.preferred as usize - 1;
         while !state.is_closed() {
             let prior = *state.borrow();
             let donor = i as u64 + 1;
-            let pull = fetch(&client, &peers[i], &secret, &auth, donor, prior, &disk);
+            let pull = fetch(&mut routes, &secret, &auth, donor, prior, &disk);
             let result = tokio::select! {
                 _ = state.closed() => break,
                 result = pull => result,
             };
             match result {
-                Ok((h, lag)) => {
+                Ok(None) => {
+                    // Probe the new origin immediately without waiting for the old long poll.
+                    state.send_replace(Status {
+                        leader: 0,
+                        replica_lag_entries: None,
+                        ..prior
+                    });
+                }
+                Ok(Some((h, lag))) => {
                     state.send_replace(Status {
                         leader: donor,
                         replica_lag_entries: Some(lag),
@@ -238,7 +249,7 @@ pub(super) fn follow(cfg: &Config, journal: Journal, auth: String) -> Result<Gro
                         replica_lag_entries: None,
                         ..prior
                     });
-                    i = (i + 1) % peers.len();
+                    i = (i + 1) % n;
                     tokio::time::sleep(Duration::from_millis(150)).await;
                 }
             }
@@ -255,22 +266,29 @@ pub(super) fn follow(cfg: &Config, journal: Journal, auth: String) -> Result<Gro
 }
 
 async fn fetch(
-    client: &reqwest::Client,
-    peer: &reqwest::Url,
+    routes: &mut watch::Receiver<Arc<topology::Active>>,
     secret: &[u8; 32],
     auth: &str,
     donor: u64,
     prior: Status,
     journal: &Journal,
-) -> Result<(HardState, u64)> {
+) -> Result<Option<(HardState, u64)>> {
+    let active = routes.borrow_and_update().clone();
+    let i = donor as usize - 1;
+    let peer = &active.endpoints.voters[i];
     let nonce = Uuid::new_v4();
     let after = prior.committed;
     let url = peer.join(&format!("cluster/v1/raft/follow/{after}/{nonce}"))?;
-    let mut request = client.post(url).bearer_auth(auth);
+    let mut request = active.clients.stream.post(url).bearer_auth(auth);
     if prior.leader == 0 {
         request = request.header(PROBE, "1");
     }
-    let response = tokio::time::timeout(POLL + Duration::from_secs(3), request.send()).await??;
+    // Only interrupt the request before headers. Once a journal install has
+    // begun, observe its durable result before requesting another suffix.
+    let response = tokio::select! {
+        _ = routes.wait_for(|next| next.endpoints.voters[i] != *peer) => return Ok(None),
+        result = tokio::time::timeout(POLL + Duration::from_secs(3), request.send()) => result??,
+    };
     ensure!(
         response.status() == StatusCode::OK,
         "voter returned {}",
@@ -280,11 +298,16 @@ async fn fetch(
     let signing = key(secret, auth, donor, after, nonce, snapshot);
     let disk = journal.clone();
     if snapshot {
-        Ok((repair::receive_replica(disk, signing, response).await?, 0))
+        Ok(Some((
+            repair::receive_replica(disk, signing, response).await?,
+            0,
+        )))
     } else {
         let frame =
             axum::body::to_bytes(Body::from_stream(response.bytes_stream()), MAX_FRAME).await?;
-        tokio::task::spawn_blocking(move || apply(&disk, prior, signing, frame)).await?
+        tokio::task::spawn_blocking(move || apply(&disk, prior, signing, frame))
+            .await?
+            .map(Some)
     }
 }
 

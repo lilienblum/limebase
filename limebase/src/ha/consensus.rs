@@ -40,7 +40,12 @@ pub(super) struct Group {
     pub archived: Arc<AtomicU64>,
 }
 impl Group {
-    pub fn start(cfg: &Config, journal: Journal, auth: String) -> Result<Self> {
+    pub fn start(
+        cfg: &Config,
+        journal: Journal,
+        auth: String,
+        topology: &Topology,
+    ) -> Result<Self> {
         let (events, rx) = inbox::sync_channel(128);
         let events = Arc::new(events);
         let (state, status) = watch::channel(Status::default());
@@ -51,15 +56,13 @@ impl Group {
             u64::MAX
         }));
         let mut senders = HashMap::new();
-        for (k, base) in cfg.peers.iter().enumerate() {
-            let id = k as u64 + 1;
+        for id in 1..=n {
             if id != cfg.id {
-                let peer = base.join("cluster/v1/raft/step")?;
                 senders.insert(
                     id,
                     PeerSender {
-                        appends: sender(&events, id, peer.clone(), auth.clone())?,
-                        control: sender(&events, id, peer, auth.clone())?,
+                        appends: sender(&events, id, topology, true, auth.clone()),
+                        control: sender(&events, id, topology, false, auth.clone()),
                     },
                 );
             }
@@ -87,7 +90,7 @@ impl Group {
             rx,
             senders,
             n,
-            preferred: cfg.preferred,
+            topology: topology.subscribe(),
             archived: archived.clone(),
             clock: journal.timestamp()?,
             writes: HashMap::new(),
@@ -147,23 +150,45 @@ struct PeerSender {
 fn sender(
     events: &Arc<inbox::SyncSender<Event>>,
     id: u64,
-    peer: reqwest::Url,
+    topology: &Topology,
+    append: bool,
     token: String,
-) -> Result<mpsc::Sender<Message>> {
-    let client = peer_client(std::slice::from_ref(&peer))
-        .timeout(Duration::from_secs(15))
-        .build()?;
+) -> mpsc::Sender<Message> {
+    let mut routes = topology.subscribe();
     let (tx, mut messages) = mpsc::channel::<Message>(16);
     let weak = Arc::downgrade(events);
     tokio::spawn(async move {
         // Multiplex small control messages and commit notifications. Once
         // an append carries entries, drain before dispatching another append
         // so probes cannot overtake the data and cause costly retransmits.
+        let index = id as usize - 1;
+        let address = |active: &topology::Active| {
+            let mut url = active.endpoints.voters[index].clone();
+            url.set_path("/cluster/v1/raft/step");
+            url
+        };
+        let mut active = routes.borrow_and_update().clone();
+        let mut peer = address(&active);
         let mut pending = FuturesUnordered::new();
         let mut sending_entries = false;
         loop {
             tokio::select! {
                 biased;
+                changed = routes.changed() => {
+                    if changed.is_err() { break; }
+                    let next = routes.borrow_and_update().clone();
+                    if active.endpoints.voters[index] != next.endpoints.voters[index] {
+                        peer = address(&next);
+                        // Drop old in-flight Raft RPCs. Raft will probe the new
+                        // route and resend any missing entries from the log.
+                        pending.clear();
+                        sending_entries = false;
+                        if append && let Some(events) = weak.upgrade() {
+                            let _ = events.try_send(Event::Unreachable(id));
+                        }
+                    }
+                    active = next;
+                }
                 result = pending.next(), if !pending.is_empty() => {
                     if result != Some(true) {
                         pending.clear();
@@ -181,6 +206,7 @@ fn sender(
                     let Some(message) = message else { break };
                     let Ok(body) = message.write_to_bytes() else { break };
                     sending_entries = !message.entries.is_empty();
+                    let client = if append { &active.clients.append } else { &active.clients.control };
                     let request = client
                         .post(peer.clone())
                         .bearer_auth(&token)
@@ -193,7 +219,7 @@ fn sender(
             }
         }
     });
-    Ok(tx)
+    tx
 }
 
 struct Worker {
@@ -204,7 +230,7 @@ struct Worker {
     archived: Arc<AtomicU64>,
     clock: u64,
     n: u64,
-    preferred: u64,
+    topology: watch::Receiver<Arc<topology::Active>>,
     writes: HashMap<Vec<u8>, Reply>,
     reads: reads::Reads,
     unreachable: Vec<u64>,
@@ -222,6 +248,7 @@ impl Worker {
     fn run(&mut self) -> Result<()> {
         let start = Instant::now();
         let mut last = start;
+        let mut preferred = self.topology.borrow_and_update().endpoints.preferred;
         let mut campaign = false;
         let mut contact = None;
         let mut recent = start;
@@ -233,13 +260,19 @@ impl Worker {
             let now = Instant::now();
             if now.duration_since(last) >= Duration::from_millis(50) {
                 last = now;
+                let target = self.topology.borrow_and_update().endpoints.preferred;
+                if target != preferred {
+                    // Contact with the old preferred voter proves nothing about this one.
+                    preferred = target;
+                    contact = None;
+                }
                 self.raft.tick();
                 if !self.leader() {
                     self.reads.clear();
                     self.writes.clear();
                 }
                 if !campaign
-                    && (self.n == 1 || self.preferred == self.raft.raft.id)
+                    && (self.n == 1 || preferred == self.raft.raft.id)
                     && start.elapsed() >= Duration::from_millis(150)
                 {
                     campaign = true;
@@ -247,7 +280,7 @@ impl Worker {
                         self.raft.campaign()?;
                     }
                 }
-                if self.preferred != self.raft.raft.id
+                if preferred != self.raft.raft.id
                     && self.ready()
                     && handoff.elapsed() > Duration::from_secs(5)
                     && recent.elapsed() < Duration::from_millis(400)
@@ -256,10 +289,10 @@ impl Worker {
                         .raft
                         .raft
                         .prs()
-                        .get(self.preferred)
+                        .get(preferred)
                         .is_some_and(|p| p.matched >= self.raft.raft.raft_log.committed)
                 {
-                    self.raft.transfer_leader(self.preferred);
+                    self.raft.transfer_leader(preferred);
                     handoff = now;
                     contact = None;
                 }
@@ -274,10 +307,7 @@ impl Worker {
                 };
                 match e {
                     Event::Peer(m) => {
-                        if m.from == self.preferred
-                            && self.leader()
-                            && m.term == self.raft.raft.term
-                        {
+                        if m.from == preferred && self.leader() && m.term == self.raft.raft.term {
                             if recent.elapsed() > Duration::from_millis(500) {
                                 contact = None;
                             }

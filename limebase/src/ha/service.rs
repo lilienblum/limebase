@@ -32,7 +32,7 @@ pub(super) struct Node {
     pub(super) reader_auth: String,
     pub(super) reader_snapshots: Arc<tokio::sync::Semaphore>,
     pub(super) rebuilding: Arc<tokio::sync::Semaphore>,
-    client: reqwest::Client,
+    topology: Topology,
     elections: tokio::sync::Semaphore,
     routing: Routing,
     slots: Mutex<HashMap<(String, bool), Slot>>,
@@ -72,6 +72,13 @@ impl ReplicaConfig {
     /// Start a read replica. It follows the current leader without joining
     /// the voting group and accepts no Raft or archive management traffic.
     pub fn router(self) -> Result<Router> {
+        let topology = self.topology()?;
+        self.router_with_topology(&topology)
+    }
+
+    /// Attach an independent reader to live voter addresses.
+    pub fn router_with_topology(self, topology: &Topology) -> Result<Router> {
+        topology.check(&self.peers)?;
         let cfg = Config {
             cluster_id: self.cluster_id,
             id: 0,
@@ -90,16 +97,23 @@ impl ReplicaConfig {
         let lock = cfg.lock_directory()?;
         let auth = replica::credential(&cfg)?;
         let identity = repair::identity(&auth, 0, None);
-        cfg.activate(lock, auth, identity, None)
+        cfg.activate(lock, auth, identity, None, topology)
     }
 }
 
 impl Config {
     /// Start one election group and return its application and peer routes.
     pub fn router(self) -> Result<Router> {
+        let topology = self.topology()?;
+        self.router_with_topology(&topology)
+    }
+
+    /// Start a voter whose peer connections and leadership preference follow this handle.
+    pub fn router_with_topology(self, topology: &Topology) -> Result<Router> {
+        topology.check(&self.peers)?;
         let (lock, auth) = self.prepare(false)?;
         let identity = repair::identity(&auth, self.id, None);
-        self.activate(lock, auth, identity, None)
+        self.activate(lock, auth, identity, None, topology)
     }
 
     /// Keep the voter identity and votes on a separate persistent volume.
@@ -109,10 +123,24 @@ impl Config {
         directory: impl AsRef<Path>,
         initialize: bool,
     ) -> Result<Router> {
+        let topology = self.topology()?;
+        self.router_with_guard_and_topology(directory, initialize, &topology)
+            .await
+    }
+
+    /// Keep voter guard identity stable and use the current routes during repair too.
+    pub async fn router_with_guard_and_topology(
+        self,
+        directory: impl AsRef<Path>,
+        initialize: bool,
+        topology: &Topology,
+    ) -> Result<Router> {
+        topology.check(&self.peers)?;
         ensure!(self.peers.len() == 3, "a voter guard requires three voters");
         let (lock, auth) = self.prepare(true)?;
-        let guard = repair::Guard::open(&self, &auth, directory.as_ref(), initialize).await?;
-        self.activate(lock, auth, guard.identity(), Some(guard))
+        let guard =
+            repair::Guard::open(&self, &auth, directory.as_ref(), initialize, topology).await?;
+        self.activate(lock, auth, guard.identity(), Some(guard), topology)
     }
 
     fn prepare(&self, guarded: bool) -> Result<(std::fs::File, String)> {
@@ -174,20 +202,7 @@ impl Config {
                 db.as_str()
             );
         }
-        for (i, url) in self.peers.iter().enumerate() {
-            ensure!(
-                !self.peers[..i].contains(url)
-                    && url.host().is_some()
-                    && url.username().is_empty()
-                    && url.password().is_none()
-                    && url.query().is_none()
-                    && url.fragment().is_none()
-                    && url.path() == "/"
-                    && (url.scheme() == "http"
-                        || (url.scheme() == "https" && cfg!(feature = "replication-tls"))),
-                "expected distinct HTTP(S) voter origins"
-            );
-        }
+        topology::validate_origins(self.peers.iter())?;
         crate::open_local_store(&self.directory)?;
         let root = &self.directory;
         for e in std::fs::read_dir(root)? {
@@ -222,6 +237,7 @@ impl Config {
         auth: String,
         identity: [u8; 32],
         guard: Option<repair::Guard>,
+        topology: &Topology,
     ) -> Result<Router> {
         let root = &self.directory;
         let reader = self.id == 0;
@@ -262,11 +278,10 @@ impl Config {
         }
         let reader_auth = replica::credential(&self)?;
         let group = if reader {
-            replica::follow(&self, journal, reader_auth.clone())?
+            replica::follow(&self, journal, reader_auth.clone(), topology)?
         } else {
-            Group::start(&self, journal, auth.clone())?
+            Group::start(&self, journal, auth.clone(), topology)?
         };
-        let client = peer_client(&self.peers).build()?;
         let node = Arc::new(Node {
             cfg: self,
             group,
@@ -275,7 +290,7 @@ impl Config {
             reader_auth,
             reader_snapshots: Arc::new(tokio::sync::Semaphore::new(2)),
             rebuilding: Arc::new(tokio::sync::Semaphore::new(1)),
-            client,
+            topology: topology.clone(),
             elections: tokio::sync::Semaphore::new(128),
             routing: Routing::default(),
             slots: Mutex::default(),
@@ -603,10 +618,6 @@ impl Node {
             leader != 0 && !request.headers().contains_key("x-limebase-hop"),
             "leader unavailable"
         );
-        let origin = &self.cfg.peers[leader as usize - 1];
-        let mut url = origin.clone();
-        url.set_path(request.uri().path());
-        url.set_query(request.uri().query());
         let (parts, body) = request.into_parts();
         let mut headers = parts.headers;
         for name in [
@@ -619,8 +630,14 @@ impl Node {
             headers.remove(name);
         }
         let body = axum::body::to_bytes(body, 16 * 1024 * 1024).await?;
-        let response = self
-            .client
+        // Sample once after buffering. A reload never replays a forwarded write.
+        let active = self.topology.active();
+        let mut url = active.endpoints.voters[leader as usize - 1].clone();
+        url.set_path(parts.uri.path());
+        url.set_query(parts.uri.query());
+        let response = active
+            .clients
+            .forward
             .request(parts.method, url)
             .headers(headers)
             .header("x-limebase-hop", "1")

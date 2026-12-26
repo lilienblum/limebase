@@ -99,6 +99,7 @@ impl Guard {
         auth: &str,
         dir: &Path,
         initialize: bool,
+        topology: &Topology,
     ) -> Result<Self> {
         if initialize {
             crate::open_local_store(dir)?;
@@ -160,16 +161,13 @@ impl Guard {
                     empty(&root)?,
                     "refusing to rebuild over a partial voter disk"
                 );
-                guard.rebuild(cfg, &root, &prior).await?;
+                guard.rebuild(topology, &root, &prior).await?;
             }
         }
         Ok(guard)
     }
 
-    async fn rebuild(&self, cfg: &Config, root: &Path, prior: &Stamp) -> Result<()> {
-        let client = peer_client(&cfg.peers)
-            .read_timeout(Duration::from_secs(30))
-            .build()?;
+    async fn rebuild(&self, topology: &Topology, root: &Path, prior: &Stamp) -> Result<()> {
         let working = root.join("working");
         fs::create_dir_all(&working)?;
         // Only an abandoned, never activated staging directory may be retried.
@@ -183,17 +181,25 @@ impl Guard {
         }
         eprintln!(
             "Voter {} waiting for both surviving voters to rebuild its journal",
-            cfg.id
+            self.id
         );
         loop {
-            for (i, base) in cfg.peers.iter().enumerate() {
+            let active = topology.active();
+            for (i, base) in active.endpoints.voters.iter().enumerate() {
                 let donor = i as u64 + 1;
-                if donor == cfg.id {
+                if donor == self.id {
                     continue;
                 }
                 let nonce = Uuid::new_v4();
                 let url = base.join(&format!("cluster/v1/raft/rebuild/{}/{nonce}", self.id))?;
-                let Ok(mut response) = client.post(url).bearer_auth(&self.auth).send().await else {
+                let Ok(mut response) = active
+                    .clients
+                    .stream
+                    .post(url)
+                    .bearer_auth(&self.auth)
+                    .send()
+                    .await
+                else {
                     continue;
                 };
                 if response.status() == StatusCode::UNAUTHORIZED {
@@ -242,7 +248,7 @@ impl Guard {
                 open_directory(root)?.sync_all()?;
                 eprintln!(
                     "Voter {} rebuilt through committed index {}",
-                    cfg.id, h.commit
+                    self.id, h.commit
                 );
                 return Ok(());
             }

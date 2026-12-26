@@ -111,6 +111,53 @@ There is no configured reader count limit. Each reader stores all databases
 and consumes bandwidth and disk I/O on the leader. Only two full reader
 transfers run concurrently. Stagger large rollouts.
 
+## Live routing in embedded Rust
+
+With the `ha` feature, attach a handle when constructing your Axum router.
+The same API works with `ha::Config` and `ha::ReplicaConfig`. Keep a clone
+of the handle in your application's configuration watcher.
+
+```rust
+use limebase::ha::Endpoints;
+
+let topology = config.topology()?;
+let router = config.router_with_topology(&topology)?;
+// Serve this router once. Call reload from the configuration watcher.
+topology.reload(Endpoints {
+    voters: vec![
+        "https://voter-1.example.com".parse()?,
+        "https://voter-2.example.com".parse()?,
+        "https://voter-3.example.com".parse()?,
+    ],
+    preferred: 2,
+    replicas: vec!["https://reader.example.com".parse()?],
+})?;
+```
+
+Enable `replication-tls` for HTTPS. Guarded voters use
+`config.router_with_guard_and_topology(path, initialize, &topology).await?`.
+
+- **Apply the update on each host.** A successful reload publishes one complete
+  local configuration to existing router clones. Validation and client setup
+  run before publication. Reload does not test connectivity. Bring up the new
+  routes before retiring the old ones. In-flight writes can finish on an old
+  connection. Limebase never retries a forwarded write during a reload.
+- **Keep voter identities fixed.** Each slot must still reach the same voter
+  and journal. Set `preferred` to its one-based ID to request a handoff once
+  caught up. Changing between one and three voters, replacing voter disks or
+  promoting a reader requires a separate operation. Never give two nodes the
+  same voting identity.
+- **Pick read endpoints explicitly.** `topology.next_replica()` rotates through
+  the published list or returns `None` when it is empty. Use it for
+  potentially stale `-replica` requests. Your app checks health. Editing the
+  list does not launch, stop or authorize readers. They independently follow
+  committed data. Regular routes still use the elected leader.
+- **On restart**, keep the original `Config.peers` and `Config.preferred`
+  (or `ReplicaConfig.peers`) because they identify the original group on disk.
+  Supply the latest addresses with `Topology::new(endpoints)?` before starting
+  the router. The host owns persistence and distribution. Use
+  `topology.current()` to inspect the active configuration.
+
 ## Automatic repair after one voter loses its disk
 
 For a fresh three-voter cluster, provision a small **separate durable volume**

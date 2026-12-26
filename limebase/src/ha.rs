@@ -24,14 +24,17 @@ mod repair;
 mod replica;
 mod service;
 mod storage;
+mod topology;
 mod tracking;
 use consensus::Group;
 use storage::Journal;
 pub(crate) use storage::Record;
+pub use topology::{Endpoints, Topology};
 
-/// URLs are ordered by 1-based voter ID. Every member uses the same order,
+/// Bootstrap URLs are ordered by 1-based voter ID. Every member uses the same order,
 /// cluster ID, key, archive and replication secret. A fresh disk needs a fresh
 /// identity. Never replace a voter by starting a second copy with the same ID.
+/// Keep `peers` and `preferred` stable. Use [Topology] for live changes.
 pub struct Config {
     pub cluster_id: Uuid,
     pub id: u64,
@@ -62,7 +65,7 @@ pub struct ReplicaConfig {
     pub databases: Vec<DatabaseName>,
 }
 
-// Peer origins are validated at startup. Keep bearer credentials on that
+// Peer origins are validated before publication. Keep bearer credentials on that
 // direct connection and never replay a forwarded application request.
 fn peer_client(_origins: &[reqwest::Url]) -> reqwest::ClientBuilder {
     let builder = reqwest::Client::builder()
@@ -325,7 +328,8 @@ async fn multipart_commits_are_invisible_until_complete() -> Result<()> {
         databases: vec![],
     };
     let journal = Journal::open(root.path(), 1, b"test")?;
-    let mut group = Group::start(&cfg, journal.clone(), String::new())?;
+    let topology = cfg.topology()?;
+    let mut group = Group::start(&cfg, journal.clone(), String::new(), &topology)?;
     let term = tokio::time::timeout(Duration::from_secs(10), group.status.wait_for(|s| s.ready))
         .await??
         .term;

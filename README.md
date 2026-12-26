@@ -116,6 +116,8 @@ Adding readers leaves quorum size unchanged. Each reader costs leader bandwidth 
 
 Use `Database::open(directory, key).await?` for a standalone encrypted database. For a cluster, enable the `ha` feature and call `limebase::ha::Config::router()` for a voter or `limebase::ha::ReplicaConfig::router()` for a read replica in a Tokio runtime.
 
+To [reload voter addresses, leader preference and replica discovery](docs/ha.md#live-routing-in-embedded-rust) without restarting the app, keep a `ha::Topology` handle and use `router_with_topology`.
+
 To use this checkout, point your project at the checkout. Cargo resolves the pinned Turso fork from crates.io. Replace `../limebase` with the path to the checkout.
 
 ```toml
