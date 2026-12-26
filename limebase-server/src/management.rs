@@ -64,6 +64,18 @@ impl Target {
             .await?;
         if json {
             println!("{}", serde_json::to_string_pretty(&report)?);
+        } else if report["storage_mode"] == "raft" {
+            println!(
+                "Voter {}  Leader {}  Term {}  Committed index {}",
+                report["raft"]["id"],
+                report["raft"]["leader"],
+                report["raft"]["term"],
+                report["raft"]["committed"]
+            );
+            println!(
+                "Revision {}  Archived {}  Archive time (Unix µs) {}",
+                report["applied_revision"], report["archived_revision"], report["archived_micros"]
+            );
         } else if report["storage_mode"] == "direct" {
             println!("Writer  local (direct storage)");
             println!("Committed revision  {}", report["applied_revision"]);

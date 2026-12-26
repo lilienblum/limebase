@@ -11,6 +11,17 @@ use turso::core::{self, Buffer, Completion, File, io::FileSyncType};
 struct CheckpointFile {
     archive: NativeArchive,
     checkpoint: NativeTip,
+    _pin: super::retention::Pin,
+}
+
+// Offset directories and encrypted ranges share the same per-database budget.
+pub(super) fn remember(archive: &NativeArchive, key: [u8; 32], bytes: Bytes) {
+    archive.db.index_blocks.lock().unwrap().remember(
+        key,
+        bytes,
+        archive.db.read_cache_bytes.min(8 * 1024 * 1024),
+        128,
+    );
 }
 
 impl CheckpointFile {
@@ -34,12 +45,7 @@ impl CheckpointFile {
             let _ = sender.send(archive.checkpoint_range(&checkpoint, index).await);
         });
         let bytes = result.recv().context("native range driver stopped")??;
-        cache.lock().unwrap().remember(
-            cache_key,
-            bytes.clone(),
-            self.archive.db.read_cache_bytes.min(8 * 1024 * 1024),
-            128,
-        );
+        remember(&self.archive, cache_key, bytes.clone());
         Ok(bytes)
     }
 
@@ -97,6 +103,14 @@ pub(crate) async fn snapshot(archive: &NativeArchive, tip: &NativeTip) -> Result
         tip.manifest.end.offset <= MAX_REPLAY,
         "cold replica requires a newer native checkpoint"
     );
+    if tip.manifest.image_id() != tip.manifest.checkpoint {
+        // A sparse range in the original base may have been replaced.
+        // Materialize the generation rather than reading stale ranges.
+        let scratch = tempfile::tempdir()?;
+        let staged = archive.restore(tip, scratch.path()).await?;
+        return replica::io::open(staged.path(), tip, &archive.db.key).await;
+    }
+    let pin = archive.pin(tip).await?;
     let checkpoint = if tip.manifest.checkpoint == tip.manifest.sequence {
         tip.clone()
     } else {
@@ -117,6 +131,7 @@ pub(crate) async fn snapshot(archive: &NativeArchive, tip: &NativeTip) -> Result
     let main = Arc::new(CheckpointFile {
         archive: archive.clone(),
         checkpoint,
+        _pin: pin,
     });
     let log = log.into_std().await;
     let tip = tip.clone();
@@ -270,7 +285,7 @@ mod tests {
         writer.backup(&objects).await?;
         let replica = objects.open_archive_replica(&database).await?;
         assert_eq!(replica.snapshot().await?.unwrap().receipt(), Some(receipt));
-        assert!(!database.join("current").exists());
+        assert!(!database.join("current-v1").exists());
         assert_eq!(replica.refresh().await?, Some(receipt));
         drop(replica);
         let store = ThrottledStore::new(
@@ -339,7 +354,7 @@ mod tests {
                     .unwrap();
                 ensure!(row.get::<i64>(0)? == 13);
                 ensure!(
-                    !path.join("current").exists(),
+                    !path.join("current-v1").exists(),
                     "local-set read unexpectedly installed full archive"
                 );
                 anyhow::Ok(())

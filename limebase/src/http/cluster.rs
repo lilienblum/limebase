@@ -114,6 +114,12 @@ impl ClusterSql {
                     return Ok(Destination::Peer(node));
                 }
             }
+            if baton.is_none() && self.cluster.rebuilding_replica() {
+                return match self.cluster.route() {
+                    Ok(Route::Remote(primary)) => Ok(Destination::Peer(primary)),
+                    _ => Err(unavailable()),
+                };
+            }
             if !self.cluster.replica_admitted() {
                 return Err((
                     StatusCode::SERVICE_UNAVAILABLE,

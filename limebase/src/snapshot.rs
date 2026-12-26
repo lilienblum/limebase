@@ -83,6 +83,8 @@ impl Database {
     }
 
     /// Inspect an uncertain outcome. A vacant slot may still have a PUT in flight.
+    /// A missing native receipt below the head returns [Error::ReceiptUnavailable].
+    /// Never treat this as evidence that the original commit failed.
     pub async fn receipt_at(&self, revision: u64) -> Result<Option<Receipt>> {
         #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
         if let Some(reader) = &self.native_reader {

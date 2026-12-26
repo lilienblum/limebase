@@ -30,6 +30,8 @@
 pub mod cluster;
 #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
 pub use cluster::ClusterConfig;
+#[cfg(all(feature = "ha", not(target_arch = "wasm32")))]
+pub mod ha;
 #[cfg(all(feature = "http", not(target_arch = "wasm32")))]
 pub mod http;
 #[cfg(all(feature = "http", not(target_arch = "wasm32")))]
@@ -48,7 +50,9 @@ mod native_archive;
 #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
 mod native_snapshot;
 #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
-pub use native_archive::{ArchiveReplica, ArchiveRows, ArchiveSnapshot};
+pub use native_archive::ReceiptPruneReport;
+#[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
+pub use native_archive::{ArchiveReplica, ArchiveRows, ArchiveSnapshot, RetentionReport};
 mod checkpoint_blocks;
 mod checkpoint_index;
 mod cleanup;
@@ -131,6 +135,12 @@ pub enum Error {
     Io(#[from] std::io::Error),
     #[error("invalid recovery data: {0}")]
     Invalid(String),
+    #[error("receipt {0} is no longer available, its outcome cannot be inferred")]
+    ReceiptUnavailable(u64),
+    /// An in-flight transaction prevented the backup checkpoint. No new
+    /// confirmation was published. The caller can retry after a delay.
+    #[error("native checkpoint is busy")]
+    CheckpointBusy,
     #[error("another transaction committed revision {0}")]
     Conflict(u64),
     #[error("publication outcome unknown for {receipt:?}: {source}")]
@@ -166,6 +176,10 @@ struct PublicationProgress {
     attempted_revision: AtomicU64,
     #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
     native_archive_sequence: AtomicU64,
+    #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
+    native_sql_sequence: AtomicU64,
+    #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
+    native_archive_checkpoint: AtomicU64,
     #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
     native_archive_owner: tokio::sync::OnceCell<Uuid>,
 }
@@ -323,6 +337,10 @@ impl Database {
                 attempted_revision: AtomicU64::new(0),
                 #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
                 native_archive_sequence: AtomicU64::new(0),
+                #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
+                native_sql_sequence: AtomicU64::new(0),
+                #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
+                native_archive_checkpoint: AtomicU64::new(0),
                 #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
                 native_archive_owner: Default::default(),
             }),

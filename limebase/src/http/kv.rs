@@ -32,7 +32,7 @@ struct Store {
 }
 
 /// The catalog authenticates and mounts these routers at the primary and replica URLs.
-pub(super) fn routers(database: Database, member: Option<Cluster>) -> (Router, Router) {
+pub(crate) fn routers(database: Database, member: Option<Cluster>) -> (Router, Router) {
     let store = Arc::new(Store {
         database,
         member,
@@ -109,7 +109,7 @@ async fn item(
     };
     let mut db = store.database.clone();
     if let Some(cluster) = &store.member {
-        if replica {
+        if replica && !cluster.rebuilding_replica() {
             let (_, tx) = cluster
                 .installed_read(min.unwrap_or(0))
                 .await
@@ -120,12 +120,19 @@ async fn item(
         }
         match cluster.route().map_err(unavailable)? {
             Route::Remote(mut endpoint) => {
-                endpoint
-                    .path_segments_mut()
-                    .expect("HTTP member URL")
-                    .pop_if_empty()
-                    .extend(key.split('/'));
+                {
+                    let mut path = endpoint.path_segments_mut().expect("HTTP member URL");
+                    path.pop_if_empty();
+                    if replica {
+                        let name = cluster.database_name().expect("named KV mount");
+                        path.pop().push(&name.replica_segment());
+                    }
+                    path.extend(key.split('/'));
+                }
                 return forward(cluster, &store.bind, method, endpoint, &headers, body).await;
+            }
+            Route::Local { .. } if replica => {
+                return Err(unavailable(anyhow::anyhow!("replica route changed")));
             }
             Route::Local { db: writer } => db = writer,
         }

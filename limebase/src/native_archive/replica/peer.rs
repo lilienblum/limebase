@@ -30,7 +30,7 @@ impl NativeReplica {
         mut reader: R,
     ) -> Result<Option<Receipt>>
     where
-        R: AsyncRead + Unpin + Send + 'static,
+        R: AsyncRead + Unpin + Send,
     {
         let mut length = [0; 2];
         reader.read_exact(&mut length).await?;

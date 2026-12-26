@@ -111,6 +111,7 @@ pub(super) fn attach(
     local.replica_ready = Some(authority.replica_readiness.clone());
     local.native_reader = Some(Arc::default());
     let node = name.map_or_else(|| Ok(control.node.clone()), |n| n.member_url(&control.node))?;
+    let rebuilding = authority.rebuilding.into();
     let state = Arc::new(Shared {
         #[cfg(feature = "http")]
         replica_session: Default::default(),
@@ -130,6 +131,7 @@ pub(super) fn attach(
         cold_reads: ColdReads::new(fresh),
         position: watch::Sender::new(None),
         seed_download_complete: Default::default(),
+        rebuilding,
     });
     let role = state.clone();
     let mut tasks = vec![
@@ -188,7 +190,12 @@ pub(super) async fn activate_primary(
         );
     } else {
         bind_primary_archive(metadata, archive, owner, name).await?;
-        db.backup(archive).await?;
+        // An empty archive always begins with a full checkpoint.
+        if database_name.is_some_and(DatabaseName::is_kv) {
+            db.backup_full_if_changed(archive).await?;
+        } else {
+            db.backup(archive).await?;
+        }
         activate_restored(metadata, database_name, owner).await?;
     }
     Ok(())
@@ -440,7 +447,19 @@ async fn catch_up_archive(state: &Shared) -> Result<()> {
         .context("archive has no confirmed checkpoint")?;
     state.bind_archive(owner).await?;
     let receiver = state.receiver(owner).await?;
-    receiver.advance(&binding, &tip).await?;
+    if let Err(err) = receiver.advance(&binding, &tip).await {
+        // A damaged latest payload need not strand a disposable follower.
+        // The fallback must still advance its installed position. Only the
+        // authenticated writer stream can mark it ready to serve again.
+        if err.is::<crate::native_archive::NativeHistoryConflict>()
+            || !state.rebuilding.load(std::sync::atomic::Ordering::Acquire)
+            || !tip.has_fallback()
+        {
+            return Err(err);
+        }
+        let previous = binding.preceding(&tip).await?;
+        receiver.advance(&binding, &previous).await?;
+    }
     state.installed(receiver);
     Ok(())
 }

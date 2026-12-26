@@ -55,7 +55,11 @@ export async function clusterWorkspace(
         ...store,
         ...databases.flatMap((name) => ["--database", name]),
         ...(options.writerUrl
-          ? ["--primary-url", new URL(options.writerUrl).origin]
+          ? [
+              "--primary-url",
+              new URL(options.writerUrl).origin,
+              ...(options.env?.HTTP_PROXY ? ["--peer-http1"] : []),
+            ]
           : []),
       ],
       {

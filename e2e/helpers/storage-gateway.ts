@@ -29,9 +29,8 @@ export function meteredBucket(endpoint: string) {
         decompress: false,
       });
       if (upstream.ok && request.method === "PUT") {
-        if (/\/archive\/native-v1\/data\//.test(url.pathname))
-          totals.partPuts++;
-        if (/\/archive\/native-v1\/through\/\d{20}$/.test(url.pathname))
+        if (/\/archive\/v1\/data\//.test(url.pathname)) totals.partPuts++;
+        if (/\/archive\/v1\/through\/\d{20}$/.test(url.pathname))
           totals.confirmationPuts++;
       }
       if (!upstream.body || request.method === "HEAD") return upstream;

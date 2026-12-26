@@ -5,7 +5,7 @@ pub(in crate::cluster) fn fixed_identity(db: &Database, id: Uuid, name: Option<&
     let mut identity = id.as_bytes().to_vec();
     identity.extend_from_slice(name.unwrap_or_default().as_bytes());
     let mut marker = id.as_bytes().to_vec();
-    marker.extend(signature(db, b"fixed-native-v1", &identity));
+    marker.extend(signature(db, b"limebase/v1/fixed-writer", &identity));
     marker.into()
 }
 

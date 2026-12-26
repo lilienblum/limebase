@@ -499,7 +499,7 @@ describe.serial("SQL over HTTP", () => {
       "sql",
       "notes",
       "archive",
-      "native-v1",
+      "v1",
       "through",
       "00000000000000000001",
     );
@@ -708,7 +708,7 @@ describe.serial("Native primary recovery", () => {
       "sql",
       name,
       "archive",
-      "native-v1",
+      "v1",
       "through",
       "00000000000000000001",
     );

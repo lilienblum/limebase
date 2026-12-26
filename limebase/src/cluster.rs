@@ -29,6 +29,8 @@ mod fixed;
 mod recover;
 
 mod stream;
+#[cfg(feature = "http")]
+pub(crate) use stream::serve_duplex;
 mod transport;
 #[cfg(feature = "http")]
 pub(crate) use databases::Primitive;
@@ -50,6 +52,35 @@ pub enum DatabaseRole {
     Replica(Url),
 }
 
+/// Periodic full backups for active native writers. SQL streams between
+/// checkpoints. KV only publishes full checkpoints (hourly by default).
+/// Deletion is opt-in and always verifies two generations.
+#[derive(Clone, Copy, Debug)]
+pub struct BackupSchedule {
+    interval: Duration,
+    prune: bool,
+}
+
+impl BackupSchedule {
+    pub fn new(interval: Duration) -> Result<Self> {
+        ensure!(
+            !interval.is_zero() && Instant::now().checked_add(interval).is_some(),
+            "invalid full backup interval"
+        );
+        Ok(Self {
+            interval,
+            prune: false,
+        })
+    }
+
+    /// Retire older generations after restoring and verifying both newer generations.
+    /// Requires read/write/list/delete permissions and local restore space.
+    pub fn with_pruning(mut self) -> Self {
+        self.prune = true;
+        self
+    }
+}
+
 #[derive(Clone)]
 pub struct ClusterConfig {
     pub node_url: Url,
@@ -60,6 +91,7 @@ pub struct ClusterConfig {
     pub replica_directory: PathBuf,
     pub replication_token: String,
     pub transport: Option<PeerTransport>,
+    schedule: Option<BackupSchedule>,
     pub(crate) single_node: bool,
     pub(crate) configured_only: bool,
 }
@@ -77,6 +109,7 @@ impl ClusterConfig {
             replica_directory: replica_directory.into(),
             replication_token: replication_token.into(),
             transport: None,
+            schedule: None,
             single_node: false,
             configured_only: false,
         }
@@ -101,6 +134,12 @@ impl ClusterConfig {
         self
     }
 
+    /// Applies to writers only. Replicas never schedule backups or cleanup.
+    pub fn with_backup_schedule(mut self, schedule: BackupSchedule) -> Self {
+        self.schedule = Some(schedule);
+        self
+    }
+
     pub fn with_peers(mut self, peers: impl IntoIterator<Item = Url>) -> Self {
         self.peers = peers.into_iter().collect();
         self
@@ -109,7 +148,7 @@ impl ClusterConfig {
     #[cfg(feature = "http")]
     pub(crate) fn with_shared_transport(mut self) -> Result<Self> {
         if self.transport.is_none() {
-            self.transport = Some(PeerTransport::from_builder(PeerTransport::direct_builder)?);
+            self.transport = Some(PeerTransport::direct_http2()?);
         }
         Ok(self)
     }
@@ -144,6 +183,7 @@ impl Drop for Runtime {
 }
 
 struct Control {
+    schedule: Option<BackupSchedule>,
     node: Url,
     writer: Url,
     peers: std::sync::RwLock<Vec<Url>>,
@@ -152,7 +192,8 @@ struct Control {
     configured_only: bool,
     id: Uuid,
     secret: watch::Sender<Arc<str>>,
-    client: Client,
+    client: Arc<Client>,
+    duplex: bool,
 }
 
 impl Control {
@@ -168,6 +209,7 @@ impl Control {
             node = Url::parse(&format!("http://{}.invalid/", Uuid::new_v4().simple()))?;
         }
         transport::normalize(&mut node)?;
+        let replica = matches!(role, DatabaseRole::Replica(_));
         let writer = match role {
             DatabaseRole::Writer => node.clone(),
             DatabaseRole::Replica(mut url) => {
@@ -187,7 +229,7 @@ impl Control {
         check_writer_peer(&node, &writer, &peers)?;
         let clients = match &config.transport {
             Some(clients) => clients.clone(),
-            None => PeerTransport::from_builder(PeerTransport::direct_builder)?,
+            None => PeerTransport::direct_http2()?,
         };
         Ok(Self {
             node,
@@ -196,9 +238,11 @@ impl Control {
             #[cfg(feature = "http")]
             single_node: config.single_node,
             configured_only: config.configured_only,
+            schedule: config.schedule,
             id: Uuid::new_v4(),
             secret: watch::Sender::new(Arc::from(config.replication_token.as_str())),
-            client: clients.client(),
+            client: clients.mount(replica)?,
+            duplex: clients.duplex(),
         })
     }
 }
@@ -241,6 +285,7 @@ struct Shared {
     owner: std::sync::OnceLock<Uuid>,
     local_probe_started: std::sync::Mutex<Option<Instant>>,
     receiver: tokio::sync::OnceCell<Arc<NativeReplica>>,
+    rebuilding: std::sync::atomic::AtomicBool,
     archive: Database,
     control: Control,
     name: Option<DatabaseName>,
@@ -284,7 +329,8 @@ impl Shared {
         if self.is_writer() {
             return self.writer_ready();
         }
-        *self.prepared.borrow()
+        !self.rebuilding.load(std::sync::atomic::Ordering::Acquire)
+            && *self.prepared.borrow()
             && self.local.replica_available()
             && self
                 .local_probe_started
@@ -554,6 +600,13 @@ impl Cluster {
         fixed::open_read(&self.0.state, minimum).await
     }
 
+    #[cfg(feature = "http")]
+    pub(crate) fn rebuilding_replica(&self) -> bool {
+        self.0
+            .state
+            .rebuilding
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
     #[cfg(feature = "http")]
     pub(crate) fn replica_admitted(&self) -> bool {
         self.0.state.is_writer() || *self.0.state.prepared.borrow()

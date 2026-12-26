@@ -24,7 +24,7 @@ impl NativeRead {
     pub(super) fn replica(&self, receiver: &Arc<NativeReplica>, owner: Uuid) {
         let _ = self.0.set(Source::Replica(receiver.clone(), owner));
     }
-    pub(super) fn cold(engine: turso::Database, head: Option<Receipt>) -> Self {
+    pub(crate) fn cold(engine: turso::Database, head: Option<Receipt>) -> Self {
         Self(OnceLock::from(Source::Cold(engine, head)))
     }
     pub(crate) fn is_cold(&self) -> bool {
@@ -77,6 +77,9 @@ impl NativeRead {
         let receipt = db
             .read_sql(async move { Ok(connection.mvcc_commit_receipt(revision)?) })
             .await?;
+        if revision != 0 && receipt.is_none() {
+            return Err(Error::ReceiptUnavailable(revision));
+        }
         Ok(receipt.map(|id| Receipt {
             revision,
             id: Uuid::from_bytes(id),

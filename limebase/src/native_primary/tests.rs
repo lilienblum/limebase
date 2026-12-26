@@ -235,6 +235,25 @@ async fn native_commits_preserve_receipts_and_pin_readers() -> anyhow::Result<()
     Ok(())
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn inherited_descriptor_does_not_keep_a_closed_primary_locked() -> anyhow::Result<()> {
+    let dir = tempdir()?;
+    let key = test_key();
+    let db = Database::open(dir.path(), key).await?;
+    // dup and fork retain the same open file description.
+    let inherited = db.native_primary.as_ref().unwrap()._lock.0.try_clone()?;
+    let active = db.clone();
+    drop(db);
+    assert!(Database::open(dir.path(), key).await.is_err());
+    drop(active);
+    let reopened = Database::open(dir.path(), key).await?;
+    drop(inherited);
+    assert!(Database::open(dir.path(), key).await.is_err());
+    drop(reopened);
+    Ok(())
+}
+
 const CHILD_DIR: &str = "LIMEBASE_NATIVE_CRASH_TEST_DIR";
 const CHILD_KEY: &str = "LIMEBASE_NATIVE_CRASH_TEST_KEY";
 
@@ -332,6 +351,13 @@ async fn open_engine_file(dir: &Path, key: [u8; 32]) -> anyhow::Result<turso::Da
 async fn interrupted_native_initialization_can_resume() -> anyhow::Result<()> {
     let key = test_key();
     let dir = tempdir()?;
+    // The native owner is always durable before the first engine write.
+    let store = Database::new_local(
+        Arc::new(crate::open_local_store(dir.path())?),
+        Default::default(),
+        key,
+    );
+    store.claim_owner(NATIVE_OWNER).await?;
     {
         let engine = open_engine_file(dir.path(), key).await?;
         let conn = engine.connect()?;
@@ -723,4 +749,447 @@ async fn cached_select_obeys_current_query_limits_and_exact_sql() -> anyhow::Res
     assert_eq!(err.downcast_ref(), Some(&QueryError::TooBig));
 
     Ok(())
+}
+
+#[cfg(feature = "cluster")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pinned_checkpoint_copy_allows_commits_but_rejects_rotation() -> anyhow::Result<()> {
+    use object_store::memory::InMemory;
+    let dir = tempdir()?;
+    let key = test_key();
+    let db = Database::open(dir.path().join("primary"), key).await?;
+    db.execute("CREATE TABLE ledger(id INTEGER PRIMARY KEY)", ())
+        .await?;
+    let before = db.execute("INSERT INTO ledger VALUES(7)", ()).await?;
+    let primary = db.native_primary.as_ref().unwrap();
+    let archive = Database::new(Arc::new(InMemory::new()), "copy".into(), key);
+    let (started, wait) = oneshot::channel();
+    let (release, go) = oneshot::channel();
+    *primary.pause_copy.lock().unwrap() = Some((started, go));
+    let job = tokio::spawn({
+        let db = db.clone();
+        let archive = archive.clone();
+        async move { db.backup(&archive).await }
+    });
+    tokio::time::timeout(Duration::from_secs(5), wait).await??;
+    let base = std::fs::read(primary.directory().join("main.db"))?;
+    let after = tokio::time::timeout(Duration::from_secs(5), async {
+        db.execute("ALTER TABLE ledger ADD COLUMN note TEXT", ())
+            .await?;
+        db.execute("INSERT INTO ledger VALUES(9,'new')", ()).await
+    })
+    .await??;
+    {
+        let _barrier = primary.state.write().await;
+        assert!(matches!(
+            primary.checkpoint().await,
+            Ok(false)
+                | Err(Error::Sql(
+                    turso::Error::Busy(_) | turso::Error::BusySnapshot(_)
+                ))
+        ));
+    }
+    assert_eq!(base, std::fs::read(primary.directory().join("main.db"))?);
+    release.send(()).unwrap();
+    assert_eq!(job.await??, Some(before));
+    let old = archive.restore(&dir.path().join("before")).await?;
+    assert_eq!(old.committed_head().await?, Some(before));
+    assert_eq!(ledger(&old).await?, [7]);
+    assert_eq!(db.backup(&archive).await?, Some(after));
+    let updated = archive.restore(&dir.path().join("after")).await?;
+    assert_eq!(updated.committed_head().await?, Some(after));
+    assert_eq!(updated.receipt_at(before.revision).await?, Some(before));
+    assert_eq!(ledger(&updated).await?, [7, 9]);
+    Ok(())
+}
+
+#[cfg(feature = "cluster")]
+#[tokio::test]
+async fn cancelling_pinned_copy_releases_engine_and_primary_guards() -> anyhow::Result<()> {
+    let dir = tempdir()?;
+    let db = Database::open(dir.path().join("primary"), test_key()).await?;
+    db.execute("CREATE TABLE ledger(id INTEGER PRIMARY KEY)", ())
+        .await?;
+    let primary = db.native_primary.as_ref().unwrap();
+    let (started, wait) = oneshot::channel();
+    let (_release, go) = oneshot::channel();
+    *primary.pause_copy.lock().unwrap() = Some((started, go));
+    let scratch = tempdir()?;
+    let mut copy = Box::pin(primary.capture_for_backup(None, scratch.path()));
+    tokio::select! {started=wait=>started?, result=&mut copy=>panic!("unexpected early completion: {:?}",result.err())}
+    drop(copy);
+    assert!(std::fs::read_dir(scratch.path())?.next().is_none());
+    assert!(primary.checkpoint().await?);
+    db.execute("INSERT INTO ledger VALUES(1)", ()).await?;
+    assert!(
+        primary
+            .capture_for_backup(None, scratch.path())
+            .await?
+            .is_some()
+    );
+    Ok(())
+}
+
+#[cfg(feature = "cluster")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "stress test stages over 64 MiB of encrypted transaction data"]
+async fn saturated_pinned_copy_completes_without_restarting() -> anyhow::Result<()> {
+    use object_store::memory::InMemory;
+    let dir = tempdir()?;
+    let key = test_key();
+    let db = Database::open(dir.path().join("primary"), key).await?;
+    let archive = Database::new(Arc::new(InMemory::new()), "queue".into(), key);
+    let first = db
+        .execute("CREATE TABLE events(id INTEGER PRIMARY KEY, body BLOB)", ())
+        .await?;
+    assert_eq!(db.backup(&archive).await?, Some(first));
+    let primary = db.native_primary.as_ref().unwrap();
+    let (started, wait) = oneshot::channel();
+    let (release, go) = oneshot::channel();
+    *primary.pause_copy.lock().unwrap() = Some((started, go));
+    let job = tokio::spawn({
+        let db = db.clone();
+        let archive = archive.clone();
+        async move { db.backup_full(&archive).await }
+    });
+    tokio::time::timeout(Duration::from_secs(5), wait).await??;
+    // Cross the automatic checkpoint interval too. The pin must keep
+    // main.db unchanged while the log crosses the soft admission limit.
+    let mut last = first;
+    for i in 1..=128 {
+        last = db
+            .execute("INSERT INTO events VALUES(?,zeroblob(524288))", [i])
+            .await?;
+    }
+    release.send(()).unwrap();
+    assert_eq!(job.await??, Some(first));
+    assert!(primary.state.read().await.copy_pressure.is_none());
+    let original = archive.restore(&dir.path().join("old")).await?;
+    assert_eq!(original.committed_head().await?, Some(first));
+    assert_eq!(db.committed_head().await?, Some(last));
+    assert_eq!(db.backup_full(&archive).await?, Some(last));
+    let restored = archive.restore(&dir.path().join("new")).await?;
+    assert_eq!(restored.committed_head().await?, Some(last));
+    assert_eq!(restored.receipt_at(first.revision).await?, Some(first));
+    assert_eq!(
+        restored
+            .query("SELECT sum(length(body)) FROM events", ())
+            .await?
+            .next()
+            .await?
+            .unwrap()
+            .get::<i64>(0)?,
+        64 * 1024 * 1024
+    );
+    Ok(())
+}
+
+#[cfg(feature = "cluster")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prune_receipts_fences_an_uncertain_flush_until_reopen() -> anyhow::Result<()> {
+    let dir = tempdir()?;
+    let key = test_key();
+    let path = dir.path().join("data");
+    let db = Database::open(&path, key).await?;
+    let archive = Database::new(
+        Arc::new(object_store::memory::InMemory::new()),
+        "archive".into(),
+        key,
+    );
+    let first = db
+        .execute("CREATE TABLE ledger(id INTEGER PRIMARY KEY)", ())
+        .await?;
+    let protected = db.execute("INSERT INTO ledger VALUES(1)", ()).await?;
+    db.backup_full(&archive).await?;
+    let head = db.execute("INSERT INTO ledger VALUES(2)", ()).await?;
+    db.backup_full(&archive).await?;
+    db.native_primary
+        .as_ref()
+        .unwrap()
+        .fail_next_group_flush
+        .store(true, Ordering::Release);
+    let failure = db.prune_commit_receipts(&archive, true).await.unwrap_err();
+    let Some(Error::OutcomeUnknown { receipt, .. }) = failure.downcast_ref::<Error>() else {
+        anyhow::bail!("missing uncertain receipt: {failure}");
+    };
+    assert_eq!(receipt.revision, head.revision + 1);
+    assert!(db.latest_receipt().await.is_err());
+    assert!(db.backup(&archive).await.is_err());
+    assert!(db.begin_concurrent().await.is_err());
+    drop(db);
+    let db = Database::open(&path, key).await?;
+    assert_eq!(db.receipt_at(protected.revision).await?, Some(protected));
+    // Both the maintenance receipt and the deletion survive, or neither does.
+    if db.latest_receipt().await? == Some(*receipt) {
+        assert!(matches!(
+            db.receipt_at(1).await,
+            Err(Error::ReceiptUnavailable(1))
+        ));
+    } else {
+        assert_eq!(db.latest_receipt().await?, Some(head));
+        assert_eq!(db.receipt_at(1).await?, Some(first));
+    }
+    let last = db.backup(&archive).await?;
+    let recovered = archive.restore(&dir.path().join("recover")).await?;
+    assert_eq!(recovered.latest_receipt().await?, last);
+    assert_eq!(ledger(&recovered).await?, [1, 2]);
+    Ok(())
+}
+
+#[cfg(feature = "cluster")]
+#[tokio::test]
+async fn checkpoint_drain_allows_inflight_commit_and_releases_admissions_on_cancel()
+-> anyhow::Result<()> {
+    let dir = tempdir()?;
+    let key = test_key();
+    let db = Database::open(dir.path().join("db"), key).await?;
+    let archive = Database::new(
+        Arc::new(object_store::memory::InMemory::new()),
+        "jobs".into(),
+        key,
+    );
+    db.execute("CREATE TABLE ledger(id INTEGER PRIMARY KEY)", ())
+        .await?;
+    db.backup_full(&archive).await?;
+    let primary = db.native_primary.as_ref().unwrap();
+    let tx = db.begin().await?;
+    tx.execute("INSERT INTO ledger VALUES(1)", ()).await?;
+    tokio::time::pause();
+    let mut copy = Box::pin(db.backup_full(&archive));
+    assert!(futures_util::poll!(&mut copy).is_pending());
+    assert!(primary.state.read().await.draining.is_some());
+    let mut queued = Box::pin(db.begin_concurrent());
+    assert!(futures_util::poll!(&mut queued).is_pending());
+    drop(copy);
+    queued.await?.rollback().await?;
+    let mut copy = Box::pin(db.backup_full(&archive));
+    assert!(futures_util::poll!(&mut copy).is_pending());
+    let last = tx.commit().await?;
+    assert_eq!(copy.await?, Some(last));
+    let read = db.begin_concurrent().await?;
+    let busy = db.backup_full(&archive).await.unwrap_err();
+    assert!(matches!(
+        busy.downcast_ref::<Error>(),
+        Some(Error::CheckpointBusy)
+    ));
+    read.rollback().await?;
+    assert_eq!(db.backup_full(&archive).await?, Some(last));
+    tokio::time::resume();
+    let next = db.execute("INSERT INTO ledger VALUES(2)", ()).await?;
+    assert_eq!(db.backup(&archive).await?, Some(next));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn workflow_workers_fence_late_completion_after_process_crash() -> anyhow::Result<()> {
+    const CHILD: &str = "LIMEBASE_TEST_CRASHED_JOB_DIR";
+    const KEY: [u8; 32] = [43; 32];
+    // Logical times make expiry independent of CI scheduling. Each claim
+    // increments a fencing token. Only its owner can commit the result.
+    const CLAIM: &str = "UPDATE jobs SET lease=?1, attempt=attempt+1
+        WHERE id=?2 AND done=0 AND lease<=?3";
+    const FINISH: &str = "UPDATE jobs SET done=1 WHERE id=?1 AND attempt=?2 AND done=0";
+    if let Some(path) = std::env::var_os(CHILD) {
+        let db = Database::open(path, KEY).await?;
+        db.execute(
+            "CREATE TABLE jobs(id INTEGER PRIMARY KEY, lease INT, attempt INT, done INT)",
+            (),
+        )
+        .await?;
+        db.execute(
+            "CREATE TABLE results(job INTEGER PRIMARY KEY, token INT)",
+            (),
+        )
+        .await?;
+        let seed = db.begin().await?;
+        for id in 1..=24_i64 {
+            seed.execute("INSERT INTO jobs VALUES(?,0,0,0)", [id])
+                .await?;
+        }
+        seed.commit().await?;
+        db.execute(CLAIM, [10_i64, 1, 0]).await?;
+        let pending = db.begin().await?;
+        assert_eq!(pending.execute(FINISH, [1_i64, 1]).await?, 1);
+        pending
+            .execute("INSERT INTO results VALUES(1,1)", ())
+            .await?;
+        std::process::exit(73);
+    }
+
+    let root = tempdir()?;
+    let output = Command::new(std::env::current_exe()?)
+        .args([
+            "--exact",
+            "native_primary::tests::workflow_workers_fence_late_completion_after_process_crash",
+            "--nocapture",
+        ])
+        .env(CHILD, root.path())
+        .output()?;
+    anyhow::ensure!(
+        output.status.code() == Some(73),
+        "worker crash failed: {:?} {:?}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let db = Database::open(root.path(), KEY).await?;
+    let early = db.begin().await?;
+    assert_eq!(early.execute(CLAIM, [20_i64, 1, 9]).await?, 0);
+    drop(early);
+    let barrier = Arc::new(tokio::sync::Barrier::new(4));
+    let mut workers = tokio::task::JoinSet::new();
+    for _ in 0..4 {
+        let db = db.clone();
+        let barrier = barrier.clone();
+        workers.spawn(async move {
+            let mut wins = 0;
+            let mut retries = 0;
+            for id in 1..=24_i64 {
+                let mut initial = true;
+                loop {
+                    let claim = db.begin_concurrent().await?;
+                    let changed = claim.execute(CLAIM, [30, id, 10]).await;
+                    if id == 1 && initial {
+                        initial = false;
+                        barrier.wait().await;
+                    }
+                    let attempt = async {
+                        if changed? == 0 {
+                            return crate::Result::Ok(false);
+                        }
+                        claim.commit().await?;
+                        Ok(true)
+                    }
+                    .await;
+                    match attempt {
+                        Ok(false) => break,
+                        Err(Error::Sql(e)) if crate::sql::is_write_conflict(&e) => {
+                            retries += 1;
+                            tokio::task::yield_now().await;
+                            continue;
+                        }
+                        Err(e) => return Err(e),
+                        Ok(true) => {}
+                    }
+                    let token = if id == 1 { 2 } else { 1 };
+                    let finish = db.begin_concurrent().await?;
+                    if id == 1 {
+                        assert_eq!(finish.execute(FINISH, [1_i64, 1]).await?, 0);
+                    }
+                    assert_eq!(finish.execute(FINISH, [id, token]).await?, 1);
+                    finish
+                        .execute("INSERT INTO results VALUES(?,?)", [id, token])
+                        .await?;
+                    finish.commit().await?;
+                    // Losing the response and retrying cannot execute completion twice.
+                    let retry = db.begin_concurrent().await?;
+                    assert_eq!(retry.execute(FINISH, [id, token]).await?, 0);
+                    wins += 1;
+                    break;
+                }
+            }
+            crate::Result::Ok((wins, retries))
+        });
+    }
+    let (mut wins, mut retries) = (0, 0);
+    while let Some(result) =
+        tokio::time::timeout(Duration::from_secs(30), workers.join_next()).await?
+    {
+        let (won, retried) = result??;
+        wins += won;
+        retries += retried;
+    }
+    assert_eq!(wins, 24);
+    assert!(retries >= 3);
+    let mut check = db.query("SELECT count(*),sum(attempt) FROM jobs JOIN results ON jobs.id=results.job AND attempt=token WHERE done=1", ()).await?;
+    let row = check.next().await?.unwrap();
+    assert_eq!((row.get::<i64>(0)?, row.get::<i64>(1)?), (24, 25));
+    Ok(())
+}
+
+#[cfg(feature = "cluster")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn receipt_cleanup_retries_a_busy_reservation_without_replaying_a_commit()
+-> anyhow::Result<()> {
+    let root = tempdir()?;
+    let key = test_key();
+    let db = Database::open(root.path().join("db"), key).await?;
+    let archive = Database::new(
+        Arc::new(object_store::memory::InMemory::new()),
+        "retry".into(),
+        key,
+    );
+    db.execute("CREATE TABLE jobs(id INTEGER PRIMARY KEY)", ())
+        .await?;
+    let anchor = db.execute("INSERT INTO jobs VALUES(1)", ()).await?;
+    db.backup_full(&archive).await?;
+    db.execute("INSERT INTO jobs VALUES(2)", ()).await?;
+    db.backup_full(&archive).await?;
+    let held = db.begin().await?;
+    held.execute("INSERT INTO jobs VALUES(3)", ()).await?;
+    let cleanup = tokio::spawn({
+        let db = db.clone();
+        let archive = archive.clone();
+        async move { db.prune_commit_receipts(&archive, true).await }
+    });
+    // First force a whole 20 ms admission window to time out. Observe
+    // its gate closing rather than sleeping for an estimated duration.
+    let primary = db.native_primary.as_ref().unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let gate = primary.state.read().await.draining.clone();
+            if let Some(mut wait) = gate {
+                assert!(wait.changed().await.is_err());
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    let write = held.commit().await?;
+    let batch = cleanup.await??;
+    assert_eq!(batch.count, 1);
+    assert_eq!(batch.retained, Some(anchor));
+    assert_eq!(batch.maintenance.unwrap().revision, write.revision + 1);
+    assert_eq!(db.receipt_at(write.revision).await?, Some(write));
+    assert_eq!(db.prune_commit_receipts(&archive, false).await?.count, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn unversioned_and_future_primaries_are_untouched() -> anyhow::Result<()> {
+    let key = test_key();
+    for version in [None, Some(vec![0; 48]), Some(vec![255; 52])] {
+        let dir = tempdir()?;
+        let path = dir.path();
+        if let Some(marker) = &version {
+            std::fs::write(path.join("storage-owner"), marker)?;
+        }
+        std::fs::write(path.join("main.db"), b"existing primary")?;
+        std::fs::write(path.join("main.db-log"), b"durable records")?;
+        assert!(matches!(
+            Database::open(path, key).await,
+            Err(Error::Invalid(_))
+        ));
+        assert!(!path.join(".limebase-native.lock").exists());
+        assert_eq!(std::fs::read(path.join("storage-owner")).ok(), version);
+        assert_eq!(std::fs::read(path.join("main.db"))?, b"existing primary");
+        assert_eq!(std::fs::read(path.join("main.db-log"))?, b"durable records");
+    }
+    Ok(())
+}
+
+#[cfg(feature = "ha")]
+#[test]
+fn raft_group_accepts_late_commits_without_waiting_or_exceeding_its_limit() {
+    let (tx, mut rx) = mpsc::channel(RAFT_GROUP_SIZE);
+    let mut group = raft_commit_group(vec![0], &mut rx, true);
+    assert_eq!(group.next(), Some(0));
+    for id in 1..=RAFT_GROUP_SIZE {
+        tx.try_send(id).unwrap();
+    }
+    assert!(group.eq(1..RAFT_GROUP_SIZE));
+    // The next group owns the overflow. Standalone commits never drain it.
+    assert!(raft_commit_group(vec![0], &mut rx, false).eq([0]));
+    assert_eq!(rx.try_recv().unwrap(), RAFT_GROUP_SIZE);
+    assert!(raft_commit_group(vec![0], &mut rx, true).eq([0]));
 }
