@@ -10,6 +10,7 @@ import {
 import { join } from "node:path";
 import { buildTestServer } from "../helpers/fixtures";
 import { withRustFS } from "../helpers/rustfs-container";
+import { bucketResponse } from "../helpers/storage-gateway";
 import { backupPath, raftFixture, until } from "../helpers/ha";
 import {
   archiveRoot,
@@ -435,7 +436,7 @@ test("warm backups bound reads and recheck leadership after storage acknowledges
             await release.promise;
           }
         }
-        return response;
+        return bucketResponse(req, response);
       },
     });
     try {
