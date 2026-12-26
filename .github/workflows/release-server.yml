@@ -39,7 +39,7 @@ jobs:
             test -s "dist/limebase-$VERSION-$platform.tar.gz"
           done
           sha256sum dist/*.tar.gz > checksums/sha256sums.txt
-      - uses: jdx/packslip@0143771ed20a611e46ce3df90b8a60655a75af0b # v1.12.2
+      - uses: jdx/packslip@a7e9e3f5f813570fac1f36705974c97199b21c0e # v1.13.0
         with:
           artifacts: dist/*.tar.gz
           bin: limebase
