@@ -990,8 +990,7 @@ async fn workflow_workers_fence_late_completion_after_process_crash() -> anyhow:
         WHERE id=?2 AND done=0 AND lease<=?3";
     const FINISH: &str = "UPDATE jobs SET done=1 WHERE id=?1 AND attempt=?2 AND done=0";
     if let Some(path) = std::env::var_os(CHILD) {
-        let mut key = [0; 32];
-        hex::decode_to_slice(std::env::var(CHILD_KEY)?, &mut key)?;
+        let key = hex::FromHex::from_hex(std::env::var(CHILD_KEY)?)?;
         let db = Database::open(path, key).await?;
         db.execute(
             "CREATE TABLE jobs(id INTEGER PRIMARY KEY, lease INT, attempt INT, done INT)",
