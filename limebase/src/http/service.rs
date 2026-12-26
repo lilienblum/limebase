@@ -11,19 +11,18 @@ use axum::{Router, extract::Request};
 use hyper_util::service::TowerToHyperService;
 use tokio::sync::Mutex;
 use tower_service::Service;
-use url::Url;
 
 use crate::{
     Database,
-    cluster::{Cluster, ClusterConfig, DatabaseName, DatabaseRole, PeerTransport, validate_token},
+    cluster::{DatabaseName, validate_token},
 };
 
 use super::{
-    MountedDatabase, MountedSql,
+    MountedSql,
     databases::{check_named_prefixes, with_readiness},
 };
 
-/// One database and its role on this node. Peer URLs include the service mount.
+/// A standalone SQL database mounted on this service.
 #[derive(Clone)]
 pub struct DatabaseConfig {
     name: String,
@@ -34,31 +33,15 @@ pub struct DatabaseConfig {
 struct Mount {
     client_token: Option<String>,
     db: Database,
-    role: DatabaseRole,
-    peers: Vec<Url>,
 }
 
 impl DatabaseConfig {
-    pub fn primary(name: impl Into<String>, database: Database) -> Self {
+    pub fn new(name: impl Into<String>, database: Database) -> Self {
         Self {
             name: name.into(),
             mount: Mount {
                 client_token: None,
                 db: database,
-                role: DatabaseRole::Writer,
-                peers: Vec::new(),
-            },
-        }
-    }
-
-    pub fn replica(name: impl Into<String>, database: Database, primary: Url) -> Self {
-        Self {
-            name: name.into(),
-            mount: Mount {
-                client_token: None,
-                db: database,
-                role: DatabaseRole::Replica(primary),
-                peers: Vec::new(),
             },
         }
     }
@@ -75,11 +58,6 @@ impl DatabaseConfig {
         self.mount.db = self.mount.db.with_query_limits(limits);
         self
     }
-
-    pub fn with_peers(mut self, peers: impl IntoIterator<Item = Url>) -> Self {
-        self.mount.peers = peers.into_iter().collect();
-        self
-    }
 }
 
 /// Desired configuration. Edit this value before opening or reconfiguring a service.
@@ -89,7 +67,7 @@ pub struct LimebaseConfig {
     client_token: String,
     query_limits: Option<crate::sql::QueryLimits>,
     logger: Option<Arc<dyn log::Log>>,
-    pub cluster: Option<ClusterConfig>,
+
     pub checkpoint_index: Option<PathBuf>,
 }
 
@@ -106,11 +84,6 @@ impl LimebaseConfig {
     /// Override SQL limits on every mount, including on-demand databases.
     pub fn with_query_limits(mut self, limits: crate::sql::QueryLimits) -> Self {
         self.query_limits = Some(limits);
-        self
-    }
-
-    pub fn with_cluster(mut self, cluster: ClusterConfig) -> Self {
-        self.cluster = Some(cluster);
         self
     }
 
@@ -147,34 +120,6 @@ impl LimebaseConfig {
         }
         let mounts = &self.databases;
         check_named_prefixes(mounts.values().map(|m| &m.db))?;
-        if let Some(cluster) = &self.cluster {
-            ensure!(
-                mounts.values().all(|m| m.db.native_primary.is_none()),
-                "native local primaries cannot participate in fixed-cluster replication"
-            );
-            validate_token(&cluster.replication_token)?;
-            if !mounts.is_empty() {
-                ensure!(
-                    matches!(cluster.role, DatabaseRole::Writer),
-                    "configure each named database's role in the database list"
-                );
-                ensure!(
-                    cluster.peers.is_empty(),
-                    "configure peers on each named database"
-                );
-            }
-            crate::cluster::check_storage_paths(
-                &cluster.replica_directory,
-                mounts.iter().map(|(name, m)| (Some(name), &m.db)),
-            )?;
-        } else {
-            ensure!(
-                mounts
-                    .values()
-                    .all(|m| matches!(m.role, DatabaseRole::Writer) && m.peers.is_empty()),
-                "a replica or peer list requires peer configuration"
-            );
-        }
         Ok(())
     }
 
@@ -186,11 +131,7 @@ impl LimebaseConfig {
         if let Some(logger) = &self.logger {
             db.logger = Some(logger.clone());
         }
-        let index = self.checkpoint_index.clone().or_else(|| {
-            self.cluster
-                .as_ref()
-                .map(|c| c.replica_directory.join("checkpoint-index"))
-        });
+        let index = self.checkpoint_index.clone();
         if let Some(path) = index {
             db = db.with_checkpoint_index(path);
         }
@@ -202,7 +143,6 @@ impl LimebaseConfig {
 struct Deployment {
     config: LimebaseConfig,
     mounts: BTreeMap<DatabaseName, MountedSql>,
-    default_transport: Option<PeerTransport>,
 }
 
 /// An embeddable service. Every router and Hyper service observes live configuration changes.
@@ -222,35 +162,24 @@ impl Limebase {
     }
 
     /// Publish the desired mounts and credentials together. Removed mounts immediately
-    /// stop accepting requests and their replication and backup workers are cancelled.
+    /// stop accepting requests.
     /// Retained mounts keep their SQL sessions. Local files and archives stay available.
     pub async fn reconfigure(&self, config: LimebaseConfig) -> Result<()> {
         config.validate()?;
         let mut current = self.deployment.lock().await;
         let mut next = BTreeMap::new();
         let mut additions = Vec::new();
-        let mut updated_peers = Vec::new();
+
         for (name, spec) in &config.databases {
             if let Some(running) = current.mounts.get(name) {
                 let old = &current.config.databases[name];
                 ensure!(
                     can_reuse(&current.config, &config, old, spec),
-                    "unmount the database before changing its storage, role, transport or local settings"
+                    "unmount the database before changing its storage or local settings"
                 );
-                if let Some(cluster) = running.source.cluster() {
-                    updated_peers.push((
-                        cluster.clone(),
-                        cluster.validated_database_peers(spec.peers.clone())?,
-                    ));
-                }
                 next.insert(name.clone(), running.clone());
             } else {
-                additions.push((
-                    name.clone(),
-                    config.prepare(&spec.db),
-                    spec.role.clone(),
-                    spec.peers.clone(),
-                ));
+                additions.push((name.clone(), config.prepare(&spec.db)));
             }
         }
         if !additions.is_empty() {
@@ -262,26 +191,13 @@ impl Limebase {
                     .databases
                     .values()
                     .map(|m| &m.db)
-                    .chain(additions.iter().map(|(_, db, _, _)| db)),
+                    .chain(additions.iter().map(|(_, db)| db)),
             )?;
-            if let Some(mut cluster) = config.cluster.clone() {
-                if cluster.transport.is_none() {
-                    if current.default_transport.is_none() {
-                        current.default_transport =
-                            Some(PeerTransport::from_builder(PeerTransport::direct_builder)?);
-                    }
-                    cluster.transport.clone_from(&current.default_transport);
+            for (name, db) in additions {
+                if !db.is_read_only() && db.native_primary.is_none() {
+                    db.claim_direct_storage().await?;
                 }
-                for (name, db) in Cluster::open_named(additions.into_iter(), cluster)? {
-                    next.insert(name, MountedSql::cluster(db));
-                }
-            } else {
-                for (name, db, _, _) in additions {
-                    if !db.is_read_only() && db.native_primary.is_none() {
-                        db.claim_direct_storage().await?;
-                    }
-                    next.insert(name, MountedSql::standalone(db));
-                }
+                next.insert(name, MountedSql::standalone(db));
             }
         }
         let mut routes = Router::new();
@@ -292,46 +208,21 @@ impl Limebase {
                 .unwrap_or(&config.client_token);
             routes = routes.merge(mounted.named_router(name, token.clone())?);
         }
-        let routes = with_readiness(
-            routes,
-            next.values()
-                .filter_map(|m| m.source.cluster().cloned())
-                .collect(),
-            !next.is_empty(),
-        );
-        let removed: Vec<_> = current
-            .mounts
-            .iter()
-            .filter(|(name, _)| !next.contains_key(*name))
-            .filter_map(|(_, mounted)| mounted.source.cluster().cloned())
-            .collect();
+        let routes = with_readiness(routes, !next.is_empty());
         // Everything fallible is validated before publishing. Request dispatch only
         // holds the lock long enough to select the handler, including for streaming SQL.
         let previous = {
             let mut active = self.routes.write().unwrap();
-            for (cluster, peers) in updated_peers {
-                cluster.set_database_peers(peers);
-                cluster
-                    .rotate_replication_token(
-                        &config
-                            .cluster
-                            .as_ref()
-                            .expect("cluster configuration")
-                            .replication_token,
-                    )
-                    .expect("prevalidated replication token");
-            }
             std::mem::replace(&mut *active, routes)
         };
         drop(previous);
         current.mounts = next;
         current.config = config;
-        futures_util::future::join_all(removed.iter().map(Cluster::stop_workers)).await;
+
         Ok(())
     }
 
-    /// Open a native transaction on a named database. A primary uses
-    /// its live Turso engine. A replica supplies a verified read-only snapshot.
+    /// Open a native transaction on a named database.
     pub async fn begin(&self, name: &str) -> Result<crate::Transaction> {
         let key = name.parse::<DatabaseName>()?;
         let source = self
@@ -343,16 +234,7 @@ impl Limebase {
             .ok_or_else(|| anyhow::anyhow!("database is not mounted"))?
             .source
             .clone();
-        match source {
-            MountedDatabase::Standalone(app) => Ok(app.engine.db.begin().await?),
-            MountedDatabase::Cluster(cluster) => {
-                cluster.wait_for_startup().await;
-                match cluster.route()? {
-                    crate::cluster::Route::Local { db } => Ok(db.begin().await?),
-                    crate::cluster::Route::Remote(_) => cluster.begin_replica_read(0).await,
-                }
-            }
-        }
+        Ok(source.engine.db.begin().await?)
     }
 
     /// Mount the returned router once. It tracks reconfiguration of this service.
@@ -378,25 +260,7 @@ fn same_arc<T: ?Sized>(a: &Option<Arc<T>>, b: &Option<Arc<T>>) -> bool {
 }
 
 fn can_reuse(before: &LimebaseConfig, after: &LimebaseConfig, old: &Mount, new: &Mount) -> bool {
-    let same_node = match (&before.cluster, &after.cluster) {
-        (None, None) => true,
-        (Some(a), Some(b)) => {
-            a.node_url == b.node_url
-                && a.replica_directory == b.replica_directory
-                && a.role == b.role
-                && a.single_node == b.single_node
-                && a.configured_only == b.configured_only
-                && match (&a.transport, &b.transport) {
-                    (None, None) => true,
-                    (Some(a), Some(b)) => a.same_pool(b),
-                    _ => false,
-                }
-        }
-        _ => false,
-    };
-    same_node
-        && old.role == new.role
-        && old.db.shares_store_with(&new.db)
+    old.db.shares_store_with(&new.db)
         && old.db.prefix == new.db.prefix
         && old.db.key == new.db.key
         && old.db.read_only == new.db.read_only

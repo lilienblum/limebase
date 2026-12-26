@@ -20,20 +20,45 @@ use turso::{Builder, Connection, EncryptionOpts};
 use uuid::Uuid;
 
 mod read_pool;
+#[cfg(feature = "cluster")]
+mod receipts;
 use read_pool::ReadPool;
 
+const NATIVE_OWNER: Uuid = Uuid::from_u128(0x4c696d65_6261_5365_8000_000000000001);
 const GROUP_SIZE: usize = 16;
+#[cfg(feature = "ha")]
+pub(crate) const RAFT_GROUP_SIZE: usize = 32;
 const GROUP_LINGER: Duration = Duration::from_millis(3);
 const RECENT_CONTENTION: Duration = Duration::from_millis(40);
 const CHECKPOINT_BYTES: u64 = 16 * 1024 * 1024;
 
 struct State {
     #[cfg(feature = "cluster")]
-    peer_checkpoint: Option<crate::native_archive::Capture>,
+    draining: Option<tokio::sync::watch::Receiver<()>>,
+    #[cfg(feature = "cluster")]
+    copy_pressure: Option<tokio::sync::watch::Receiver<()>>,
+    #[cfg(feature = "cluster")]
+    checkpoint_retries: u32,
+    #[cfg(all(test, feature = "cluster"))]
+    last_application_write: Option<u64>,
     head: Option<Receipt>,
     available: bool,
 }
 
+#[cfg(feature = "cluster")]
+const DRAIN_BUDGET: Duration = Duration::from_millis(20);
+
+#[cfg(feature = "cluster")]
+impl State {
+    // Only a holder of captures may initiate a drain.
+    fn pause_admissions(&mut self) -> tokio::sync::watch::Sender<()> {
+        let (tx, wait) = tokio::sync::watch::channel(());
+        self.draining = Some(wait);
+        tx
+    }
+}
+
+#[derive(Clone, Copy)]
 pub(super) enum Begin {
     Read,
     Deferred,
@@ -46,14 +71,31 @@ pub(super) struct NativePrimary {
     flush: Connection,
     readers: ReadPool,
     state: RwLock<State>,
+    #[cfg(feature = "cluster")]
+    pub(crate) captures: Arc<tokio::sync::Mutex<()>>,
+    #[cfg(all(test, feature = "cluster"))]
+    pause_copy: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
     writer_starts: AtomicUsize,
     commits: Mutex<mpsc::Sender<Request>>,
     directory: PathBuf,
     #[cfg(feature = "cluster")]
     pub(super) backup_source: std::sync::OnceLock<Uuid>,
-    _lock: File,
+    // Release after every field that can still use the engine.
+    _lock: PrimaryLock,
+    #[cfg(feature = "ha")]
+    pub(crate) quorum: std::sync::OnceLock<crate::ha::Feed>,
     #[cfg(test)]
     fail_next_group_flush: AtomicBool,
+}
+
+struct PrimaryLock(File);
+
+impl Drop for PrimaryLock {
+    fn drop(&mut self) {
+        // On Unix a concurrent fork can retain the open file description
+        // until exec. Closing our descriptor alone can delay an immediate reopen.
+        let _ = self.0.unlock();
+    }
 }
 
 type CommitReply = (oneshot::Sender<Result<Receipt>>, Result<Receipt>);
@@ -99,15 +141,43 @@ impl Database {
     /// Only one process can open it at a time. Clones share one writer.
     /// Successful commits include a full log flush.
     pub async fn open(directory: impl AsRef<Path>, key: [u8; 32]) -> Result<Self> {
-        let directory = directory.as_ref();
+        Self::open_primary(directory.as_ref(), key, false, None).await
+    }
+
+    // Only an authenticated, privately staged archive restore contains
+    // a legitimate image before the new disk has claimed its owner.
+    #[cfg(feature = "cluster")]
+    pub(crate) async fn open_restored(staged: &tempfile::TempDir, key: [u8; 32]) -> Result<Self> {
+        Self::open_primary(staged.path(), key, true, None).await
+    }
+
+    #[cfg(feature = "ha")]
+    pub(crate) async fn open_voter(
+        directory: &Path,
+        key: [u8; 32],
+        io: Arc<dyn turso::core::IO>,
+    ) -> Result<Self> {
+        Self::open_primary(directory, key, true, Some(io)).await
+    }
+
+    async fn open_primary(
+        directory: &Path,
+        key: [u8; 32],
+        restoring: bool,
+        io: Option<Arc<dyn turso::core::IO>>,
+    ) -> Result<Self> {
         let store = Arc::new(crate::open_local_store(directory)?);
         let mut db = Self::new(store.clone(), Default::default(), key);
         db.local_store = Some(store);
-        db.open_native_directory(directory).await
+        if !restoring {
+            crate::storage_owner::check_disk_format(directory)?;
+        }
+        db.open_native_directory(directory, io).await
     }
 
     #[cfg(feature = "cluster")]
     pub(crate) fn check_node_directory(directory: &Path) -> Result<()> {
+        crate::storage_owner::check_disk_format(&directory.join("data"))?;
         for marker in [
             "commits",
             "journal",
@@ -127,8 +197,21 @@ impl Database {
         Ok(())
     }
 
-    /// Open a standalone primary's `data/` directory.
-    /// The same files can seed a configured primary with an empty archive.
+    /// A voter or reader journal must never be interpreted as an empty
+    /// standalone catalog by local SQL, imports or exports.
+    #[cfg(feature = "http")]
+    pub fn check_standalone_root(root: &Path) -> Result<()> {
+        for marker in [".raft.lock", "raft.sqlite", "identity"] {
+            if root.join(marker).try_exists()? {
+                return Err(Error::Invalid(
+                    "Raft journal directory cannot be opened as standalone".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Open a standalone mount's data directory.
     #[cfg(feature = "http")]
     pub async fn open_node(directory: impl AsRef<Path>, key: [u8; 32]) -> Result<Self> {
         crate::open_local_store(&directory)?;
@@ -142,8 +225,7 @@ impl Database {
         Self::check_node_directory(directory)?;
         if crate::cluster::DatabaseName::retained(directory)? {
             return Err(Error::Invalid(
-                "this disk belongs to a configured node; use its primary and archive settings"
-                    .into(),
+                "unsupported database directory, use fresh v1 storage".into(),
             ));
         }
         if directory.join("control").try_exists()? || directory.join("archive").try_exists()? {
@@ -158,6 +240,7 @@ impl Database {
     #[cfg(feature = "http")]
     pub fn open_catalog(directory: impl AsRef<Path>, key: [u8; 32]) -> Result<Self> {
         let directory = directory.as_ref();
+        Self::check_standalone_root(directory)?;
         let store = Arc::new(crate::open_local_store(directory)?);
         let mut db = Self::new_local(store, Default::default(), key);
         db.native_catalog_directory = Some(directory.canonicalize()?.into());
@@ -176,8 +259,11 @@ impl Database {
         Ok(db.with_read_cache_bytes(self.read_cache_bytes))
     }
 
-    async fn open_native_directory(mut self, directory: &Path) -> Result<Self> {
-        const NATIVE_OWNER: Uuid = Uuid::from_u128(0x4c696d65_6261_5365_8000_000000000001);
+    async fn open_native_directory(
+        mut self,
+        directory: &Path,
+        io: Option<Arc<dyn turso::core::IO>>,
+    ) -> Result<Self> {
         let key = self.key;
         let directory = directory.canonicalize()?;
         let lock = OpenOptions::new()
@@ -261,7 +347,12 @@ impl Database {
             .to_str()
             .ok_or_else(|| Error::Invalid("invalid native database path".into()))?;
         let builder = || {
-            Builder::new_local(filename)
+            let builder = Builder::new_local(filename);
+            let builder = match &io {
+                Some(io) => builder.with_io_impl(io.clone()),
+                None => builder,
+            };
+            builder
                 .experimental_encryption(true)
                 .with_encryption(EncryptionOpts {
                     cipher: "aes256gcm".into(),
@@ -333,9 +424,19 @@ impl Database {
             engine,
             flush,
             readers: ReadPool::new(),
+            #[cfg(feature = "cluster")]
+            captures: Default::default(),
+            #[cfg(all(test, feature = "cluster"))]
+            pause_copy: Default::default(),
             state: RwLock::new(State {
                 #[cfg(feature = "cluster")]
-                peer_checkpoint: None,
+                draining: None,
+                #[cfg(feature = "cluster")]
+                copy_pressure: None,
+                #[cfg(feature = "cluster")]
+                checkpoint_retries: 0,
+                #[cfg(all(test, feature = "cluster"))]
+                last_application_write: None,
                 head,
                 available: true,
             }),
@@ -344,7 +445,9 @@ impl Database {
             directory,
             #[cfg(feature = "cluster")]
             backup_source: Default::default(),
-            _lock: lock,
+            _lock: PrimaryLock(lock),
+            #[cfg(feature = "ha")]
+            quorum: Default::default(),
             #[cfg(test)]
             fail_next_group_flush: AtomicBool::new(false),
         });
@@ -356,6 +459,25 @@ impl Database {
     }
 }
 
+// Writers that pinned their snapshot before admission closed can finish
+// during staging. Pick them up in FIFO order without waiting under the write
+// lock. Keep the existing group size bound and the standalone policy.
+#[cfg(feature = "ha")]
+fn raft_commit_group<T>(
+    group: Vec<T>,
+    queue: &mut mpsc::Receiver<T>,
+    replicated: bool,
+) -> impl Iterator<Item = T> {
+    let slots = if replicated {
+        RAFT_GROUP_SIZE - group.len()
+    } else {
+        0
+    };
+    group
+        .into_iter()
+        .chain(std::iter::from_fn(|| queue.try_recv().ok()).take(slots))
+}
+
 impl NativePrimary {
     fn start_commit_worker(runtime: &Handle) -> mpsc::Sender<Request> {
         let (commits, mut queue) = mpsc::channel::<Request>(64);
@@ -364,6 +486,13 @@ impl NativePrimary {
             let mut replies = Vec::new();
             while let Some(first) = queue.recv().await {
                 let primary = first.db.native_primary.clone().expect("native request");
+                let limit = GROUP_SIZE;
+                #[cfg(feature = "ha")]
+                let limit = if primary.quorum.get().is_some() {
+                    RAFT_GROUP_SIZE
+                } else {
+                    limit
+                };
                 let mut group = vec![first];
                 // Count fresh admissions since the previous wave was sealed. A
                 // transaction that stays open contributes to one estimate only.
@@ -371,8 +500,8 @@ impl NativePrimary {
                 let recent_target = previous_wave
                     .filter(|(at, _)| at.elapsed() < RECENT_CONTENTION)
                     .map_or(1, |(_, count)| count);
-                let expected = writers.max(recent_target).min(GROUP_SIZE);
-                while group.len() < GROUP_SIZE {
+                let expected = writers.max(recent_target).min(limit);
+                while group.len() < limit {
                     match queue.try_recv() {
                         Ok(request) => group.push(request),
                         Err(_) => break,
@@ -394,6 +523,8 @@ impl NativePrimary {
                 }
                 primary.writer_starts.swap(0, Ordering::Relaxed);
                 previous_wave = (group.len() > 1).then(|| (Instant::now(), group.len()));
+                #[cfg(feature = "ha")]
+                let group = raft_commit_group(group, &mut queue, primary.quorum.get().is_some());
                 primary.finish(group, &mut replies).await;
                 // A caller can drop its last handle and reopen this directory as soon
                 // as it receives the receipt. Release the worker's ownership first.
@@ -452,6 +583,12 @@ impl NativePrimary {
         Ok(state.head)
     }
 
+    #[cfg(all(test, feature = "cluster"))]
+    /// Reopening a writer and pruning receipts do not start a new backup interval.
+    pub(crate) async fn last_application_write(&self) -> Option<u64> {
+        self.state.read().await.last_application_write
+    }
+
     pub(super) async fn receipt_at(&self, revision: u64) -> Result<Option<Receipt>> {
         let state = self.state.read().await;
         if !state.available {
@@ -461,7 +598,11 @@ impl NativePrimary {
             return Ok(None);
         }
         let conn = self.engine.connect()?;
-        Ok(conn.mvcc_commit_receipt(revision)?.map(|id| Receipt {
+        let receipt = conn.mvcc_commit_receipt(revision)?;
+        if revision != 0 && receipt.is_none() {
+            return Err(Error::ReceiptUnavailable(revision));
+        }
+        Ok(receipt.map(|id| Receipt {
             revision,
             id: Uuid::from_bytes(id),
         }))
@@ -473,11 +614,67 @@ impl NativePrimary {
         mode: Begin,
         foreign_keys: bool,
     ) -> Result<Transaction> {
+        // An exclusive BEGIN may race the engine finishing maintenance.
+        // Retry only a definite Busy at admission, before any application
+        // statement or KV expiry calculation. Drop the connection and all
+        // locks between attempts. Never repeat a transaction or its COMMIT.
+        let mut retries = 0;
+        loop {
+            match self.begin_once(db, mode, foreign_keys).await {
+                Err(Error::Sql(turso::Error::Busy(_)))
+                    if matches!(mode, Begin::Exclusive) && retries < 5 =>
+                {
+                    tokio::time::sleep(Duration::from_millis(1 << retries)).await;
+                    retries += 1;
+                }
+                result => return result,
+            }
+        }
+    }
+
+    async fn begin_once(
+        &self,
+        db: &Database,
+        mode: Begin,
+        foreign_keys: bool,
+    ) -> Result<Transaction> {
         let mut handle = db.clone();
         handle.read_only |= matches!(mode, Begin::Read);
         if !handle.is_read_only() {
             self.writer_starts.fetch_add(1, Ordering::Relaxed);
         }
+        #[cfg(feature = "cluster")]
+        let state = loop {
+            let state = self.state.read().await;
+            let wait = state
+                .draining
+                .as_ref()
+                .filter(|gate| gate.has_changed().is_ok())
+                .or_else(|| {
+                    if handle.is_read_only() {
+                        None
+                    } else {
+                        state.copy_pressure.as_ref()
+                    }
+                });
+            let Some(wait) = wait else {
+                break state;
+            };
+            if wait.has_changed().is_err() {
+                // Capture was cancelled. Its sender was dropped.
+                break state;
+            }
+            let mut wait = wait.clone();
+            drop(state);
+            let _ = wait.changed().await;
+        };
+        #[cfg(not(feature = "cluster"))]
+        let state = self.state.read().await;
+        if !state.available {
+            return Err(unavailable());
+        }
+        // Connection setup executes SQL too. In particular, its PRAGMAs
+        // must not race the exclusive checkpoint or a maintenance reservation.
         let idle = if matches!(mode, Begin::Read) {
             self.readers.take()
         } else {
@@ -497,10 +694,6 @@ impl NativePrimary {
         };
         if foreign_keys {
             pragma(&conn, "PRAGMA foreign_keys=ON").await?;
-        }
-        let state = self.state.read().await;
-        if !state.available {
-            return Err(unavailable());
         }
         let revision = state
             .head
@@ -571,7 +764,11 @@ impl NativePrimary {
         })
     }
 
-    async fn finish(&self, requests: Vec<Request>, replies: &mut Vec<CommitReply>) {
+    async fn finish(
+        &self,
+        requests: impl IntoIterator<Item = Request>,
+        replies: &mut Vec<CommitReply>,
+    ) {
         let mut state = self.state.write().await;
         if !state.available {
             for request in requests {
@@ -618,7 +815,13 @@ impl NativePrimary {
             }
         }
         if !pending.is_empty() && failure.is_none() {
+            #[cfg(feature = "ha")]
+            let started = Instant::now();
             failure = self.flush_group().err().map(|e| e.to_string());
+            #[cfg(feature = "ha")]
+            if let Some(feed) = self.quorum.get() {
+                feed.timing().native_sync.record(started);
+            }
             if previous == 0 && failure.is_none() {
                 failure = crate::local_publication::open_directory(&self.directory)
                     .and_then(|f| f.sync_all())
@@ -626,13 +829,38 @@ impl NativePrimary {
                     .map(|e| e.to_string());
             }
         }
+        // Under the admission barrier the private Turso result cannot be
+        // read, archived, or acknowledged until a majority has persisted it.
+        #[cfg(feature = "ha")]
+        let mut rotate = false;
+        #[cfg(feature = "ha")]
+        if failure.is_none()
+            && let Some(feed) = self.quorum.get()
+            && let Some((_, receipt)) = pending.last()
+        {
+            let started = Instant::now();
+            let result = feed.append(&self.flush, *receipt, true).await;
+            feed.timing().replication.record(started);
+            match result {
+                Ok(due) => rotate = due,
+                Err(e) => failure = Some(e.to_string()),
+            }
+        }
         if let Some(cause) = failure {
+            #[cfg(feature = "ha")]
+            if let Some(feed) = self.quorum.get() {
+                feed.retire();
+            }
             for (request, receipt) in pending {
                 replies.push((request.done, Err(uncertain(receipt, &cause))));
             }
             return;
         }
         if let Some((request, receipt)) = pending.last() {
+            #[cfg(all(test, feature = "cluster"))]
+            {
+                state.last_application_write = Some(receipt.revision);
+            }
             state.head = Some(*receipt);
             request
                 .db
@@ -644,18 +872,93 @@ impl NativePrimary {
         for (request, receipt) in pending {
             replies.push((request.done, Ok(receipt)));
         }
+        #[cfg(feature = "ha")]
+        if let Some(feed) = self.quorum.get() {
+            if rotate {
+                // The group is durable and the directory belongs to this
+                // voter. Complete callers before checkpoint I/O. Keep the
+                // gate closed until the new base is itself committed.
+                for (done, result) in replies.drain(..) {
+                    let _ = done.send(result);
+                }
+                if self.rotate_feed(feed, state.head, false).await.is_err() {
+                    feed.retire();
+                    return;
+                }
+            }
+            state.available = true;
+            return;
+        }
         if next / 128 != previous / 128
             && std::fs::metadata(self.directory.join("main.db-log"))
                 .is_ok_and(|m| m.len() >= CHECKPOINT_BYTES)
         {
             // Retry a busy checkpoint after the next interval. Report hard failures
             // on the next operation instead of extending an uncertain history.
-            match self.checkpoint().await {
+            // Never wait on captures while holding state. A copy needs to
+            // reacquire state to validate its generation and release the pin.
+            #[cfg(feature = "cluster")]
+            let checkpoint = match self.captures.try_lock() {
+                Ok(_guard) => self.checkpoint().await,
+                Err(_) => Ok(false),
+            };
+            #[cfg(not(feature = "cluster"))]
+            let checkpoint = self.checkpoint().await;
+            match checkpoint {
                 Ok(_) | Err(Error::Sql(turso::Error::Busy(_) | turso::Error::BusySnapshot(_))) => {}
                 Err(_) => return,
             }
         }
         state.available = true;
+    }
+
+    #[cfg(feature = "ha")]
+    pub(crate) fn resume_feed(&self, m: &crate::ha::Meta) -> anyhow::Result<bool> {
+        self.quorum
+            .get()
+            .expect("Raft writer")
+            .resume(&self.flush, m)
+    }
+
+    #[cfg(feature = "ha")]
+    pub(crate) async fn publish_image(self: &Arc<Self>, export: bool) -> anyhow::Result<u64> {
+        // Completion belongs to the writer even if the HTTP caller goes away.
+        let primary = self.clone();
+        tokio::spawn(async move { primary.publish_image_inner(export).await }).await?
+    }
+    #[cfg(feature = "ha")]
+    async fn publish_image_inner(&self, export: bool) -> anyhow::Result<u64> {
+        let mut state = self.state.write().await;
+        anyhow::ensure!(state.available, "unavailable writer");
+        let feed = self.quorum.get().expect("Raft writer");
+        state.available = false;
+        let result = self.rotate_feed(feed, state.head, export).await;
+        if result.is_ok() {
+            state.available = true;
+        } else {
+            feed.retire();
+        }
+        result?.ok_or_else(|| anyhow::anyhow!("busy checkpoint"))
+    }
+
+    #[cfg(feature = "ha")]
+    async fn rotate_feed(
+        &self,
+        feed: &crate::ha::Feed,
+        head: Option<Receipt>,
+        export: bool,
+    ) -> anyhow::Result<Option<u64>> {
+        match self.checkpoint().await {
+            Ok(true) => {}
+            Ok(false) | Err(Error::Sql(turso::Error::Busy(_) | turso::Error::BusySnapshot(_))) => {
+                return Ok(None);
+            }
+            Err(e) => return Err(e.into()),
+        }
+        let end = self
+            .flush
+            .with_mvcc_replication_snapshot(|cursor| Ok(cursor.clone()))?;
+        Ok(Some(feed.image(end, head, export).await?))
     }
 
     fn flush_group(&self) -> Result<()> {
@@ -679,6 +982,53 @@ impl NativePrimary {
         Ok(row.get::<i64>(0)? == 0 && row.get::<i64>(1)? == row.get::<i64>(2)?)
     }
 
+    // An in-flight transaction holds the engine checkpoint gate, but its
+    // COMMIT needs state.write(). Close admissions only after a busy result,
+    // then drop state between attempts so that existing commits can finish.
+    // The sender belongs to this future. Cancellation always reopens the gate.
+    #[cfg(feature = "cluster")]
+    async fn checkpoint_for_capture<'a>(
+        &'a self,
+        mut state: tokio::sync::RwLockWriteGuard<'a, State>,
+    ) -> anyhow::Result<tokio::sync::RwLockWriteGuard<'a, State>> {
+        // Under churn an overlapping transaction can outlive the short
+        // first attempt every time. Increase the window only after a busy
+        // result. A parked reader must never block admission indefinitely.
+        let budget =
+            (DRAIN_BUDGET * (1 << state.checkpoint_retries.min(6))).min(Duration::from_secs(1));
+        let deadline = tokio::time::Instant::now() + budget;
+        let mut gate = None;
+        loop {
+            anyhow::ensure!(state.available, "native primary requires recovery");
+            match self.checkpoint().await {
+                Ok(true) => {
+                    state.draining = None;
+                    state.checkpoint_retries = 0;
+                    return Ok(state);
+                }
+                Ok(false)
+                | Err(Error::Sql(turso::Error::Busy(_) | turso::Error::BusySnapshot(_))) => {}
+                Err(err) => return Err(err.into()),
+            }
+            if tokio::time::Instant::now() >= deadline {
+                state.draining = None;
+                state.checkpoint_retries = state.checkpoint_retries.saturating_add(1);
+                return Err(Error::CheckpointBusy.into());
+            }
+            let first = gate.is_none();
+            if first {
+                gate = Some(state.pause_admissions());
+            }
+            drop(state);
+            if first {
+                tokio::task::yield_now().await;
+            } else {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            state = self.state.write().await;
+        }
+    }
+
     #[cfg(feature = "cluster")]
     pub(super) fn verify_restored_position(
         &self,
@@ -693,32 +1043,16 @@ impl NativePrimary {
         previous: Option<&crate::native_archive::NativeTip>,
         scratch: &Path,
     ) -> anyhow::Result<Option<crate::native_archive::Capture>> {
-        self.capture(previous, scratch, false).await
-    }
-
-    #[cfg(all(feature = "cluster", any(feature = "http", test)))]
-    pub(super) async fn capture_for_peer(
-        &self,
-        previous: Option<&crate::native_archive::NativeTip>,
-        scratch: &Path,
-    ) -> anyhow::Result<Option<crate::native_archive::Capture>> {
-        self.capture(previous, scratch, true).await
-    }
-
-    #[cfg(feature = "cluster")]
-    async fn capture(
-        &self,
-        previous: Option<&crate::native_archive::NativeTip>,
-        scratch: &Path,
-        peer: bool,
-    ) -> anyhow::Result<Option<crate::native_archive::Capture>> {
-        use crate::native_archive::{TailCapture, capture_checkpoint, capture_tail};
+        use crate::native_archive::{TailCapture, capture_tail, start_checkpoint};
+        // Serialize competing snapshots without holding up admissions or commits.
+        let _capture = self.captures.lock().await;
         let mut state = self.state.write().await;
         anyhow::ensure!(state.available, "native primary requires recovery");
         if let Some(previous) = previous {
             if let Some(old) = previous.receipt() {
+                let exact = self.flush.mvcc_commit_receipt(old.revision)?;
                 anyhow::ensure!(
-                    self.flush.mvcc_commit_receipt(old.revision)? == Some(*old.id.as_bytes()),
+                    exact == Some(*old.id.as_bytes()),
                     crate::native_archive::NativeHistoryConflict
                 );
             }
@@ -728,22 +1062,71 @@ impl NativePrimary {
                 TailCapture::CheckpointRequired => {}
             }
         }
-        if peer && let Some(seed) = &state.peer_checkpoint {
-            let log_bytes = std::fs::metadata(self.directory.join("main.db-log"))?.len();
-            if seed.reusable_seed(&self.flush, previous, log_bytes)? {
-                return Ok(Some(seed.clone()));
-            }
-        }
-        anyhow::ensure!(self.checkpoint().await?, "native checkpoint is busy");
-        let checkpoint = capture_checkpoint(
+        state = self.checkpoint_for_capture(state).await?;
+        #[cfg(test)]
+        let pause = self.pause_copy.lock().unwrap().take();
+        #[cfg(test)]
+        let force_copy = pause.is_some();
+        #[cfg(not(test))]
+        let force_copy = false;
+        let mut snapshot = start_checkpoint(
             &self.flush,
             &self.directory.join("main.db"),
             scratch,
             state.head,
+            force_copy,
         )?;
-        if peer {
-            state.peer_checkpoint = Some(checkpoint.clone());
+        let mut roots = Vec::new();
+        if snapshot.size >= crate::native_archive::MIN_IMAGE {
+            let mut rows = self
+                .flush
+                .query(
+                    "SELECT rootpage FROM main.sqlite_schema WHERE rootpage > 0",
+                    (),
+                )
+                .await?;
+            while let Some(row) = rows.next().await? {
+                roots.push(u32::try_from(row.get::<i64>(0)?)?);
+            }
         }
+        if snapshot.needs_copy() {
+            let pin = {
+                let conn = turso::local::connect(&self.engine)?;
+                conn.execute("PRAGMA synchronous=FULL")?;
+                conn.pin_mvcc_replication_snapshot(&snapshot.end)?
+            };
+            snapshot.check_generation(&self.flush, false)?;
+            let log = File::open(self.directory.join("main.db-log"))?;
+            drop(state);
+            #[cfg(test)]
+            if let Some((started, release)) = pause {
+                let _ = started.send(());
+                let _ = release.await;
+            }
+            // Prefer normal concurrency. Under sustained churn, hold only
+            // new write transactions for the rest of the local copy. The
+            // sender is scoped to this future, including on cancellation.
+            let (pressure, threshold) = oneshot::channel();
+            let copy = snapshot.copy(log, pressure);
+            tokio::pin!(copy);
+            let mut throttle = None;
+            snapshot = tokio::select! {
+                result = &mut copy => result?,
+                Ok(()) = threshold => {
+                    let (gate, wait) = tokio::sync::watch::channel(());
+                    throttle = Some(gate);
+                    self.state.write().await.copy_pressure = Some(wait);
+                    copy.await?
+                }
+            };
+            state = self.state.write().await;
+            anyhow::ensure!(state.available, "native primary requires recovery");
+            snapshot.check_generation(&self.flush, true)?;
+            state.copy_pressure = None;
+            drop(throttle);
+            drop(pin);
+        }
+        let checkpoint = snapshot.finish(roots)?;
         Ok(Some(checkpoint))
     }
 }

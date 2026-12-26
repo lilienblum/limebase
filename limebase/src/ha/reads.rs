@@ -1,0 +1,153 @@
+//! One outstanding ReadIndex per group. Only requests that arrived before
+//! the round was sealed can rely on that round's quorum confirmation.
+use super::consensus::Reply;
+use uuid::Uuid;
+
+pub(super) const MODE: raft::ReadOnlyOption = raft::ReadOnlyOption::Safe;
+
+#[derive(Default)]
+pub(super) struct Reads {
+    waiting: Vec<Reply>,
+    active: Option<Round>,
+}
+
+struct Round {
+    key: Vec<u8>,
+    term: u64,
+    replies: Vec<Reply>,
+}
+
+impl Reads {
+    pub fn enqueue(&mut self, reply: Reply) {
+        // Bound the backlog even when peers are unreachable. Dropping the
+        // sender rejects the request in Group::request, just like a stepdown.
+        if self.waiting.len() < 128 && !reply.is_closed() {
+            self.waiting.push(reply);
+        }
+    }
+
+    pub fn expire(&mut self) {
+        self.waiting.retain(|tx| !tx.is_closed());
+        if let Some(round) = &mut self.active {
+            round.replies.retain(|tx| !tx.is_closed());
+            if round.replies.is_empty() {
+                self.active = None;
+            }
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.waiting.clear();
+        self.active = None;
+    }
+
+    pub fn ready(&self) -> bool {
+        self.active.is_none() && !self.waiting.is_empty()
+    }
+
+    pub fn seal(&mut self, term: u64) -> Option<Vec<u8>> {
+        if !self.ready() {
+            return None;
+        }
+        let key = Uuid::new_v4().as_bytes().to_vec();
+        self.active = Some(Round {
+            key: key.clone(),
+            term,
+            replies: std::mem::take(&mut self.waiting),
+        });
+        Some(key)
+    }
+
+    pub fn confirm(&mut self, key: &[u8], term: u64, index: u64) {
+        if self.active.as_ref().is_some_and(|r| r.key == key) {
+            let round = self.active.take().unwrap();
+            if round.term == term {
+                for reply in round.replies {
+                    let _ = reply.send(index);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::sync::oneshot::{channel, error::TryRecvError};
+
+    #[test]
+    fn a_paused_leader_cannot_answer_a_new_read_without_its_peers() {
+        use raft::{RawNode, ReadOnlyOption, storage::MemStorage};
+        fn immediate_answer(option: ReadOnlyOption) -> bool {
+            let mut node = RawNode::new(
+                &raft::Config {
+                    id: 1,
+                    check_quorum: true,
+                    read_only_option: option,
+                    ..Default::default()
+                },
+                MemStorage::new_with_conf_state((vec![1, 2, 3], vec![])),
+                &slog::Logger::root(slog::Discard, slog::o!()),
+            )
+            .unwrap();
+            node.raft.become_candidate();
+            node.raft.become_leader();
+            // Commit the current-term no-op. A suspended process observes
+            // neither ticks nor a new election on the other two voters.
+            let last = node.raft.raft_log.last_index();
+            node.raft.raft_log.commit_to(last);
+            node.read_index(b"after pause".to_vec());
+            !node.ready().take_read_states().is_empty()
+        }
+        assert!(immediate_answer(ReadOnlyOption::LeaseBased));
+        assert!(!immediate_answer(MODE));
+    }
+
+    #[test]
+    fn quorum_reply_cannot_admit_a_late_request() {
+        let mut reads = Reads::default();
+        let (a, mut first) = channel();
+        let (b, mut second) = channel();
+        let (c, mut late) = channel();
+        reads.enqueue(a);
+        reads.enqueue(b);
+        let key = reads.seal(7).unwrap();
+        reads.enqueue(c);
+        assert!(reads.seal(7).is_none());
+        reads.confirm(&key, 7, 45);
+        assert_eq!(first.try_recv(), Ok(45));
+        assert_eq!(second.try_recv(), Ok(45));
+        assert_eq!(late.try_recv(), Err(TryRecvError::Empty));
+        let next = reads.seal(7).unwrap();
+        reads.confirm(&key, 7, 46);
+        assert_eq!(late.try_recv(), Err(TryRecvError::Empty));
+        reads.confirm(&next, 7, 48);
+        assert_eq!(late.try_recv(), Ok(48));
+    }
+
+    #[test]
+    fn stepdown_cancellation_and_wrong_term_fail_closed() {
+        let mut reads = Reads::default();
+        let (tx, mut a) = channel();
+        reads.enqueue(tx);
+        let old = reads.seal(1).unwrap();
+        let (tx, mut b) = channel();
+        reads.enqueue(tx);
+        reads.clear();
+        assert_eq!(a.try_recv(), Err(TryRecvError::Closed));
+        assert_eq!(b.try_recv(), Err(TryRecvError::Closed));
+        let (tx, rx) = channel();
+        reads.enqueue(tx);
+        let canceled = reads.seal(2).unwrap();
+        drop(rx);
+        reads.expire();
+        let (tx, mut current) = channel();
+        reads.enqueue(tx);
+        let key = reads.seal(2).unwrap();
+        reads.confirm(&old, 2, 10);
+        reads.confirm(&canceled, 2, 10);
+        assert_eq!(current.try_recv(), Err(TryRecvError::Empty));
+        reads.confirm(&key, 3, 11);
+        assert_eq!(current.try_recv(), Err(TryRecvError::Closed));
+    }
+}

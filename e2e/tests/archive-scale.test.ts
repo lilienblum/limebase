@@ -13,7 +13,7 @@ describe("Archiving multiple databases", () => {
   buildTestServer();
 
   test(
-    "100 named writers idle without bucket polling and archive their backlogs independently",
+    "100 named databases stay idle without bucket polling and archive their backlogs independently",
     () =>
       withArchive(async (env, { totals, access }) => {
         const names = Array.from({ length: 100 }, (_, i) => "tenant-" + i);
@@ -30,7 +30,11 @@ describe("Archiving multiple databases", () => {
                 });
                 assert(reply.ok);
                 const status = await reply.json();
-                assert(status.write_ready && status.archived_revision === 0);
+                assert(
+                  status.raft.ready &&
+                    status.applied_revision === 0 &&
+                    status.archived_revision === null,
+                );
               }, 120_000),
             ),
           );
@@ -56,7 +60,8 @@ describe("Archiving multiple databases", () => {
               await waitForArchive(mount, Number(schema.revision));
             }),
           );
-          access.blockedPrefix = hosts.prefix + "/sql/" + names[0] + "/";
+          access.blockedPrefix =
+            hosts.prefix + "/limebase/v1/sql/" + names[0] + "/";
           for (let id = 1; id <= 48; id++) {
             await execute(delayed, "INSERT INTO ledger VALUES (" + id + ")");
           }
@@ -72,7 +77,7 @@ describe("Archiving multiple databases", () => {
           const partPuts = totals.partPuts - before.partPuts;
           const confirmationPuts =
             totals.confirmationPuts - before.confirmationPuts;
-          // The 48 pending inserts fit in one signed inline native suffix.
+          // Coalesce the pending inserts into a single interval.
           assert.equal(confirmationPuts, 1);
           assert.equal(partPuts, 0);
           console.log(

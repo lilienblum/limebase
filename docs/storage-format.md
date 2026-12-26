@@ -1,20 +1,77 @@
 # Storage format
 
+For server configuration, quorum writes, read replicas and SQL recovery points see [Raft and point-in-time recovery](ha.md).
+
+In voter format v2, `raft.sqlite` holds hard state, ordered entries and the folded encrypted base in `checkpoint_pages`. Advancing the journal floor, installing pages and deleting superseded records share one fully synchronous SQLite transaction. The final record of each folded checkpoint anchors subsequent page changes. A complete checkpoint cites its predecessor and declares the file length in pages and number of changed records. Records contain a little-endian 32-bit zero-based page index followed by 4096 ciphertext bytes. Staged Turso files under `working/` are disposable. Keep each voter’s identity and durable journal together, including any SQLite WAL. Do not copy a live database file in isolation.
+
+With [voter guards](ha.md#automatic-repair-after-one-voter-loses-its-disk),
+the independent `vote` file authenticates the voter ID, disk generation,
+term and vote. Changes to term or vote must reach both the journal and
+guard before a reply. Ordinary commits require no guard write. A replacement
+keeps its own election state, verifies a fresh authenticated stream of the
+committed prefix, and persists a new generation before installing the journal.
+
+One-voter and three-voter SQL archives use signed, encrypted page changes
+between independent full backups. An interval preserves its final committed
+state. Intermediate commits within that interval have no separate restore point.
+Only independent images start new retention generations. SQL interval headers
+use `LBP3`, unsigned variable-length fields and a losslessly compressed Turso
+cursor. The signed predecessor tag commits to the preceding image. The
+encrypted `LBPOINT4` frames contain ordered variable-length page numbers.
+Before compression, a reversible filter packs uppercase hexadecimal receipt
+IDs on each page and its dictionary page. Recovery reverses the filter
+before encryption and verification. The database bytes and image hashes
+are unchanged. `LBPOINT3` frames omit this filter.
+
+Every complete, single-generation group of 64 confirmations can move from
+`archive/v1/through/<sequence>` into `archive/v1/intervals/<first-sequence>`
+after a successor is published. Each `LBB2` bundle commits to a SHA-256 digest
+of the original length-prefixed confirmations. After the first entry, inline
+intervals can omit redundant parent tags, payload hashes and signatures.
+Recovery authenticates the compressed bundle, reconstructs these fields,
+then checks the original byte digest, individual signatures, inline digests,
+sequence numbers and continuity. A published bundle takes priority over stray
+loose copies.
+Retention protects pinned generations and the signed predecessor of the oldest
+retained generation, including any bundle containing that predecessor.
+
+Use the same build for recovery as for the voters. Earlier release candidates cannot safely read
+these archives. See [what goes into the bucket](ha.md#what-goes-into-the-bucket).
+
+## Starting v1
+
+Use a dedicated directory for each voter, read replica or standalone server. Voter identities, ordered addresses and journal formats must match. There is no in-place upgrade from a previous deployment.
+
+The CLI appends `limebase/v1/` to the configured S3 parent prefix. An existing v0 bucket can be reused if this new subtree is empty. The server, recovery tools and cleanup commands leave unversioned objects alone. They never fall back to an older layout. An incompatible owner inside the v1 subtree still stops the operation. Use the original build to export data from older releases or unversioned pre-release builds.
+
+To move SQL data to a standalone database, export with the matching old binary and import the unencrypted Turso file into a new directory. Protect the exported file.
+
+```sh
+umask 077
+./limebase-old dump ./jobs.db --database jobs --dir ./old-writer
+./limebase import ./jobs.db --database jobs --dir ./new-writer
+./limebase query 'SELECT count(*) FROM tasks' --database jobs --dir ./new-writer
+```
+
+The import starts a new history. To populate a new voting group, write through its regular SQL or KV endpoints. Never put a standalone database in a voter directory.
+
+A signed `storage-owner` marker identifies the format, namespace and owner. The leader checks ownership before creating a database and will refuse an existing archive at a fresh journal location.
+
 Each database has its own archive prefix and a 32-byte encryption key. Keep the key separately from the bucket. Object storage must support strongly consistent reads and atomic create-if-absent writes. [Storage configuration](../README.md#quickstart)
 
 ## Commits and recovery
 
-The native SQL engine keeps temporary tables and sort scratch in memory. Turso's disk-backed TEMP database would otherwise use a separate file without the primary's encryption key. Large sorts, joins, and temporary tables therefore need RAM. Main database files, commit logs and replicated checkpoints stay encrypted.
+The native SQL engine keeps temporary tables and sort scratch in memory. Turso's disk-backed TEMP database would otherwise use a separate file without the writer's encryption key. Large sorts, joins, and temporary tables therefore need RAM. Main database files, commit logs and replicated checkpoints stay encrypted.
 
-The primary commits user rows and their receipt in one encrypted Turso transaction. Concurrent transactions can share a device flush. Acknowledgment waits for that flush. An ambiguous commit I/O error can leave a transaction visible after a later successful flush. For operations that may be retried, store a unique operation ID in the transaction and check it before retrying.
+The leader commits rows and their receipt in one encrypted Turso transaction. Transactions can share a device flush. The server acknowledges a replicated write only after durable quorum commitment. A client can lose the response after commitment. Use an application operation ID for retryable writes.
 
 Rust applications that need direct SQL against an object store can still use `Database::new` or `Database::new_local` with its independent publication format. The native file and server paths use the Turso commit log throughout.
 
-The server keeps SQL data in `<dir>/sql/<name>/data/` and private Turso databases for KV in `<dir>/kv/<name>/data/`. The optional `--storage-prefix` applies only to archive objects. SQL archives live under `<storage-prefix>/sql/<name>/` and KV backups under `<storage-prefix>/kv/<name>/`, relative to the bucket or filesystem archive root. Offline CLI commands open the local database selected by `--dir` and `--database`. The database name defaults to `main`. Use `recover --kv <name>` for the corresponding KV store. A configured node records its role, archive prefix and source identity. Restarting that disk with a different archive prefix fails the identity check. Local queries and offline recovery can read the recorded prefix from disk. On its original disk a primary can restart and continue through a bucket outage. Initial activation binds a fresh primary to an empty archive and confirms its first checkpoint.
+Standalone mounts use `<dir>/sql/<name>/data/` and `<dir>/kv/<name>/data/`. Voters and read replicas keep one journal for the group. A reader stores only committed entries and can replace its journal contents from an authenticated leader snapshot. The replacement commits atomically after verification.
 
-Replication and forwarded SQL share an HTTP connection pool across databases on the node. Direct HTTP/2 multiplexes both on one peer connection. With HTTP/1.1, a replication stream occupies its own connection and forwarded SQL reuses other connections to the same primary. The default pool expires unused connections after 90 seconds. Each replication request carries a signed position and returns either a checkpoint or a suffix of the primary's durable log. The receiver verifies the source, predecessor and receipt, flushes the data and publishes its new position atomically. A pinned read keeps its old snapshot. An interrupted transfer leaves the previous position readable. A replica can follow the primary during a bucket outage and can follow confirmed backups when the primary is unreachable.
+Use a unique cluster UUID. Readers discover the current leader over HTTP/2 using the configured voter list. Reader authentication is separate from voter traffic. The reader needs the same encryption key and no Raft token.
 
-Fence the previous primary before restoring another. The recovery command compares the receipts of the stopped replica and the latest confirmed backup when both are available. It chooses the longer history only after checking that it contains the shorter history’s exact receipt. Divergence stops recovery. A failed archive check stops the command. With `--from-replica-dir` and `--offline`, the stopped replica supplies its verified position without consulting the bucket. The operator owns the choice of primary address. [Writer recovery](../README.md#recover-the-writer)
+Use `recover` to create an independent standalone copy of an archived database. A read replica cannot be promoted or used as a voter disk.
 
 ## SQL execution limits
 
@@ -41,35 +98,103 @@ The SQL service supports `BEGIN IMMEDIATE`, `PRAGMA user_version`, `PRAGMA forei
 
 `limebase cleanup --bucket` previews unreachable encrypted payload parts. Add `--apply` to remove parts belonging to a confirmed upload that lost to another publisher. Parts for pending slots and all confirmed archive history are retained. Keep the archive prefix outside object-expiration rules.
 
-## Native Turso commit stream
+## Embedded native backups
+
+The standalone Rust APIs below use native checkpoints and log suffixes. Server recovery points use the voter format described above.
 
 Limebase pins a Turso fork exposing the durable encrypted MVCC log through the Rust SDK. Checkpoints establish a starting image and log cursor. Complete transactions after that cursor feed both replication and backup. A log rotation or a receiver too far behind can require a new checkpoint. Until a successful device flush covers a dirty suffix the reader reports `Unsynced`. [Recovery test](../limebase/tests/native_commit_stream.rs)
 
+### Packed archive checkpoints
+
+The writer can reuse whole free pages after a checkpoint. Deleting some rows from many pages can also leave space inside pages that new rows may never reuse. A full archive backup can reduce the storage cost of both kinds of space while keeping the original MVCC cursor. Running `VACUUM INTO` can move schema roots and change the metadata needed by later log records.
+
+An archive checkpoint of at least 256 KiB is eligible for packing. The encoder checks the freelist, follows B-tree links from the captured schema roots, and samples up to 64 pages. It uses the packed format when the freelist or sampled unused space reaches one eighth of the image. Small or dense images, auto-vacuum layouts and images above 268,435,456 pages use ordinary encrypted checkpoints. The sample estimates savings. Actual savings depend on the data.
+
+Packing operates on a private encrypted clone or copy. It clears freelist leaves and unused space in recognized B-tree leaves. It preserves the file length, page numbers, live cells, overflow data, freelist structure and receipts. This is a storage optimization. It does not securely erase deleted data, shrink the writer or expire history. `backup_info()` reports the size to provision for recovery.
+
+Each object covers up to 4 MiB of the original image. It starts with authenticated offsets for independent 64 KiB ranges. Each range is compressed with LZ4 and encrypted with AES-256-GCM under a key derived for this backup. Object and range lengths reveal compressed sizes. A cold reader fetches and caches the offsets, then requests only the selected ranges. Full recovery verifies both the complete ciphertext digest and a keyed digest of the reconstructed pages. Turso encrypts the restored pages with fresh nonces.
+
+A full backup starts with a checkpoint, a filesystem clone attempt, schema lookup and a pin on the encrypted image. While a busy checkpoint drains, new transactions wait and existing ones may commit. The first retry budget is 20 ms. Consecutive busy attempts double the budget up to one second. An in-progress fsync, lock acquisition or checkpoint can take longer. A long-lived transaction can still prevent a checkpoint. Embedded backup callers can downcast the error to `limebase::Error::CheckpointBusy` and retry after a delay. The server reschedules a missed full backup automatically. Watch the oldest unarchived write and the last confirmed revision.
+
+On disks without file cloning, the worker copies the pinned image while commits append to the MVCC log. Linux flushes the scratch file every 16 MiB. If the worker observes more than 64 MiB of log, new write transactions wait for the remainder of the local copy. This is a soft limit because admitted transactions can finish. The wait ends before compression and upload. Errors and cancellation also release the gate. Reserve scratch space for a full uncompressed image and one concurrent restore. Storage contention and the time to copy a large database can affect write latency.
+
+A signed `packed_v1` field identifies a compressed checkpoint and follows its log suffixes.
+
 ### Database transfers
 
-`limebase query --bucket` pins a confirmed, read-only archive snapshot. For SQL writes use a running primary URL or its stopped local disk. `limebase dump ./snapshot.db` reads a stopped primary or, with `--bucket`, its latest confirmed archive. The destination must be new. **The resulting Turso file is unencrypted.** Restrict access to it and remove it when the transfer is complete.
+Use `limebase query --bucket` to read a confirmed SQL backup, or `limebase dump ./snapshot.db --bucket` to export it to an unencrypted file. Use `--dir` for a stopped standalone database and `query --url` for a running server.
 
-`limebase import ./snapshot.db --dir ./dev` replaces the selected standalone database's schema and rows. Stop the server first. For an encrypted source file or a stopped primary's `sql/<name>/data/` directory, set `LIMEBASE_SOURCE_KEY` to the 32-byte source key in standard padded Base64. Without this setting, local imports treat files as unencrypted and open directories with the destination's `LIMEBASE_ENCRYPTION_KEY`.
+`limebase import ./snapshot.db --dir ./dev` replaces the selected standalone database's schema and rows. Stop the server first. For an encrypted source file or a stopped writer's `sql/<name>/data/` directory, set `LIMEBASE_SOURCE_KEY` to the 32-byte source key in standard padded Base64. Without this setting, local imports treat files as unencrypted and open directories with the destination's `LIMEBASE_ENCRYPTION_KEY`.
 
-`limebase import --bucket` initializes an empty database and confirms its revision in object storage. Use an unencrypted file or a stopped database directory encrypted with the destination key. Keep the source and its sidecars unchanged. If archive confirmation fails, rerun the same command with the same files to confirm the staged revision. Use `recover` to restore a configured writer.
+In Rust, `db.dump(&path).await?` writes the unencrypted file and returns the snapshot's optional receipt. On an open writer, `db.import(&path, source_key).await?` replaces its contents and returns the committed receipt. Pass `None` for an unencrypted file or `Some(key)` for an encrypted file or stopped database directory. Import preserves the destination key and backup history. A failed copy rolls back the entire replacement. `Cluster::import` initializes the archive.
 
-In Rust, `db.dump(&path).await?` writes the unencrypted file and returns the snapshot's optional receipt. On an open primary, `db.import(&path, source_key).await?` replaces its contents and returns the committed receipt. Pass `None` for an unencrypted file or `Some(key)` for an encrypted file or stopped database directory. Import preserves the destination key and backup history. A failed copy rolls back the entire replacement. `Cluster::import` initializes the archive.
+### Embedded archive configuration
 
-### Embedded native backups
+With the `cluster` feature, both `db.backup(&archive).await?` and `kv.backup(&archive).await?` confirm encrypted backups. SQL can publish a log suffix. KV only publishes full checkpoints and preserves absolute expiration times. Calling `kv.backup` again at the same revision reuses the confirmed checkpoint. Use `kv.backup_full` to force a new one. Call `archive.backup_info().await?` for the latest confirmed revision and restore size in bytes. It returns `None` if there is no confirmation. To restore KV, use `archive.restore(&directory).await?`, drop the returned database handle and call `Kv::open(&directory, key).await?`.
 
-With the `cluster` feature, both `db.backup(&archive).await?` and `kv.backup(&archive).await?` confirm encrypted backups. KV backups preserve absolute expiration times. Call `archive.backup_info().await?` for the latest confirmed revision and restore size in bytes. It returns `None` if there is no confirmation. To restore KV, use `archive.restore(&directory).await?`, drop the returned database handle and call `Kv::open(&directory, key).await?`.
+For S3-compatible storage, build an `object_store::aws::AmazonS3` client and pass `Database::new(Arc::new(client), prefix, key)` as the archive. Enable the `s3` and `cluster` features. The result of `writer.backup(&archive).await?` is the confirmed `Option<Receipt>`. An empty checkpoint can return `None`. Keep each database's prefix separate.
 
-For S3-compatible storage, build an `object_store::aws::AmazonS3` client and pass `Database::new(Arc::new(client), prefix, key)` as the archive. Enable the `s3` and `cluster` features. The result of `primary.backup(&archive).await?` is the confirmed `Option<Receipt>`. An empty checkpoint can return `None`. Keep each database's prefix separate.
+Rust's `Database::new` takes an exact object path. To share the CLI layout, use `let root = limebase::cluster::s3_archive_prefix(&parent);` with the original storage prefix as an `object_store::path::Path`. Use `root` for a voter archive or on-demand catalog and `name.storage_prefix(&root)` for one `DatabaseName`. Apply the helper once, before adding the SQL or KV name.
 
 Stop the former writer and its backup jobs or revoke their access before promotion. A restore preserves the source identity. The archive rejects divergent receipts, but a restore alone cannot revoke a running writer's credentials. `archive.cleanup_archive(false).await?` previews unreachable upload parts. Pass `true` to delete those parts. Removing a database's entire history requires deleting its dedicated prefix after every writer is fenced.
 
-With the `cluster` feature, an embedded database opened with `Database::open` can back up to an object-store handle using `primary.backup(&archive).await?`. Use the primary's encryption key and a dedicated archive prefix. For a filesystem archive use `Database::new_local` so Limebase can check for path overlap. A custom object-store adapter must keep its physical files outside the primary data directory. The first backup binds the prefix to a random source UUID retained on the primary disk. The signed storage owner binds that UUID to the archive prefix.
+With the `cluster` feature, an embedded database opened with `Database::open` can back up to an object-store handle using `writer.backup(&archive).await?`. Use the writer's encryption key and a dedicated archive prefix. For a filesystem archive use `Database::new_local` so Limebase can check for path overlap. A custom object-store adapter must keep its physical files outside the writer data directory. The first backup binds the prefix to a random source UUID retained on the writer disk. The signed storage owner binds that UUID to the archive prefix.
 
-Each confirmation under `archive/native-v1/through` authenticates the source, predecessor, logical receipt, native cursor, payload length and SHA-256 digest. A log suffix up to 256 KiB shares one immutable object with its signed confirmation. Larger suffixes and checkpoints use separate payload parts of up to 4 MiB of encrypted data. Checkpoint parts also carry a 32-byte authentication tag per 64 KiB range. The producer publishes the confirmation after every part is durable. A native log rotation or a transaction larger than the capture budget requires a new checkpoint. An interrupted upload leaves the last confirmed backup available. Snapshot capture briefly excludes writers on filesystems supporting a copy-on-write clone. On other filesystems it holds that exclusion for the full local file copy. Hashing and object uploads follow after releasing the writer barrier.
+Each confirmation under `archive/v1/through` authenticates the source, predecessor, logical receipt, native cursor, payload length and SHA-256 digest. A log suffix up to 256 KiB shares one immutable object with its signed confirmation. Larger suffixes and checkpoints use separate payload parts of up to 4 MiB of encrypted data. Checkpoint parts also carry a 32-byte authentication tag per 64 KiB range. The producer publishes the confirmation after every part is durable. A native log rotation or a transaction larger than the capture budget requires a new checkpoint. An interrupted upload leaves the last confirmed backup available. Snapshot capture excludes writers during the checkpoint and setup described above. Hashing and object uploads follow after releasing the writer barrier.
+
+### Optional backup retention
+
+For voter archives, changed SQL databases default to a daily full backup with interval recovery points in between. KV uses hourly full backups. An explicit `--full-backup-interval` applies to both. Add `--prune-backups` to retain two verified full generations with their dependent changes. The leader owns cleanup.
+
+```sh
+limebase --dir ./voter --archive-dir ./backups --full-backup-interval 21600 --prune-backups
+```
+
+In Rust, set `ha::Config::interval` and `ha::Config::prune` on each voter.
+
+On an embedded writer, call `backup_full` on `Database` or `Kv` for each full checkpoint. Use `backup` between checkpoints to stream committed MVCC changes. Both use the same archive layout from the first write. Cleanup is optional. Turning it on makes all older generations in that v1 prefix eligible for retirement.
+
+```rust,ignore
+writer.backup_full(&archive).await?;
+// In a separate maintenance job with access to the same prefix and key
+let preview = archive.prune_backups(&scratch, false).await?;
+if preview.parts > 0 || preview.confirmations > 0 {
+    let removed = archive.prune_backups(&scratch, true).await?;
+    println!("{removed:?}");
+}
+```
+
+The maintenance job keeps the latest two checkpoint generations and their log suffixes. A generation can also start at a log rotation, so two generations do not guarantee a time window. Before retiring data, the job restores both retained generations in turn, checks their signed positions and checks predecessor receipts. Use an existing scratch directory outside the archive with space for one full restore. Preview only lists candidates. Apply checks current state again. Interrupted runs are safe to repeat.
+
+Use storage with strongly consistent reads, lists, conditional creates and deletes. Readers need write and delete access under `archive/v1/readers/`. They register before checking the authenticated boundary in `retained-since/`. The collector advances that boundary before checking registrations. An interrupted reader can leave a registration indefinitely. Fence every possible owner of that registration before removing it. Never expire registrations on a timer.
+
+After a successful pass the archive keeps the two generations, one predecessor confirmation for verification and the latest signed boundary. Existing readers protect their generations until release. Unconfirmed future slots are outside the retired range. A delayed publisher can leave objects for the next pass. Keep lifecycle expiration off current archive objects. If bucket versioning is enabled, manage noncurrent versions separately. Retention limits resident generations. It does not limit bytes uploaded or guarantee a time window.
+
+### Receipt retention and replica recovery
+
+Embedded native backups can also support pruning Turso commit receipts after verifying the retained generations.
+
+Only receipts strictly before the older retained full backup can be pruned. Keep the base receipt for verification.
+
+An embedded writer can preview or apply one batch at a time on `Database` or `Kv`.
+
+```rust,ignore
+let preview = writer.prune_commit_receipts(&archive, false).await?;
+if preview.count > 0 {
+    while writer.prune_commit_receipts(&archive, true).await?.more {}
+    writer.backup(&archive).await?;
+}
+```
+
+An expired lookup returns `ReceiptUnavailable`. It cannot determine whether a previous operation succeeded. Use a durable unique operation ID for retries that may outlive the receipt window. The policy assumes the configured archive is the recovery source. Additional independent archives can also fall behind the retained history.
+
+### Restoring an embedded database
 
 After fencing the previous writer, call `archive.restore(&destination).await?` with an absent destination in an existing directory. Restore checks the signed checkpoint and following log, opens the staged database and verifies its commit receipt. It installs the recovered directory with a single rename and returns a writable handle. The restored database retains the original source identity and can continue the same backup history.
 
-During a bucket outage, a replica that completed a refresh can supply a replacement primary. Fence the old writer and call `replica.restore(&destination).await?`. Recovery verifies the encrypted checkpoint against its signed SHA-256 digest and copies the log through the replica’s last installed receipt. Disk bytes beyond that receipt are excluded. The operator can read `replica.snapshot().await?` to inspect its receipt before deciding to recover. The replacement can continue backing up to the original archive when its history includes the latest archived receipt. If the archive contains a conflicting later history, backup fails and preserves it.
+If the latest payload is damaged and the signed history is intact, `archive.restore_previous_backup(&destination).await?` explicitly selects the previous retained generation through its last confirmed log suffix. Verify the recovered position before use. This can lose newer commits. Fence the former writer and use a fresh archive prefix if you resume writes from that earlier position. Normal restore always targets the latest confirmation.
+
+The Rust `ArchiveReplica::restore` API can recover a verified local archive snapshot during a storage outage. This API applies to embedded backups only. A server read replica cannot restore a voting group.
 
 ### Reading a native archive
 
@@ -77,4 +202,4 @@ Open `archive.open_archive_replica(&directory).await?` on a reader with its own 
 
 On a cold reader, indexed queries fetch the encrypted checkpoint in authenticated 64 KiB ranges and replay the verified log since that checkpoint. Each range and its 32-byte tag share one range GET. In an in-memory object-store test, the same covering-index lookup fetched 65,568 payload bytes on both a 1.03 MiB and a 32.35 MiB database. A lookup that also needed table pages fetched 262,272 bytes on each. Metadata requests and any log suffix add to that cost. Network latency requires a separate measurement against a remote bucket.
 
-The first full refresh downloads the checkpoint. Indexed reads can use the range-backed snapshot on either Tokio runtime before that refresh finishes. Later refreshes in the same generation append only new log bytes on disk. Opening a fresh SQL engine replays the accumulated log for that generation. The producer rotates the checkpoint before publishing more than 32 MiB of replayable log. A held snapshot retains its older engine until the application drops it. The archive keeps confirmed history and currently requires capacity for that history.
+The first full refresh downloads the checkpoint. Indexed reads can use the range-backed snapshot on either Tokio runtime before that refresh finishes. Later refreshes in the same generation append only new log bytes on disk. Opening a fresh SQL engine replays the accumulated log for that generation. The producer rotates the checkpoint before publishing more than 32 MiB of replayable log. A held snapshot retains its older engine until the application drops it. Archives keep all confirmed history until retention and cleanup are enabled.

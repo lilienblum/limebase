@@ -46,9 +46,6 @@ export async function clusterWritePath(
     await room.startNode(primary, { env });
     if (mode === "two-node-local")
       await room.startNode(replica, { writerUrl: primary, env });
-    await eventually(async () =>
-      assert.equal((await fetch(primary + "/ready/primary")).status, 204),
-    );
   } else {
     await room.start([], { listen: new URL(primary).host, env });
   }
@@ -135,7 +132,7 @@ export async function clusterWritePath(
             "sql",
             "main",
             "data",
-            "current",
+            "current-v1",
           ),
         );
         const manifest = JSON.parse(marker.subarray(8 + 32).toString());

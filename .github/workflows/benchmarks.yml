@@ -10,6 +10,7 @@ on:
       - .github/workflows/bencher.yml
       - e2e/bench/**
       - e2e/helpers/**
+      - e2e/manual/ha.ts
       - e2e/bun.lock
       - e2e/package.json
       - limebase/**
@@ -46,6 +47,13 @@ jobs:
           bun install --cwd e2e --frozen-lockfile
           # SSH's optional native CPU probe is unused by the local RustFS process.
           bun build --target=bun --external=cpu-features e2e/bench/primary.ts --outfile "$RUNNER_TEMP/oltp/primary.js"
+      # Reuse the release binary on a hosted runner. Correctness assertions
+      # gate the job. Latencies are observations on one host with a relay.
+      - name: Check voter recovery and durable writes
+        if: github.event_name != 'push'
+        run: |
+          bun e2e/manual/ha.ts stalledJournal rebuild
+          bun e2e/bench/ha.ts --concurrent --guarded --disk-io --with-archive --rtt-ms 12 --trials 3 --transactions 4096
       - uses: actions/upload-artifact@v7
         with:
           name: oltp-build-${{ github.run_attempt }}

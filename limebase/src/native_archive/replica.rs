@@ -22,11 +22,11 @@ use tokio::{
 use uuid::Uuid;
 
 mod install;
-pub(super) mod io;
-mod peer;
+pub(crate) mod io;
+
 use install::Incoming;
 
-const CURRENT: &str = "current";
+const CURRENT: &str = "current-v1";
 const LOCK: &str = "replica.lock";
 const STAGING: &str = "incoming";
 
@@ -56,11 +56,7 @@ fn generation(directory: &Path, checkpoint: u64) -> PathBuf {
 }
 
 fn installed_generation(directory: &Path, tip: &NativeTip) -> PathBuf {
-    if tip.manifest.peer_base == Some(super::CheckpointSource::Peer) {
-        directory.join(format!("peer-checkpoint-{:020}", tip.manifest.checkpoint))
-    } else {
-        generation(directory, tip.manifest.checkpoint)
-    }
+    generation(directory, tip.manifest.image_id())
 }
 
 fn sync_directory(path: &Path) -> Result<()> {
@@ -210,7 +206,6 @@ impl NativeReplica {
             let name = name.to_string_lossy();
             let is_generation = name
                 .strip_prefix("checkpoint-")
-                .or_else(|| name.strip_prefix("peer-checkpoint-"))
                 .is_some_and(|n| n.len() == 20 && n.bytes().all(|c| c.is_ascii_digit()));
             if entry.file_type()?.is_dir() && is_generation && entry.path() != keep {
                 fs::remove_dir_all(entry.path())?;
@@ -270,12 +265,19 @@ impl NativeReplica {
                 File::open(source.join(DATABASE_FILE))?,
                 &staged.path().join(DATABASE_FILE),
             )?;
-            let mut digest = IoWrapper(Sha256::new());
-            std::io::copy(&mut image, &mut digest)?;
-            ensure!(
-                <[u8; 32]>::from(digest.0.finalize()) == tip.manifest.checkpoint_digest,
-                "replica checkpoint digest differs from its signed manifest"
-            );
+            if tip.manifest.delta().is_some() {
+                super::incremental::verify_file(&mut image, &key, tip.manifest.checkpoint_digest)?;
+            } else if let Some(format) = tip.manifest.packed_v1 {
+                super::packing::Decoder::new(&archive, format)?
+                    .verify_file(&mut image, &tip.manifest.checkpoint_digest)?;
+            } else {
+                let mut digest = IoWrapper(Sha256::new());
+                std::io::copy(&mut image, &mut digest)?;
+                ensure!(
+                    <[u8; 32]>::from(digest.0.finalize()) == tip.manifest.checkpoint_digest,
+                    "replica checkpoint digest differs from its signed manifest"
+                );
+            }
             image.sync_all()?;
             let end = tip.manifest.end.offset;
             let mut prefix = File::open(source.join(LOG_FILE))?.take(end);
@@ -311,52 +313,50 @@ impl NativeReplica {
         }
         let staging = self.directory.join(STAGING);
         let mut suffix = None;
+        let mut pin = None;
         if let Some(old) = &previous {
-            if old.manifest.peer_base.is_some() {
-                // Peer and archive sequence numbers are independent. A lagging
-                // archive must still name an ancestor of the installed replica.
-                let revision = |t: &NativeTip| t.receipt().map_or(0, |r| r.revision);
-                if revision(tip) <= revision(old) {
-                    let installed = self.published().context("missing installed replica")?;
-                    install::verify_ancestor(&installed.engine, tip.receipt())?;
-                    return Ok(Advance::Current);
-                }
-            } else {
-                ensure!(
-                    old.manifest.sequence != tip.manifest.sequence,
-                    super::NativeHistoryConflict
-                );
-                ensure!(
-                    old.manifest.sequence < tip.manifest.sequence,
-                    "stale native archive tip"
-                );
-                let same = old.manifest.checkpoint == tip.manifest.checkpoint;
-                if same {
-                    suffix = Some(tokio::fs::File::from_std(tempfile::tempfile_in(&staging)?));
-                }
-                let mut last = old.clone();
-                while last.manifest.sequence < tip.manifest.sequence {
-                    last = if let Some(log) = &mut suffix {
-                        archive.receive_successor(&last, log).await?
-                    } else {
-                        let seq = last.manifest.sequence + 1;
-                        let next = if seq == tip.manifest.sequence {
-                            tip.clone()
-                        } else {
-                            archive.read(seq).await?
-                        };
-                        next.manifest
-                            .follows(&last)
-                            .context(super::NativeHistoryConflict)?;
-                        next
-                    };
-                }
-                ensure!(last == *tip, "native archive changed during replay");
-                if let Some(log) = &mut suffix {
-                    log.flush().await?;
-                    log.rewind().await?;
-                }
+            ensure!(
+                old.manifest.sequence != tip.manifest.sequence,
+                super::NativeHistoryConflict
+            );
+            ensure!(
+                old.manifest.sequence < tip.manifest.sequence,
+                "stale native archive tip"
+            );
+            let same = old.manifest.image_id() == tip.manifest.image_id();
+            if same {
+                pin = Some(archive.pin(tip).await?);
+                suffix = Some(tokio::fs::File::from_std(tempfile::tempfile_in(&staging)?));
             }
+            // The intermediate signatures can be gone. Install a full
+            // verified image beside the old one, never splice a suffix
+            // across the floor. install_generation checks history again.
+            let expired = !same && archive.expired(old.manifest.sequence).await?;
+            let mut last = if expired { tip.clone() } else { old.clone() };
+            while last.manifest.sequence < tip.manifest.sequence {
+                last = if let Some(log) = &mut suffix {
+                    archive.receive_successor(&last, log).await?
+                } else {
+                    let seq = last.manifest.sequence + 1;
+                    let next = if seq == tip.manifest.sequence {
+                        tip.clone()
+                    } else {
+                        archive.read(seq).await?
+                    };
+                    next.manifest
+                        .follows(&last)
+                        .context(super::NativeHistoryConflict)?;
+                    next
+                };
+            }
+            ensure!(last == *tip, "native archive changed during replay");
+            if let Some(log) = &mut suffix {
+                log.flush().await?;
+                log.rewind().await?;
+            }
+        }
+        if let Some(pin) = pin {
+            pin.release().await;
         }
         // Neither a stalled object GET nor its cancellation owns the local apply lock.
         let incoming = if let Some(file) = suffix {
@@ -373,23 +373,6 @@ impl NativeReplica {
         )
         .await?;
         Ok(Advance::Current)
-    }
-
-    /// Run on a blocking worker. The installed marker and files must belong to
-    /// the same publication throughout the health probe.
-    pub(crate) fn check_local(&self, archive: &NativeArchive) -> Result<()> {
-        let _guard = self.applying.blocking_lock();
-        let tip = self
-            .verified_position(archive)?
-            .context("replica has no installed checkpoint")?;
-        let directory = installed_generation(&self.directory, &tip);
-        check_generation_paths(&directory)?;
-        check_image_length(&directory, &tip)?;
-        ensure!(
-            fs::metadata(directory.join(LOG_FILE))?.len() >= tip.manifest.end.offset,
-            "replica log is truncated"
-        );
-        Ok(())
     }
 
     fn verified_position(&self, archive: &NativeArchive) -> Result<Option<NativeTip>> {
@@ -474,7 +457,7 @@ fn check_image_length(path: &Path, tip: &NativeTip) -> Result<()> {
     );
     if tip.manifest.after.is_none() {
         ensure!(
-            len == tip.manifest.size,
+            len == tip.manifest.image_size(),
             "replica size differs from its signed checkpoint"
         );
     }

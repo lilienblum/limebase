@@ -106,7 +106,7 @@ describe("On-demand named databases", () => {
     await expectNotes(reopened.origin + "/sql/commits", ["another tenant"]);
   }, 30_000);
 
-  test("a first write through a replica reaches the primary and streaming resumes after restart", async () => {
+  test("a first write through a replica reaches the leader and replication resumes after restart", async () => {
     const { startNode } = await clusterWorkspace("dynamic-replication", []);
     const [primary, replica] = nodeAddresses(2);
     const writer = await startNode(primary);
@@ -136,7 +136,7 @@ describe("On-demand named databases", () => {
     ).toBe(401);
     await follower.stop("SIGKILL");
     await execute(primary + path, "INSERT INTO notes VALUES ('second')");
-    // Put the last database beyond the discovery protocol's 32-name page.
+    // Create several databases while the reader is offline.
     for (let start = 0; start < 32; start += 8) {
       await Promise.all(
         Array.from({ length: 8 }, (_, i) =>
@@ -183,7 +183,7 @@ describe("On-demand named databases", () => {
           "CREATE TABLE notes AS SELECT 'archived' AS body",
         );
         await waitForArchive(primary + path, Number(first.revision));
-        access.blockedPrefix = room.prefix + "/sql/" + name + "/";
+        access.blockedPrefix = room.prefix + "/limebase/v1/sql/" + name + "/";
         const last = await execute(
           primary + path,
           "INSERT INTO notes VALUES ('local')",
@@ -194,12 +194,6 @@ describe("On-demand named databases", () => {
         await writer.stop("SIGKILL");
         access.blockedPrefix = "";
         writer = await room.startNode(primary);
-        // This probe cannot mount a database. The retained worker must resume itself.
-        await eventually(async () =>
-          expect((await fetch(primary + path + "/ready/primary")).status).toBe(
-            204,
-          ),
-        );
         await waitForArchive(primary + path, Number(last.revision));
         await writer.stop("SIGKILL");
         await recoverWriter(
@@ -207,7 +201,10 @@ describe("On-demand named databases", () => {
           ["--storage-prefix", room.prefix, "--database", name],
           env,
         );
-        await room.startNode(replacement);
+        await room.start(
+          ["--dir", join(room.nodeDir(replacement), "replica")],
+          { listen: new URL(replacement).host },
+        );
         await eventually(() =>
           expectNotes(replacement + path, ["archived", "local"]),
         );

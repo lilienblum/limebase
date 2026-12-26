@@ -57,7 +57,10 @@ export async function workspace(
         executable,
         "--listen",
         listen,
-        ...(prefix === null ? [] : ["--storage-prefix", prefix]),
+        ...(prefix === null ||
+        !flags.some((f) => f === "--bucket" || f === "--archive-dir")
+          ? []
+          : ["--storage-prefix", prefix]),
         ...flags,
       ],
       {
@@ -120,6 +123,7 @@ export async function workspace(
     try {
       const origin = await ready.promise;
       return {
+        pid: child.pid,
         origin,
         url: `${origin}/sql/${testDatabase}`,
         stop,

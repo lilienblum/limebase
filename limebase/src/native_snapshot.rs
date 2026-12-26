@@ -5,167 +5,17 @@ use std::{
     path::Path,
 };
 
-use anyhow::{Context, ensure};
-use digest_io::IoWrapper;
 use hmac::{Hmac, KeyInit, Mac};
-use sha2::{Digest, Sha256};
+use sha2::Sha256;
 
-use crate::{Database, Error, Receipt, Result, Uuid, native_file::clone_or_copy};
+use crate::{Error, Receipt, Result, Uuid};
 
 const MANIFEST: &str = ".limebase-snapshot";
-const FILES: [&str; 5] = [
-    "main.db",
-    "main.db-wal",
-    "main.db-log",
-    "storage-owner",
-    ".limebase-native-source",
-];
-
-pub(crate) enum ImportSource<'a> {
-    Turso(&'a Path),
-    Native(&'a Path),
-}
-
-impl<'a> ImportSource<'a> {
-    pub(crate) fn from_path(path: &'a Path) -> Result<Self> {
-        let metadata = path.metadata()?;
-        if metadata.is_dir() {
-            Ok(Self::Native(path))
-        } else if metadata.is_file() {
-            Ok(Self::Turso(path))
-        } else {
-            Err(Error::Invalid(format!(
-                "expected a snapshot directory or Turso file at {}",
-                path.display()
-            )))
-        }
-    }
-
-    pub(crate) fn fingerprint(&self) -> anyhow::Result<[u8; 32]> {
-        let mut hash = Sha256::new();
-        match self {
-            Self::Turso(source) => {
-                hash_import_file(&mut hash, source, true)?;
-                for suffix in ["-wal", "-journal", "-log"] {
-                    let mut sidecar = source.as_os_str().to_owned();
-                    sidecar.push(suffix);
-                    hash_import_file(&mut hash, Path::new(&sidecar), false)?;
-                }
-            }
-            Self::Native(snapshot) => {
-                for name in FILES.into_iter().chain([MANIFEST]) {
-                    hash_import_file(&mut hash, &snapshot.join(name), name == "main.db")?;
-                }
-            }
-        }
-        Ok(hash.finalize().into())
-    }
-
-    pub(crate) async fn stage(
-        &self,
-        parent: &Path,
-        key: [u8; 32],
-    ) -> Result<(tempfile::TempDir, Receipt)> {
-        let staged = tempfile::tempdir_in(parent)?;
-        let receipt = match self {
-            Self::Turso(source) => {
-                let db = Database::open(staged.path(), key).await?;
-                db.import(source, None).await?
-            }
-            Self::Native(snapshot) => restore(snapshot, staged.path(), key).await?,
-        };
-        Ok((staged, receipt))
-    }
-}
-
-fn hash_import_file(hash: &mut Sha256, path: &Path, required: bool) -> anyhow::Result<()> {
-    let mut file = match File::open(path) {
-        Ok(file) => file,
-        Err(error) if !required && error.kind() == io::ErrorKind::NotFound => {
-            hash.update([0]);
-            return Ok(());
-        }
-        Err(error) => {
-            return Err(error).with_context(|| format!("open import source {}", path.display()));
-        }
-    };
-    ensure!(
-        file.metadata()?.is_file(),
-        "expected an import file at {}",
-        path.display()
-    );
-    let mut digest = IoWrapper(Sha256::new());
-    io::copy(&mut file, &mut digest)
-        .with_context(|| format!("read import source {}", path.display()))?;
-    hash.update([1]);
-    hash.update(digest.0.finalize());
-    Ok(())
-}
-
-impl Database {
-    /// Copy native database files into an existing empty directory.
-    pub(crate) fn copy_snapshot(source: &Path, destination: &Path) -> Result<()> {
-        let image = source.join("main.db");
-        if !image.is_file() {
-            return Err(Error::Invalid(format!(
-                "expected a native database at {}",
-                image.display()
-            )));
-        }
-        for name in FILES {
-            let input = match File::open(source.join(name)) {
-                Ok(file) => file,
-                Err(error) if name != "main.db" && error.kind() == io::ErrorKind::NotFound => {
-                    continue;
-                }
-                Err(error) => return Err(error.into()),
-            };
-            clone_or_copy(input, &destination.join(name))?.sync_all()?;
-        }
-        Ok(())
-    }
-}
-
-async fn restore(snapshot: &Path, staged: &Path, key: [u8; 32]) -> Result<Receipt> {
-    let expected = read_receipt(snapshot, &key)?;
-    Database::copy_snapshot(snapshot, staged)?;
-    if expected.is_none() && !staged.join("main.db-log").is_file() {
-        return Err(Error::Invalid(
-            "native snapshot is missing its manifest and native log".into(),
-        ));
-    }
-    let db = Database::open(staged, key).await?;
-    let receipt = db
-        .latest_receipt()
-        .await?
-        .ok_or_else(|| Error::Invalid("native snapshot has no committed revision".into()))?;
-    if expected.is_some_and(|expected| expected != receipt) {
-        return Err(Error::Invalid(format!(
-            "native snapshot receipt does not match its manifest (opened revision {})",
-            receipt.revision
-        )));
-    }
-    Ok(receipt)
-}
-
 fn manifest_mac(key: &[u8; 32], payload: &[u8]) -> Hmac<Sha256> {
     let mut mac = Hmac::new_from_slice(key).expect("32-byte database key");
     mac.update(b"limebase/native-snapshot/v1\0");
     mac.update(payload);
     mac
-}
-
-#[cfg(test)]
-pub(crate) fn write_receipt(path: &Path, key: &[u8; 32], receipt: Receipt) -> Result<()> {
-    let mut payload = [0; 24];
-    payload[..8].copy_from_slice(&receipt.revision.to_le_bytes());
-    payload[8..].copy_from_slice(receipt.id.as_bytes());
-    use std::io::Write;
-    let mut file = crate::native_file::create_private(&path.join(MANIFEST))?;
-    file.write_all(&payload)?;
-    file.write_all(&manifest_mac(key, &payload).finalize().into_bytes())?;
-    file.sync_all()?;
-    Ok(())
 }
 
 pub(crate) fn read_receipt(path: &Path, key: &[u8; 32]) -> Result<Option<Receipt>> {
@@ -191,7 +41,7 @@ pub(crate) fn read_receipt(path: &Path, key: &[u8; 32]) -> Result<Option<Receipt
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::{Database, Uuid};
 
     #[tokio::test]
     async fn imports_a_turso_file_into_a_new_directory() -> anyhow::Result<()> {

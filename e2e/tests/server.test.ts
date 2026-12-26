@@ -48,7 +48,11 @@ describe("Server configuration", () => {
     for (const flag of [
       "--database",
       "--listen",
-      "--primary-url",
+      "--read-replica",
+      "--voter",
+      "--node-id",
+      "--cluster-id",
+      "--preferred-leader",
       "--storage-prefix",
       "--bucket",
       "--archive-dir",
@@ -57,6 +61,10 @@ describe("Server configuration", () => {
       expect(help).toContain(flag);
     }
     for (const retired of [
+      "--primary-url",
+      "--peer-http1",
+      "--preferred-primary",
+      "--pitr",
       "--data-dir",
       "--url",
       "--replica",
@@ -147,32 +155,33 @@ describe("Server configuration", () => {
     expect(stats.misses).toBeGreaterThanOrEqual(3);
   });
 
-  test("standalone SQL reopens the same local data across archive prefix changes", async () => {
+  test("standalone SQL requires an archive for archive options", async () => {
     const { root, start } = await workspace("standalone-disk", null);
     const dir = join(root, "retained");
-    const first = await start(["--dir", dir, "--storage-prefix", "first"]);
+    await expect(
+      start(["--dir", dir, "--storage-prefix", "first"]),
+    ).rejects.toThrow("require --archive-dir or --bucket");
+    const first = await start(["--dir", dir]);
     await execute(first.url, "CREATE TABLE notes(body TEXT)");
     await execute(first.url, "INSERT INTO notes VALUES ('retained')");
     await first.stop();
 
-    for (const prefix of [["--storage-prefix", "second"], []]) {
-      const replacement = await start(["--dir", dir, ...prefix]);
-      expect(await notes(replacement.url)).toEqual(["retained"]);
-      await replacement.stop();
-    }
+    const replacement = await start(["--dir", dir]);
+    expect(await notes(replacement.url)).toEqual(["retained"]);
+    await replacement.stop();
     expect(
       await Bun.file(join(dir, "sql", "main", "data", "main.db")).exists(),
     ).toBe(true);
   });
 
-  test("a symlinked SQL directory cannot alias its prefixed archive", async () => {
+  test("a symlinked voter directory cannot alias its prefixed archive", async () => {
     const { root, start } = await workspace("storage-overlap", "tenant");
     const disk = join(root, "primary");
     const archive = join(root, "archive");
-    await mkdir(disk);
+
     const archivedSql = join(archive, "tenant", "sql");
     await mkdir(archivedSql, { recursive: true });
-    await symlink(archivedSql, join(disk, "sql"), "dir");
+    await symlink(archivedSql, disk, "dir");
     await expect(
       start(["--dir", disk, "--archive-dir", archive]),
     ).rejects.toThrow("node directory overlaps shared storage");
@@ -480,26 +489,16 @@ describe.serial("SQL over HTTP", () => {
       "databases",
     ]);
     const url = server.origin + "/sql/notes";
-    await eventually(async () =>
-      expect((await fetch(url + "/ready/primary")).status).toBe(204),
-    );
     await execute(url, "CREATE TABLE notes AS SELECT 'archived' AS body");
     expect(await notes(url)).toEqual(["archived"]);
-    expect(
-      await Bun.file(join(dir, "sql", "notes", "data", "main.db")).exists(),
-    ).toBe(true);
-    expect(
-      await Bun.file(
-        join(dir, "sql", "notes", "control", "fixed-initialized"),
-      ).exists(),
-    ).toBe(true);
+    expect(await Bun.file(join(dir, "raft.sqlite")).exists()).toBe(true);
     const confirmation = join(
       archive,
       "databases",
       "sql",
       "notes",
       "archive",
-      "native-v1",
+      "v1",
       "through",
       "00000000000000000001",
     );
@@ -648,7 +647,7 @@ describe.serial("SQL over HTTP", () => {
   }, 30000);
 });
 
-describe.serial("Native primary recovery", () => {
+describe.serial("Standalone database recovery", () => {
   test("a native database and its durable log reopen after the writer is killed", async () => {
     const { root, start } = await workspace("paged-recovery");
     const dir = join(root, "objects");
@@ -689,12 +688,17 @@ describe.serial("Native primary recovery", () => {
     await replacement.stop();
   }, 30000);
 
-  test("enabling a filesystem archive backs up an idle standalone tenant and can recover it", async () => {
+  test("one archived voter resumes exports after restart without any tenant requests", async () => {
     const room = await workspace("native-local-archive", null);
     const disk = join(room.root, "primary");
-    const archive = join(disk, "archive");
+    const archive = join(room.root, "archive");
     const name = "quiet-tenant";
-    const standalone = await room.start(["--dir", disk]);
+    const standalone = await room.start([
+      "--dir",
+      disk,
+      "--archive-dir",
+      archive,
+    ]);
     await execute(
       standalone.origin + "/sql/" + name,
       "CREATE TABLE ledger AS SELECT 175 AS cents",
@@ -708,7 +712,7 @@ describe.serial("Native primary recovery", () => {
       "sql",
       name,
       "archive",
-      "native-v1",
+      "v1",
       "through",
       "00000000000000000001",
     );

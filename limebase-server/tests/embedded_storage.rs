@@ -5,8 +5,9 @@ use std::{sync::Arc, time::Duration};
 
 use anyhow::{Result, ensure};
 use limebase::{
-    ClusterConfig, Database, DatabaseConfig, Limebase, LimebaseConfig,
-    cluster::PeerTransport,
+    Database,
+    cluster::{DatabaseName, s3_archive_prefix},
+    ha::{Config, ReplicaConfig},
     object_store::{StaticCredentialProvider, aws::AwsCredential, client::HttpClient, path::Path},
 };
 use reqwest::Url;
@@ -27,13 +28,21 @@ struct Settings {
     secret_key: String,
     token: Option<String>,
     prefix: String,
+    key: [u8; 32],
 }
 
 #[tokio::test]
 #[ignore = "requires a scoped bucket configuration on stdin"]
 async fn embedded_configuration() -> Result<()> {
     let settings: Settings = serde_json::from_reader(std::io::stdin().lock())?;
-    let client = PeerTransport::direct_builder()
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        // Use the host's own trust store even when SSL_CERT_FILE is invalid.
+        .tls_certs_only(
+            webpki_root_certs::TLS_SERVER_ROOT_CERTS
+                .iter()
+                .map(|der| reqwest::Certificate::from_der(der).expect("built-in CA")),
+        )
         .timeout(Duration::from_secs(30))
         .build()?;
     let store = Arc::new(
@@ -51,14 +60,9 @@ async fn embedded_configuration() -> Result<()> {
         .with_virtual_hosted_style_request(settings.virtual_hosted_style_request)
         .build()?,
     );
-    let open = |name: &str| {
-        Database::new(
-            store.clone(),
-            Path::from(settings.prefix.as_str()).join(name),
-            [37; 32],
-        )
-    };
-    let db = open("direct");
+    let prefix = Path::parse(&settings.prefix)?;
+    let open_direct = || Database::new(store.clone(), prefix.clone().join("direct"), settings.key);
+    let db = open_direct();
     let tx = db.begin().await?;
     tx.execute("CREATE TEMP TABLE scratch AS SELECT 42 AS answer", ())
         .await?;
@@ -66,46 +70,71 @@ async fn embedded_configuration() -> Result<()> {
         .await?;
     let receipt = tx.commit().await?;
     assert_eq!(
-        open("direct").receipt_at(receipt.revision).await?,
+        open_direct().receipt_at(receipt.revision).await?,
         Some(receipt)
     );
 
     let first = TcpListener::bind("127.0.0.1:0").await?;
     let second = TcpListener::bind("127.0.0.1:0").await?;
     let url = |listener: &TcpListener| -> Result<Url> {
-        Ok(format!("http://{}/db/", listener.local_addr()?).parse()?)
+        Ok(format!("http://{}/", listener.local_addr()?).parse()?)
     };
     let (a, b) = (url(&first)?, url(&second)?);
-    let dir = tempfile::tempdir()?;
-    for (listener, address) in [(first, &a), (second, &b)] {
-        let config = ClusterConfig::new(
-            address.clone(),
-            dir.path().join(address.port().unwrap().to_string()),
-            "embedded-peers",
-        );
-        let mut config = LimebaseConfig::new()
-            .with_client_token("embedded-client")
-            .with_cluster(config);
-        config.set_databases([if address == &b {
-            DatabaseConfig::replica("cluster", open("cluster"), a.clone())
-        } else {
-            DatabaseConfig::primary("cluster", open("cluster"))
-        }])?;
-        let service = Limebase::open(config).await?;
-        let routes = axum::Router::new().nest("/db", service.router());
-        tokio::spawn(axum::serve(listener, routes).into_future());
+    let name: DatabaseName = "cluster".parse()?;
+    let directory = tempfile::tempdir()?;
+    let cluster_id = "2703c5fd-3c7f-4272-a968-c44337505e4a".parse()?;
+    let peers = vec![a.clone()];
+    let token = String::from("embedded-client");
+    let writer = Config {
+        cluster_id,
+        id: 1,
+        preferred: 1,
+        peers: peers.clone(),
+        directory: directory.path().join("one"),
+        key: settings.key,
+        peer_secret: None,
+        client_token: token.clone(),
+        archive: Some(Database::new(
+            store,
+            s3_archive_prefix(&prefix),
+            settings.key,
+        )),
+        interval: None,
+        prune: false,
+        limits: Default::default(),
+        databases: vec![name.clone()],
     }
+    .router()?;
+    let reader = ReplicaConfig {
+        cluster_id,
+        peers,
+        directory: directory.path().join("reader"),
+        key: settings.key,
+        client_token: token.clone(),
+        limits: Default::default(),
+        databases: vec![name],
+    }
+    .router()?;
+    tokio::spawn(axum::serve(first, writer).into_future());
+    tokio::spawn(axum::serve(second, reader).into_future());
     timeout(Duration::from_secs(30), async {
-        while !client
-            .get(a.join("sql/cluster/ready/primary").unwrap())
-            .send()
-            .await
-            .is_ok_and(|response| response.status() == 204)
-        {
+        loop {
+            let status = client
+                .get(b.join("cluster/v1/raft/status")?)
+                .bearer_auth(&token)
+                .send()
+                .await?
+                .error_for_status()?
+                .json::<serde_json::Value>()
+                .await?;
+            if status["leader"] == 1 {
+                break;
+            }
             sleep(Duration::from_millis(25)).await;
         }
+        Ok::<_, anyhow::Error>(())
     })
-    .await?;
+    .await??;
     let sql = b.join("sql/cluster/v1/pipeline")?;
     let request = json!({
         "requests": [{"type":"execute","stmt":{"sql":"CREATE TABLE notes AS SELECT 42 AS answer"}},{"type":"execute","stmt":{"sql":"SELECT answer FROM notes"}},{"type":"close"}]
@@ -123,5 +152,11 @@ async fn embedded_configuration() -> Result<()> {
         result["results"][1]["response"]["result"]["rows"][0][0]["value"] == "42",
         "forwarded SQL returned {result}"
     );
+    client
+        .post(b.join("sql/cluster/cluster/v1/backup")?)
+        .bearer_auth(&token)
+        .send()
+        .await?
+        .error_for_status()?;
     Ok(())
 }

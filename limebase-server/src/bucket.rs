@@ -51,15 +51,19 @@ pub(super) fn from_env() -> Result<Backend> {
     let endpoint = optional_env("LIMEBASE_STORAGE_ENDPOINT")?
         .map(|value| parse_endpoint(&value))
         .transpose()?;
-    // Keep deletes compatible with endpoints that only support single-object requests.
+    // AWS supports DeleteObjects. Custom endpoints may only accept single deletes.
     let mut builder = AmazonS3Builder::new()
-        .with_disable_bulk_delete(true)
+        .with_disable_bulk_delete(endpoint.is_some())
         .with_bucket_name(&bucket)
         .with_region(&region);
     if let Some(url) = endpoint {
         builder = builder.with_endpoint(url.as_str().trim_end_matches('/'));
     }
     for (name, key) in [
+        (
+            "LIMEBASE_STORAGE_DISABLE_BULK_DELETE",
+            Key::DisableBulkDelete,
+        ),
         (
             "LIMEBASE_STORAGE_ALLOW_HTTP",
             Key::Client(object_store::ClientConfigKey::AllowHttp),

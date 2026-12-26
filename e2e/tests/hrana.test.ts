@@ -5,7 +5,7 @@ import {
   workspace,
   buildTestServer,
 } from "../helpers/fixtures";
-import { primaryOf, nodeAddresses } from "../helpers/cluster-scenarios";
+import { leaderOf, nodeAddresses } from "../helpers/cluster-scenarios";
 
 describe("Hrana SQL sessions", () => {
   buildTestServer();
@@ -454,9 +454,9 @@ describe("Hrana SQL sessions", () => {
     const writer = primary + "/sql/orders";
     const follower = secondary + "/sql/orders";
     await startNode(primary);
-    await primaryOf([writer]);
+    await leaderOf([writer]);
     await startNode(secondary, { writerUrl: primary });
-    expect(await primaryOf([writer, follower])).toBe(writer);
+    expect(await leaderOf([writer, follower])).toBe(writer);
 
     const connection = hrana(follower);
     const begin = await connection.pipeline([execute("BEGIN IMMEDIATE")]);

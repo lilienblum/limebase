@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { eventually } from "./workspace";
 import { GenericContainer, Wait } from "testcontainers";
 
-import { CreateBucketCommand } from "@aws-sdk/client-s3";
+import { CreateBucketCommand, type S3Client } from "@aws-sdk/client-s3";
 import { storageConnection } from "./storage";
 
 export class RustFSContainer extends GenericContainer {
@@ -67,7 +67,11 @@ async function startProcess(binary: string, settings: Record<string, string>) {
 }
 
 export async function withRustFS(
-  run: (env: NodeJS.ProcessEnv, endpoint: string) => Promise<void>,
+  run: (
+    env: NodeJS.ProcessEnv,
+    endpoint: string,
+    client: S3Client,
+  ) => Promise<void>,
   binary?: string,
 ) {
   const accessKeyId = crypto.randomUUID().replaceAll("-", "").slice(0, 20);
@@ -92,7 +96,7 @@ export async function withRustFS(
   });
   try {
     await client.send(new CreateBucketCommand({ Bucket: bucket }));
-    await run(env, endpoint);
+    await run(env, endpoint, client);
   } finally {
     client.destroy();
   }

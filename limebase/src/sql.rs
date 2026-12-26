@@ -237,6 +237,19 @@ impl Engine {
         // A server engine is permanently bound to this writable database handle.
         // Public Engine constructors allow its caller to replace the database.
         engine.ordered_batches = ordered_writes.then(ordered::Queue::default);
+        // The object-store window is unrelated to native Raft commits.
+        // Allow a second group of finite SQL requests to prepare while
+        // the first waits to commit. The publication cap remains unchanged.
+        #[cfg(feature = "ha")]
+        if engine
+            .db
+            .native_primary
+            .as_ref()
+            .is_some_and(|p| p.quorum.get().is_some())
+        {
+            engine.request_writers =
+                Arc::new(Semaphore::new(2 * crate::native_primary::RAFT_GROUP_SIZE));
+        }
         engine.warm_writer = cache_writes.then(|| {
             Arc::new(Mutex::new(WarmWriterCache {
                 writer: None,

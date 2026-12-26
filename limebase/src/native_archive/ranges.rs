@@ -62,6 +62,9 @@ impl NativeArchive {
         );
         let ranges = manifest.size.div_ceil(NATIVE_RANGE as u64);
         ensure!(range < ranges, "range outside native checkpoint");
+        if let Some(format) = manifest.packed_v1 {
+            return super::packing::range(self, manifest, format, range).await;
+        }
         let per_part = (PART_SIZE / NATIVE_RANGE) as u64;
         let offset = (range % per_part) * (NATIVE_RANGE + TAG_SIZE) as u64;
         let len = ((manifest.size - range * NATIVE_RANGE as u64).min(NATIVE_RANGE as u64)) as usize;
