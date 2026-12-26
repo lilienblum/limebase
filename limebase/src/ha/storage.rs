@@ -10,7 +10,7 @@ pub(crate) struct Record {
 use protobuf::Message as _;
 use raft::{
     GetEntriesContext, RaftState, Storage, StorageError,
-    prelude::{Entry, HardState, Snapshot},
+    prelude::{Entry, EntryType, HardState, Snapshot},
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use std::{fs::File, io::Write, sync::Mutex};
@@ -22,6 +22,7 @@ pub(super) struct Journal {
     pub timing: Arc<Timing>,
     path: PathBuf,
     voters: u64,
+    pub(super) bootstrap: Option<MembershipState>,
     guard: Option<Arc<repair::Guard>>,
     // In-flight blocking copies can outlive the async worker.
     pub(super) directory_lock: Option<Arc<File>>,
@@ -91,6 +92,7 @@ impl Journal {
             CREATE INDEX IF NOT EXISTS bases ON log(name,image,final,i) WHERE image=1 AND final=1;
             CREATE INDEX IF NOT EXISTS names ON log(name,final,i);
             CREATE INDEX IF NOT EXISTS batches ON log(batch,part) WHERE image=1 OR final=0 OR part>0;
+            CREATE INDEX IF NOT EXISTS membership_log ON log(i) WHERE name IS NULL AND meta IS NOT NULL;
             CREATE INDEX IF NOT EXISTS uploads ON log(i) WHERE export=1;")?;
         let tx = sql.transaction()?;
         tx.execute(
@@ -116,6 +118,7 @@ impl Journal {
             })),
             path,
             voters,
+            bootstrap: None,
             guard: None,
             directory_lock: None,
         };
@@ -125,6 +128,24 @@ impl Journal {
             "invalid committed Raft range"
         );
         Ok(this)
+    }
+
+    // A membership record is a nameless log entry with ConfState metadata.
+    // Only records covered by the durable HardState can affect elections.
+    pub(super) fn membership(&self) -> Result<Option<MembershipState>> {
+        let Some(initial) = self.bootstrap else {
+            return Ok(None);
+        };
+        let c = self.reader()?;
+        let committed = hard_state(&c)?.commit;
+        let last: Option<(u64,Vec<u8>)> = c.query_row(
+            "SELECT i,meta FROM log WHERE name IS NULL AND meta IS NOT NULL AND i<=? ORDER BY i DESC LIMIT 1",
+            [committed], |r| Ok((r.get(0)?, r.get(1)?))
+        ).optional()?;
+        match last {
+            None => Ok(Some(initial)),
+            Some((i, bytes)) => MembershipState::decode(i, &bytes, self.voters).map(Some),
+        }
     }
 
     pub fn attach_guard(&mut self, guard: repair::Guard) -> Result<()> {
@@ -211,8 +232,16 @@ impl Journal {
                     // Only a newly folded image can retire an older prefix.
                     // Never rescan all retained databases on every trim.
                     tx.execute(
-                        "DELETE FROM log WHERE i>? AND i<=? AND name IS NULL",
+                        "DELETE FROM log WHERE i>? AND i<=? AND name IS NULL AND meta IS NULL",
                         params![prior, floor],
+                    )?;
+                    // Preserve the last folded configuration across restarts and
+                    // signed repair snapshots. A later configuration may be
+                    // uncommitted and can still be overwritten.
+                    tx.execute(
+                        "DELETE FROM log WHERE name IS NULL AND meta IS NOT NULL AND i < (
+                         SELECT max(i) FROM log WHERE name IS NULL AND meta IS NOT NULL AND i<=?)",
+                        [floor],
                     )?;
                     for (name, head) in heads {
                         tx.prepare_cached("DELETE FROM log WHERE name=? AND i<?")?
@@ -410,7 +439,13 @@ impl Journal {
 
 pub(super) fn insert_entry(tx: &Connection, e: &Entry) -> Result<()> {
     let raw = e.write_to_bytes()?;
-    if e.data.is_empty() {
+    if e.get_entry_type() == EntryType::EntryConfChangeV2 {
+        ensure!(!e.context.is_empty(), "missing Raft configuration");
+        tx.execute(
+            "INSERT INTO log(i,term,entry,meta) VALUES(?,?,?,?)",
+            params![e.index, e.term, raw, e.context.as_ref()],
+        )?;
+    } else if e.data.is_empty() {
         tx.execute(
             "INSERT INTO log(i,term,entry) VALUES(?,?,?)",
             params![e.index, e.term, raw],
@@ -506,7 +541,10 @@ impl Storage for Journal {
     fn initial_state(&self) -> raft::Result<RaftState> {
         Ok(RaftState::new(
             self.hard().map_err(storage)?,
-            ((1..=self.voters).collect::<Vec<_>>(), vec![]).into(),
+            match self.membership().map_err(storage)? {
+                Some(state) => state.conf(self.voters),
+                None => ((1..=self.voters).collect::<Vec<_>>(), vec![]).into(),
+            },
         ))
     }
     fn entries(

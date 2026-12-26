@@ -142,11 +142,10 @@ Enable `replication-tls` for HTTPS. Guarded voters use
   run before publication. Reload does not test connectivity. Bring up the new
   routes before retiring the old ones. In-flight writes can finish on an old
   connection. Limebase never retries a forwarded write during a reload.
-- **Keep voter identities fixed.** Each slot must still reach the same voter
-  and journal. Set `preferred` to its one-based ID to request a handoff once
-  caught up. Changing between one and three voters, replacing voter disks or
-  promoting a reader requires a separate operation. Never give two nodes the
-  same voting identity.
+- **Keep machine IDs fixed.** Each slot must reach the same machine and journal.
+  Set `preferred` to the one-based ID of a voter to request leadership once it
+  catches up. Use [voting membership](#changing-votes-in-embedded-rust) to
+  promote or demote machines. Never give two nodes the same identity.
 - **Pick read endpoints explicitly.** `topology.next_replica()` rotates through
   the published list or returns `None` when it is empty. Use it for
   potentially stale `-replica` requests. Your app checks health. Editing the
@@ -157,6 +156,56 @@ Enable `replication-tls` for HTTPS. Guarded voters use
   Supply the latest addresses with `Topology::new(endpoints)?` before starting
   the router. The host owns persistence and distribution. Use
   `topology.current()` to inspect the active configuration.
+
+## Changing votes in embedded Rust
+
+Provision a fresh group with at least three trusted machines. Give each one
+a permanent one-based ID, a durable disk, the same ordered `Config.peers`
+and the same distinct Raft secret. Configure the archive on all of them.
+In this mode `Endpoints.voters` contains the whole eligible roster, including
+learners. Use `Endpoints.replicas` for independent read endpoints.
+
+```rust
+// Start each machine with the same original voter list.
+let routes = config.topology()?;
+let (router, membership) = config.router_with_membership(&routes, &[1], initialize)?;
+// Serve the router. Keep the handle for the app's administrative commands.
+
+// Later, on the elected leader, promote machines 2 and 3.
+let state = membership.current()?;
+let three = membership.reload(state.revision, &[1, 2, 3]).await?;
+
+// A subsequent command can move the only vote to machine 2.
+// Submit it on the current leader after checking that the revision still matches.
+let one = membership.reload(three.revision, &[2]).await?;
+```
+
+Use `initialize = true` only when first provisioning each member. On restart
+use `false`, the same original roster, original preference and original
+bootstrap votes. The journal restores the latest committed voting set. For
+guarded disks use `router_with_guard_and_membership(path, initialize, &routes, &[1])`.
+The CLI and ordinary `router()` retain fixed membership. An existing fixed
+group cannot opt in by changing flags or reopening its disks.
+
+Call `membership.reload` once on the leader. The revision check rejects stale
+commands. Every newly promoted machine must replicate a fresh committed entry.
+Raft then requires majorities of both the old and new sets until the final
+configuration commits. An outgoing leader transfers leadership before leaving.
+Writes may briefly pause. Losing either quorum can stall this transition.
+A timeout can mean the change is already in progress. Check
+`membership.current()` on the current leader before retrying.
+`outgoing()` is populated during joint consensus. A new leader resumes an
+unfinished transition after a restart. Quorum loss cannot be bypassed by
+shrinking the group. A single voter has no failover.
+
+**Promotable learners** can serve local `-replica` reads, forward regular
+requests and become voters. Demoted machines remain learners. Inspect
+`membership.learners()` and the status endpoint's `membership` field.
+These machines hold privileged credentials and retain a full Raft journal.
+An offline learner delays log cleanup, so keep this roster small and online.
+For additional readers use `ReplicaConfig`. Those readers have no voting
+identity and can come and go freely. Adding eligible IDs to the roster or
+permanently removing them requires a new group.
 
 ## Automatic repair after one voter loses its disk
 
@@ -341,7 +390,7 @@ MVCC log. A follower never runs its own checkpoint to guess that layout.
 A partial checkpoint or commit group is invisible until its final entry is
 committed. On restart, a voter rebuilds from its folded base, complete page
 changes and the committed MVCC suffix. Folding waits for the journal trim
-boundary, which is limited by every voter's progress and by archive progress
+boundary, which is limited by every Raft member's progress and by archive progress
 when enabled. A failed fold rolls back with the trim. The bucket has its own
 independent backup schedule and format.
 
@@ -439,10 +488,10 @@ skip uploads. Leadership changes restart the timer.
   One failed export can delay later databases. Monitor disk space and archive
   lag. Existing stores can keep committing with a majority during an archive
   outage. Opening a new store requires an archive ownership check.
-- **Fixed membership.** Restart each voter with its original configuration.
+- **Stable identities.** Restart each member with its original configuration.
   Only a cluster provisioned with [voter guards](#automatic-repair-after-one-voter-loses-its-disk)
   can replace a lost disk. Never start an unguarded voter on an empty
-  replacement. Voter membership is fixed. Add or remove read replicas independently.
+  replacement. Add or remove independent read replicas at any time.
   Fence a lost cluster before disaster recovery. A complete
   quorum loss may require restoring standalone copies from the archive and
   rebuilding a fresh cluster through application-level import.

@@ -7,7 +7,8 @@ use tokio::sync::watch;
 /// A complete replacement for the live network configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Endpoints {
-    /// Reachable origins in the original one-based voter ID order.
+    /// Reachable origins in original ID order. With dynamic membership this
+    /// includes all eligible learners, including demoted voters.
     pub voters: Vec<Url>,
     /// One-based voter ID. Transfer still requires a healthy, caught-up target.
     pub preferred: u64,
@@ -38,9 +39,9 @@ pub(super) fn validate_origins<'a>(origins: impl Iterator<Item = &'a Url>) -> Re
 impl Endpoints {
     fn validate(&self) -> Result<()> {
         ensure!(
-            matches!(self.voters.len(), 1 | 3)
+            matches!(self.voters.len(), 1 | 3..)
                 && (1..=self.voters.len() as u64).contains(&self.preferred),
-            "expected one or three voters and a valid preferred voter ID"
+            "expected one or at least three member endpoints and a valid preferred ID"
         );
         validate_origins(self.voters.iter().chain(&self.replicas))
     }

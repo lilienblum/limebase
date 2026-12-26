@@ -1,4 +1,4 @@
-//! One or three fixed voters and independent, non-voting read replicas.
+//! One or three voters, optional Raft learners and independent read replicas.
 //! Replicate the encrypted result of execution, never replay application SQL.
 use crate::{Database, Receipt, cluster::DatabaseName, sql::QueryLimits};
 use anyhow::{Context, Result, ensure};
@@ -18,6 +18,8 @@ use uuid::Uuid;
 mod backup;
 mod checkpoint;
 mod consensus;
+mod membership;
+pub use membership::{Membership, MembershipState};
 pub(crate) mod projection;
 mod reads;
 mod repair;
@@ -31,7 +33,7 @@ use storage::Journal;
 pub(crate) use storage::Record;
 pub use topology::{Endpoints, Topology};
 
-/// Bootstrap URLs are ordered by 1-based voter ID. Every member uses the same order,
+/// Bootstrap URLs are ordered by 1-based member ID. Every member uses the same order,
 /// cluster ID, key, archive and replication secret. A fresh disk needs a fresh
 /// identity. Never replace a voter by starting a second copy with the same ID.
 /// Keep `peers` and `preferred` stable. Use [Topology] for live changes.

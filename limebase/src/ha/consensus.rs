@@ -1,19 +1,21 @@
-//! One fixed Raft group multiplexes every SQL and KV database.
+//! One Raft group multiplexes every SQL and KV database.
 use super::*;
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use protobuf::Message as _;
 use raft::{
     RawNode, StateRole, Storage,
-    prelude::{Entry, Message, MessageType},
+    prelude::{Entry, EntryType, Message, MessageType},
 };
 use std::{collections::HashMap, sync::mpsc as inbox, time::Instant};
 use tokio::sync::{mpsc, oneshot, watch};
 
+pub(super) const MAX_UNCOMMITTED: u64 = 128 * 1024 * 1024;
 pub(super) const MAX_PAYLOAD: usize = 4 * 1024 * 1024;
 
 pub(super) type Reply = oneshot::Sender<u64>;
 pub(super) enum Event {
     Peer(Message),
+    Change(membership::Change),
     Unreachable(u64),
     Retire(u64),
     Propose(u64, Box<Meta>, Bytes, Reply),
@@ -27,6 +29,8 @@ pub(super) struct Status {
     pub term: u64,
     pub committed: u64,
     pub ready: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub membership: Option<MembershipState>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub replica_lag_entries: Option<u64>,
     #[serde(skip)]
@@ -48,7 +52,11 @@ impl Group {
     ) -> Result<Self> {
         let (events, rx) = inbox::sync_channel(128);
         let events = Arc::new(events);
-        let (state, status) = watch::channel(Status::default());
+        let membership = journal.membership()?;
+        let (state, status) = watch::channel(Status {
+            membership,
+            ..Status::default()
+        });
         let n = cfg.peers.len() as u64;
         let archived = Arc::new(AtomicU64::new(if cfg.archive.is_some() {
             0
@@ -78,7 +86,7 @@ impl Group {
                 pre_vote: true,
                 max_size_per_msg: MAX_PAYLOAD as u64,
                 max_inflight_msgs: 8,
-                max_uncommitted_size: 128 * 1024 * 1024,
+                max_uncommitted_size: MAX_UNCOMMITTED,
                 ..Default::default()
             },
             journal.clone(),
@@ -91,6 +99,7 @@ impl Group {
             senders,
             n,
             topology: topology.subscribe(),
+            membership,
             archived: archived.clone(),
             clock: journal.timestamp()?,
             writes: HashMap::new(),
@@ -231,6 +240,7 @@ struct Worker {
     clock: u64,
     n: u64,
     topology: watch::Receiver<Arc<topology::Active>>,
+    membership: Option<MembershipState>,
     writes: HashMap<Vec<u8>, Reply>,
     reads: reads::Reads,
     unreachable: Vec<u64>,
@@ -242,6 +252,7 @@ impl Worker {
     fn ready(&self) -> bool {
         let r = &self.raft.raft;
         self.leader()
+            && r.promotable()
             && r.raft_log.committed > 0
             && r.raft_log.term(r.raft_log.committed).ok() == Some(r.term)
     }
@@ -272,6 +283,7 @@ impl Worker {
                     self.writes.clear();
                 }
                 if !campaign
+                    && self.raft.raft.promotable()
                     && (self.n == 1 || preferred == self.raft.raft.id)
                     && start.elapsed() >= Duration::from_millis(150)
                 {
@@ -281,6 +293,10 @@ impl Worker {
                     }
                 }
                 if preferred != self.raft.raft.id
+                    && self
+                        .membership
+                        .is_none_or(|m| m.outgoing().is_none() && m.is_voter(preferred))
+                    && !self.raft.raft.has_pending_conf()
                     && self.ready()
                     && handoff.elapsed() > Duration::from_secs(5)
                     && recent.elapsed() < Duration::from_millis(400)
@@ -306,6 +322,10 @@ impl Worker {
                     Err(inbox::TryRecvError::Disconnected) => return Ok(()),
                 };
                 match e {
+                    Event::Change(request) => {
+                        let ready = self.ready();
+                        request.propose(&mut self.raft, self.membership, ready);
+                    }
                     Event::Peer(m) => {
                         if m.from == preferred && self.leader() && m.term == self.raft.raft.term {
                             if recent.elapsed() > Duration::from_millis(500) {
@@ -399,21 +419,28 @@ impl Worker {
                 for read in rd.take_read_states() {
                     pending.push((read.index, read.request_ctx.to_vec()));
                 }
-                self.completions(rd.take_committed_entries(), &mut pending);
-                let mut light = self.raft.advance(rd);
+                let committed = rd.take_committed_entries();
+                let mut light = self.raft.advance_append(rd);
                 if let Some(index) = light.commit_index() {
                     let mut h = self.raft.store().hard()?;
                     h.commit = index;
                     self.raft.store().save(&[], Some(&h))?;
                 }
                 self.send(light.take_messages());
-                self.completions(light.take_committed_entries(), &mut pending);
+                self.completions(committed, &mut pending)?;
+                self.completions(light.take_committed_entries(), &mut pending)?;
                 self.raft.advance_apply();
                 // Never step Raft while handling an outstanding Ready, or
                 // while the journal callback owns its writer reservation.
                 for peer in self.unreachable.drain(..) {
                     self.raft.report_unreachable(peer);
                 }
+            }
+            if let Some(state) = self.membership
+                && state.outgoing().is_some()
+                && self.ready()
+            {
+                membership::finish(&mut self.raft, state)?;
             }
             let r = &self.raft.raft;
             let s = Status {
@@ -422,9 +449,14 @@ impl Worker {
                 term: r.term,
                 committed: r.raft_log.committed,
                 ready: self.ready(),
+                membership: self.membership,
                 replica_lag_entries: None,
                 matched: std::array::from_fn(|i| {
-                    r.prs().get(i as u64 + 1).map_or(0, |p| p.matched)
+                    let id = self
+                        .membership
+                        .as_ref()
+                        .map_or(i as u64 + 1, |m| m.voters().get(i).copied().unwrap_or(0));
+                    r.prs().get(id).map_or(0, |p| p.matched)
                 }),
             };
             if !s.ready {
@@ -448,7 +480,10 @@ impl Worker {
                     }
                 }
             }
-            if self.reads.ready() {
+            if self.reads.ready()
+                || (self.membership.is_some_and(|m| m.outgoing().is_some())
+                    && self.raft.has_ready())
+            {
                 continue;
             }
             // Sleep until the next tick or request. An idle voter should
@@ -462,12 +497,26 @@ impl Worker {
             }
         }
     }
-    fn completions(&self, entries: Vec<Entry>, pending: &mut Vec<(u64, Vec<u8>)>) {
+    fn completions(
+        &mut self,
+        entries: Vec<Entry>,
+        pending: &mut Vec<(u64, Vec<u8>)>,
+    ) -> Result<()> {
         for e in entries {
-            if !e.context.is_empty() {
+            if e.get_entry_type() == EntryType::EntryConfChangeV2 {
+                ensure!(self.membership.is_some(), "unexpected membership entry");
+                self.membership = Some(membership::apply(&mut self.raft, &e, self.n)?);
+                self.reads.clear();
+                // raft-rs does not step down a removed leader on its own.
+                if !self.raft.raft.promotable() && self.raft.raft.state != StateRole::Follower {
+                    let term = self.raft.raft.term;
+                    self.raft.raft.become_follower(term, 0);
+                }
+            } else if !e.context.is_empty() {
                 pending.push((e.index, e.context.to_vec()));
             }
         }
+        Ok(())
     }
     fn send(&mut self, msgs: Vec<Message>) {
         for m in msgs {

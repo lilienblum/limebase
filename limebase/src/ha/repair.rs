@@ -180,7 +180,7 @@ impl Guard {
             fs::remove_dir_all(e.path())?;
         }
         eprintln!(
-            "Voter {} waiting for both surviving voters to rebuild its journal",
+            "Member {} waiting for a surviving quorum to rebuild its journal",
             self.id
         );
         loop {
@@ -257,7 +257,7 @@ impl Guard {
     }
 }
 
-fn empty(root: &Path) -> Result<bool> {
+pub(super) fn empty(root: &Path) -> Result<bool> {
     for entry in fs::read_dir(root)? {
         let e = entry?;
         if e.file_name() != ".raft.lock" && e.file_name() != "working" {
@@ -283,7 +283,11 @@ pub(super) async fn serve(
         return unauthorized();
     }
     let status = *node.group.status.borrow();
-    if !node.group.journal.guarded() || !status.ready || id == status.id || !(1..=3).contains(&id) {
+    if !node.group.journal.guarded()
+        || !status.ready
+        || id == status.id
+        || !(1..=node.cfg.peers.len() as u64).contains(&id)
+    {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
     let Ok(permit) = node.rebuilding.clone().try_acquire_owned() else {

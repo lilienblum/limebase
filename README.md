@@ -118,6 +118,8 @@ Use `Database::open(directory, key).await?` for a standalone encrypted database.
 
 To [reload voter addresses, leader preference and replica discovery](docs/ha.md#live-routing-in-embedded-rust) without restarting the app, keep a `ha::Topology` handle and use `router_with_topology`.
 
+To [promote and demote machines or switch between one and three voters](docs/ha.md#changing-votes-in-embedded-rust), provision the eligible machines with `router_with_membership`. Call `membership.reload(revision, &voter_ids).await?` on the elected leader.
+
 To use this checkout, point your project at the checkout. Cargo resolves the pinned Turso fork from crates.io. Replace `../limebase` with the path to the checkout.
 
 ```toml
