@@ -41,5 +41,6 @@ tokio = { workspace = true, features = [
 ] }
 
 [dev-dependencies]
+getrandom = "0.4"
 webpki-root-certs = "1"
 serde = { version = "1", features = ["derive"] }
