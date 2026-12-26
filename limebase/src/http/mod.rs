@@ -1,13 +1,13 @@
 //! Open a [`Limebase`] service once and share it with the host's HTTP listener.
 //! Use [`Limebase::hyper_service`] to forward Hyper requests or
 //! [`Limebase::router`] to mount the service in an Axum application.
-mod cluster;
+
 mod cursor;
 mod databases;
 pub(crate) mod kv;
-mod peers;
+
 mod service;
-pub use crate::cluster::ClusterConfig;
+
 pub use service::{DatabaseConfig, Limebase, LimebaseConfig};
 
 use std::{
@@ -73,7 +73,7 @@ fn minimum_revision(headers: &HeaderMap) -> Result<Option<u64>, Failure> {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SqlEndpoint {
-    Primary,
+    Sql,
     Replica,
 }
 
@@ -83,18 +83,11 @@ impl<S: Send + Sync> FromRequestParts<S> for StandaloneMinimum {
     type Rejection = Failure;
 
     async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Failure> {
-        // Cluster routing already selected a source that satisfies this header.
         let Some(endpoint) = parts.extensions.get::<SqlEndpoint>() else {
             return Ok(Self(None));
         };
-        if parts.headers.contains_key(cluster::EXPECTED_ARCHIVE) {
-            return Err((
-                StatusCode::SERVICE_UNAVAILABLE,
-                "standalone SQL has no fixed archive identity".into(),
-            ));
-        }
         let minimum = minimum_revision(&parts.headers)?;
-        if minimum.is_some() && *endpoint == SqlEndpoint::Primary {
+        if minimum.is_some() && *endpoint == SqlEndpoint::Sql {
             return Err((
                 StatusCode::BAD_REQUEST,
                 "minimum revision requires a replica read".into(),
@@ -108,22 +101,7 @@ impl<S: Send + Sync> FromRequestParts<S> for StandaloneMinimum {
 pub(crate) struct MountedSql {
     sql: Router,
     replica: Router,
-    source: MountedDatabase,
-}
-
-#[derive(Clone)]
-enum MountedDatabase {
-    Standalone(App),
-    Cluster(crate::cluster::Cluster),
-}
-
-impl MountedDatabase {
-    fn cluster(&self) -> Option<&crate::cluster::Cluster> {
-        match self {
-            Self::Standalone(_) => None,
-            Self::Cluster(cluster) => Some(cluster),
-        }
-    }
+    source: App,
 }
 
 impl MountedSql {
@@ -131,27 +109,18 @@ impl MountedSql {
         let diagnostics_db = db.clone();
         let mut replica = db.clone();
         replica.read_only = true;
-        let primary = Server::new(db, String::new());
+        let app = Server::new(db, String::new());
         let replica = sql_routes()
             .layer(Extension(SqlEndpoint::Replica))
             .layer(Extension(Server::new(replica, "replica.".into())));
         let sql = sql_routes()
-            .layer(Extension(SqlEndpoint::Primary))
-            .layer(Extension(primary.clone()))
+            .layer(Extension(SqlEndpoint::Sql))
+            .layer(Extension(app.clone()))
             .nest("/cluster/v1", direct_control_routes(diagnostics_db));
         Self {
             sql,
             replica,
-            source: MountedDatabase::Standalone(primary),
-        }
-    }
-
-    pub(crate) fn cluster(cluster: crate::cluster::Cluster) -> Self {
-        let (sql, replica) = cluster::cluster_routers(cluster.clone());
-        Self {
-            sql,
-            replica,
-            source: MountedDatabase::Cluster(cluster),
+            source: app,
         }
     }
 
@@ -173,7 +142,7 @@ impl MountedSql {
             .route("/v2", get(|| async { StatusCode::OK }))
             .route("/v3", get(|| async { StatusCode::OK }))
             .route("/health", get(|| async { StatusCode::OK }));
-        let mut sql = self
+        let sql = self
             .sql
             .clone()
             .merge(probes.clone())
@@ -183,10 +152,6 @@ impl MountedSql {
             .clone()
             .merge(probes)
             .route_layer(middleware::from_fn_with_state(token.clone(), authorize));
-        if let Some(cluster) = self.source.cluster() {
-            let standalone = cluster.single_node().then_some(token);
-            sql = sql.merge(peers::database_routes(cluster.clone(), standalone));
-        }
         Ok((sql, replica))
     }
 }
@@ -447,6 +412,3 @@ fn with_commit_receipt(reply: impl IntoResponse, receipt: Option<crate::Receipt>
     }
     reply
 }
-
-#[cfg(test)]
-pub(crate) use kv::routers as test_kv_routers;

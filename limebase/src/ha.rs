@@ -1,4 +1,4 @@
-//! Fixed membership for the one-voter PITR and three-voter HA modes.
+//! One or three fixed voters and independent, non-voting read replicas.
 //! Replicate the encrypted result of execution, never replay application SQL.
 use crate::{Database, Receipt, cluster::DatabaseName, sql::QueryLimits};
 use anyhow::{Context, Result, ensure};
@@ -21,6 +21,7 @@ mod consensus;
 pub(crate) mod projection;
 mod reads;
 mod repair;
+mod replica;
 mod service;
 mod storage;
 mod tracking;
@@ -46,6 +47,37 @@ pub struct Config {
     pub prune: bool,
     pub limits: QueryLimits,
     pub databases: Vec<DatabaseName>,
+}
+
+/// An independent reader. Use the same cluster ID, ordered voter origins,
+/// database allowlist, encryption key and client token as the voters.
+/// Each reader needs its own directory. It has no vote or archive credentials.
+pub struct ReplicaConfig {
+    pub cluster_id: Uuid,
+    pub peers: Vec<reqwest::Url>,
+    pub directory: PathBuf,
+    pub key: [u8; 32],
+    pub client_token: String,
+    pub limits: QueryLimits,
+    pub databases: Vec<DatabaseName>,
+}
+
+// Peer origins are validated at startup. Keep bearer credentials on that
+// direct connection and never replay a forwarded application request.
+fn peer_client(_origins: &[reqwest::Url]) -> reqwest::ClientBuilder {
+    let builder = reqwest::Client::builder()
+        .http2_prior_knowledge()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .connect_timeout(Duration::from_secs(2));
+    // Local HTTP-only deployments do not require a platform trust store.
+    // With any HTTPS origin use normal platform certificate verification.
+    #[cfg(feature = "replication-tls")]
+    if _origins.iter().all(|url| url.scheme() == "http") {
+        return builder.tls_certs_only(std::iter::empty());
+    }
+    builder
 }
 
 fn now_micros() -> u64 {
@@ -293,7 +325,7 @@ async fn multipart_commits_are_invisible_until_complete() -> Result<()> {
         databases: vec![],
     };
     let journal = Journal::open(root.path(), 1, b"test")?;
-    let mut group = Group::start(&cfg, journal.clone(), String::new(), tempfile::tempfile()?)?;
+    let mut group = Group::start(&cfg, journal.clone(), String::new())?;
     let term = tokio::time::timeout(Duration::from_secs(10), group.status.wait_for(|s| s.ready))
         .await??
         .term;

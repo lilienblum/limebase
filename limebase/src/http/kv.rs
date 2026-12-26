@@ -12,32 +12,22 @@ use axum::{
 use serde::Deserialize;
 use tokio::sync::Mutex;
 
-use crate::{
-    Database, Kv, Transaction,
-    cluster::{Cluster, Route},
-    kv,
-};
+use crate::{Database, Kv, Transaction, kv};
 
-use super::{
-    Failure,
-    cluster::{EXPECTED_ARCHIVE, forward},
-    minimum_revision,
-};
+use super::{Failure, minimum_revision};
 
 struct Store {
     database: Database,
-    member: Option<Cluster>,
+
     writer: Arc<Mutex<()>>,
-    bind: Mutex<()>,
 }
 
-/// The catalog authenticates and mounts these routers at the primary and replica URLs.
-pub(crate) fn routers(database: Database, member: Option<Cluster>) -> (Router, Router) {
+/// The catalog authenticates and mounts these routers at the writable and read-only URLs.
+pub(crate) fn routers(database: Database) -> (Router, Router) {
     let store = Arc::new(Store {
         database,
-        member,
+
         writer: Arc::default(),
-        bind: Mutex::new(()),
     });
     let routes = |replica| {
         Router::new()
@@ -84,20 +74,6 @@ async fn item(
             "minimum revision requires a replica read".into(),
         ));
     }
-    if let Some(expected) = headers.get(EXPECTED_ARCHIVE)
-        && store
-            .member
-            .as_ref()
-            .and_then(Cluster::cached_archive_proof)
-            .map(str::as_bytes)
-            != Some(expected.as_bytes())
-    {
-        return Err((
-            StatusCode::SERVICE_UNAVAILABLE,
-            "requested database archive differs from this member".into(),
-        ));
-    }
-
     let unavailable = |err: anyhow::Error| {
         store
             .database
@@ -108,35 +84,6 @@ async fn item(
         )
     };
     let mut db = store.database.clone();
-    if let Some(cluster) = &store.member {
-        if replica && !cluster.rebuilding_replica() {
-            let (_, tx) = cluster
-                .installed_read(min.unwrap_or(0))
-                .await
-                .map_err(unavailable)?;
-            return read_item(tx, &key, &method, &headers)
-                .await
-                .map_err(unavailable);
-        }
-        match cluster.route().map_err(unavailable)? {
-            Route::Remote(mut endpoint) => {
-                {
-                    let mut path = endpoint.path_segments_mut().expect("HTTP member URL");
-                    path.pop_if_empty();
-                    if replica {
-                        let name = cluster.database_name().expect("named KV mount");
-                        path.pop().push(&name.replica_segment());
-                    }
-                    path.extend(key.split('/'));
-                }
-                return forward(cluster, &store.bind, method, endpoint, &headers, body).await;
-            }
-            Route::Local { .. } if replica => {
-                return Err(unavailable(anyhow::anyhow!("replica route changed")));
-            }
-            Route::Local { db: writer } => db = writer,
-        }
-    }
     if !write {
         db.read_only = true;
         let tx = db.begin().await.map_err(|e| unavailable(e.into()))?;

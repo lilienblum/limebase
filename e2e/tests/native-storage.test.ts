@@ -11,6 +11,7 @@ import {
 import {
   buildTestServer,
   clusterWorkspace,
+  recoverWriter,
   eventually,
 } from "../helpers/fixtures";
 import { withRustFS } from "../helpers/rustfs-container";
@@ -132,8 +133,11 @@ describe("Encrypted local storage", () => {
         assert.deepEqual(await ledger(primary), expected);
         await writer.stop("SIGKILL");
 
-        await room.recover(room.nodeDir(restored));
-        const replacement = await start(restored);
+        const copy = room.nodeDir(restored);
+        await recoverWriter(copy, ["--storage-prefix", room.prefix], env);
+        const replacement = await room.start(["--dir", copy], {
+          listen: new URL(restored).host,
+        });
         await eventually(() => execute(restored, "SELECT 1"));
         assert.deepEqual(await ledger(restored), expected);
         await replacement.stop("SIGKILL");

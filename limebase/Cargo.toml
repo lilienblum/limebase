@@ -20,9 +20,6 @@ cluster = [
   "dep:ring",
   "dep:digest-io",
   "dep:lz4_flex",
-  "dep:tonic",
-  "dep:tonic-prost",
-  "dep:http-body-util",
 ]
 ha = [
   "http",
@@ -42,7 +39,7 @@ http = [
   "dep:ring",
   "dep:subtle",
 ]
-replication-tls = ["cluster", "reqwest/rustls", "dep:webpki-root-certs"]
+replication-tls = ["cluster", "reqwest/rustls"]
 
 [dependencies]
 anyhow = "1"
@@ -77,9 +74,6 @@ rusqlite = { version = "0.37", features = ["bundled"], optional = true }
 tower = { version = "0.5", features = ["util"], optional = true }
 chrono = { version = "0.4", optional = true }
 async-stream = { version = "0.3", optional = true }
-http-body-util = { version = "0.1", optional = true }
-tonic = { version = "0.14", default-features = false, features = ["codegen"], optional = true }
-tonic-prost = { version = "0.14", optional = true }
 zstd = { version = "0.13", default-features = false, optional = true }
 lz4_flex = { version = "0.13", optional = true, default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"] }
 digest-io = { version = "0.1", optional = true }
@@ -93,7 +87,6 @@ libsql-hrana = "0.10"
 same-file = "1"
 tempfile = "3"
 reqwest = { version = "0.13", default-features = false, features = ["http2", "json", "query"], optional = true }
-webpki-root-certs = { version = "1", optional = true }
 turso_parser.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
 

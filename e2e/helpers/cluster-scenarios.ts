@@ -5,7 +5,6 @@ import {
   authToken,
   binary,
   eventually,
-  recoverWriter,
   testDatabase,
   workspace,
 } from "./workspace";
@@ -32,6 +31,7 @@ export async function clusterWorkspace(
   parentPrefix = "",
   executable = binary,
 ) {
+  const group = crypto.randomUUID();
   const prefix = parentPrefix + name + "-" + crypto.randomUUID();
   const env = s3Env ?? Bun.env;
   const room = await workspace(name, prefix, env, executable);
@@ -52,15 +52,14 @@ export async function clusterWorkspace(
     await mkdir(cwd, { recursive: true });
     const node = await start(
       [
-        ...store,
+        "--cluster-id",
+        group,
+        "--voter",
+        new URL(options.writerUrl ?? url).origin,
         ...databases.flatMap((name) => ["--database", name]),
         ...(options.writerUrl
-          ? [
-              "--primary-url",
-              new URL(options.writerUrl).origin,
-              ...(options.env?.HTTP_PROXY ? ["--peer-http1"] : []),
-            ]
-          : []),
+          ? ["--read-replica"]
+          : ["--node-id", "1", ...store]),
       ],
       {
         cwd,
@@ -68,19 +67,17 @@ export async function clusterWorkspace(
         env: options.env ?? env,
       },
     );
+    await eventually(
+      async () => assert.equal((await raftStatus(url)).leader, 1),
+      20_000,
+    );
     return { ...node, url };
-  };
-  const recover = async (cwd: string) => {
-    for (const db of databases.length ? databases : [testDatabase]) {
-      const flags = ["--storage-prefix", prefix, "--database", db];
-      await recoverWriter(join(cwd, "replica"), flags, env, executable);
-    }
   };
   return {
     [Symbol.asyncDispose]: room[Symbol.asyncDispose],
     start,
     startNode,
-    recover,
+
     prefix,
     nodeDir,
     env,
@@ -96,10 +93,8 @@ async function peerGet(url: string, route: string) {
   return response.json();
 }
 
-export async function advertisedPrimary(url: string): Promise<string | null> {
-  const status = await peerGet(url, "status");
-  if (status.write_ready) return url;
-  return status.primary && status.primary.replace(/\/$/, "");
+export async function raftStatus(url: string) {
+  return peerGet(new URL(url).origin, "raft/status");
 }
 
 export async function appliedRevision(url: string): Promise<number | null> {
@@ -123,15 +118,12 @@ export async function kvRevisions(origin: string, name: string) {
   };
 }
 
-export async function primaryOf(urls: string[]) {
+export async function leaderOf(urls: string[]) {
   return eventually(async () => {
-    const primaries = await Promise.all(urls.map(advertisedPrimary));
-    const first = primaries[0];
-    if (first === null) throw new Error("no cluster primary");
-    assert(urls.includes(first));
-    assert.equal((await fetch(first + "/ready/primary")).status, 204);
-    assert.equal(new Set(primaries).size, 1);
-    return first;
+    const states = await Promise.all(urls.map(raftStatus));
+    const leader = states.findIndex((s) => s.ready);
+    assert(leader >= 0 && states.every((s) => s.leader === states[leader].id));
+    return urls[leader];
   }, 60_000);
 }
 
@@ -182,11 +174,6 @@ export async function expectNotes(
   expected: string[],
   local = false,
 ) {
-  if (local) {
-    const ready = await fetch(url + "/ready/local");
-    if (ready.status !== 204)
-      throw new Error(`HTTP ${ready.status}: local replica unavailable`);
-  }
   const { result } = await execute(url, selectNotes, {
     read: local ? "replica" : undefined,
   });

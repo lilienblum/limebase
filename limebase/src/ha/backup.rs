@@ -229,8 +229,20 @@ impl Node {
         }
         // A shared trim watermark advances only once every interleaved
         // database in this committed window has a confirmed export.
+        // Let healthy databases publish even if another prefix fails. Never
+        // advance the shared trim/ack watermark across a failed export.
+        let mut failure = None;
         for records in stores.into_values() {
-            self.export(records, term, cache).await?;
+            if let Err(err) = self.export(records, term, cache).await {
+                let status = *self.group.status.borrow();
+                if !status.ready || status.term != term {
+                    return Err(err);
+                }
+                failure.get_or_insert(err);
+            }
+        }
+        if let Some(err) = failure {
+            return Err(err);
         }
         // Retention cannot pass an interval without later full images.
         // Only a newer leader can publish those while this worker is stalled.

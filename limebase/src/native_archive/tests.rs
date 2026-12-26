@@ -206,7 +206,7 @@ async fn signed_native_checkpoint_and_log_recover_and_reject_incomplete_or_diver
     pragma(&conn, "PRAGMA wal_checkpoint(TRUNCATE)").await?;
 
     let db = Database::new(Arc::new(InMemory::new()), "orders".into(), KEY);
-    let owner = db.claim_fixed_archive().await?;
+    let owner = db.claim_native_archive().await?;
     let archive = NativeArchive::new(&db, owner);
     assert!(archive.tip().await?.is_none());
     let base = archive
@@ -308,7 +308,7 @@ async fn oversized_transaction_rotates_and_partial_checkpoint_upload_can_resume(
     pragma(&conn, "PRAGMA wal_checkpoint(TRUNCATE)").await?;
 
     let db = Database::new(Arc::new(InMemory::new()), "orders".into(), KEY);
-    let archive = NativeArchive::new(&db, db.claim_fixed_archive().await?);
+    let archive = NativeArchive::new(&db, db.claim_native_archive().await?);
     let base = archive
         .publish(
             None,
@@ -600,86 +600,6 @@ async fn inline_tail_confirms_one_object_and_large_tail_requires_verified_extern
 }
 
 #[tokio::test]
-async fn import_restores_a_snapshot_into_an_empty_archive() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    let source = Database::open(root.path().join("prod"), KEY).await?;
-    source.execute("CREATE TABLE notes(body TEXT)", ()).await?;
-    let dumped = source
-        .execute("INSERT INTO notes VALUES('kept')", ())
-        .await?;
-    drop(source);
-    let snapshot = root.path().join("prod");
-    let destination = Database::new(Arc::new(InMemory::new()), "dev".into(), KEY);
-    let disk = root.path().join("dev-disk");
-    let receipt = crate::cluster::Cluster::import(&destination, None, &disk, &snapshot).await?;
-    assert_eq!(receipt, dumped);
-
-    let clone = Database::open(disk.join("data"), KEY).await?;
-    let mut rows = clone.query("SELECT body FROM notes", ()).await?;
-    assert_eq!(rows.next().await?.unwrap().get::<String>(0)?, "kept");
-    assert_eq!(clone.latest_receipt().await?, Some(receipt));
-
-    assert!(
-        crate::cluster::Cluster::import(&destination, None, &disk.join("second"), &snapshot)
-            .await
-            .is_err()
-    );
-    Ok(())
-}
-
-#[tokio::test]
-async fn an_incomplete_snapshot_does_not_install_or_activate_an_archive() -> Result<()> {
-    use crate::cluster::Cluster;
-
-    let root = tempfile::tempdir()?;
-    let source = Database::open(root.path().join("source"), KEY).await?;
-    source.execute("CREATE TABLE events(v)", ()).await?;
-    let archive = Database::new(Arc::new(InMemory::new()), "source".into(), KEY);
-    source.backup(&archive).await?;
-    let expected = source.execute("INSERT INTO events VALUES(42)", ()).await?;
-    drop(source);
-    let snapshot = root.path().join("source");
-    crate::native_snapshot::write_receipt(&snapshot, &KEY, expected)?;
-
-    let log = snapshot.join("main.db-log");
-    let saved_log = root.path().join("saved-log");
-    std::fs::rename(&log, &saved_log)?;
-    let destination = Database::new(Arc::new(InMemory::new()), "destination".into(), KEY);
-    let disk = root.path().join("disk");
-    let standalone = Database::open(root.path().join("standalone"), KEY).await?;
-    let empty = root.path().join("empty");
-    let empty_db = Database::open(&empty, KEY).await?;
-    drop(empty_db);
-    assert!(
-        Cluster::import(&destination, None, &disk, &empty)
-            .await
-            .is_err()
-    );
-    assert!(standalone.import(&snapshot, Some(KEY)).await.is_err());
-    assert_eq!(standalone.latest_receipt().await?, None);
-    assert!(
-        Cluster::import(&destination, None, &disk, &snapshot)
-            .await
-            .is_err()
-    );
-    assert!(!disk.join("data").exists());
-    assert_eq!(destination.read_owner().await?, None);
-
-    std::fs::rename(saved_log, &log)?;
-    assert_eq!(
-        Cluster::import(&destination, None, &disk, &snapshot).await?,
-        expected
-    );
-
-    std::fs::remove_file(snapshot.join(".limebase-snapshot"))?;
-    let imported = standalone.import(&snapshot, Some(KEY)).await?;
-    assert_eq!(imported.revision, 1);
-    let mut rows = standalone.query("SELECT v FROM events", ()).await?;
-    assert_eq!(rows.next().await?.unwrap().get::<i64>(0)?, 42);
-    Ok(())
-}
-
-#[tokio::test]
 async fn hosted_archive_queries_bound_cold_and_installed_rows() -> Result<()> {
     use crate::sql::{QueryError, QueryLimits, query_archive};
     let root = tempfile::tempdir()?;
@@ -932,76 +852,6 @@ async fn cancelled_packed_publication_keeps_the_old_tip_and_retry_can_win() -> R
     Ok(())
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn scheduled_backups_skip_idle_preserve_fallback_and_retire_old_parts() -> Result<()> {
-    use crate::cluster::{BackupSchedule, Cluster, ClusterConfig, Route};
-    use tokio::time::{sleep, timeout};
-
-    assert!(BackupSchedule::new(Duration::ZERO).is_err());
-    assert!(BackupSchedule::new(Duration::MAX).is_err());
-    let root = tempfile::tempdir()?;
-    let store = Arc::new(InMemory::new());
-    let db = Database::new(store.clone(), "scheduled".into(), KEY);
-    let config = ClusterConfig::fixed(root.path().join("writer"), "peers")?
-        .with_backup_schedule(BackupSchedule::new(Duration::from_millis(80))?.with_pruning());
-    let cluster = Cluster::open_configured(db.clone(), config)?;
-    let source = timeout(Duration::from_secs(15), async {
-        loop {
-            if let Ok(Route::Local { db }) = cluster.route() {
-                break db;
-            }
-            sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await?;
-    let archive = NativeArchive::new(&db, source.native_source_id()?);
-    let initial = archive.tip().await?.unwrap();
-    assert_eq!(initial.manifest.checkpoint, 1);
-    let first_part = archive.part(1, &initial.manifest.part_id(), 0);
-    store.head(&first_part).await?;
-    let wait_full = |receipt: Receipt| {
-        let archive = &archive;
-        timeout(Duration::from_secs(15), async move {
-            loop {
-                let tip = archive.tip().await?.unwrap();
-                if tip.receipt() == Some(receipt) && tip.manifest.after.is_none() {
-                    return Ok::<_, anyhow::Error>(tip);
-                }
-                sleep(Duration::from_millis(10)).await;
-            }
-        })
-    };
-    let first = source
-        .execute("CREATE TABLE jobs(id INTEGER PRIMARY KEY)", ())
-        .await?;
-    wait_full(first).await??;
-    let last = source.execute("INSERT INTO jobs VALUES(1)", ()).await?;
-    let tip = wait_full(last).await??;
-    timeout(Duration::from_secs(15), async {
-        while store.head(&first_part).await.is_ok() {
-            sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await?;
-    sleep(Duration::from_millis(250)).await;
-    assert_eq!(archive.tip().await?.unwrap().tag, tip.tag);
-    assert_eq!(
-        db.restore(&root.path().join("latest"))
-            .await?
-            .latest_receipt()
-            .await?,
-        Some(last)
-    );
-    assert_eq!(
-        db.restore_previous_backup(&root.path().join("prior"))
-            .await?
-            .latest_receipt()
-            .await?,
-        Some(first)
-    );
-    Ok(())
-}
-
 #[tokio::test]
 async fn scheduled_checkpoint_reconciles_existing_stream_after_restart() -> Result<()> {
     let root = tempfile::tempdir()?;
@@ -1039,7 +889,7 @@ async fn bundles_survive_interrupted_collection_and_respect_floor_and_pins() -> 
     pragma(&conn, "PRAGMA wal_checkpoint(TRUNCATE)").await?;
     let db = Database::new(Arc::new(InMemory::new()), "bundles".into(), KEY);
     let recent = RecentPoints::default();
-    let archive = NativeArchive::new(&db, db.claim_fixed_archive().await?);
+    let archive = NativeArchive::new(&db, db.claim_native_archive().await?);
     let capture = capture_checkpoint(&conn, &path, root.path(), None)?;
     // An unchanged private checkpoint is a valid interval with no frames.
     let dir = Arc::new(tempfile::tempdir()?);

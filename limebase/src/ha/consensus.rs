@@ -27,6 +27,8 @@ pub(super) struct Status {
     pub term: u64,
     pub committed: u64,
     pub ready: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replica_lag_entries: Option<u64>,
     #[serde(skip)]
     pub matched: [u64; 3],
 }
@@ -38,12 +40,7 @@ pub(super) struct Group {
     pub archived: Arc<AtomicU64>,
 }
 impl Group {
-    pub fn start(
-        cfg: &Config,
-        journal: Journal,
-        auth: String,
-        lock: std::fs::File,
-    ) -> Result<Self> {
+    pub fn start(cfg: &Config, journal: Journal, auth: String) -> Result<Self> {
         let (events, rx) = inbox::sync_channel(128);
         let events = Arc::new(events);
         let (state, status) = watch::channel(Status::default());
@@ -100,7 +97,6 @@ impl Group {
         std::thread::Builder::new()
             .name("limebase-raft".into())
             .spawn(move || {
-                let _lock = lock;
                 if let Err(e) = worker.run() {
                     eprintln!("Raft voter stopped: {e:#}");
                 }
@@ -154,11 +150,7 @@ fn sender(
     peer: reqwest::Url,
     token: String,
 ) -> Result<mpsc::Sender<Message>> {
-    let client = reqwest::Client::builder()
-        .http2_prior_knowledge()
-        .redirect(reqwest::redirect::Policy::none())
-        .no_proxy()
-        .connect_timeout(Duration::from_secs(2))
+    let client = peer_client(std::slice::from_ref(&peer))
         .timeout(Duration::from_secs(15))
         .build()?;
     let (tx, mut messages) = mpsc::channel::<Message>(16);
@@ -400,6 +392,7 @@ impl Worker {
                 term: r.term,
                 committed: r.raft_log.committed,
                 ready: self.ready(),
+                replica_lag_entries: None,
                 matched: std::array::from_fn(|i| {
                     r.prs().get(i as u64 + 1).map_or(0, |p| p.matched)
                 }),

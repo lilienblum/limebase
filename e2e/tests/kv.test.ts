@@ -5,11 +5,12 @@ import { readdir, stat } from "node:fs/promises";
 import { createStorage } from "unstorage";
 import httpDriver from "unstorage/drivers/http";
 import { withArchive } from "../helpers/archive-fixture";
-import { kvRevisions } from "../helpers/cluster-scenarios";
+import { kvRevisions, nodeAddresses } from "../helpers/cluster-scenarios";
 import {
   authToken,
   binary,
   buildTestServer,
+  clusterWorkspace,
   encryptionKey,
   eventually,
   workspace,
@@ -220,17 +221,11 @@ test("Unstorage HTTP round-trips raw and nested items, expiry and overwrite", as
   expect(await kv.getItem("protected:subkey")).toBe("preserve");
 });
 
-test("a follower forwards Unstorage writes and serves read-only installed data after primary loss", async () => {
-  const { start, root } = await workspace("kv-replica", null);
-  const archive = ["--archive-dir", join(root, "archive")];
-  const writer = await start(["--dir", join(root, "writer"), ...archive]);
-  const follower = await start([
-    "--dir",
-    join(root, "follower"),
-    ...archive,
-    "--primary-url",
-    writer.origin,
-  ]);
+test("a reader forwards Unstorage writes and serves installed data after leader loss", async () => {
+  const { startNode } = await clusterWorkspace("kv-reader", []);
+  const [voter, reader] = nodeAddresses(2);
+  const writer = await startNode(voter);
+  const follower = await startNode(reader, { writerUrl: voter });
   const writerUrl = writer.origin + "/kv/sessions";
   const primary = storage(writerUrl + "/");
   const forwarded = storage(follower.origin + "/kv/sessions/");
@@ -288,7 +283,7 @@ test("a follower forwards Unstorage writes and serves read-only installed data a
   expect(await installed.getItem("session")).toBe("forwarded");
 }, 90_000);
 
-test("a prefixed archive backs up an intact standalone KV disk", async () => {
+test("a single voter backs up KV under the configured prefix", async () => {
   const { start, root } = await workspace("kv-attach-archive", null);
   const disk = join(root, "disk");
   const archiveRoot = join(root, "archive");
@@ -298,12 +293,24 @@ test("a prefixed archive backs up an intact standalone KV disk", async () => {
     "--storage-prefix",
     "team/prod",
   ];
-  let server = await start(["--dir", disk, "--storage-prefix", "unused"]);
+  let server = await start([
+    "--dir",
+    disk,
+    ...archive,
+    "--full-backup-interval",
+    "1",
+  ]);
   const url = () => server.origin + "/kv/sessions";
   await storage(url()).setItem("session", "before backup");
   await server.stop();
-  expect((await stat(join(disk, "kv", "sessions"))).isDirectory()).toBe(true);
-  server = await start(["--dir", disk, ...archive]);
+  expect((await stat(join(disk, "raft.sqlite"))).isFile()).toBe(true);
+  server = await start([
+    "--dir",
+    disk,
+    ...archive,
+    "--full-backup-interval",
+    "1",
+  ]);
   // Check the archive directly: no client command should be required to start backup.
   await eventually(async () =>
     expect(
@@ -330,7 +337,7 @@ test("a prefixed archive backs up an intact standalone KV disk", async () => {
       .env(auth)
       .quiet()
       .json();
-  expect(status.members[0].status.applied_revision).toBe(tip);
+  expect(status.applied_revision).toBe(tip);
   const backup = await Bun.$`${binary} backup --url ${url() + "/"}`
     .env(auth)
     .quiet()
@@ -340,7 +347,7 @@ test("a prefixed archive backs up an intact standalone KV disk", async () => {
   await server.stop();
   const replacement = join(root, "replacement");
   await recover(replacement, "sessions", archive);
-  server = await start(["--dir", replacement, ...archive]);
+  server = await start(["--dir", replacement]);
   expect(await storage(url()).getItem("session")).toBe("before backup");
 }, 90_000);
 
@@ -387,7 +394,7 @@ test("KV pruning retains two full images and maintenance leaves the store idle",
   await server.stop("SIGKILL");
   const replacement = join(root, "replacement");
   await recover(replacement, "jobs", archive);
-  const restored = await start(["--dir", replacement, ...archive]);
+  const restored = await start(["--dir", replacement]);
   expect(await storage(restored.origin + "/kv/jobs").getItem("job")).toBe(
     "four",
   );
@@ -422,7 +429,7 @@ test("RustFS restores the confirmed prefix with absolute expiry across a bucket 
     const replacement = join(root, "replacement");
     await recover(replacement, "tenant", [], env);
     await Bun.sleep(Math.max(0, expiredBy - Date.now()));
-    server = await start(["--dir", replacement, "--bucket"]);
+    server = await start(["--dir", replacement]);
     const restored = kv();
     expect(await restored.getItem("confirmed")).toBe("later commit");
     expect(await restored.getItem("cleared")).toBe("current");

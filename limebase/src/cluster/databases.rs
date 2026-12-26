@@ -69,10 +69,6 @@ impl FromStr for DatabaseName {
 }
 
 impl DatabaseName {
-    pub(super) fn is_kv(&self) -> bool {
-        self.primitive == Primitive::Kv
-    }
-
     /// Identify a private KV database in the disk, archive, and peer namespaces.
     pub fn kv(name: &str) -> Result<Self> {
         Primitive::Kv.name(name)
@@ -80,7 +76,7 @@ impl DatabaseName {
 
     #[cfg(feature = "http")]
     pub(crate) fn retained(directory: &std::path::Path) -> std::io::Result<bool> {
-        directory.join(super::fixed::ROLE_FILE).try_exists()
+        directory.join(".limebase-fixed-role").try_exists()
     }
 
     pub fn as_str(&self) -> &str {
@@ -167,27 +163,6 @@ pub(super) fn physical_path(path: &std::path::Path) -> std::io::Result<std::path
     Err(std::io::ErrorKind::NotFound.into())
 }
 
-/// Local SQL and KV data directories must be separate from archive objects.
-pub fn check_server_storage_paths(
-    local: &std::path::Path,
-    archive: &std::path::Path,
-) -> Result<()> {
-    let namespaces =
-        |root: &std::path::Path| ["sql", "kv"].map(|name| physical_path(&root.join(name)));
-    let [sql, kv] = namespaces(archive);
-    let archives = [sql?, kv?];
-    for path in namespaces(local) {
-        let path = path?;
-        ensure!(
-            !archives
-                .iter()
-                .any(|a| path.starts_with(a) || a.starts_with(&path)),
-            "node directory overlaps shared storage"
-        );
-    }
-    Ok(())
-}
-
 impl crate::Database {
     pub(crate) fn local_history_path(&self) -> Result<Option<std::path::PathBuf>> {
         let Some(store) = &self.local_store else {
@@ -200,39 +175,17 @@ impl crate::Database {
     }
 }
 
-pub(crate) fn check_storage_paths<'a>(
+#[cfg(feature = "ha")]
+pub(crate) fn check_storage_paths(
     directory: &std::path::Path,
-    databases: impl IntoIterator<Item = (Option<&'a DatabaseName>, &'a crate::Database)>,
+    archive: &crate::Database,
 ) -> Result<()> {
-    let mut archives = Vec::new();
-    let mut mounts = Vec::new();
-    for (name, database) in databases {
-        if let Some(path) = database.local_history_path()? {
-            archives.push(path);
-        }
-        mounts.push(name.map_or_else(
-            || directory.to_path_buf(),
-            |name| name.replica_directory(directory),
-        ));
-    }
-    if archives.is_empty() {
-        return Ok(());
-    }
-    for mount in mounts {
-        let mount_path = physical_path(&mount)?;
+    if let Some(storage) = archive.local_history_path()? {
+        let node = physical_path(directory)?;
         ensure!(
-            !archives.iter().any(|a| mount_path.starts_with(a)),
-            "replica directory overlaps shared storage"
+            !node.starts_with(&storage) && !storage.starts_with(&node),
+            "node directory overlaps shared storage"
         );
-        for name in ["data", "control"] {
-            let path = physical_path(&mount.join(name))?;
-            ensure!(
-                !archives
-                    .iter()
-                    .any(|a| path.starts_with(a) || a.starts_with(&path)),
-                "replica {name} overlaps shared storage"
-            );
-        }
     }
     Ok(())
 }

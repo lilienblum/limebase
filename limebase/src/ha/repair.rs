@@ -112,7 +112,7 @@ impl Guard {
             "keep the voter guard separate from the voter directory"
         );
         if let Some(db) = &cfg.archive {
-            crate::cluster::check_storage_paths(&dir, [(None, db)])?;
+            crate::cluster::check_storage_paths(&dir, db)?;
         }
         let lock = File::options()
             .read(true)
@@ -167,11 +167,7 @@ impl Guard {
     }
 
     async fn rebuild(&self, cfg: &Config, root: &Path, prior: &Stamp) -> Result<()> {
-        let client = reqwest::Client::builder()
-            .http2_prior_knowledge()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(2))
+        let client = peer_client(&cfg.peers)
             .read_timeout(Duration::from_secs(30))
             .build()?;
         let working = root.join("working");
@@ -226,22 +222,7 @@ impl Guard {
                     )?;
                     anyhow::Ok((stage, h))
                 });
-                let mut interrupted = false;
-                loop {
-                    match response.chunk().await {
-                        Ok(Some(bytes)) => {
-                            if tx.send(bytes).await.is_err() {
-                                break;
-                            }
-                        }
-                        Ok(None) => break,
-                        Err(_) => {
-                            interrupted = true;
-                            break;
-                        }
-                    }
-                }
-                drop(tx);
+                let interrupted = pump(&mut response, tx).await.is_err();
                 let result = install.await?;
                 if interrupted
                     || result
@@ -306,13 +287,21 @@ pub(super) async fn serve(
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     let key = stream_key(&node.auth, status.id, id, nonce);
+    stream(node.group.journal.clone(), index, status.term, key, permit)
+}
+
+pub(super) fn stream(
+    journal: Journal,
+    index: u64,
+    term: u64,
+    key: hmac::Key,
+    permit: tokio::sync::OwnedSemaphorePermit,
+) -> Response {
     let (tx, mut rx) = mpsc::channel::<Bytes>(4);
-    let journal = node.group.journal.clone();
     tokio::task::spawn_blocking(move || {
         let _slot = permit;
         let mut sink = BufWriter::with_capacity(256 * 1024, Output(tx));
-        if let Err(e) =
-            send(&journal, index, status.term, key, &mut sink).and_then(|_| Ok(sink.flush()?))
+        if let Err(e) = send(&journal, index, term, key, &mut sink).and_then(|_| Ok(sink.flush()?))
         {
             eprintln!("Voter rebuild interrupted: {e:#}");
         }
@@ -348,6 +337,35 @@ impl Write for Output {
 struct Pipe {
     rx: mpsc::Receiver<Bytes>,
     chunk: Bytes,
+}
+async fn pump(response: &mut reqwest::Response, tx: mpsc::Sender<Bytes>) -> Result<()> {
+    while let Some(bytes) = response.chunk().await? {
+        if tx.send(bytes).await.is_err() {
+            break;
+        }
+    }
+    Ok(())
+}
+
+pub(super) async fn receive_replica(
+    journal: Journal,
+    key: hmac::Key,
+    mut response: reqwest::Response,
+) -> Result<HardState> {
+    let (tx, rx) = mpsc::channel(4);
+    let install = tokio::task::spawn_blocking(move || {
+        journal.replace_reader(
+            key,
+            Pipe {
+                rx,
+                chunk: Bytes::new(),
+            },
+        )
+    });
+    let transferred = pump(&mut response, tx).await;
+    let result = install.await??;
+    transferred?;
+    Ok(result)
 }
 impl Read for Pipe {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
@@ -413,6 +431,32 @@ fn receive(
     key: hmac::Key,
     read: impl Read,
 ) -> Result<HardState> {
+    drop(Journal::open(stage.path(), 3, identity)?);
+    let path = stage.path().join("raft.sqlite");
+    let mut c = Connection::open(&path)?;
+    // The staging file is disposable. No WAL sidecar may follow the link.
+    c.execute_batch("PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA fullfsync=ON;")?;
+    let prior = HardState {
+        term: prior.0,
+        vote: prior.1,
+        ..Default::default()
+    };
+    let h = receive_into(&mut c, &prior, key, read)?;
+    drop(c);
+    File::options()
+        .read(true)
+        .write(true)
+        .open(&path)?
+        .sync_all()?;
+    Ok(h)
+}
+
+pub(super) fn receive_into(
+    c: &mut Connection,
+    prior: &HardState,
+    key: hmac::Key,
+    read: impl Read,
+) -> Result<HardState> {
     let mut stream = BufReader::with_capacity(256 * 1024, read);
     let mut mac = hmac::Context::with_key(&key);
     let mut take = |b: &mut [u8]| -> Result<()> {
@@ -425,23 +469,21 @@ fn receive(
     let fields: &[[u8; 8]; 4] = header.as_chunks::<8>().0.try_into()?;
     let [term, commit, floor, floor_term] = fields.map(u64::from_le_bytes);
     ensure!(
-        term > 0 && commit > 0 && floor <= commit && floor_term <= term,
+        term > 0 && commit > 0 && commit >= prior.commit && floor <= commit && floor_term <= term,
         "invalid recovery boundary"
     );
     // A donor can never transfer its vote. Retain this voter's original
     // election state even if it had observed a newer term before crashing.
     let h = HardState {
-        term: term.max(prior.0),
-        vote: if term > prior.0 { 0 } else { prior.1 },
+        term: term.max(prior.term),
+        vote: if term > prior.term { 0 } else { prior.vote },
         commit,
         ..Default::default()
     };
-    drop(Journal::open(stage.path(), 3, identity)?);
-    let path = stage.path().join("raft.sqlite");
-    let mut c = Connection::open(&path)?;
-    // The staging file is disposable. No WAL sidecar may follow the link.
-    c.execute_batch("PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA fullfsync=ON;")?;
     let tx = c.transaction()?;
+    // A reader may have been offline past the trim floor. Keep its last
+    // verified state visible until the entire replacement authenticates.
+    tx.execute_batch("DELETE FROM log; DELETE FROM checkpoint_pages;")?;
     let mut size = [0; 4];
     let mut page = [0; 4096];
     loop {
@@ -497,12 +539,6 @@ fn receive(
         params![h.write_to_bytes()?, floor, floor_term],
     )?;
     tx.commit()?;
-    drop(c);
-    File::options()
-        .read(true)
-        .write(true)
-        .open(&path)?
-        .sync_all()?;
     Ok(h)
 }
 
@@ -569,6 +605,29 @@ mod tests {
         assert!(send(&journal, 2, 5, key(), io::sink()).is_err());
         assert!(send(&journal, 1, 4, key(), io::sink()).is_err());
         send(&journal, 1, 5, key(), &mut buf)?;
+        let disk = tempfile::tempdir()?;
+        let reader = Journal::open(disk.path(), 0, &[4; 32])?;
+        let old = state(4, 0);
+        reader.save(
+            &[Entry {
+                term: 4,
+                index: 1,
+                ..Default::default()
+            }],
+            Some(&old),
+        )?;
+        assert!(reader.replace_reader(key(), &buf[..buf.len() - 1]).is_err());
+        assert!(
+            reader
+                .replace_reader(stream_key("bad", 1, 3, nonce), buf.as_slice())
+                .is_err()
+        );
+        assert_eq!(reader.hard()?, old);
+        assert_eq!(reader.term(1)?, 4);
+        assert!(journal.replace_reader(key(), buf.as_slice()).is_err());
+        assert_eq!(journal.last_index()?, 2);
+        assert_eq!(reader.replace_reader(key(), buf.as_slice())?, state(5, 0));
+        assert_eq!(reader.term(1)?, 5);
         for (prior, expected) in [
             ((4, 2), state(5, 0)),
             ((5, 2), state(5, 2)),

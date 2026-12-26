@@ -82,8 +82,7 @@ impl NativeReplica {
             // replace an expired replica. Never apply this exception to
             // direct suffixes, writer recovery or an actual ID mismatch.
             let expired = if let (Some(old), Some(new)) = (previous.receipt(), tip.receipt()) {
-                tip.manifest.peer_base.is_none()
-                    && new.revision > old.revision
+                new.revision > old.revision
                     && installed_generation(&self.directory, previous)
                         != installed_generation(&self.directory, tip)
                     && crate::native_archive::receipt_expired(&engine, old)?
@@ -98,8 +97,7 @@ impl NativeReplica {
         if let Some(previous) = previous
             && path == installed_generation(&self.directory, previous)
         {
-            // A peer suffix can extend a checkpoint installed from the archive.
-            // When that archive catches up within the same generation, the
+            // Within the same archive generation, the
             // replacement log must still open at the old signed boundary if a
             // crash leaves the old marker installed. Its checkpoint is immutable.
             ensure!(

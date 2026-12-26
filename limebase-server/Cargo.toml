@@ -15,9 +15,7 @@ default = ["s3", "replication-tls"]
 replication-tls = [
   "reqwest/rustls",
   "limebase/replication-tls",
-  "dep:rustls",
   "dep:rustls-native-certs",
-  "dep:rustls-platform-verifier",
 ]
 s3 = ["limebase/s3", "object_store/aws", "replication-tls"]
 
@@ -42,9 +40,6 @@ tokio = { workspace = true, features = [
   "signal",
 ] }
 
-[target.'cfg(target_os = "macos")'.dependencies]
-rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"], optional = true }
-rustls-platform-verifier = { version = "0.7", optional = true }
-
 [dev-dependencies]
+webpki-root-certs = "1"
 serde = { version = "1", features = ["derive"] }

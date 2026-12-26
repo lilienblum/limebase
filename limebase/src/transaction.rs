@@ -7,9 +7,7 @@ use crate::{Database, Error, Receipt, Result, Transaction};
 impl Database {
     #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
     fn has_cold_reader(&self) -> bool {
-        self.native_reader
-            .as_ref()
-            .is_some_and(|reader| reader.is_cold())
+        self.native_reader.is_some()
     }
 
     #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]

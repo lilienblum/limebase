@@ -4,7 +4,7 @@ import { describe, expect, onTestFinished, test } from "bun:test";
 import {
   appliedRevision,
   nodeAddresses,
-  primaryOf,
+  leaderOf,
 } from "../helpers/cluster-scenarios";
 import {
   authToken,
@@ -156,12 +156,12 @@ describe("Turso serverless SDK", () => {
     );
   });
 
-  test("writes through a follower reach the primary and its replica stays readable offline", async () => {
+  test("writes through a reader reach the leader and local reads continue offline", async () => {
     const { startNode } = await clusterWorkspace("serverless-peers");
     const [primary, follower] = nodeAddresses(2, "main");
     const writer = await startNode(primary);
     await startNode(follower, { writerUrl: primary });
-    await primaryOf([primary, follower]);
+    await leaderOf([primary, follower]);
     const db = client(follower);
     await db
       .transactionAsync(async (tx: Transaction) => {

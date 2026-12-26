@@ -14,6 +14,10 @@ type Member = Awaited<
   ReturnType<Awaited<ReturnType<typeof workspace>>["start"]>
 >;
 type Status = {
+  role: "voter" | "leader" | "read-replica";
+  id: number;
+  committed: number;
+  replica_lag_entries?: number;
   routing?: {
     election_waits: number;
     election_redirects: number;
@@ -62,7 +66,7 @@ export const release = resolve(
   Bun.env.LIMEBASE_BIN ?? "target/release/limebase",
 );
 
-// Use the same process lifetimes, auth and per-test disk management as the fixed-primary tests.
+// Each fixture has its own group identity, keys and journals.
 export async function raftFixture(
   voters: 1 | 3,
   options: {
@@ -126,18 +130,14 @@ export async function raftFixture(
           "--dir",
           join(root, String(id)),
           ...storage,
-          ...(voters === 1
-            ? ["--pitr"]
-            : [
-                "--cluster-id",
-                cluster,
-                "--node-id",
-                String(id),
-                ...(options.guarded
-                  ? ["--voter-guard", join(root, "guard-" + id)]
-                  : []),
-                ...peers.flatMap((p) => ["--voter", p]),
-              ]),
+          "--cluster-id",
+          cluster,
+          "--node-id",
+          String(id),
+          ...(options.guarded
+            ? ["--voter-guard", join(root, "guard-" + id)]
+            : []),
+          ...peers.flatMap((p) => ["--voter", p]),
           ...extra,
         ];
     nodes.set(
@@ -145,6 +145,31 @@ export async function raftFixture(
       await disk.start(flags, {
         listen: restoreDir ? "127.0.0.1:0" : addresses[id - 1],
       }),
+    );
+  }
+  async function reader(
+    id: number,
+    extra: string[] = [],
+    group = cluster,
+    dir = join(root, String(id)),
+  ) {
+    assert(id > voters && !nodes.has(id));
+    const readerEnv = { ...env };
+    delete readerEnv.LIMEBASE_RAFT_TOKEN;
+    nodes.set(
+      id,
+      await disk.start(
+        [
+          "--dir",
+          dir,
+          "--read-replica",
+          "--cluster-id",
+          group,
+          ...peers.flatMap((p) => ["--voter", p]),
+          ...extra,
+        ],
+        { env: readerEnv },
+      ),
     );
   }
   async function kill(id: number) {
@@ -330,6 +355,7 @@ export async function raftFixture(
     journal,
     journalPath,
     boot,
+    reader,
     start,
     kill,
     pause,

@@ -165,40 +165,7 @@ impl Database {
             .receipt())
     }
 
-    // On restart the stream may already be current, but the last full
-    // checkpoint may still be missing an application write. Use the same
-    // authenticated tip as the stream, including a concurrent winner.
-    pub(crate) async fn resume_scheduled_stream(
-        &self,
-        archive: &Database,
-    ) -> Result<(Option<Receipt>, bool)> {
-        let tip = self.backup_inner(archive, BackupKind::Stream).await?;
-        let confirmed = tip.receipt();
-        if tip.is_checkpoint() {
-            return Ok((confirmed, false));
-        }
-        let native = NativeArchive::new(archive, self.native_source_id()?);
-        let base = native.read(tip.manifest.checkpoint).await?;
-        ensure!(base.is_checkpoint(), "invalid scheduled backup base");
-        let covered = base.receipt().map_or(0, |r| r.revision);
-        let mut tail = confirmed.context("missing stream receipt")?;
-        while tail.revision > covered {
-            if tail.id.get_version() != Some(uuid::Version::Custom) {
-                return Ok((confirmed, true));
-            }
-            // Pruning may have followed a user commit before the crash.
-            // Look only at consecutive maintenance receipts above the base.
-            if tail.revision - 1 == covered {
-                break;
-            }
-            tail = self
-                .receipt_at(tail.revision - 1)
-                .await?
-                .context("missing scheduled backup receipt")?;
-        }
-        Ok((confirmed, false))
-    }
-
+    #[cfg(test)]
     // Check the signed base rather than process-local time or a cached head.
     // This skips idle writers and handles a restart with an outstanding tail.
     pub(crate) async fn scheduled_checkpoint(&self, archive: &Database) -> Result<Option<Receipt>> {

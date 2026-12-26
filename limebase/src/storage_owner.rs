@@ -1,6 +1,6 @@
 //! Direct databases and backup archives claim an immutable owner before their
 //! first mutation. A nil UUID identifies a direct database, a v4 UUID
-//! the backup archive of a fixed writer.
+//! the backup archive of a native writer.
 use bytes::Bytes;
 use hmac::{Hmac, KeyInit, Mac};
 use object_store::ObjectStoreExt;
@@ -211,7 +211,7 @@ impl Database {
     }
 
     #[cfg(all(test, feature = "cluster", not(target_arch = "wasm32")))]
-    pub(crate) async fn claim_fixed_archive(&self) -> Result<Uuid> {
+    pub(crate) async fn claim_native_archive(&self) -> Result<Uuid> {
         let id = self.claim_owner(Uuid::new_v4()).await?;
         if id.get_version_num() != 4 {
             return Err(Error::Invalid("expected a native archive".into()));
@@ -266,7 +266,7 @@ mod tests {
     async fn archive_rejects_direct_mutation_even_before_the_first_commit() -> anyhow::Result<()> {
         let store = Arc::new(InMemory::new());
         let open = || Database::new(store.clone(), "shop".into(), [37; 32]);
-        let id = open().claim_fixed_archive().await?;
+        let id = open().claim_native_archive().await?;
         assert!(
             open()
                 .execute("CREATE TABLE payments(id PRIMARY KEY)", ())
@@ -277,7 +277,7 @@ mod tests {
         assert!(open().cleanup_uploads(true).await.is_err());
         assert!(ReadReplica::open(open()).await.is_err());
         let mut config = LimebaseConfig::new().with_client_token("client");
-        config.set_databases([crate::http::DatabaseConfig::primary("reports", open())])?;
+        config.set_databases([crate::http::DatabaseConfig::new("reports", open())])?;
         assert!(Limebase::open(config).await.is_err());
         assert!(open().verify_archive_storage(Uuid::new_v4()).await.is_err());
         assert!(open().receipt_at(1).await.is_err());
@@ -299,14 +299,14 @@ mod tests {
             let direct = db();
             let backup = db();
             let (a, b) = if direct_winner_first {
-                tokio::join!(biased; direct.claim_direct_storage(), backup.claim_fixed_archive())
+                tokio::join!(biased; direct.claim_direct_storage(), backup.claim_native_archive())
             } else {
-                let (b, a) = tokio::join!(biased; backup.claim_fixed_archive(), direct.claim_direct_storage());
+                let (b, a) = tokio::join!(biased; backup.claim_native_archive(), direct.claim_direct_storage());
                 (a, b)
             };
             assert_ne!(a.is_ok(), b.is_ok());
             assert_eq!(db().claim_direct_storage().await.is_ok(), a.is_ok());
-            assert_eq!(db().claim_fixed_archive().await.ok(), b.ok());
+            assert_eq!(db().claim_native_archive().await.ok(), b.ok());
         }
         Ok(())
     }

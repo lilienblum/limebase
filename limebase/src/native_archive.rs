@@ -43,19 +43,14 @@ mod cleanup;
 mod cold;
 mod embedded;
 mod packing;
-pub(crate) use embedded::{install_staged, parent_directory};
+#[cfg(feature = "http")]
+pub(crate) use embedded::install_staged;
 pub(crate) use packing::MIN_IMAGE;
-pub(crate) mod peer;
-pub(crate) use cold::snapshot as cold_snapshot;
 pub(crate) use reader::cold_sql;
 
 #[derive(Debug, thiserror::Error)]
 #[error("different native receipt history")]
 pub(crate) struct NativeHistoryConflict;
-
-#[derive(Debug, thiserror::Error)]
-#[error("replica position predates retained receipts")]
-pub(crate) struct NativeHistoryExpired;
 
 // Absence inside the retained prefix is a conflict. Only the engine's
 // authenticated, contiguous prefix deletion can justify a fresh bootstrap.
@@ -113,21 +108,12 @@ impl From<MvccLogCursor> for Cursor {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-enum CheckpointSource {
-    Archive,
-    Peer,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Manifest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     point: Option<Point>,
     owner: Uuid,
-    // A peer sequence belongs to the requesting receiver. An archive sequence
-    // belongs to the shared immutable confirmation chain.
-    peer_base: Option<CheckpointSource>,
     sequence: u64,
     parent: Option<[u8; TAG_SIZE]>,
     checkpoint: u64,
@@ -154,7 +140,7 @@ impl NativeTip {
     }
 
     pub(crate) fn has_fallback(&self) -> bool {
-        self.manifest.checkpoint > 1 && self.manifest.peer_base.is_none()
+        self.manifest.checkpoint > 1
     }
     pub(crate) fn receipt(&self) -> Option<Receipt> {
         self.manifest.receipt
@@ -212,14 +198,6 @@ impl Manifest {
     fn image_size(&self) -> u64 {
         self.delta().map_or(self.size, |d| d.len)
     }
-    fn domain(&self) -> &'static [u8] {
-        if self.peer_base.is_some() {
-            peer::DOMAIN
-        } else {
-            MANIFEST_DOMAIN
-        }
-    }
-
     fn packed_checkpoint(&self) -> Option<packing::Format> {
         self.packed_v1.filter(|_| self.after.is_none())
     }
@@ -253,8 +231,7 @@ impl Manifest {
         );
         if let Some(p) = &self.point {
             ensure!(
-                self.peer_base.is_none()
-                    && p.index > 0
+                p.index > 0
                     && p.micros > 0
                     && self.after.is_none()
                     && self.packed_v1.is_none()
@@ -265,10 +242,7 @@ impl Manifest {
         if let Some(format) = self.packed_v1 {
             format.validate()?;
             ensure!(
-                self.peer_base != Some(CheckpointSource::Peer)
-                    && (self.after.is_some()
-                        || (self.peer_base.is_none()
-                            && self.size.is_multiple_of(format.page_size() as u64))),
+                self.after.is_some() || self.size.is_multiple_of(format.page_size() as u64),
                 "invalid packed checkpoint"
             );
         }
@@ -306,7 +280,7 @@ impl Manifest {
         let old = &previous.manifest;
         ensure!(
             old.point.is_some() == self.point.is_some(),
-            "cannot mix voter and fixed-primary histories"
+            "cannot mix voter and embedded histories"
         );
         if let Some(p) = &self.point {
             ensure!(
@@ -445,12 +419,7 @@ impl NativeArchive {
     }
 
     fn decode_tip(&self, sequence: u64, bytes: &[u8]) -> Result<NativeTip> {
-        let tip = self.decode_position(sequence, bytes)?;
-        ensure!(
-            tip.manifest.peer_base.is_none(),
-            "expected archive confirmation"
-        );
-        Ok(tip)
+        self.decode_position(sequence, bytes)
     }
 
     fn decode_position(&self, sequence: u64, bytes: &[u8]) -> Result<NativeTip> {
@@ -460,7 +429,7 @@ impl NativeArchive {
         );
         let (tag, body) = bytes.split_at(TAG_SIZE);
         let manifest = incremental::deserialize(body)?;
-        let domain = manifest.domain();
+        let domain = MANIFEST_DOMAIN;
         signature_mac(&self.db, domain, body)
             .verify_slice(tag)
             .with_context(|| format!("invalid native manifest signature at {sequence}"))?;
@@ -558,7 +527,7 @@ impl NativeArchive {
         } else {
             self.db.verify_archive_storage(self.owner).await?;
         }
-        let (tip, signed, source) = self.prepare_capture(previous, capture, None, point).await?;
+        let (tip, signed, source) = self.prepare_capture(previous, capture, point).await?;
         let manifest = &tip.manifest;
         let sequence = manifest.sequence;
         let mut wire =
@@ -615,7 +584,7 @@ impl NativeArchive {
         &self,
         previous: Option<&NativeTip>,
         capture: Capture,
-        peer_base: Option<CheckpointSource>,
+
         point: Option<Point>,
     ) -> Result<(NativeTip, Bytes, Payload)> {
         let sequence = if let Some(old) = previous {
@@ -626,8 +595,7 @@ impl NativeArchive {
         } else {
             1
         };
-        let packed = if peer_base.is_none() && capture.after.is_none() && !capture.roots.is_empty()
-        {
+        let packed = if capture.after.is_none() && !capture.roots.is_empty() {
             packing::upload(self, sequence, &capture.payload, capture.roots).await?
         } else {
             None
@@ -658,7 +626,7 @@ impl NativeArchive {
         let manifest = Manifest {
             point,
             owner: self.owner,
-            peer_base,
+
             sequence,
             parent: previous.map(|tip| tip.tag),
             checkpoint,
@@ -675,7 +643,7 @@ impl NativeArchive {
             manifest.follows(old)?;
         }
         let body = incremental::serialize(&manifest)?;
-        let domain = manifest.domain();
+        let domain = MANIFEST_DOMAIN;
         let tag = signature(&self.db, domain, &body);
         ensure!(
             TAG_SIZE + body.len() <= MAX_MANIFEST,

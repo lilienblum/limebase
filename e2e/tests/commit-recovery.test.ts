@@ -2,57 +2,31 @@ import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { describe, test } from "bun:test";
 import { waitForArchive, withArchive } from "../helpers/archive-fixture";
-import { appliedRevision, execute } from "../helpers/cluster-scenarios";
 import {
-  authToken,
+  appliedRevision,
+  execute,
+  nodeAddresses,
+} from "../helpers/cluster-scenarios";
+import {
   buildTestServer,
   eventually,
-  fixedFixture,
+  clusterWorkspace,
+  recoverWriter,
 } from "../helpers/fixtures";
-
-// The primary supplies the same authenticated checkpoint or suffix to a peer.
-async function checkReceipt(writer: string, revision: number, id: string) {
-  const subscribe = (cursor: Buffer) =>
-    fetch(writer + "/cluster/v1/stream", {
-      method: "POST",
-      headers: { authorization: "Bearer " + authToken },
-      body: new Uint8Array(cursor),
-      signal: AbortSignal.timeout(10_000),
-    });
-  let cursor: Buffer = Buffer.alloc(0);
-  let prior = -1;
-  for (;;) {
-    const response = await subscribe(cursor);
-    assert.equal(response.status, 200);
-    const body = Buffer.from(await response.arrayBuffer());
-    const length = body.readUInt16BE();
-    assert(length > 40 && body.length >= 2 + length);
-    cursor = body.subarray(2, 2 + length);
-    const { receipt } = JSON.parse(cursor.subarray(40).toString());
-    const current = receipt?.revision ?? 0;
-    assert(current > prior && current <= revision);
-    if (current === revision) {
-      assert.equal(receipt.id, id);
-      break;
-    }
-    prior = current;
-  }
-  const invalid = Buffer.from(cursor);
-  invalid[8] = invalid[8]! ^ 1;
-  const refused = await subscribe(invalid);
-  assert(refused.status >= 400);
-  await refused.body?.cancel();
-}
 
 describe("Native commit recovery", () => {
   buildTestServer();
 
   test(
-    "an acknowledged transaction survives SIGKILL and retains its receipt through replica and archive recovery",
+    "an acknowledged transaction survives SIGKILL and retains its revision through replica and archive recovery",
     () =>
       withArchive(async (env, archive) => {
-        const pair = await fixedFixture(env);
-        const { writerUrl, replicaUrl } = pair;
+        const room = await clusterWorkspace("receipt", ["main"], env);
+        const [writerUrl, replicaUrl, restored] = nodeAddresses(3, "main");
+        const pair = {
+          startWriter: () => room.startNode(writerUrl),
+          startReplica: () => room.startNode(replicaUrl, { writerUrl }),
+        };
         let writer = await pair.startWriter();
         let replica = await pair.startReplica();
         await eventually(() => execute(writerUrl, "SELECT 1"));
@@ -124,7 +98,7 @@ describe("Native commit recovery", () => {
         const verifyWriter = async () => {
           await eventually(() => execute(writerUrl, "SELECT 1"));
           await ledger(writerUrl);
-          await checkReceipt(writerUrl, revision, id);
+          assert.equal(await appliedRevision(writerUrl), revision);
         };
 
         // Neither off-machine copy contains the transaction at this restart.
@@ -138,20 +112,18 @@ describe("Native commit recovery", () => {
         await ledger(replicaUrl, true);
         await replica.stop("SIGKILL");
 
-        // The archive still ends at the seed. The manual restore needs the replica suffix.
         archive.access.available = true;
-        const fromReplica = pair.writerDisk + "-from-replica";
-        await pair.recover(fromReplica);
-        writer = await pair.startWriter(fromReplica);
+        writer = await pair.startWriter();
         await verifyWriter();
         await waitForArchive(writerUrl, revision);
         await writer.stop("SIGKILL");
-
-        const fromArchive = pair.writerDisk + "-from-archive";
-        await pair.recoverArchive(fromArchive);
-        writer = await pair.startWriter(fromArchive);
-        await verifyWriter();
-        await writer.stop("SIGKILL");
+        const directory = room.nodeDir(restored);
+        await recoverWriter(directory, ["--storage-prefix", room.prefix], env);
+        const recovered = await room.start(["--dir", directory], {
+          listen: new URL(restored).host,
+        });
+        await ledger(restored);
+        await recovered.stop("SIGKILL");
       }),
     120_000,
   );
