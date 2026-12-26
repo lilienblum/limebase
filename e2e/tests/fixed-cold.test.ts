@@ -16,6 +16,7 @@ import {
 } from "../helpers/fixtures";
 import { fixedFixture } from "../helpers/fixed-fixture";
 import { waitForArchive, withArchive } from "../helpers/archive-fixture";
+import { bucketResponse } from "../helpers/storage-gateway";
 import { streamRelay } from "../helpers/stream-relay";
 
 describe("Cold replica reads", () => {
@@ -152,11 +153,7 @@ describe("Cold replica reads", () => {
           redirect: "error",
           decompress: false,
         });
-        if (!reply.body || req.method === "HEAD") return reply;
-        return new Response(await reply.arrayBuffer(), {
-          status: reply.status,
-          headers: reply.headers,
-        });
+        return bucketResponse(req, reply);
       },
     });
     return {
