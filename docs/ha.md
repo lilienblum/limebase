@@ -1,6 +1,6 @@
 # Raft and point-in-time recovery
 
-Limebase v1 requires new directories and an empty archive prefix.
+Limebase v1 requires new directories and an empty v1 archive location.
 All members must run the same build. The default fixed-primary service and the
 Raft service have separate disk formats. This build uses voter format v2.
 It rejects pre-v2 voter identities on disk and on peer connections. There is
@@ -51,8 +51,11 @@ bearer credentials and application requests. Protect the peer endpoint from
 public traffic. Voters send protobuf over pooled HTTP/2 connections. A proxy
 must support HTTP/2 to the backend and large request bodies.
 
-Replace `--archive-dir ./shared-archive` with `--bucket --storage-prefix <fresh-prefix>`
+Replace `--archive-dir ./shared-archive` with `--bucket --storage-prefix <parent>`
 on **every** host and configure the same [object store](../README.md#quickstart).
+S3 backups use `<parent>/limebase/v1/`. Omit `--storage-prefix` for
+`limebase/v1/` at the bucket root. An existing v0 bucket is fine if the v1
+subtree is unused. Filesystem archives keep their original layout.
 Three different host-local archive directories cannot serve as one archive.
 All voters need access to the same namespace with consistent reads and listing.
 Only the elected leader runs the exporter. Omitting both archive options

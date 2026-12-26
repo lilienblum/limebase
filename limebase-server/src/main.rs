@@ -11,7 +11,7 @@ use base64::prelude::{BASE64_STANDARD, Engine as _};
 use clap::{Parser, Subcommand};
 use limebase::{
     ClusterConfig, Database, DatabaseConfig, Limebase, LimebaseConfig,
-    cluster::{Cluster, DatabaseName, PeerTransport},
+    cluster::{Cluster, DatabaseName, PeerTransport, s3_archive_prefix},
     sql::QueryLimits,
 };
 use object_store::{local::LocalFileSystem, path::Path};
@@ -84,7 +84,7 @@ enum Command {
         /// Use an existing filesystem archive. The default source is LIMEBASE_STORAGE_BUCKET.
         #[arg(long, conflicts_with = "offline")]
         archive_dir: Option<PathBuf>,
-        /// Prefix for archive objects in the bucket or filesystem archive (default: archive root).
+        /// Original storage prefix. S3 adds limebase/v1/ beneath it automatically.
         #[arg(long, value_name = "PREFIX")]
         storage_prefix: Option<String>,
         #[command(flatten)]
@@ -212,7 +212,7 @@ struct Storage {
     #[cfg(feature = "s3")]
     #[arg(long)]
     bucket: bool,
-    /// Prefix for archive objects in the bucket or filesystem archive (default: archive root).
+    /// Parent prefix for archive objects. S3 adds limebase/v1/ beneath it automatically.
     #[arg(long, value_name = "PREFIX")]
     storage_prefix: Option<String>,
 }
@@ -296,7 +296,6 @@ async fn main() -> Result<()> {
             let database = store.into_name();
             let name = Some(&database);
             let namespace = Path::parse(storage_prefix.as_deref().unwrap_or_default())?;
-            let prefix = database.storage_prefix(&namespace);
             let key = encryption_key()?;
             let position = if offline {
                 let source = from_replica_dir
@@ -305,20 +304,27 @@ async fn main() -> Result<()> {
                 let recorded =
                     Cluster::retained_archive_path(key, name, &database.replica_directory(source))?
                         .context("replica disk has no recorded archive")?;
+                // Offline recovery has no backend. Check the supplied parent
+                // against the authenticated path for either backend.
                 ensure!(
-                    storage_prefix.is_none() || recorded == prefix,
+                    storage_prefix.is_none()
+                        || recorded == database.storage_prefix(&namespace)
+                        || recorded == database.storage_prefix(&s3_archive_prefix(&namespace)),
                     "replica is bound to a different archive prefix"
                 );
                 Cluster::recover_from_replica_offline(key, recorded, name, source, &dir).await?
             } else {
-                let backend = match archive_dir {
-                    Some(path) => Backend::Local(Arc::new(LocalFileSystem::new_with_prefix(path)?)),
+                let (backend, root) = match archive_dir {
+                    Some(path) => (
+                        Backend::Local(Arc::new(LocalFileSystem::new_with_prefix(path)?)),
+                        namespace,
+                    ),
                     #[cfg(feature = "s3")]
-                    None => bucket::from_env()?,
+                    None => (bucket::from_env()?, s3_archive_prefix(&namespace)),
                     #[cfg(not(feature = "s3"))]
                     None => anyhow::bail!("recovery needs --archive-dir or --offline"),
                 };
-                let archive = Connection { backend, key }.open(prefix);
+                let archive = Connection { backend, key }.open(database.storage_prefix(&root));
                 if at.is_some()
                     || (from_replica_dir.is_none() && archive.is_voter_archive().await?)
                 {
@@ -615,9 +621,12 @@ fn cli_peer_transport(http1: bool) -> Result<PeerTransport> {
 
 impl Storage {
     fn prefix(&self) -> Result<Path> {
-        Ok(Path::parse(
-            self.storage_prefix.as_deref().unwrap_or_default(),
-        )?)
+        let root = Path::parse(self.storage_prefix.as_deref().unwrap_or_default())?;
+        #[cfg(feature = "s3")]
+        if self.bucket {
+            return Ok(s3_archive_prefix(&root));
+        }
+        Ok(root)
     }
 
     fn connect(&self, directory: Option<&std::path::Path>) -> Result<Connection> {
@@ -680,6 +689,37 @@ impl Connection {
 #[cfg(test)]
 mod cli_tests {
     use super::*;
+
+    #[cfg(feature = "s3")]
+    #[test]
+    fn version_only_bucket_archives_below_the_configured_parent() {
+        let storage = |bucket, prefix: Option<&str>| Storage {
+            bucket,
+            storage_prefix: prefix.map(str::to_owned),
+        };
+        for (prefix, root) in [
+            (None, "limebase/v1"),
+            (Some("apps/east/"), "apps/east/limebase/v1"),
+        ] {
+            let parent = storage(true, prefix).prefix().unwrap();
+            assert_eq!(parent.as_ref(), root);
+            assert_eq!(
+                DatabaseName::default().storage_prefix(&parent).as_ref(),
+                format!("{root}/sql/main")
+            );
+            assert_eq!(
+                DatabaseName::kv("jobs")
+                    .unwrap()
+                    .storage_prefix(&parent)
+                    .as_ref(),
+                format!("{root}/kv/jobs")
+            );
+            assert_eq!(
+                storage(false, prefix).prefix().unwrap().as_ref(),
+                prefix.unwrap_or("").trim_end_matches('/')
+            );
+        }
+    }
 
     #[test]
     fn scheduled_backup_flags_require_a_positive_interval_and_writer() {

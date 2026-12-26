@@ -463,9 +463,14 @@ describe("Writer recovery", () => {
           (await pair.recover(standaloneDisk).nothrow()).exitCode,
           0,
         );
-        await Bun.$`${binary} recover --offline --database main --from-replica-dir ${pair.replicaDisk} --dir ${standaloneDisk}`
-          .env({ LIMEBASE_ENCRYPTION_KEY: encryptionKey })
-          .quiet();
+        const offline = (prefix: string) =>
+          Bun.$`${binary} recover --offline --database main --storage-prefix ${prefix} --from-replica-dir ${pair.replicaDisk} --dir ${standaloneDisk}`
+            .env({ LIMEBASE_ENCRYPTION_KEY: encryptionKey })
+            .quiet();
+        const wrong = await offline("another-shop").nothrow();
+        assert.notEqual(wrong.exitCode, 0);
+        assert.match(wrong.stderr.toString(), /different archive prefix/);
+        await offline("shop");
         const standalone = await pair.startStandalone(standaloneDisk);
         await eventually(async () =>
           assert.deepEqual(

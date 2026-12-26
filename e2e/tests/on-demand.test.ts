@@ -183,7 +183,7 @@ describe("On-demand named databases", () => {
           "CREATE TABLE notes AS SELECT 'archived' AS body",
         );
         await waitForArchive(primary + path, Number(first.revision));
-        access.blockedPrefix = room.prefix + "/sql/" + name + "/";
+        access.blockedPrefix = room.prefix + "/limebase/v1/sql/" + name + "/";
         const last = await execute(
           primary + path,
           "INSERT INTO notes VALUES ('local')",

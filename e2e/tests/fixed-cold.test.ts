@@ -61,7 +61,7 @@ describe("Cold replica reads", () => {
           ];
           const denied = archive.access.deniedPrefixRequests;
           archive.access.blockedPrefix =
-            prefix + "/sql/main/archive/v1/through/";
+            prefix + "/limebase/v1/sql/main/archive/v1/through/";
           assert.notEqual((await cli(...args).nothrow()).exitCode, 0);
           assert(archive.access.deniedPrefixRequests > denied);
           archive.access.blockedPrefix = "";

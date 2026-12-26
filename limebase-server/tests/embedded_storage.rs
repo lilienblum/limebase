@@ -6,7 +6,7 @@ use std::{sync::Arc, time::Duration};
 use anyhow::{Result, ensure};
 use limebase::{
     ClusterConfig, Database, DatabaseConfig, Limebase, LimebaseConfig,
-    cluster::PeerTransport,
+    cluster::{DatabaseName, PeerTransport, s3_archive_prefix},
     object_store::{StaticCredentialProvider, aws::AwsCredential, client::HttpClient, path::Path},
 };
 use reqwest::Url;
@@ -27,6 +27,7 @@ struct Settings {
     secret_key: String,
     token: Option<String>,
     prefix: String,
+    key: [u8; 32],
 }
 
 #[tokio::test]
@@ -51,14 +52,9 @@ async fn embedded_configuration() -> Result<()> {
         .with_virtual_hosted_style_request(settings.virtual_hosted_style_request)
         .build()?,
     );
-    let open = |name: &str| {
-        Database::new(
-            store.clone(),
-            Path::from(settings.prefix.as_str()).join(name),
-            [37; 32],
-        )
-    };
-    let db = open("direct");
+    let prefix = Path::parse(&settings.prefix)?;
+    let open_direct = || Database::new(store.clone(), prefix.clone().join("direct"), settings.key);
+    let db = open_direct();
     let tx = db.begin().await?;
     tx.execute("CREATE TEMP TABLE scratch AS SELECT 42 AS answer", ())
         .await?;
@@ -66,7 +62,7 @@ async fn embedded_configuration() -> Result<()> {
         .await?;
     let receipt = tx.commit().await?;
     assert_eq!(
-        open("direct").receipt_at(receipt.revision).await?,
+        open_direct().receipt_at(receipt.revision).await?,
         Some(receipt)
     );
 
@@ -76,6 +72,8 @@ async fn embedded_configuration() -> Result<()> {
         Ok(format!("http://{}/db/", listener.local_addr()?).parse()?)
     };
     let (a, b) = (url(&first)?, url(&second)?);
+    let name: DatabaseName = "cluster".parse()?;
+    let archive = name.storage_prefix(&s3_archive_prefix(&prefix));
     let dir = tempfile::tempdir()?;
     for (listener, address) in [(first, &a), (second, &b)] {
         let config = ClusterConfig::new(
@@ -86,10 +84,11 @@ async fn embedded_configuration() -> Result<()> {
         let mut config = LimebaseConfig::new()
             .with_client_token("embedded-client")
             .with_cluster(config);
+        let db = Database::new(store.clone(), archive.clone(), settings.key);
         config.set_databases([if address == &b {
-            DatabaseConfig::replica("cluster", open("cluster"), a.clone())
+            DatabaseConfig::replica("cluster", db, a.clone())
         } else {
-            DatabaseConfig::primary("cluster", open("cluster"))
+            DatabaseConfig::primary("cluster", db)
         }])?;
         let service = Limebase::open(config).await?;
         let routes = axum::Router::new().nest("/db", service.router());

@@ -5,6 +5,14 @@ use anyhow::{Result, ensure};
 use object_store::path::Path;
 use reqwest::Url;
 
+/// Root of the server's v1 S3 archives under a caller-supplied storage prefix.
+/// Pass this root to the voter or on-demand catalog. For an individual store,
+/// pass it to [DatabaseName::storage_prefix] before opening the archive.
+/// Filesystem archives use their configured prefix directly.
+pub fn s3_archive_prefix(parent: &Path) -> Path {
+    parent.clone().join("limebase").join("v1")
+}
+
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) enum Primitive {
     Sql,
