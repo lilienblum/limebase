@@ -15,27 +15,43 @@ const DOMAIN: &[u8] = b"limebase/archive/v1/interval-bundle";
 #[cfg(feature = "ha")]
 #[derive(Default)]
 pub(crate) struct RecentPoints {
-    entries: std::sync::Mutex<std::collections::VecDeque<(Uuid, u64, Bytes)>>,
+    inner: std::sync::Mutex<Staged>,
+}
+
+#[cfg(feature = "ha")]
+#[derive(Default)]
+struct Staged {
+    entries: std::collections::VecDeque<(Uuid, u64, Bytes)>,
+    bytes: usize,
 }
 
 #[cfg(feature = "ha")]
 impl RecentPoints {
+    const BUDGET: usize = 4 * 1024 * 1024;
+    // Leave room for a whole run and its successor. An oversized point
+    // should not displace an entire small run immediately before sealing it.
+    const MAX_POINT: usize = Self::BUDGET / (WIDTH as usize + 1);
+
     pub(super) fn remember(&self, owner: Uuid, seq: u64, wire: Bytes) {
-        if wire.len() > 4096 {
+        if wire.len() > Self::MAX_POINT {
             return;
         }
-        let mut entries = self.entries.lock().unwrap();
-        if entries.len() >= 1024 {
-            entries.pop_front();
+        let mut staged = self.inner.lock().unwrap();
+        while staged.entries.len() >= 1024 || staged.bytes + wire.len() > Self::BUDGET {
+            let (_, _, evicted) = staged.entries.pop_front().expect("point fits by itself");
+            staged.bytes -= evicted.len();
         }
-        entries.push_back((owner, seq, wire));
+        staged.bytes += wire.len();
+        staged.entries.push_back((owner, seq, wire));
     }
 
     fn take(&self, owner: Uuid, first: u64, last: u64) -> std::collections::BTreeMap<u64, Bytes> {
-        let mut entries = self.entries.lock().unwrap();
+        let mut staged = self.inner.lock().unwrap();
+        let Staged { entries, bytes } = &mut *staged;
         let mut run = std::collections::BTreeMap::new();
         entries.retain(|(id, seq, wire)| {
             if *id == owner && (first..=last).contains(seq) {
+                *bytes -= wire.len();
                 run.insert(*seq, wire.clone());
                 return false;
             }
@@ -369,7 +385,7 @@ fn staged_confirmations_are_bounded_and_scoped_to_an_owner_and_run() {
         recent.remember(a, seq, Bytes::from_static(b"first"));
     }
     recent.remember(b, 2, Bytes::from_static(b"second"));
-    recent.remember(b, 3, Bytes::from(vec![0; 4097]));
+    recent.remember(b, 3, Bytes::from(vec![0; RecentPoints::MAX_POINT + 1]));
     let run = recent.take(a, 1, 64);
     assert_eq!(run.len(), 63);
     assert!(!run.contains_key(&1));
@@ -379,4 +395,25 @@ fn staged_confirmations_are_bounded_and_scoped_to_an_owner_and_run() {
     let run = recent.take(b, 1, 64);
     assert_eq!(run.len(), 1);
     assert_eq!(run[&2], "second");
+}
+
+#[cfg(all(test, feature = "ha"))]
+#[test]
+fn staged_confirmations_use_a_shared_byte_budget() {
+    let recent = RecentPoints::default();
+    let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+    let large = Bytes::from(vec![1; RecentPoints::MAX_POINT]);
+    // The next 65 records fit together, including the successor that
+    // authorizes the compaction. Evict only the older entry.
+    recent.remember(b, 1, Bytes::from(vec![2; 8192]));
+    for seq in 1..=WIDTH + 1 {
+        recent.remember(a, seq, large.clone());
+    }
+    assert!(recent.take(b, 1, 1).is_empty());
+    assert_eq!(recent.take(a, 1, WIDTH).len(), WIDTH as usize);
+    assert_eq!(recent.inner.lock().unwrap().bytes, large.len());
+    // An ambiguous retry can stage the same sequence more than once.
+    recent.remember(a, WIDTH + 1, large.clone());
+    assert_eq!(recent.take(a, WIDTH + 1, WIDTH + 1).len(), 1);
+    assert_eq!(recent.inner.lock().unwrap().bytes, 0);
 }
