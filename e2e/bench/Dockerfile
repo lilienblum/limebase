@@ -1,5 +1,5 @@
 # The publisher supplies only prebuilt files. Never run code from the PR here.
-FROM rustfs/rustfs:1.0.7@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c AS storage
+FROM rustfs/rustfs:1.1.0@sha256:2b7ab5b97481d4670de29826b09999ec809ad94e1825cec39642023477742620 AS storage
 FROM ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd
 COPY --from=storage /lib/ld-musl-x86_64.so.1 /lib/
 COPY --from=storage /bin/busybox /usr/bin/
