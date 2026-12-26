@@ -710,3 +710,58 @@ async fn joining_replicas_share_a_checkpoint_while_the_primary_keeps_writing() -
     assert_eq!(receiver.tip().unwrap().receipt(), Some(latest));
     Ok(())
 }
+
+#[tokio::test]
+async fn packed_archive_accepts_peer_suffix_and_checks_local_pages_on_promotion() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let primary = Database::open(root.path().join("primary"), KEY).await?;
+    let objects = Database::new(Arc::new(InMemory::new()), "tenant".into(), KEY);
+    let archive = NativeArchive::new(&objects, primary.native_source_id()?);
+    primary
+        .execute("CREATE TABLE jobs(id INTEGER PRIMARY KEY, data BLOB)", ())
+        .await?;
+    primary
+        .execute("INSERT INTO jobs VALUES(1,randomblob(524288))", ())
+        .await?;
+    // A direct seed is always an ordinary Turso file.
+    let bytes = peer_bytes(&primary, &archive, &[]).await?;
+    let len = u16::from_be_bytes(bytes[..2].try_into()?) as usize;
+    let seed = crate::native_archive::peer::decode_cursor(&archive, &bytes[2..2 + len])?;
+    assert!(seed.manifest.packed_v1.is_none());
+    primary.execute("DELETE FROM jobs", ()).await?;
+    primary.backup(&objects).await?;
+    let tip = archive.tip().await?.unwrap();
+    assert!(tip.manifest.packed_v1.is_some());
+    let disk = root.path().join("replica");
+    let receiver = NativeReplica::open(&disk, &archive).await?;
+    receiver.advance(&archive, &tip).await?;
+    let commit = primary
+        .execute("INSERT INTO jobs VALUES(2, x'ff')", ())
+        .await?;
+    let delta = peer_bytes(&primary, &archive, &receiver.peer_cursor(&archive)?).await?;
+    assert_eq!(
+        receiver
+            .apply_peer(&archive, futures_util::io::Cursor::new(delta))
+            .await?,
+        Some(commit)
+    );
+    let next = receiver.tip().unwrap();
+    assert!(next.manifest.after.is_some());
+    assert_eq!(next.manifest.packed_v1, tip.manifest.packed_v1);
+    let promoted = receiver
+        .restore(&archive, &root.path().join("promoted"))
+        .await?;
+    assert_eq!(promoted.committed_head().await?, Some(commit));
+    // A valid encrypted page in the wrong slot must fail the image MAC.
+    let path = installed_generation(&disk, &next).join(DATABASE_FILE);
+    let original = fs::read(&path)?;
+    let size = next.manifest.packed_v1.unwrap().page_size();
+    let mut swapped = original.clone();
+    swapped.copy_within(size..2 * size, 2 * size);
+    assert_ne!(original, swapped);
+    fs::write(&path, swapped)?;
+    let destination = root.path().join("corrupted");
+    assert!(receiver.restore(&archive, &destination).await.is_err());
+    assert!(!destination.exists());
+    Ok(())
+}

@@ -267,8 +267,7 @@ impl Limebase {
             if let Some(mut cluster) = config.cluster.clone() {
                 if cluster.transport.is_none() {
                     if current.default_transport.is_none() {
-                        current.default_transport =
-                            Some(PeerTransport::from_builder(PeerTransport::direct_builder)?);
+                        current.default_transport = Some(PeerTransport::direct_http2()?);
                     }
                     cluster.transport.clone_from(&current.default_transport);
                 }

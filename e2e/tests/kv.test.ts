@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { createClient } from "@libsql/client";
 import { join } from "node:path";
-import { stat } from "node:fs/promises";
+import { readdir, stat } from "node:fs/promises";
 import { createStorage } from "unstorage";
 import httpDriver from "unstorage/drivers/http";
 import { withArchive } from "../helpers/archive-fixture";
@@ -316,7 +316,7 @@ test("a prefixed archive backs up an intact standalone KV disk", async () => {
             "kv",
             "sessions",
             "archive",
-            "native-v1",
+            "v1",
             "through",
           ),
         )
@@ -344,11 +344,60 @@ test("a prefixed archive backs up an intact standalone KV disk", async () => {
   expect(await storage(url()).getItem("session")).toBe("before backup");
 }, 90_000);
 
+test("KV pruning retains two full images and maintenance leaves the store idle", async () => {
+  const { start, root } = await workspace("kv-prune", null);
+  const bucket = join(root, "archive");
+  const archive = ["--archive-dir", bucket];
+  const server = await start([
+    "--dir",
+    join(root, "primary"),
+    ...archive,
+    "--full-backup-interval",
+    "1",
+    "--prune-backups",
+  ]);
+  const kv = storage(server.origin + "/kv/jobs");
+  for (const value of ["one", "two", "three", "four"]) {
+    await kv.setItem("job", value);
+    const result =
+      await Bun.$`${binary} backup --kv jobs --url ${server.origin}`
+        .env({ LIMEBASE_AUTH_TOKEN: authToken })
+        .quiet()
+        .json();
+    expect(result.archived_revision).toBeGreaterThanOrEqual(
+      result.target_revision,
+    );
+  }
+  const prefix = join(bucket, "kv", "jobs", "archive", "v1");
+  const generations = async () => {
+    const parts = await readdir(join(prefix, "data"));
+    return [...new Set(parts.map((name) => name.split("-")[0]))].sort();
+  };
+  await eventually(async () => {
+    const images = await generations();
+    const markers = (await readdir(join(prefix, "through"))).sort();
+    expect(images).toHaveLength(2);
+    // The extra confirmation signs the predecessor of the older checkpoint.
+    expect(markers).toHaveLength(3);
+    expect(markers.slice(1)).toEqual(images);
+  });
+  const retained = await generations();
+  await Bun.sleep(2200);
+  expect(await generations()).toEqual(retained);
+  await server.stop("SIGKILL");
+  const replacement = join(root, "replacement");
+  await recover(replacement, "jobs", archive);
+  const restored = await start(["--dir", replacement, ...archive]);
+  expect(await storage(restored.origin + "/kv/jobs").getItem("job")).toBe(
+    "four",
+  );
+}, 60_000);
+
 test("RustFS restores the confirmed prefix with absolute expiry across a bucket outage", async () => {
   await withArchive(async (env, bucket) => {
     const { start, root } = await workspace("kv-rustfs", null, env);
     const dir = join(root, "primary");
-    const flags = ["--dir", dir, "--bucket"];
+    const flags = ["--dir", dir, "--bucket", "--full-backup-interval", "1"];
     let server = await start(flags);
     const url = () => server.origin + "/kv/tenant";
     const kv = () => storage(url());

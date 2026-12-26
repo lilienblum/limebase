@@ -114,26 +114,33 @@ async fn count(path: &Path) -> Result<i64> {
 }
 
 #[derive(Debug)]
-struct GatedPartReads {
+struct GatedStore {
     store: Arc<dyn ObjectStore>,
-    first: Key,
-    second: Key,
-    second_started: Notify,
+    gate: Gate,
+    started: Notify,
 }
 
-impl fmt::Display for GatedPartReads {
+#[derive(Debug)]
+enum Gate {
+    ReadAfter { first: Key, second: Key },
+    PausePut(Key),
+}
+
+impl fmt::Display for GatedStore {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("GatedPartReads")
+        f.write_str("GatedStore")
     }
 }
 
 #[async_trait::async_trait]
-impl ObjectStore for GatedPartReads {
+impl ObjectStore for GatedStore {
     async fn get_opts(&self, key: &Key, options: GetOptions) -> object_store::Result<GetResult> {
-        if key == &self.first {
-            self.second_started.notified().await;
-        } else if key == &self.second {
-            self.second_started.notify_one();
+        if let Gate::ReadAfter { first, second } = &self.gate {
+            if key == first {
+                self.started.notified().await;
+            } else if key == second {
+                self.started.notify_one();
+            }
         }
         self.store.get_opts(key, options).await
     }
@@ -144,6 +151,10 @@ impl ObjectStore for GatedPartReads {
         payload: PutPayload,
         options: PutOptions,
     ) -> object_store::Result<PutResult> {
+        if matches!(&self.gate,Gate::PausePut(paused) if key==paused) {
+            self.started.notify_one();
+            return std::future::pending().await;
+        }
         self.store.put_opts(key, payload, options).await
     }
 
@@ -367,11 +378,10 @@ async fn oversized_transaction_rotates_and_partial_checkpoint_upload_can_resume(
 
     // The first part cannot be read until the second GET starts.
     let reader = Database::new(
-        Arc::new(GatedPartReads {
+        Arc::new(GatedStore {
             store: db.store.clone(),
-            first: key,
-            second,
-            second_started: Notify::new(),
+            gate: Gate::ReadAfter { first: key, second },
+            started: Notify::new(),
         }),
         db.prefix.clone(),
         KEY,
@@ -554,7 +564,7 @@ async fn inline_tail_confirms_one_object_and_large_tail_requires_verified_extern
     objects.store.put(&slot, bytes.into()).await?;
     receiver.advance(&archive, &small).await?;
     assert_eq!(
-        std::fs::metadata(directory.join("current"))?.len(),
+        std::fs::metadata(directory.join("current-v1"))?.len(),
         8 + header.metadata.len() as u64
     );
 
@@ -710,5 +720,438 @@ async fn hosted_archive_queries_bound_cold_and_installed_rows() -> Result<()> {
     assert_eq!(restored.backup(&archive).await?, Some(new_head));
     primary.execute("INSERT INTO ledger VALUES(2)", ()).await?;
     assert!(primary.backup(&archive).await.is_err());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn packed_checkpoint_replays_schema_and_rows_and_restores_offline() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let source = Database::open(root.path().join("source"), KEY).await?;
+    let db = Database::new(Arc::new(InMemory::new()), "jobs".into(), KEY);
+    let first = source
+        .execute(
+            "CREATE TABLE jobs(id INTEGER PRIMARY KEY, code INTEGER UNIQUE, body BLOB)",
+            (),
+        )
+        .await?;
+    source
+        .execute(
+            "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<1024)
+        INSERT INTO jobs SELECT i, i+1000, randomblob(940) FROM n",
+            (),
+        )
+        .await?;
+    // Force actual materialization before scattering holes across leaf pages.
+    let dense = Database::new(Arc::new(InMemory::new()), "dense".into(), KEY);
+    source.backup(&dense).await?;
+    let owner = source.native_source_id()?;
+    assert!(
+        NativeArchive::new(&dense, owner)
+            .tip()
+            .await?
+            .unwrap()
+            .manifest
+            .packed_v1
+            .is_none()
+    );
+    let deleted = source
+        .execute("DELETE FROM jobs WHERE id % 3=0", ())
+        .await?;
+    source.backup(&db).await?;
+    let archive = NativeArchive::new(&db, owner);
+    let base = archive.tip().await?.unwrap();
+    let m = &base.manifest;
+    assert!(m.packed_v1.is_some());
+    let part = archive.part(m.sequence, &m.part_id(), 0);
+    let bytes = db.store.head(&part).await?.size;
+    eprintln!("fragmented checkpoint {} -> {bytes} bytes", m.size);
+    assert!(bytes < m.size * 4 / 5);
+    assert_eq!(db.cleanup_archive(false).await?.published, 1);
+    let replica = db.open_archive_replica(root.path().join("replica")).await?;
+    assert_eq!(replica.refresh().await?, Some(deleted));
+    source
+        .execute("ALTER TABLE jobs ADD COLUMN status INTEGER", ())
+        .await?;
+    source
+        .execute("UPDATE jobs SET status=1 WHERE code=1001", ())
+        .await?;
+    let last = source
+        .execute(
+            "INSERT INTO jobs VALUES(2000,5000,randomblob(300000),2)",
+            (),
+        )
+        .await?;
+    source.backup(&db).await?;
+    let tail = archive.tip().await?.unwrap();
+    assert!(tail.manifest.after.is_some());
+    assert_eq!(tail.manifest.packed_v1, m.packed_v1);
+    assert!(tail.manifest.size > INLINE_LOG as u64);
+    let cold = db.open_archive_replica(root.path().join("cold")).await?;
+    let snap = cold.snapshot().await?.unwrap();
+    assert_eq!(snap.receipt(), Some(last));
+    let sql = "SELECT sum(status),sum(length(body)),count(*) FROM jobs";
+    let row = snap.query(sql, ()).await?.next().await?.unwrap();
+    assert_eq!(
+        (row.get::<i64>(0)?, row.get::<i64>(1)?, row.get::<i64>(2)?),
+        (3, 683 * 940 + 300000, 684)
+    );
+    assert_eq!(replica.refresh().await?, Some(last));
+    let online = db.restore(&root.path().join("online")).await?;
+    db.store.delete(&part).await?;
+    let local = replica.restore(&root.path().join("offline")).await?;
+    for restored in [online, local] {
+        assert_eq!(restored.committed_head().await?, Some(last));
+        for r in [first, deleted, last] {
+            assert_eq!(restored.receipt_at(r.revision).await?, Some(r));
+        }
+        let tx = restored.begin().await?;
+        let row = tx.query(sql, ()).await?.next().await?.unwrap();
+        assert_eq!(
+            (row.get::<i64>(0)?, row.get::<i64>(1)?, row.get::<i64>(2)?),
+            (3, 683 * 940 + 300000, 684)
+        );
+        drop(tx);
+        restored
+            .execute("DELETE FROM jobs WHERE code=5000", ())
+            .await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn packed_freelist_rejects_corrupt_directory_body_and_truncation() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let source = Database::open(root.path().join("source"), KEY).await?;
+    let db = Database::new(Arc::new(InMemory::new()), "jobs".into(), KEY);
+    source
+        .execute("CREATE TABLE jobs(id INTEGER PRIMARY KEY, data BLOB)", ())
+        .await?;
+    for _ in 0..5 {
+        source
+            .execute("INSERT INTO jobs(data) VALUES(randomblob(1048576))", ())
+            .await?;
+    }
+    source
+        .backup(&Database::new(
+            Arc::new(InMemory::new()),
+            "initial".into(),
+            KEY,
+        ))
+        .await?;
+    let head = source.execute("DELETE FROM jobs WHERE id>1", ()).await?;
+    source.backup(&db).await?;
+    let archive = NativeArchive::new(&db, source.native_source_id()?);
+    let base = archive.tip().await?.unwrap();
+    let m = &base.manifest;
+    assert!(m.packed_v1.is_some());
+    assert!(m.size > PART_SIZE as u64);
+    let part = archive.part(m.sequence, &m.part_id(), 1);
+    let saved = db.store.get(&part).await?.bytes().await?;
+    let last = m.size.div_ceil(NATIVE_RANGE as u64) - 1;
+    let destination = root.path().join("restored");
+    for i in [0, saved.len() - 1, saved.len()] {
+        let mut corrupt = saved.to_vec();
+        if i < corrupt.len() {
+            corrupt[i] ^= 1;
+        } else {
+            corrupt.pop();
+        }
+        db.store.put(&part, corrupt.into()).await?;
+        assert!(archive.checkpoint_range(&base, last).await.is_err());
+        assert!(db.restore(&destination).await.is_err());
+        assert!(!destination.exists());
+    }
+    db.store.put(&part, saved.into()).await?;
+    assert_eq!(
+        archive.checkpoint_range(&base, last).await?.len() as u64,
+        m.size - last * NATIVE_RANGE as u64
+    );
+    let restored = db.restore(&destination).await?;
+    assert_eq!(restored.committed_head().await?, Some(head));
+    restored
+        .execute("INSERT INTO jobs(data) VALUES(randomblob(1048576))", ())
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancelled_packed_publication_keeps_the_old_tip_and_retry_can_win() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let source = Database::open(root.path().join("source"), KEY).await?;
+    let objects = Database::new(Arc::new(InMemory::new()), "jobs".into(), KEY);
+    source
+        .execute("CREATE TABLE jobs(id INTEGER PRIMARY KEY, data BLOB)", ())
+        .await?;
+    let first = source
+        .execute("INSERT INTO jobs VALUES(1,randomblob(524288))", ())
+        .await?;
+    source.backup(&objects).await?;
+    let archive = NativeArchive::new(&objects, source.native_source_id()?);
+    let old = archive.tip().await?.unwrap();
+    assert!(old.manifest.packed_v1.is_none());
+    source.execute("DELETE FROM jobs", ()).await?;
+    // Rotate the source so that the next archive position needs a new image.
+    let other = Database::new(Arc::new(InMemory::new()), "other".into(), KEY);
+    source.backup(&other).await?;
+    let gate = Arc::new(GatedStore {
+        store: objects.store.clone(),
+        gate: Gate::PausePut(archive.marker(2)),
+        started: Notify::new(),
+    });
+    let blocked = Database::new(gate.clone(), objects.prefix.clone(), KEY);
+    let latest;
+    {
+        let pending = source.backup(&blocked);
+        tokio::pin!(pending);
+        tokio::select! {
+            result=&mut pending=>anyhow::bail!("unexpected upload result {result:?}"),
+            result=tokio::time::timeout(Duration::from_secs(10),gate.started.notified())=>result?,
+        }
+        // A paused object store must not retain the writer barrier.
+        latest = tokio::time::timeout(
+            Duration::from_secs(3),
+            source.execute("INSERT INTO jobs VALUES(2,x'ffee')", ()),
+        )
+        .await??;
+        assert_eq!(archive.tip().await?, Some(old.clone()));
+        assert_eq!(objects.cleanup_archive(true).await?.unresolved, 1);
+    }
+    let recovered = objects.restore(&root.path().join("previous")).await?;
+    assert_eq!(recovered.committed_head().await?, Some(first));
+    assert_eq!(source.backup(&objects).await?, Some(latest));
+    let winner = archive.tip().await?.unwrap();
+    assert!(winner.manifest.packed_checkpoint().is_some());
+    let report = objects.cleanup_archive(true).await?;
+    assert_eq!(
+        (report.published, report.unreachable, report.unresolved),
+        (2, 1, 0)
+    );
+    let restored = objects.restore(&root.path().join("current")).await?;
+    assert_eq!(restored.committed_head().await?, Some(latest));
+    assert_eq!(restored.receipt_at(first.revision).await?, Some(first));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scheduled_backups_skip_idle_preserve_fallback_and_retire_old_parts() -> Result<()> {
+    use crate::cluster::{BackupSchedule, Cluster, ClusterConfig, Route};
+    use tokio::time::{sleep, timeout};
+
+    assert!(BackupSchedule::new(Duration::ZERO).is_err());
+    assert!(BackupSchedule::new(Duration::MAX).is_err());
+    let root = tempfile::tempdir()?;
+    let store = Arc::new(InMemory::new());
+    let db = Database::new(store.clone(), "scheduled".into(), KEY);
+    let config = ClusterConfig::fixed(root.path().join("writer"), "peers")?
+        .with_backup_schedule(BackupSchedule::new(Duration::from_millis(80))?.with_pruning());
+    let cluster = Cluster::open_configured(db.clone(), config)?;
+    let source = timeout(Duration::from_secs(15), async {
+        loop {
+            if let Ok(Route::Local { db }) = cluster.route() {
+                break db;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    let archive = NativeArchive::new(&db, source.native_source_id()?);
+    let initial = archive.tip().await?.unwrap();
+    assert_eq!(initial.manifest.checkpoint, 1);
+    let first_part = archive.part(1, &initial.manifest.part_id(), 0);
+    store.head(&first_part).await?;
+    let wait_full = |receipt: Receipt| {
+        let archive = &archive;
+        timeout(Duration::from_secs(15), async move {
+            loop {
+                let tip = archive.tip().await?.unwrap();
+                if tip.receipt() == Some(receipt) && tip.manifest.after.is_none() {
+                    return Ok::<_, anyhow::Error>(tip);
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+    };
+    let first = source
+        .execute("CREATE TABLE jobs(id INTEGER PRIMARY KEY)", ())
+        .await?;
+    wait_full(first).await??;
+    let last = source.execute("INSERT INTO jobs VALUES(1)", ()).await?;
+    let tip = wait_full(last).await??;
+    timeout(Duration::from_secs(15), async {
+        while store.head(&first_part).await.is_ok() {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    sleep(Duration::from_millis(250)).await;
+    assert_eq!(archive.tip().await?.unwrap().tag, tip.tag);
+    assert_eq!(
+        db.restore(&root.path().join("latest"))
+            .await?
+            .latest_receipt()
+            .await?,
+        Some(last)
+    );
+    assert_eq!(
+        db.restore_previous_backup(&root.path().join("prior"))
+            .await?
+            .latest_receipt()
+            .await?,
+        Some(first)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn scheduled_checkpoint_reconciles_existing_stream_after_restart() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let db = Database::new(Arc::new(InMemory::new()), "scheduled".into(), KEY);
+    let path = root.path().join("writer");
+    let source = Database::open(&path, KEY).await?;
+    let archive = NativeArchive::new(&db, source.native_source_id()?);
+    source.backup(&db).await?;
+    assert_eq!(source.scheduled_checkpoint(&db).await?, None);
+    assert_eq!(archive.tip().await?.unwrap().manifest.sequence, 1);
+    let last = source
+        .execute("CREATE TABLE jobs(id INTEGER PRIMARY KEY)", ())
+        .await?;
+    source.backup(&db).await?;
+    assert!(archive.tip().await?.unwrap().manifest.after.is_some());
+    drop(source);
+    let reopened = Database::open(&path, KEY).await?;
+    assert_eq!(reopened.scheduled_checkpoint(&db).await?, Some(last));
+    let full = archive.tip().await?.unwrap();
+    assert!(full.manifest.after.is_none());
+    assert_eq!(reopened.scheduled_checkpoint(&db).await?, Some(last));
+    assert_eq!(archive.tip().await?.unwrap().tag, full.tag);
+    Ok(())
+}
+
+#[cfg(feature = "ha")]
+#[tokio::test]
+async fn bundles_survive_interrupted_collection_and_respect_floor_and_pins() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("writer.db");
+    let (_engine, conn) = native(&path).await?;
+    pragma(&conn, "PRAGMA journal_mode=mvcc").await?;
+    conn.execute("CREATE TABLE jobs(id INTEGER PRIMARY KEY)", ())
+        .await?;
+    pragma(&conn, "PRAGMA wal_checkpoint(TRUNCATE)").await?;
+    let db = Database::new(Arc::new(InMemory::new()), "bundles".into(), KEY);
+    let recent = RecentPoints::default();
+    let archive = NativeArchive::new(&db, db.claim_fixed_archive().await?);
+    let capture = capture_checkpoint(&conn, &path, root.path(), None)?;
+    // An unchanged private checkpoint is a valid interval with no frames.
+    let dir = Arc::new(tempfile::tempdir()?);
+    std::fs::copy(&path, dir.path().join(DATABASE_FILE))?;
+    let stage = tempfile::tempdir()?;
+    let delta = incremental::encode::patch(
+        &mut crate::ha::projection::Image::open(dir.clone())?,
+        &mut crate::ha::projection::Image::open(dir)?,
+        &KEY,
+        File::create(stage.path().join("payload"))?,
+    )?;
+    let interval = Capture {
+        payload: Payload::staged(stage),
+        ..capture.clone()
+    };
+    let mut history = Vec::new();
+    for index in 1..=65 {
+        let full = matches!(index, 1 | 65);
+        let point = Point {
+            sql: true,
+            index,
+            micros: 100 * index,
+            delta: (!full).then_some(delta),
+        };
+        let source = if full { &capture } else { &interval };
+        let (tip, _) = archive
+            .publish_point(history.last(), source.clone(), Some(point))
+            .await?;
+        history.push(tip);
+        if index == 64 {
+            assert_eq!(db.closed_intervals(), 0);
+            assert!(db.compact_intervals(0, 64, &recent).await.is_err());
+        }
+    }
+    let key = archive.bundle_key(1);
+    let loose = archive.marker(10);
+    let original = archive.body(&loose, MAX_CONFIRMATION).await?;
+    let mut bad = original.to_vec();
+    bad[4] ^= 1;
+    db.store.put(&loose, bad.into()).await?;
+    assert!(db.compact_intervals(0, 64, &recent).await.is_err());
+    assert!(db.store.head(&key).await.is_err());
+    assert!(db.store.head(&archive.marker(1)).await.is_ok());
+    db.store.put(&loose, original.clone().into()).await?;
+    // A bad staged copy cannot authorize deletion, even if its remote
+    // counterpart is intact. A retry can rebuild from the durable originals.
+    recent.remember(archive.owner, 10, Bytes::from_static(b"bad"));
+    assert!(db.compact_intervals(0, 64, &recent).await.is_err());
+    assert!(db.store.head(&key).await.is_err());
+    assert!(db.store.head(&loose).await.is_ok());
+    let pin = archive.pin(&history[9]).await?;
+    assert_eq!(db.compact_intervals(0, 64, &recent).await?, 64);
+    assert!(db.store.head(&loose).await.is_err());
+    assert_eq!(archive.tip().await?.as_ref(), history.last());
+    // A delayed loser must not shadow a bundle. A corrupt stored bundle
+    // must not authorize cleanup of any surviving loose marker either.
+    db.store.put(&loose, vec![0; 64].into()).await?;
+    assert_eq!(archive.read(10).await?, history[9]);
+    let packed = archive.body(&key, 1 << 20).await?;
+    db.store
+        .put(&key, packed.slice(..packed.len() - 1).into())
+        .await?;
+    assert!(db.compact_intervals(0, 64, &recent).await.is_err());
+    assert!(db.store.head(&loose).await.is_ok());
+    db.store.put(&key, packed.into()).await?;
+    assert_eq!(db.compact_intervals(0, 64, &recent).await?, 64);
+    assert!(db.store.head(&loose).await.is_err());
+    archive.restore(&history[62], root.path()).await?;
+    for index in 66..=67 {
+        if index == 67 {
+            // Floor 65 keeps its predecessor inside this bundle.
+            db.prune_backups(root.path(), true).await?;
+            assert_eq!(archive.read(64).await?, history[63]);
+        }
+        let point = Point {
+            sql: true,
+            index,
+            micros: 100 * index,
+            delta: None,
+        };
+        let (tip, _) = archive
+            .publish_point(history.last(), capture.clone(), Some(point))
+            .await?;
+        history.push(tip);
+    }
+    let report = db.prune_backups(root.path(), true).await?;
+    assert_eq!(report.pinned, 1);
+    assert_eq!(archive.read(10).await?, history[9]);
+    pin.release().await;
+    let preview = db.prune_backups(root.path(), false).await?;
+    assert_eq!(preview.confirmations, 64);
+    assert_eq!(db.prune_backups(root.path(), true).await?, preview);
+    assert!(db.store.head(&key).await.is_err());
+    assert_eq!(archive.read(65).await?, history[64]);
+    // A run with a new full image in the middle must stay entirely loose.
+    for index in 68..=193 {
+        let point = Point {
+            sql: true,
+            index,
+            micros: 100 * index,
+            delta: if index == 150 { None } else { Some(delta) },
+        };
+        let source = if index == 150 { &capture } else { &interval };
+        let (tip, _) = archive
+            .publish_point(history.last(), source.clone(), Some(point))
+            .await?;
+        history.push(tip);
+    }
+    assert_eq!(db.compact_intervals(64, 192, &recent).await?, 192);
+    assert!(db.store.head(&archive.bundle_key(129)).await.is_err());
+    assert!(db.store.head(&archive.marker(149)).await.is_ok());
+    assert!(db.store.head(&archive.marker(150)).await.is_ok());
+    assert_eq!(archive.read(192).await?, history[191]);
     Ok(())
 }

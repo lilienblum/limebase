@@ -6,7 +6,7 @@ use bytes::Bytes;
 use digest_io::IoWrapper;
 use sha2::{Digest, Sha256};
 use std::fs::File;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::Path;
 use std::sync::Arc;
 use tempfile::TempDir;
@@ -23,6 +23,7 @@ pub(crate) enum TailCapture {
 #[derive(Clone)]
 pub(crate) struct Capture {
     pub(super) payload: Payload,
+    pub(crate) roots: Vec<u32>,
     pub(super) after: Option<MvccLogCursor>,
     pub(super) end: MvccLogCursor,
     pub(super) receipt: Option<Receipt>,
@@ -51,7 +52,7 @@ impl Capture {
     }
 }
 
-const CAPTURE_FILE: &str = "payload";
+pub(super) const CAPTURE_FILE: &str = "payload";
 
 #[derive(Clone)]
 pub(super) enum Payload {
@@ -60,12 +61,12 @@ pub(super) enum Payload {
 }
 
 pub(super) struct Staged {
-    directory: TempDir,
+    pub(super) directory: TempDir,
     digest: tokio::sync::OnceCell<(u64, [u8; 32])>,
 }
 
 impl Payload {
-    fn staged(directory: TempDir) -> Self {
+    pub(super) fn staged(directory: TempDir) -> Self {
         Self::Staged(Arc::new(Staged {
             directory,
             digest: Default::default(),
@@ -103,8 +104,128 @@ impl Payload {
     }
 }
 
-/// The caller holds the writer barrier from reading the logical receipt through
-/// finishing a blocking TRUNCATE checkpoint and returning from this function.
+/// An unpublishable checkpoint until a clone or a pinned copy finishes.
+pub(crate) struct Checkpoint {
+    directory: TempDir,
+    source: Option<File>,
+    pub(crate) end: MvccLogCursor,
+    receipt: Option<Receipt>,
+    pub(crate) size: u64,
+}
+
+impl Checkpoint {
+    pub(crate) fn needs_copy(&self) -> bool {
+        self.source.is_some()
+    }
+
+    // The exclusive engine callback and the SQL pin cannot overlap. The
+    // primary's admission barrier spans the handoff. Only accept the exact
+    // empty generation under the new pin, then verify its identity again
+    // before releasing that pin. A descriptor by itself is never a snapshot.
+    pub(crate) fn check_generation(
+        &self,
+        conn: &turso::Connection,
+        allow_writes: bool,
+    ) -> Result<()> {
+        let valid = match conn.read_mvcc_replication_log(&self.end, 0)? {
+            MvccLogRead::Batch { end, bytes } => end == self.end && bytes.is_empty(),
+            MvccLogRead::LimitExceeded { .. } => allow_writes,
+            _ => false,
+        };
+        ensure!(valid, "checkpoint generation changed during native copy");
+        Ok(())
+    }
+
+    pub(crate) async fn copy(
+        mut self,
+        log: File,
+        pressure: tokio::sync::oneshot::Sender<()>,
+    ) -> Result<Self> {
+        let mut source = self.source.take().expect("missing checkpoint source");
+        let (cancel, receiver) = tokio::sync::oneshot::channel::<()>();
+        // Keep only one bounded chunk in flight after cancellation. The
+        // directory belongs to this worker until it has stopped writing.
+        let copied = tokio::task::spawn_blocking(move || -> Result<Self> {
+            let mut output =
+                crate::native_file::create_private(&self.directory.path().join(CAPTURE_FILE))?;
+            let mut buffer = vec![0; 1024 * 1024];
+            let mut remaining = self.size;
+            let mut pressure = Some(pressure);
+            while remaining > 0 {
+                ensure!(!cancel.is_closed(), "native checkpoint copy cancelled");
+                // The pin excludes checkpoints. Ask the caller to slow new
+                // writers once, without discarding work already copied.
+                if pressure.is_some() && log.metadata()?.len() > 2 * super::MAX_REPLAY {
+                    let _ = pressure.take().unwrap().send(());
+                }
+                let n = remaining.min(buffer.len() as u64) as usize;
+                source.read_exact(&mut buffer[..n])?;
+                output.write_all(&buffer[..n])?;
+                remaining -= n as u64;
+                // On Linux a large dirty copy can stall unrelated commit
+                // flushes during writeback. Drain the scratch file in batches.
+                // This runs on the blocking worker, outside the writer barrier.
+                #[cfg(target_os = "linux")]
+                if (self.size - remaining).is_multiple_of(16 * 1024 * 1024) {
+                    output.sync_data()?;
+                }
+            }
+            ensure!(
+                source.metadata()?.len() == self.size,
+                "checkpoint size changed during copy"
+            );
+            Ok(self)
+        })
+        .await?;
+        drop(receiver);
+        copied
+    }
+
+    pub(crate) fn finish(self, roots: Vec<u32>) -> Result<Capture> {
+        ensure!(
+            self.source.is_none()
+                && self.directory.path().join(CAPTURE_FILE).metadata()?.len() == self.size,
+            "incomplete native checkpoint copy"
+        );
+        Ok(Capture {
+            roots,
+            payload: Payload::staged(self.directory),
+            after: None,
+            end: self.end,
+            receipt: self.receipt,
+        })
+    }
+}
+
+/// The caller owns the primary admission barrier through the checkpoint,
+/// generation capture and acquisition of any required SQL read transaction.
+pub(crate) fn start_checkpoint(
+    conn: &turso::Connection,
+    database_path: &Path,
+    scratch: &Path,
+    head: Option<Receipt>,
+    force_copy: bool,
+) -> Result<Checkpoint> {
+    let directory = tempfile::tempdir_in(scratch)?;
+    let target = directory.path().join(CAPTURE_FILE);
+    let source = File::open(database_path)?;
+    let size = source.metadata()?.len();
+    let (end, cloned) = conn.with_mvcc_replication_snapshot(|cursor| {
+        let cloned = !force_copy
+            && crate::native_file::clone_open(&source, &target)
+                .map_err(|e| turso::core::LimboError::InternalError(e.to_string()))?;
+        Ok((cursor.clone(), cloned))
+    })?;
+    Ok(Checkpoint {
+        directory,
+        source: (!cloned).then_some(source),
+        end,
+        receipt: head,
+        size,
+    })
+}
+
+#[cfg(test)]
 pub(crate) fn capture_checkpoint(
     conn: &turso::Connection,
     database_path: &Path,
@@ -116,10 +237,11 @@ pub(crate) fn capture_checkpoint(
     let end = conn.with_mvcc_replication_snapshot(|cursor| {
         File::open(database_path)
             .and_then(|source| crate::native_file::clone_or_copy(source, &target))
-            .map_err(|err| turso::core::LimboError::InternalError(err.to_string()))?;
+            .map_err(|e| turso::core::LimboError::InternalError(e.to_string()))?;
         Ok(cursor.clone())
     })?;
     Ok(Capture {
+        roots: Vec::new(),
         payload: Payload::staged(directory),
         after: None,
         end,
@@ -161,6 +283,7 @@ pub(crate) fn capture_tail(
                     return Ok(TailCapture::CaughtUp);
                 };
                 return Ok(TailCapture::Captured(Box::new(Capture {
+                    roots: Vec::new(),
                     payload,
                     after: Some(after),
                     end,

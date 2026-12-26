@@ -1,8 +1,11 @@
-//! A replica posts its signed native cursor and receives one authenticated
-//! checkpoint or log suffix. An idle request waits for the next primary commit.
+//! A replica sends a signed cursor and receives an authenticated checkpoint
+//! or log suffix. HTTP/2 keeps both directions open across transfers.
+mod duplex;
 use super::*;
 #[cfg(feature = "http")]
 use bytes::Bytes;
+#[cfg(feature = "http")]
+pub(crate) use duplex::serve_duplex;
 use futures_util::{TryStreamExt, stream};
 
 pub const ARCHIVE_PROOF: &str = "x-limebase-archive-proof";
@@ -41,6 +44,8 @@ impl Cluster {
                 .map_err(|err| {
                     let status = if err.is::<crate::native_archive::NativeHistoryConflict>() {
                         StatusCode::CONFLICT
+                    } else if err.is::<crate::native_archive::NativeHistoryExpired>() {
+                        StatusCode::GONE
                     } else {
                         StatusCode::SERVICE_UNAVAILABLE
                     };
@@ -77,6 +82,9 @@ pub(super) async fn follow(state: &Shared, url: &Url) -> Result<()> {
     let mut credentials = state.control.secret.subscribe();
     let token = credentials.borrow_and_update().clone();
     let follow = async {
+        if state.control.duplex {
+            return duplex::follow(state, url, &token, cursor, rechecking).await;
+        }
         let request = state
             .control
             .client
@@ -96,10 +104,18 @@ pub(super) async fn follow(state: &Shared, url: &Url) -> Result<()> {
         ensure!(
             matches!(
                 status,
-                StatusCode::OK | StatusCode::NO_CONTENT | StatusCode::CONFLICT
+                StatusCode::OK | StatusCode::NO_CONTENT | StatusCode::CONFLICT | StatusCode::GONE
             ),
             "replication peer returned {status}"
         );
+        if status == StatusCode::GONE {
+            // Only after checking the writer's archive proof. Keep the local
+            // marker until a verified replacement has been fsynced.
+            state
+                .rebuilding
+                .store(true, std::sync::atomic::Ordering::Release);
+            anyhow::bail!(crate::native_archive::NativeHistoryExpired);
+        }
         if status == StatusCode::CONFLICT {
             anyhow::bail!(crate::native_archive::NativeHistoryConflict);
         }
@@ -117,20 +133,27 @@ pub(super) async fn follow(state: &Shared, url: &Url) -> Result<()> {
                 .apply_peer(&binding, Box::pin(body).into_async_read())
                 .await?;
         }
-        if rechecking {
-            state.authority.accept_returned_primary()?;
-        }
-        ensure!(
-            !state.authority.current().rejected_primary,
-            "primary changed during replication"
-        );
-        state.prepared.send_replace(true);
-        state.installed(receiver);
-        state.cold_reads.caught_up();
-        anyhow::Ok(())
+        complete(state, receiver, rechecking)
     };
     tokio::select! {
         _ = credentials.changed() => anyhow::bail!("replication credentials changed"),
         result = follow => result,
     }
+}
+
+fn complete(state: &Shared, receiver: &NativeReplica, rechecking: bool) -> Result<()> {
+    if rechecking {
+        state.authority.accept_returned_primary()?;
+    }
+    ensure!(
+        !state.authority.current().rejected_primary,
+        "primary changed during replication"
+    );
+    state
+        .rebuilding
+        .store(false, std::sync::atomic::Ordering::Release);
+    state.prepared.send_replace(true);
+    state.installed(receiver);
+    state.cold_reads.caught_up();
+    anyhow::Ok(())
 }

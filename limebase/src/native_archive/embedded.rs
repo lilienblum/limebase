@@ -10,6 +10,13 @@ use std::{
 };
 use uuid::Uuid;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BackupKind {
+    Stream,
+    Full,
+    FullIfChanged,
+}
+
 const SCRATCH_DIRECTORY: &str = ".limebase-native-backup";
 const SOURCE_FILE: &str = ".limebase-native-source";
 const SOURCE_DOMAIN: &[u8] = b"limebase/native-source/v1\0";
@@ -133,6 +140,71 @@ impl Database {
     /// Concurrent publications use immutable confirmation slots. A failed upload
     /// can be retried without rolling back a previously confirmed backup.
     pub async fn backup(&self, archive: &Database) -> Result<Option<Receipt>> {
+        self.backup_inner(archive, BackupKind::Stream).await
+    }
+
+    pub(crate) async fn backup_full_if_changed(
+        &self,
+        archive: &Database,
+    ) -> Result<Option<Receipt>> {
+        self.backup_inner(archive, BackupKind::FullIfChanged).await
+    }
+
+    /// Publish a new full checkpoint. Use [Database::backup] between full
+    /// backups. Only [Database::prune_backups] retires previous generations.
+    pub async fn backup_full(&self, archive: &Database) -> Result<Option<Receipt>> {
+        self.backup_inner(archive, BackupKind::Full).await
+    }
+
+    // Check the signed base rather than process-local time or a cached head.
+    // This skips idle writers and handles a restart with an outstanding tail.
+    pub(crate) async fn scheduled_checkpoint(&self, archive: &Database) -> Result<Option<Receipt>> {
+        let owner = self.native_source_id()?;
+        ensure!(
+            archive.checked_owner().await? == Some(owner),
+            "wrong scheduled archive"
+        );
+        let native = NativeArchive::new(archive, owner);
+        let tip = native.tip().await?.context("missing scheduled backup")?;
+        if tip.receipt() == self.committed_head().await? {
+            if tip.is_checkpoint() {
+                return Ok(tip.receipt());
+            }
+            // A maintenance commit goes through the stream, but on its own
+            // must never trigger another checkpoint and a new prune forever.
+            if let Some(primary) = self.native_primary.as_ref() {
+                let base = native.read(tip.manifest.checkpoint).await?;
+                if primary
+                    .last_application_write()
+                    .await
+                    .is_some_and(|last| last <= base.receipt().map_or(0, |r| r.revision))
+                {
+                    return Ok(tip.receipt());
+                }
+            }
+        }
+        self.backup_full(archive).await
+    }
+
+    pub(crate) async fn prune_scheduled_backups(&self, archive: &Database) -> Result<()> {
+        let primary = self
+            .native_primary
+            .as_ref()
+            .context("missing native writer")?;
+        let scratch = scratch_directory(primary.directory())?;
+        let archive = self.retention_archive(archive).await?;
+        // Choose a single immutable pair even if streaming publishes a
+        // newer checkpoint while the restore verification is running.
+        if let Some(pair) = archive.retained_pair().await? {
+            archive.collect(&pair, &scratch, true).await?;
+            self.prune_receipt_batches(&archive, &pair, true, true)
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn backup_inner(&self, archive: &Database, kind: BackupKind) -> Result<Option<Receipt>> {
+        let full = kind != BackupKind::Stream;
         let primary = self
             .native_primary
             .as_ref()
@@ -162,13 +234,22 @@ impl Database {
         let archive = NativeArchive::new(archive, id);
         let tip = archive.tip().await?;
         if let Some(previous) = &tip
-            && covers(previous, target)
+            && (full || covers(previous, target))
         {
             verify_receipt(self, previous).await?;
-            return Ok(previous.receipt());
+            if !full
+                || (kind == BackupKind::FullIfChanged
+                    && previous.is_checkpoint()
+                    && covers(previous, target))
+            {
+                return Ok(previous.receipt());
+            }
         }
         let capture = primary
-            .capture_for_backup(tip.as_ref(), &scratch_directory(directory)?)
+            .capture_for_backup(
+                tip.as_ref().filter(|_| !full),
+                &scratch_directory(directory)?,
+            )
             .await?
             .context("missing native backup data for the requested receipt")?;
         match archive.publish(tip.as_ref(), capture).await {
@@ -184,7 +265,12 @@ impl Database {
                 // already have confirmed a later receipt from this exact source.
                 if let Some(winner) = archive.tip().await? {
                     verify_receipt(self, &winner).await?;
-                    if covers(&winner, target) {
+                    let old_sequence = tip.as_ref().map_or(0, |t| t.manifest.sequence);
+                    if covers(&winner, target)
+                        && (!full
+                            || (winner.manifest.checkpoint > old_sequence
+                                && winner.is_checkpoint()))
+                    {
                         return Ok(winner.receipt());
                     }
                 }
@@ -208,15 +294,15 @@ impl Database {
         let Some(tip) = archive.tip().await? else {
             return Ok(None);
         };
-        let checkpoint = if tip.manifest.checkpoint == tip.manifest.sequence {
-            tip.manifest.size
+        let checkpoint = if tip.manifest.image_id() == tip.manifest.sequence {
+            tip.manifest.image_size()
         } else {
-            let base = archive.read(tip.manifest.checkpoint).await?;
+            let base = archive.read(tip.manifest.image_id()).await?;
             ensure!(
                 base.manifest.after.is_none(),
                 "missing native archive checkpoint"
             );
-            base.manifest.size
+            base.manifest.image_size()
         };
         let bytes = checkpoint
             .checked_add(tip.manifest.end.offset)
@@ -229,6 +315,18 @@ impl Database {
     /// staging generation, compare the restored receipt, then install it with
     /// one rename. Restore a writable replacement only after fencing the old writer.
     pub async fn restore(&self, destination: &Path) -> Result<Database> {
+        self.restore_generation(destination, false).await
+    }
+
+    /// Explicitly recover the last confirmed position of the previous retained
+    /// generation. This can lose newer commits. Use a fresh archive prefix for
+    /// new writes on a recovered branch. Requires intact signed history even
+    /// when the latest generation's payload cannot be read.
+    pub async fn restore_previous_backup(&self, destination: &Path) -> Result<Database> {
+        self.restore_generation(destination, true).await
+    }
+
+    async fn restore_generation(&self, destination: &Path, previous: bool) -> Result<Database> {
         let owner = self
             .read_owner()
             .await?
@@ -244,6 +342,12 @@ impl Database {
             .tip()
             .await?
             .context("no confirmed native checkpoint")?;
+        let tip = if previous {
+            ensure!(tip.has_fallback(), "no previous retained backup");
+            archive.preceding(&tip).await?
+        } else {
+            tip
+        };
         let staged = archive.restore(&tip, parent).await?;
         install_primary(&destination, staged, &tip, self.key).await
     }
@@ -274,7 +378,7 @@ pub(super) async fn install_primary(
     key: [u8; 32],
 ) -> Result<Database> {
     {
-        let recovered = Database::open(staged.path(), key).await?;
+        let recovered = Database::open_restored(&staged, key).await?;
         recovered
             .native_primary
             .as_ref()

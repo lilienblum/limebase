@@ -36,9 +36,9 @@ pub fn s3_store_builder(
     credentials: AwsCredentialProvider,
     http: HttpClient,
 ) -> AmazonS3Builder {
-    // Keep deletes compatible with endpoints that only support single-object requests.
+    // AWS supports DeleteObjects. Custom endpoints may only accept single deletes.
     let mut builder = AmazonS3Builder::new()
-        .with_disable_bulk_delete(true)
+        .with_disable_bulk_delete(endpoint.is_some())
         .with_bucket_name(bucket)
         .with_region(region)
         .with_credentials(credentials)

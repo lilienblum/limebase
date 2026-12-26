@@ -61,7 +61,7 @@ describe("Cold replica reads", () => {
           ];
           const denied = archive.access.deniedPrefixRequests;
           archive.access.blockedPrefix =
-            prefix + "/sql/main/archive/native-v1/through/";
+            prefix + "/sql/main/archive/v1/through/";
           assert.notEqual((await cli(...args).nothrow()).exitCode, 0);
           assert(archive.access.deniedPrefixRequests > denied);
           archive.access.blockedPrefix = "";
@@ -118,7 +118,7 @@ describe("Cold replica reads", () => {
         if (
           holdConfirmations &&
           req.method === "PUT" &&
-          url.pathname.includes("/native-v1/through/")
+          url.pathname.includes("/v1/through/")
         ) {
           counts.confirmations++;
           return new Response(null, { status: 403 });
@@ -126,7 +126,7 @@ describe("Cold replica reads", () => {
         if (
           hold &&
           req.method === "GET" &&
-          url.pathname.includes("/native-v1/data/") &&
+          url.pathname.includes("/v1/data/") &&
           checkpoints.has(Number(url.pathname.split("/").at(-1)!.split("-")[0]))
         ) {
           if (!req.headers.has("range")) {
@@ -137,7 +137,7 @@ describe("Cold replica reads", () => {
         const bytes = req.body && (await req.arrayBuffer());
         if (
           req.method === "PUT" &&
-          url.pathname.includes("/native-v1/through/") &&
+          url.pathname.includes("/v1/through/") &&
           bytes
         ) {
           const wire = Buffer.from(bytes);

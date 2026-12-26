@@ -2,11 +2,15 @@
 
 # Limebase
 
-Limebase is a self-hosted SQL database built on top of [Turso](https://github.com/tursodatabase/turso). Each database has a single primary that commits writes to a persistent volume. Read replicas follow the primary, while Limebase continuously backs up committed history to your S3-compatible bucket.
+Limebase is a self-hosted SQL database built on top of [Turso](https://github.com/tursodatabase/turso). Run one server, configure a fixed primary with asynchronous readers, or use [three Raft voters](docs/ha.md) for automatic failover. SQL supports streaming backups and point-in-time recovery. KV stores use full backups.
+
+**v1.0.0-rc.1 starts a new storage format.** Use a fresh writer directory and a new archive prefix. Existing primary disks and backup chains cannot be upgraded in place. To keep SQL data, use the old binary for export and the RC for import. See [starting v1](docs/storage-format.md#starting-v1).
+
+**Choosing a deployment.** The quickstart uses a fixed primary. Add `--pitr` with a fresh disk and archive for a one-voter SQL timeline. For HA use three `--voter` origins with a shared archive. [Setup, recovery and operating limits](docs/ha.md)
 
 ## Goals
 
-- **Automatic backups.** Limebase saves writes to disk and automatically streams committed changes to your bucket.
+- **Automatic backups.** Limebase saves writes to disk. With an archive configured, SQL streams committed changes and KV takes full backups of changed stores hourly by default.
 - **Fast reads and writes.** Turso's row-level MVCC lets transactions update different rows at the same time. [Performance](#performance)
 - **Reads close to users.** Replicas keep serving their local copy even if the primary goes down.
 - **Many databases on one server.** Give each customer or project its own named database on demand.
@@ -14,13 +18,13 @@ Limebase is a self-hosted SQL database built on top of [Turso](https://github.co
 
 ## Quickstart
 
-Install Limebase on both hosts.
+Build the RC from this checkout and use the same build on every host, including recovery machines.
 
 ```sh
-curl --proto '=https' --tlsv1.2 -fsSL https://github.com/lilienblum/limebase/releases/latest/download/install.sh | sh
+cargo build --locked --release -p limebase-server --bin limebase
+export PATH="$PWD/target/release:$PATH"
+limebase --version
 ```
-
-The installer uses `~/.local/bin` for the current user and `/usr/local/bin` when run as root. You can also download an archive or use the signed Packslip manifest from [GitHub Releases](https://github.com/lilienblum/limebase/releases).
 
 `--listen` chooses the local bind address. On a replica, `--primary-url` gives the reachable address of its primary, such as a private DNS name or WireGuard IP.
 
@@ -84,7 +88,9 @@ console.log(await kvSessions.getItem("session:42"));
 
 ## What happens when a server goes down?
 
-A successful write to `/sql/<name>/` has reached the primary's persistent disk. Replication and backup run asynchronously. Each database has one operator-selected primary.
+**Raft mode** acknowledges writes after a durable majority. If one node fails, the other two can elect a leader and continue. Clients must reach a surviving voter. A minority can serve stale local reads. Off-host backups run asynchronously. With one voter (`--pitr`) or three voters, SQL saves a compressed recovery point for each active interval between full backups. Background compaction bundles up to 64 confirmations while preserving the original recovery points. Recovery rounds down to the last confirmed point at or before the target. See [Raft and point-in-time recovery](docs/ha.md).
+
+**Fixed-primary mode** uses one operator-selected writer per database. A successful write to `/sql/<name>/` has reached its persistent disk. Replication and backup run asynchronously. The table describes this mode.
 
 | Scenario                             | Writes                                                                                                 | Reads at `/sql/<name>-replica/`                                                                                                    |
 | ------------------------------------ | ------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------- |
@@ -96,6 +102,10 @@ A successful write to `/sql/<name>/` has reached the primary's persistent disk. 
 Writes newer than both the surviving replica and the last confirmed backup can be lost with the primary disk. A replica that receives a request at `/sql/<name>/` forwards it to the database's configured primary. [Recovery procedure](#recover-the-writer)
 
 ## Performance
+
+These measurements cover the fixed-primary path. Raft adds quorum round trips and checkpoint transfers.
+
+These historical results predate the v1 format. Measure your workload and storage before sizing a deployment.
 
 The benchmark used eight concurrent clients connected to the Limebase release server over loopback HTTP, with a live replica and a background filesystem backup. Read and write tests ran separately.
 
@@ -162,8 +172,11 @@ For a filesystem archive, pass its original `--archive-dir` to `recover`. Use th
 
 Open an encrypted Turso database with `Database::open(directory, key).await?`. Its Rust SQL methods and HTTP service share the primary's commit path. A configured cluster streams the same durable log to replicas and object storage. [Storage and backup](docs/storage-format.md#native-turso-commit-stream)
 
-```sh
-cargo add limebase --features http
+For this RC, point your project at the checkout. Cargo resolves the pinned Turso fork from crates.io. Replace `../limebase` with the path to the checkout.
+
+```toml
+[dependencies]
+limebase = { path = "../limebase/limebase", features = ["http"] }
 ```
 
 ```rust
@@ -207,10 +220,14 @@ For explicit mounts, `DatabaseConfig::with_client_token` sets the only bearer to
 ## FAQ
 
 **Does a write wait for the bucket?**
-No. The primary acknowledges a write after the local device flush, so normal SQL latency does not include object storage. A background worker uploads the committed log and publishes a signed confirmation. During a bucket outage the primary keeps writing and the worker retries. Writes newer than the last confirmed backup and any surviving replica can be lost if the primary disk also fails. Run `limebase backup` (or `Cluster::backup()` in Rust) to wait for a confirmation covering the current committed position; it times out after 120 seconds, and the archive keeps running.
+No. The primary acknowledges a write after the local device flush, so normal SQL latency does not include object storage. A background worker publishes signed confirmations after uploading the SQL log or a full KV checkpoint. During a bucket outage the primary keeps writing and the worker retries. Writes newer than the last confirmed backup and any surviving replica can be lost if the primary disk also fails. Run `limebase backup` (or `Cluster::backup()` in Rust) to wait for a confirmation covering the current committed position; it times out after 120 seconds, and the archive keeps running.
+
+**How do I bound backup history for busy SQL and KV databases?**
+
+On a primary with a bucket or filesystem archive, use `--full-backup-interval 21600 --prune-backups` for a six-hour schedule. Each database starts its timer on an application write. An idle store skips uploads. A KV restore from the bucket can lose changes since the last completed checkpoint. [KV backup policy](docs/kv.md#backups) The server keeps two verified generations and prunes older receipts automatically. In fixed-primary mode, log rotations can shorten the time window. In voter mode, only independent full images advance the retention floor. See [retention and engine requirements](docs/storage-format.md#optional-backup-retention).
 
 **How do replicas receive new commits?**
-Each replica opens a stream to the primary. The primary sends new log entries as it commits, and the replica verifies, flushes and applies them locally. A replica that disconnects reconnects from its last installed position; when the primary is unreachable it can follow confirmed backups instead. Reads on `-replica` endpoints may lag, so use `/sql/<name>/` when you need read-your-writes.
+By default the CLI multiplexes bidirectional gRPC streams over HTTP/2 to the primary. Use `--peer-http1` on replicas behind an HTTP/1 proxy. The primary sends new log entries as it commits, and the replica verifies, flushes and applies them locally. A replica that disconnects reconnects from its last installed position; when the primary is unreachable it can follow confirmed backups instead. When a replica has fallen behind retained receipts, new read-only requests go to the primary while the replica rebuilds from backup. Reads on `-replica` endpoints may lag, so use `/sql/<name>/` when you need read-your-writes.
 
 **How do I create a database? Can I run many?**
 The first SQL request to `/sql/<name>/` mounts that database on demand. Pass `--database <name>` to serve an explicit allowlist instead. Each database has its own primary state, replicas and archive prefix. The CLI shares one client token across databases. An embedded service can set a token per mount.
@@ -222,16 +239,16 @@ The first SQL request to `/sql/<name>/` mounts that database on demand. Pass `--
 Yes. Limebase serves Turso's HTTP API, so `@tursodatabase/serverless`, `@libsql/client`, and ORMs built on those drivers connect unchanged. Point the client at `/sql/<name>/`; no Turso account or cloud project is involved.
 
 **Do I need S3?**
-No. Any S3-compatible bucket works, and `--archive-dir` gives a replicated deployment a filesystem archive instead. Without either, Limebase runs standalone and keeps data only on local disk, with no off-host backup. A replica needs the primary's URL, auth token and encryption key, and can keep following the primary during a bucket outage.
+No. Any S3-compatible bucket works, and `--archive-dir` gives a replicated deployment a filesystem archive instead. Without either, the default server runs standalone. Raft can replicate between voters without an archive, but PITR then stays disabled. A replica needs the primary's URL, auth token and encryption key, and can keep following the primary during a bucket outage.
 
 **Is my data encrypted?**
-Limebase encrypts the primary, replicas, commit logs and archive objects with `LIMEBASE_ENCRYPTION_KEY`. Keep the same key on every primary and replica and store a safe copy for recovery. **Files created by `limebase dump` are unencrypted.**
+Limebase encrypts Turso database and log payloads with `LIMEBASE_ENCRYPTION_KEY`. Protect voter volumes as journal metadata, including database names and timestamps, remains visible. Keep the same key on every primary and replica and store a safe copy for recovery. **Files created by `limebase dump` are unencrypted.**
 
 **How do I import or export a database?**
 `limebase dump ./snapshot.db` writes a committed snapshot to a new, unencrypted Turso file. `limebase import ./snapshot.db --dir ./dev` replaces the selected standalone database, including its schema and rows. Stop the local server first. For an encrypted source, set `LIMEBASE_SOURCE_KEY` to the source's Base64 key. A database directory defaults to the destination key. [Database transfers](docs/storage-format.md#database-transfers)
 
-**Why not Raft or another decentralized strategy?**
-Multi-writer consensus is slow: every commit waits for a quorum round trip instead of one local flush, and that cost sits directly on the write path. It also conflicts with the recovery model. Limebase keeps one ordered commit history per database; replicas and backups verify signed receipts against a single predecessor chain, and recovery refuses divergent histories. Conflict-free replication avoids consensus but does not preserve general SQL transaction semantics. One primary keeps commits local; replicas apply the same ordered log asynchronously.
+**When should I use Raft?**
+Use [three voters](docs/ha.md) when continued writes after one node fails justify the extra network and disk work. Each voter stores all databases. The fixed-primary service offers lower write latency and supports additional read replicas. A one-voter `--pitr` deployment provides timestamped SQL backups on a single host.
 
 ## License
 

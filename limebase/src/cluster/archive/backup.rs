@@ -98,6 +98,21 @@ impl BackupHandle {
 }
 
 impl Cluster {
+    /// Apply or preview a bounded prefix prune on the active writer.
+    /// See [crate::Database::prune_commit_receipts] for the automatic boundary.
+    pub async fn prune_commit_receipts(&self, apply: bool) -> Result<crate::ReceiptPruneReport> {
+        let state = &self.0.state;
+        state.authority.check_health()?;
+        ensure!(
+            state.is_writer(),
+            "receipt pruning requires the active writer"
+        );
+        let db = state
+            .with_writer(|w| w.db.clone())
+            .context("writer is recovering")?;
+        db.prune_commit_receipts(&state.archive, apply).await
+    }
+
     /// Wake the writer's background archive and wait for its confirmed history
     /// to cover the local head captured for this call. New writes keep running.
     /// A timeout or disconnected caller leaves the archive worker running.

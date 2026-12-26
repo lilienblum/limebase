@@ -4,7 +4,7 @@
 use super::{MAX_MANIFEST, NativeArchive, NativeTip};
 use anyhow::{Result, ensure};
 
-pub(super) const DOMAIN: &[u8] = b"native-direct-peer-manifest-v1";
+pub(super) const DOMAIN: &[u8] = b"limebase/peer/v1/manifest";
 pub(crate) const MAX_CURSOR: usize = 8 + MAX_MANIFEST;
 pub(super) const CHUNK_SIZE: usize = 64 * 1024;
 
@@ -105,7 +105,7 @@ mod producer {
                     .unwrap_or(CheckpointSource::Archive)
             };
             let (tip, signed, file) = archive
-                .prepare_capture(previous.as_ref(), capture, Some(base))
+                .prepare_capture(previous.as_ref(), capture, Some(base), None)
                 .await?;
             let mut header = Vec::with_capacity(2 + 8 + signed.len());
             header.extend_from_slice(&u16::try_from(8 + signed.len())?.to_be_bytes());

@@ -20,7 +20,16 @@ struct Traffic {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn one_http2_connection_carries_a_hundred_database_streams_and_their_forwarded_writes()
 -> Result<()> {
-    const COUNT: usize = 100;
+    multiplex::<100>(1).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "opens 402 Turso databases to exercise HTTP/2 admission"]
+async fn subscriptions_above_the_http2_limit_leave_room_for_forwarding() -> Result<()> {
+    multiplex::<201>(3).await
+}
+
+async fn multiplex<const COUNT: usize>(connections: usize) -> Result<()> {
     let root = tempfile::tempdir()?;
     let store = Arc::new(object_store::memory::InMemory::new());
     let databases = |role: DatabaseRole| {
@@ -144,9 +153,9 @@ async fn one_http2_connection_carries_a_hundred_database_streams_and_their_forwa
     })
     .await?;
     assert_eq!(traffic.http1.load(Ordering::SeqCst), 0);
-    assert!(traffic.streams.load(Ordering::SeqCst) >= COUNT);
+    assert_eq!(traffic.streams.load(Ordering::SeqCst), COUNT);
     assert_eq!(traffic.forwarded.load(Ordering::SeqCst), COUNT);
-    assert_eq!(traffic.accepts.load(Ordering::SeqCst), 1);
+    assert_eq!(traffic.accepts.load(Ordering::SeqCst), connections);
     a.abort();
     b.abort();
     for (_, node) in writers.iter().chain(&followers) {
@@ -215,5 +224,82 @@ async fn rotating_a_peer_token_revokes_open_streams_and_the_same_router_requires
     assert_eq!(stream("replaced", vec![]).await?.status(), StatusCode::OK);
     server.abort();
     db.stop_workers().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn duplex_resumes_after_token_rotation_without_an_archive() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let url: Url = format!("http://{}/", listener.local_addr()?).parse()?;
+    // Deliberately give the follower an empty, independent object store.
+    // A broken stream cannot be masked by recovery from the writer's archive.
+    let archive = || {
+        Database::new(
+            Arc::new(object_store::memory::InMemory::new()),
+            "shop".into(),
+            [7; 32],
+        )
+    };
+    let writer = Cluster::open_configured(
+        archive(),
+        ClusterConfig::fixed(root.path().join("writer"), "original")?,
+    )?;
+    let streams = Arc::new(AtomicUsize::new(0));
+    let router = writer.peer_router().layer(middleware::from_fn({
+        let streams = streams.clone();
+        move |req: Request, next: Next| {
+            if req.uri().path().ends_with("/stream") {
+                assert_eq!(req.headers()["content-type"], "application/grpc");
+                streams.fetch_add(1, Ordering::SeqCst);
+            }
+            next.run(req)
+        }
+    }));
+    let server = tokio::spawn(axum::serve(listener, router).into_future());
+    assert!(writer.wait_for_startup().await);
+    let Route::Local { db } = writer.route()? else {
+        anyhow::bail!("missing primary")
+    };
+    let first = db.execute("CREATE TABLE jobs(value BLOB)", ()).await?;
+    let mut config = ClusterConfig::fixed(root.path().join("follower"), "original")?.follow(url);
+    config.transport = Some(PeerTransport::direct_http2()?);
+    let follower = Cluster::open_configured(archive(), config)?;
+    let wait = |position| {
+        let mut progress = follower.0.state.position.subscribe();
+        async move {
+            tokio::time::timeout(
+                Duration::from_secs(15),
+                progress.wait_for(|r| *r == Some(position)),
+            )
+            .await??;
+            anyhow::Ok(())
+        }
+    };
+    wait(first).await?;
+    // Exercise multiple gRPC frames and a heartbeat before another commit.
+    let second = db
+        .execute("INSERT INTO jobs VALUES (randomblob(262144))", ())
+        .await?;
+    wait(second).await?;
+    tokio::time::sleep(IDLE_INTERVAL + Duration::from_millis(100)).await;
+    let third = db.execute("INSERT INTO jobs VALUES (42)", ()).await?;
+    wait(third).await?;
+    assert_eq!(streams.load(Ordering::SeqCst), 1);
+    writer.rotate_replication_token("replacement")?;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while streams.load(Ordering::SeqCst) < 2 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await?;
+    let fourth = db.execute("DELETE FROM jobs", ()).await?;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(follower.local_position(), Some(third));
+    follower.rotate_replication_token("replacement")?;
+    wait(fourth).await?;
+    follower.stop_workers().await;
+    writer.stop_workers().await;
+    server.abort();
     Ok(())
 }

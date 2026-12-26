@@ -6,6 +6,23 @@ use anyhow::{Context, Result, ensure};
 use futures_util::TryStreamExt;
 use object_store::ObjectStoreExt;
 
+impl NativeArchive {
+    pub(super) fn part_fields(&self, key: &super::Key) -> Result<(u64, [u8; 32], u64)> {
+        let name = key.filename().context("invalid native part key")?;
+        let mut fields = name.split('-');
+        let sequence: u64 = fields.next().context("missing part sequence")?.parse()?;
+        let digest: [u8; 32] = hex::decode(fields.next().context("missing part digest")?)?
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("invalid part digest"))?;
+        let index: u64 = fields.next().context("missing part index")?.parse()?;
+        ensure!(
+            sequence > 0 && fields.next().is_none() && *key == self.part(sequence, &digest, index),
+            "invalid native part key"
+        );
+        Ok((sequence, digest, index))
+    }
+}
+
 impl Database {
     /// Count external parts in a native archive. Delete proven losing parts when
     /// requested. An unconfirmed slot can still publish, so its parts are retained.
@@ -19,29 +36,22 @@ impl Database {
             "expected a native backup archive"
         );
         let archive = NativeArchive::new(self, owner);
-        let last = archive.tip().await?.map_or(0, |t| t.manifest.sequence);
+        let tip = archive.tip().await?;
+        let last = tip.as_ref().map_or(0, |t| t.manifest.sequence);
+        let retired = 1..archive.floor_after(1).await?;
         let directory = archive.root.clone().join("data");
         let mut entries = self.store.list(Some(&directory));
         let mut cached: Option<super::NativeTip> = None;
         let mut report = CleanupReport::default();
         while let Some(entry) = entries.try_next().await? {
-            let name = entry
-                .location
-                .filename()
-                .context("invalid native part key")?;
-            let mut fields = name.split('-');
-            let sequence: u64 = fields.next().context("missing part sequence")?.parse()?;
-            let digest: [u8; 32] = hex::decode(fields.next().context("missing part digest")?)?
-                .try_into()
-                .map_err(|_| anyhow::anyhow!("invalid part digest"))?;
-            let index: u64 = fields.next().context("missing part index")?.parse()?;
-            ensure!(
-                sequence > 0
-                    && fields.next().is_none()
-                    && entry.location == archive.part(sequence, &digest, index),
-                "invalid native part key"
-            );
+            let (sequence, digest, index) = archive.part_fields(&entry.location)?;
             if sequence > last {
+                report.unresolved += 1;
+                continue;
+            }
+            // Only generation retention can collect retired slots. A reader
+            // may still pin their objects after their floor has advanced.
+            if retired.contains(&sequence) {
                 report.unresolved += 1;
                 continue;
             }
@@ -50,7 +60,7 @@ impl Database {
                 _ => cached.insert(archive.read(sequence).await?),
             };
             let manifest = &tip.manifest;
-            if digest == manifest.digest
+            if digest == manifest.part_id()
                 && manifest.inline_len() == 0
                 && index < manifest.size.div_ceil(PART_SIZE as u64)
             {

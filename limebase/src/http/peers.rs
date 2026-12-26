@@ -1,6 +1,6 @@
 //! Database status and the authenticated replication stream.
 use crate::cluster::{ARCHIVE_PROOF, BackupResult, Cluster, Route};
-use axum::body::Bytes;
+use axum::body::to_bytes;
 use axum::{
     Extension, Json, Router,
     body::Body,
@@ -34,12 +34,7 @@ pub(crate) fn database_routes(db: Cluster, standalone_token: Option<Arc<String>>
             get(|State(db): State<Cluster>| async move { Json(db.diagnostics().await) }),
         );
     if !db.single_node() {
-        routes = routes.route(
-            "/stream",
-            post(subscribe).layer(axum::extract::DefaultBodyLimit::max(
-                crate::native_archive::peer::MAX_CURSOR,
-            )),
-        );
+        routes = routes.route("/stream", post(subscribe));
     }
     let routes = if let Some(token) = standalone_token {
         routes.route_layer(middleware::from_fn_with_state(
@@ -156,8 +151,24 @@ fn readiness(ready: bool) -> StatusCode {
 async fn subscribe(
     State(db): State<Cluster>,
     Extension(mut generation): Extension<watch::Receiver<Arc<str>>>,
-    cursor: Bytes,
+    request: Request,
 ) -> Result<Response, (StatusCode, String)> {
+    if request
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .is_some_and(|v| v == "application/grpc")
+    {
+        if request.version() != axum::http::Version::HTTP_2 {
+            return Err((
+                StatusCode::HTTP_VERSION_NOT_SUPPORTED,
+                "gRPC requires HTTP/2".into(),
+            ));
+        }
+        return Ok(crate::cluster::serve_duplex(db, generation, request).await);
+    }
+    let cursor = to_bytes(request.into_body(), crate::native_archive::peer::MAX_CURSOR)
+        .await
+        .map_err(|err| (StatusCode::PAYLOAD_TOO_LARGE, err.to_string()))?;
     let proof = db
         .stream_archive_proof()
         .await

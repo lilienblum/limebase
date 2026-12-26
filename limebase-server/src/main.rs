@@ -6,6 +6,7 @@ mod tools;
 mod transfer;
 
 use anyhow::{Context, Result, ensure};
+use axum::serve::ListenerExt;
 use base64::prelude::{BASE64_STANDARD, Engine as _};
 use clap::{Parser, Subcommand};
 use limebase::{
@@ -94,6 +95,9 @@ enum Command {
         /// Use only the stopped replica's installed position, even if the archive may be newer.
         #[arg(long, requires = "from_replica_dir")]
         offline: bool,
+        /// Fork the last confirmed SQL recovery point at or before this Unix microsecond or RFC3339 instant.
+        #[arg(long, conflicts_with_all=["from_replica_dir","offline","kv"])]
+        at: Option<String>,
         /// Destination for the recovered writer. Each database needs a fresh directory.
         #[arg(long)]
         dir: PathBuf,
@@ -136,6 +140,21 @@ impl StoreSelector {
 
 #[derive(clap::Args)]
 struct Serve {
+    /// Enable single-voter interval recovery. Three-voter mode includes it when archived.
+    #[arg(long, conflicts_with = "primary_url")]
+    pitr: bool,
+    /// Ordered voter origin. Repeat three times in identical order on every node.
+    #[arg(long, requires_all=["node_id","cluster_id"], conflicts_with="primary_url")]
+    voter: Vec<reqwest::Url>,
+    /// One-based index into the voter list.
+    #[arg(long, requires = "voter")]
+    node_id: Option<u64>,
+    /// Unique UUID shared by all three voters.
+    #[arg(long, requires = "voter")]
+    cluster_id: Option<String>,
+    /// Prefer this caught-up voter for leadership. Defaults to the first voter.
+    #[arg(long, requires = "voter")]
+    preferred_primary: Option<u64>,
     /// Process-wide estimated byte budget for cached SQL programs. Zero disables retention.
     #[arg(long, env = "LIMEBASE_STATEMENT_CACHE_BYTES", default_value_t = statement_cache::DEFAULT_MAX_BYTES)]
     statement_cache_bytes: usize,
@@ -159,9 +178,19 @@ struct Serve {
     listen: Vec<String>,
     #[command(flatten)]
     storage: Storage,
+    /// Full backup interval for changed stores. Voter SQL defaults to daily,
+    /// KV to hourly. Fixed-primary SQL only schedules full backups when set.
+    #[arg(long, value_name = "SECONDS", conflicts_with = "primary_url")]
+    full_backup_interval: Option<std::num::NonZeroU32>,
+    /// Keep two verified generations and retire older backup data and receipts.
+    #[arg(long, requires = "full_backup_interval")]
+    prune_backups: bool,
     /// Follow this primary as a replica.
     #[arg(long, value_name = "URL")]
     primary_url: Option<reqwest::Url>,
+    /// Use request-based replication behind HTTP/1 proxies.
+    #[arg(long, requires = "primary_url")]
+    peer_http1: bool,
     /// Persistent on-disk data (default: ./limebase-data standalone, ./replica with backups or replication).
     #[arg(long)]
     dir: Option<PathBuf>,
@@ -255,6 +284,7 @@ async fn main() -> Result<()> {
             store,
             from_replica_dir,
             offline,
+            at,
             dir,
         }) => {
             let database = store.into_name();
@@ -283,11 +313,31 @@ async fn main() -> Result<()> {
                     None => anyhow::bail!("recovery needs --archive-dir or --offline"),
                 };
                 let archive = Connection { backend, key }.open(prefix);
-                match from_replica_dir {
-                    Some(source) => {
-                        Cluster::recover_from_replica(&archive, name, &source, &dir).await?
+                if at.is_some()
+                    || (from_replica_dir.is_none() && archive.is_voter_archive().await?)
+                {
+                    ensure!(
+                        !dir.try_exists()? || std::fs::read_dir(&dir)?.next().is_none(),
+                        "voter recovery requires a fresh standalone directory"
+                    );
+                    let dest = database.replica_directory(&dir);
+                    limebase::open_local_store(&dest)?;
+                    let data = dest.join("data");
+                    let db = if let Some(target) = at {
+                        archive
+                            .restore_at(&data, limebase::ha::parse_time(&target)?)
+                            .await?
+                    } else {
+                        archive.restore_voter_backup(&data).await?
+                    };
+                    db.latest_receipt().await?
+                } else {
+                    match from_replica_dir {
+                        Some(source) => {
+                            Cluster::recover_from_replica(&archive, name, &source, &dir).await?
+                        }
+                        None => Cluster::recover_from_archive(&archive, name, &dir).await?,
                     }
-                    None => Cluster::recover_from_archive(&archive, name, &dir).await?,
                 }
             };
             println!(
@@ -331,6 +381,10 @@ impl Serve {
         #[cfg(not(feature = "s3"))]
         let backed_up = false;
         let replicated = backed_up || self.archive_dir.is_some() || self.primary_url.is_some();
+        ensure!(
+            self.full_backup_interval.is_none() || replicated,
+            "scheduled backups require --archive-dir or --bucket"
+        );
         let storage_dir = if replicated {
             &self.archive_dir
         } else {
@@ -340,6 +394,58 @@ impl Serve {
         let prefix = self.storage.prefix()?;
         let token = env_setting("LIMEBASE_AUTH_TOKEN")?;
         decode_secret("LIMEBASE_AUTH_TOKEN", &token)?;
+        let diagnostics = axum::routing::get(statement_cache_stats).route_layer(
+            axum::middleware::from_fn_with_state(
+                Arc::new(token.clone()),
+                limebase::http::authorize,
+            ),
+        );
+        if self.pitr || !self.voter.is_empty() {
+            let solo = self.voter.is_empty();
+            ensure!(
+                solo || self.voter.len() == 3,
+                "HA requires exactly three --voter origins"
+            );
+            ensure!(
+                !self.pitr || replicated,
+                "--pitr requires --bucket or --archive-dir"
+            );
+            let peer_secret = if solo {
+                [0u8; 32]
+            } else {
+                let secret = env_setting("LIMEBASE_RAFT_TOKEN")?;
+                ensure!(secret != token, "use a separate Raft token");
+                decode_secret("LIMEBASE_RAFT_TOKEN", &secret)?
+            };
+            let limits = self.query_limits();
+            let raft = limebase::ha::Config {
+                cluster_id: self
+                    .cluster_id
+                    .as_deref()
+                    .unwrap_or("13b17521-78d9-409b-9f9d-829f10fa430a")
+                    .parse()?,
+                id: self.node_id.unwrap_or(1),
+                preferred: self.preferred_primary.unwrap_or(1),
+                peers: if solo {
+                    vec!["http://localhost/".parse()?]
+                } else {
+                    self.voter
+                },
+                directory: self.dir.unwrap_or_else(|| PathBuf::from("limebase-raft")),
+                key: connection.key,
+                peer_secret,
+                client_token: token,
+                archive: replicated.then(|| connection.open(prefix)),
+                interval: self
+                    .full_backup_interval
+                    .map(|s| std::time::Duration::from_secs(s.get().into())),
+                prune: self.prune_backups,
+                limits,
+                databases: self.databases,
+            }
+            .router()?;
+            return Ok(raft.route("/v1/statement-cache", diagnostics));
+        }
         let mut config = LimebaseConfig::new()
             .with_client_token(token.clone())
             .with_query_limits(self.query_limits());
@@ -389,7 +495,17 @@ impl Serve {
         let mut kv_config = LimebaseConfig::new().with_client_token(token.clone());
         if replicated {
             let mut peer = ClusterConfig::fixed(&disk_dir, token.clone())?;
-            peer.transport = Some(cli_peer_transport()?);
+            peer.transport = Some(cli_peer_transport(self.peer_http1)?);
+            if let Some(seconds) = self.full_backup_interval {
+                let schedule = limebase::cluster::BackupSchedule::new(
+                    std::time::Duration::from_secs(seconds.get().into()),
+                )?;
+                peer = peer.with_backup_schedule(if self.prune_backups {
+                    schedule.with_pruning()
+                } else {
+                    schedule
+                });
+            }
             let role = match self.primary_url {
                 Some(url) => peer.clone().follow(url),
                 None => peer.clone(),
@@ -403,9 +519,6 @@ impl Serve {
         } else {
             Limebase::open(config).await?.router()
         };
-        let diagnostics = axum::routing::get(statement_cache_stats).route_layer(
-            axum::middleware::from_fn_with_state(Arc::new(token), limebase::http::authorize),
-        );
         Ok(sql.merge(kv).route("/v1/statement-cache", diagnostics))
     }
 }
@@ -434,11 +547,18 @@ async fn serve(args: Serve) -> Result<()> {
             .with_context(|| format!("bind --listen {address}"))?;
         listeners.push((listener.local_addr()?, listener));
     }
+    let has_peers = !args.voter.is_empty();
     let routes = args.router().await?;
     let stop = shutdown::signal()?;
     let mut servers = JoinSet::new();
     for (bound, listener) in listeners {
         let routes = routes.clone();
+        // A delayed small HTTP/2 response can stall the next Raft append.
+        let listener = listener.tap_io(move |socket| {
+            if has_peers {
+                let _ = socket.set_nodelay(true);
+            }
+        });
         servers.spawn(async move { axum::serve(listener, routes).await });
         eprintln!("Serving limebase on http://{bound}");
     }
@@ -452,7 +572,17 @@ async fn serve(args: Serve) -> Result<()> {
     Ok(())
 }
 
-fn cli_peer_transport() -> Result<PeerTransport> {
+fn cli_peer_transport(http1: bool) -> Result<PeerTransport> {
+    fn build(
+        http1: bool,
+        builder: impl Fn() -> reqwest::ClientBuilder + Send + Sync + 'static,
+    ) -> Result<PeerTransport> {
+        if http1 {
+            PeerTransport::from_builder(builder)
+        } else {
+            PeerTransport::http2_from_builder(builder)
+        }
+    }
     #[cfg(all(target_os = "macos", feature = "replication-tls"))]
     if env::var_os("SSL_CERT_FILE").is_none() && env::var_os("SSL_CERT_DIR").is_none() {
         use rustls_platform_verifier::BuilderVerifierExt;
@@ -467,11 +597,11 @@ fn cli_peer_transport() -> Result<PeerTransport> {
         .with_no_client_auth();
         tls.alpn_protocols.push(b"h2".to_vec());
         tls.alpn_protocols.push(b"http/1.1".to_vec());
-        return PeerTransport::from_builder(|| {
+        return build(http1, move || {
             reqwest::Client::builder().tls_backend_preconfigured(tls.clone())
         });
     }
-    PeerTransport::from_builder(tools::http_builder)
+    build(http1, tools::http_builder)
 }
 
 impl Storage {
@@ -541,6 +671,36 @@ impl Connection {
 #[cfg(test)]
 mod cli_tests {
     use super::*;
+
+    #[test]
+    fn scheduled_backup_flags_require_a_positive_interval_and_writer() {
+        for args in [
+            vec!["--prune-backups"],
+            vec!["--full-backup-interval", "0"],
+            vec![
+                "--full-backup-interval",
+                "45",
+                "--primary-url",
+                "https://primary.example/",
+            ],
+        ] {
+            assert!(Cli::try_parse_from(std::iter::once("limebase").chain(args)).is_err());
+        }
+        let cli = Cli::try_parse_from([
+            "limebase",
+            "--archive-dir",
+            "backup",
+            "--full-backup-interval",
+            "3600",
+            "--prune-backups",
+        ])
+        .unwrap();
+        assert_eq!(cli.server.full_backup_interval.unwrap().get(), 3600);
+        assert!(cli.server.prune_backups);
+        let default = Cli::try_parse_from(["limebase", "--archive-dir", "backup"]).unwrap();
+        assert!(default.server.full_backup_interval.is_none());
+        assert!(!default.server.prune_backups);
+    }
 
     #[test]
     fn local_transfers_select_a_named_database() {

@@ -61,6 +61,10 @@ impl FromStr for DatabaseName {
 }
 
 impl DatabaseName {
+    pub(super) fn is_kv(&self) -> bool {
+        self.primitive == Primitive::Kv
+    }
+
     /// Identify a private KV database in the disk, archive, and peer namespaces.
     pub fn kv(name: &str) -> Result<Self> {
         Primitive::Kv.name(name)

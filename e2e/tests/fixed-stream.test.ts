@@ -205,7 +205,7 @@ describe("Replication streams", () => {
             "sql",
             "main",
             "data",
-            "current",
+            "current-v1",
           ),
         ).arrayBuffer();
         const prefix = JSON.parse(

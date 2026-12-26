@@ -135,7 +135,7 @@ export async function clusterWritePath(
             "sql",
             "main",
             "data",
-            "current",
+            "current-v1",
           ),
         );
         const manifest = JSON.parse(marker.subarray(8 + 32).toString());

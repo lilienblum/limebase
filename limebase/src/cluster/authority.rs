@@ -20,10 +20,10 @@ pub(super) struct AuthorityState {
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Marker {
     archive_prefix: String,
     // An authenticated response at the configured URL identified another archive.
-    #[serde(default)]
     rejected_primary: bool,
     native_format: u8,
     disk_id: Uuid,
@@ -39,6 +39,7 @@ pub(super) struct Authority {
     marker: RwLock<Marker>,
     poisoned: AtomicBool,
     quarantined: AtomicBool,
+    pub(super) rebuilding: bool,
     pub(super) replica_readiness: Arc<crate::replica::ReplicaReadiness>,
 }
 
@@ -77,13 +78,13 @@ pub(super) fn open(
     let key = marker_mac(&db.key, name);
     let loaded = load(directory, &key, writer)?;
     let fresh = loaded.is_none();
-    let marker = match loaded {
+    let mut marker = match loaded {
         Some(marker) => marker,
         None => {
             let marker = Marker {
                 archive_prefix: db.prefix.to_string(),
                 rejected_primary: false,
-                native_format: 1,
+                native_format: crate::storage_owner::FORMAT,
                 disk_id: Uuid::new_v4(),
                 created_as_writer: writer,
             };
@@ -92,12 +93,47 @@ pub(super) fn open(
         }
     };
     ensure!(
-        writer == marker.created_as_writer
-            && marker.native_format == 1
-            && marker.archive_prefix == db.prefix.as_ref(),
+        writer == marker.created_as_writer && marker.archive_prefix == db.prefix.as_ref(),
         "database directory role, name, key or storage prefix differs"
     );
     let quarantined = directory.join("native-conflict").try_exists()?;
+    let rebuilding = marker.native_format != crate::storage_owner::FORMAT;
+    if rebuilding {
+        // Never downgrade a newer disk, convert a writer, or use a stale
+        // replica as a recovery source. The marker authenticates the role,
+        // key, name and namespace before we move any disposable state.
+        ensure!(
+            !writer
+                && control.is_some()
+                && !marker.rejected_primary
+                && !quarantined
+                && (1..crate::storage_owner::FORMAT).contains(&marker.native_format),
+            "incompatible storage format, use a fresh disk"
+        );
+        let data = directory.join("data");
+        ensure!(
+            !data.join("storage-owner").try_exists()? && !data.join("main.db").try_exists()?,
+            "replica directory contains primary data"
+        );
+        for name in ["data", "control"] {
+            let path = directory.join(name);
+            if path.try_exists()? {
+                ensure!(
+                    std::fs::symlink_metadata(&path)?.is_dir(),
+                    "invalid replica cache"
+                );
+                std::fs::rename(
+                    &path,
+                    directory.join(format!("incompatible-{name}-{}", marker.disk_id)),
+                )?;
+            }
+        }
+        // A restart after either rename can resume with the old marker.
+        crate::local_publication::open_directory(directory)?.sync_all()?;
+        marker.native_format = crate::storage_owner::FORMAT;
+        marker.disk_id = Uuid::new_v4();
+        persist(directory, &key, &marker)?;
+    }
     if !writer && control.is_none() {
         ensure!(
             !marker.rejected_primary && !quarantined,
@@ -114,6 +150,7 @@ pub(super) fn open(
                 .history_unverified
                 .store(marker.rejected_primary, Ordering::Release);
             Authority {
+                rebuilding,
                 directory: directory.into(),
                 mac: key,
                 id: marker.disk_id,
@@ -163,14 +200,9 @@ fn load(directory: &Path, key: &Hmac<Sha256>, writer: bool) -> Result<Option<Mar
             mac.update(body);
             mac.verify_slice(tag)
                 .context("database directory role, name, key or storage prefix differs")?;
-            let marker: serde_json::Value = serde_json::from_slice(body)?;
-            ensure!(
-                ["grant", "location"]
-                    .iter()
-                    .all(|field| marker.get(field).is_none_or(serde_json::Value::is_null)),
-                "disk has an old handoff or primary selection; recover from the archive or create a fresh replica directory"
-            );
-            Ok(Some(serde_json::from_value(marker)?))
+            Ok(Some(
+                serde_json::from_slice(body).context("invalid database role marker")?,
+            ))
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             let data = directory.join("data");
@@ -318,12 +350,67 @@ mod tests {
             let error = open(directory.path(), &db, None, true, None)
                 .err()
                 .context("expected an old authority marker to be rejected")?;
-            assert!(
-                error
-                    .to_string()
-                    .contains("old handoff or primary selection")
-            );
+            assert!(error.to_string().contains("invalid database role marker"));
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn only_authenticated_older_read_replicas_can_rebuild() -> Result<()> {
+        use crate::cluster::{ClusterConfig, DatabaseRole};
+        let dir = tempfile::tempdir()?;
+        let path = dir.path();
+        let db = Database::new(
+            Arc::new(object_store::memory::InMemory::new()),
+            "tasks".into(),
+            [5; 32],
+        );
+        let key = marker_mac(&db.key, None);
+        let mut marker = Marker {
+            archive_prefix: db.prefix.to_string(),
+            rejected_primary: false,
+            native_format: crate::storage_owner::FORMAT - 1,
+            disk_id: Uuid::new_v4(),
+            created_as_writer: true,
+        };
+        let config = ClusterConfig::fixed(path, "test-role")?;
+        let control = Control::new(
+            &config,
+            DatabaseRole::Replica(Url::parse("http://localhost:8787/")?),
+            vec![],
+        )?;
+        persist(path, &key, &marker)?;
+        let original = std::fs::read(path.join(ROLE_FILE))?;
+        assert!(open(path, &db, None, true, Some(&control)).is_err());
+        assert!(open(path, &db, None, false, Some(&control)).is_err());
+        assert_eq!(std::fs::read(path.join(ROLE_FILE))?, original);
+        marker.created_as_writer = false;
+        marker.native_format = crate::storage_owner::FORMAT + 1;
+        persist(path, &key, &marker)?;
+        assert!(open(path, &db, None, false, Some(&control)).is_err());
+        marker.native_format = crate::storage_owner::FORMAT - 1;
+        persist(path, &key, &marker)?;
+        std::fs::create_dir(path.join("data"))?;
+        std::fs::create_dir(path.join("control"))?;
+        std::fs::write(path.join("data/current"), b"old replica")?;
+        assert!(open(path, &db, None, false, None).is_err());
+        marker.rejected_primary = true;
+        persist(path, &key, &marker)?;
+        assert!(open(path, &db, None, false, Some(&control)).is_err());
+        marker.rejected_primary = false;
+        persist(path, &key, &marker)?;
+        let (_, authority) = open(path, &db, None, false, Some(&control))?;
+        assert!(authority.unwrap().rebuilding);
+        assert!(!path.join("data").exists());
+        assert!(!path.join("control").exists());
+        assert_eq!(
+            std::fs::read(path.join(format!("incompatible-data-{}/current", marker.disk_id)))?,
+            b"old replica"
+        );
+        assert_eq!(
+            load(path, &key, false)?.unwrap().native_format,
+            crate::storage_owner::FORMAT
+        );
         Ok(())
     }
 }

@@ -4,7 +4,7 @@
 mod cluster;
 mod cursor;
 mod databases;
-mod kv;
+pub(crate) mod kv;
 mod peers;
 mod service;
 pub use crate::cluster::ClusterConfig;
@@ -243,7 +243,7 @@ pub async fn authorize(
     }
 }
 
-fn authorized(headers: &HeaderMap, token: &str) -> bool {
+pub(crate) fn authorized(headers: &HeaderMap, token: &str) -> bool {
     let supplied = headers
         .get(header::AUTHORIZATION)
         .and_then(|h| h.to_str().ok())
@@ -252,7 +252,7 @@ fn authorized(headers: &HeaderMap, token: &str) -> bool {
     supplied.is_some_and(|(_, value)| bool::from(token.as_bytes().ct_eq(value.as_bytes())))
 }
 
-fn unauthorized() -> Response {
+pub(crate) fn unauthorized() -> Response {
     (
         StatusCode::UNAUTHORIZED,
         [(header::WWW_AUTHENTICATE, "Bearer")],
@@ -447,3 +447,6 @@ fn with_commit_receipt(reply: impl IntoResponse, receipt: Option<crate::Receipt>
     }
     reply
 }
+
+#[cfg(test)]
+pub(crate) use kv::routers as test_kv_routers;
