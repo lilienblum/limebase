@@ -146,7 +146,9 @@ async fn main() -> Result<()> {
     );
     let temp = tempfile::tempdir_in(&args[1])?;
     let path = temp.path();
-    let key = [0x36; 32];
+    let key = ring::rand::generate::<[u8; 32]>(&ring::rand::SystemRandom::new())
+        .map_err(|_| anyhow::anyhow!("generate backup benchmark key"))?
+        .expose();
     #[cfg(feature = "s3")]
     let remote = std::env::var("LIMEBASE_CHURN_BUCKET")
         .ok()

@@ -93,10 +93,12 @@ impl Config {
             matches!(n, 1 | 3) && (1..=n).contains(&self.id) && (1..=n).contains(&self.preferred),
             "expected one or three voters with valid IDs"
         );
-        ensure!(
-            !self.cluster_id.is_nil() && self.peer_secret != self.key,
-            "use a distinct Raft secret and cluster ID"
-        );
+        ensure!(!self.cluster_id.is_nil(), "use a nonzero cluster ID");
+        let secret = match (n, self.peer_secret.as_ref()) {
+            (1, None) => &self.key,
+            (3, Some(secret)) if *secret != self.key => secret,
+            _ => anyhow::bail!("provide a distinct Raft secret only for three voters"),
+        };
         crate::cluster::validate_token(&self.client_token)?;
         ensure!(
             self.interval.is_none_or(|d| !d.is_zero()) && (!self.prune || self.interval.is_some()),
@@ -121,8 +123,12 @@ impl Config {
             crate::cluster::check_storage_paths(&self.directory, [(None, db)])?;
         }
         crate::open_local_store(&self.directory)?;
-        let mut mac = Hmac::<sha2::Sha256>::new_from_slice(&self.peer_secret)?;
-        mac.update(b"limebase/voter/v2");
+        let mut mac = Hmac::<sha2::Sha256>::new_from_slice(secret)?;
+        if n == 1 {
+            mac.update(b"limebase/solo/v1");
+        } else {
+            mac.update(b"limebase/voter/v2");
+        }
         if guarded {
             mac.update(b"/guarded/v1");
         }

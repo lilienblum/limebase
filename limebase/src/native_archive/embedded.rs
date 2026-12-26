@@ -140,20 +140,63 @@ impl Database {
     /// Concurrent publications use immutable confirmation slots. A failed upload
     /// can be retried without rolling back a previously confirmed backup.
     pub async fn backup(&self, archive: &Database) -> Result<Option<Receipt>> {
-        self.backup_inner(archive, BackupKind::Stream).await
+        Ok(self
+            .backup_inner(archive, BackupKind::Stream)
+            .await?
+            .receipt())
     }
 
     pub(crate) async fn backup_full_if_changed(
         &self,
         archive: &Database,
     ) -> Result<Option<Receipt>> {
-        self.backup_inner(archive, BackupKind::FullIfChanged).await
+        Ok(self
+            .backup_inner(archive, BackupKind::FullIfChanged)
+            .await?
+            .receipt())
     }
 
     /// Publish a new full checkpoint. Use [Database::backup] between full
     /// backups. Only [Database::prune_backups] retires previous generations.
     pub async fn backup_full(&self, archive: &Database) -> Result<Option<Receipt>> {
-        self.backup_inner(archive, BackupKind::Full).await
+        Ok(self
+            .backup_inner(archive, BackupKind::Full)
+            .await?
+            .receipt())
+    }
+
+    // On restart the stream may already be current, but the last full
+    // checkpoint may still be missing an application write. Use the same
+    // authenticated tip as the stream, including a concurrent winner.
+    pub(crate) async fn resume_scheduled_stream(
+        &self,
+        archive: &Database,
+    ) -> Result<(Option<Receipt>, bool)> {
+        let tip = self.backup_inner(archive, BackupKind::Stream).await?;
+        let confirmed = tip.receipt();
+        if tip.is_checkpoint() {
+            return Ok((confirmed, false));
+        }
+        let native = NativeArchive::new(archive, self.native_source_id()?);
+        let base = native.read(tip.manifest.checkpoint).await?;
+        ensure!(base.is_checkpoint(), "invalid scheduled backup base");
+        let covered = base.receipt().map_or(0, |r| r.revision);
+        let mut tail = confirmed.context("missing stream receipt")?;
+        while tail.revision > covered {
+            if tail.id.get_version() != Some(uuid::Version::Custom) {
+                return Ok((confirmed, true));
+            }
+            // Pruning may have followed a user commit before the crash.
+            // Look only at consecutive maintenance receipts above the base.
+            if tail.revision - 1 == covered {
+                break;
+            }
+            tail = self
+                .receipt_at(tail.revision - 1)
+                .await?
+                .context("missing scheduled backup receipt")?;
+        }
+        Ok((confirmed, false))
     }
 
     // Check the signed base rather than process-local time or a cached head.
@@ -203,7 +246,7 @@ impl Database {
         Ok(())
     }
 
-    async fn backup_inner(&self, archive: &Database, kind: BackupKind) -> Result<Option<Receipt>> {
+    async fn backup_inner(&self, archive: &Database, kind: BackupKind) -> Result<NativeTip> {
         let full = kind != BackupKind::Stream;
         let primary = self
             .native_primary
@@ -242,7 +285,7 @@ impl Database {
                     && previous.is_checkpoint()
                     && covers(previous, target))
             {
-                return Ok(previous.receipt());
+                return Ok(previous.clone());
             }
         }
         let capture = primary
@@ -258,7 +301,7 @@ impl Database {
                     covers(&next, target),
                     "native backup did not cover its target"
                 );
-                Ok(next.receipt())
+                Ok(next)
             }
             Err(err) => {
                 // A concurrent capture, or a create whose response was lost, can
@@ -271,7 +314,7 @@ impl Database {
                             || (winner.manifest.checkpoint > old_sequence
                                 && winner.is_checkpoint()))
                     {
-                        return Ok(winner.receipt());
+                        return Ok(winner);
                     }
                 }
                 Err(err)

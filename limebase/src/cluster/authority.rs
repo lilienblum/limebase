@@ -363,7 +363,7 @@ mod tests {
         let db = Database::new(
             Arc::new(object_store::memory::InMemory::new()),
             "tasks".into(),
-            [5; 32],
+            crate::tests::test_key(),
         );
         let key = marker_mac(&db.key, None);
         let mut marker = Marker {

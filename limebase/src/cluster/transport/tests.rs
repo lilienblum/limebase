@@ -234,11 +234,12 @@ async fn duplex_resumes_after_token_rotation_without_an_archive() -> Result<()> 
     let url: Url = format!("http://{}/", listener.local_addr()?).parse()?;
     // Deliberately give the follower an empty, independent object store.
     // A broken stream cannot be masked by recovery from the writer's archive.
+    let key = crate::tests::test_key();
     let archive = || {
         Database::new(
             Arc::new(object_store::memory::InMemory::new()),
             "shop".into(),
-            [7; 32],
+            key,
         )
     };
     let writer = Cluster::open_configured(

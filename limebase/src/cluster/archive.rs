@@ -195,6 +195,7 @@ async fn stream_backups(
     let schedule = state.control.schedule;
     let mut covered = 0;
     let mut next = None;
+    let mut startup = schedule;
     let mut batch = false;
     let mut previous_checkpoint = 0;
     loop {
@@ -241,11 +242,21 @@ async fn stream_backups(
                     db.backup(&state.archive).await
                 }
             }
+        } else if let Some(schedule) = startup.filter(|_| next.is_none()) {
+            db.resume_scheduled_stream(&state.archive)
+                .await
+                .map(|(receipt, pending)| {
+                    if pending {
+                        next = Some(tokio::time::Instant::now() + schedule.interval);
+                    }
+                    receipt
+                })
         } else {
             db.backup(&state.archive).await
         };
         match result {
             Ok(receipt) => {
+                startup = None;
                 requests.confirm(state, receipt.map_or(0, |r| r.revision));
                 if schedule.is_some_and(|s| s.prune) {
                     // Replay limits can rotate a generation before the timer.
