@@ -239,7 +239,9 @@ leave both copies in storage until cleanup resumes.
 Compaction is automatic even when history pruning is off. It reduces stored
 object count and the GETs needed for long restores. Each bundle costs an
 extra PUT. To avoid downloading recently uploaded objects, each node stages
-up to 1,024 sealed confirmations of at most 4 KiB each for compaction.
+up to 1,024 sealed confirmations within a shared 4 MiB budget. A single
+record must fit within one sixty-fifth of that budget so a full run and its
+successor can fit together.
 The compactor fetches missing entries from storage and verifies the stored
 bundle against its signed successor before deleting the originals.
 
