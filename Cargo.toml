@@ -17,5 +17,5 @@ sha2 = "0.11"
 tokio = "1"
 turso = { package = "limebase-turso", version = "=0.9.0-limebase.3", default-features = false, features = ["pure-rust-crypto"] }
 turso_parser = { package = "limebase-turso-parser", version = "=0.9.0-limebase.3" }
-turso_sdk_kit = { package = "limebase-turso-sdk-kit", version = "=0.9.0-limebase.3", default-features = false }
+turso_sdk_kit = { package = "limebase-turso-sdk-kit", version = "=0.9.0-limebase.4", default-features = false }
 uuid = "1"
