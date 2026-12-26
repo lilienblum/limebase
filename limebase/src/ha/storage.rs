@@ -23,6 +23,8 @@ pub(super) struct Journal {
     path: PathBuf,
     voters: u64,
     guard: Option<Arc<repair::Guard>>,
+    // In-flight blocking copies can outlive the async worker.
+    pub(super) directory_lock: Option<Arc<File>>,
 }
 
 struct Points {
@@ -115,6 +117,7 @@ impl Journal {
             path,
             voters,
             guard: None,
+            directory_lock: None,
         };
         let committed = this.initial_state()?.hard_state.commit;
         ensure!(
@@ -131,6 +134,18 @@ impl Journal {
     }
     pub fn guarded(&self) -> bool {
         self.guard.is_some()
+    }
+
+    // Readers never run RawNode. A replacement must not overwrite a voter.
+    pub(super) fn replace_reader(
+        &self,
+        key: ring::hmac::Key,
+        stream: impl std::io::Read,
+    ) -> Result<HardState> {
+        ensure!(self.voters == 0, "refusing to replace a voter");
+        let mut conn = self.sql.lock().unwrap();
+        let old = hard_state(&conn)?;
+        repair::receive_into(&mut conn, &old, key, stream)
     }
 
     pub fn reader(&self) -> Result<Connection> {

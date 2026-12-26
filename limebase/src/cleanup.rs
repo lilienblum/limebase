@@ -241,7 +241,7 @@ mod tests {
             (0, 0, 0)
         );
         assert!(db.read_owner().await?.is_none());
-        let owner = db.claim_fixed_archive().await?;
+        let owner = db.claim_native_archive().await?;
         db.verify_archive_storage(owner).await
     }
 

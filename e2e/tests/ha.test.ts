@@ -156,7 +156,7 @@ test(
   240_000,
 );
 
-test("the new primary reconciles a workflow claim and fences a late worker", async () => {
+test("the new leader reconciles a workflow claim and fences a late worker", async () => {
   await using lab = await raftFixture(3);
   await lab.boot();
   await lab.sql(

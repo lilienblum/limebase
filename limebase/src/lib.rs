@@ -23,13 +23,12 @@
 //! ```
 //!
 //! On native targets, use `Database::begin_concurrent` for overlapping writers.
-//! Enable `http` to serve SQL from a Hyper or Axum host, or `cluster` to use the
-//! cluster runtime with your own transport-facing API.
+//! Enable `http` to serve SQL from a Hyper or Axum host, or `ha` for Raft
+//! voters and non-voting read replicas.
 
 #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
 pub mod cluster;
-#[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
-pub use cluster::ClusterConfig;
+
 #[cfg(all(feature = "ha", not(target_arch = "wasm32")))]
 pub mod ha;
 #[cfg(all(feature = "http", not(target_arch = "wasm32")))]
@@ -193,8 +192,6 @@ pub struct Database {
     #[cfg(all(feature = "http", not(target_arch = "wasm32")))]
     native_catalog_directory: Option<Arc<std::path::Path>>,
 
-    #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
-    fixed_disk_lock: Option<Arc<std::fs::File>>,
     prefix: Path,
     key: [u8; 32],
     direct_storage: Arc<tokio::sync::OnceCell<()>>,
@@ -308,8 +305,6 @@ impl Database {
             local_store: None,
             #[cfg(all(feature = "http", not(target_arch = "wasm32")))]
             native_catalog_directory: None,
-            #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
-            fixed_disk_lock: None,
             prefix,
             key,
             direct_storage: Default::default(),

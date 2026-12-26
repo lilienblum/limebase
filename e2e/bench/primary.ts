@@ -257,9 +257,7 @@ async function limebase(
   const [primary, replica] = nodeAddresses(2, "main");
   await room.startNode(primary);
   await room.startNode(replica, { writerUrl: primary });
-  await eventually(async () =>
-    assert((await fetch(primary + "/ready/primary")).ok),
-  );
+
   await measure(
     "Limebase",
     trial,

@@ -68,6 +68,14 @@ describe("Database management", () => {
         await cli("query", query, "--bucket").json(),
         await cli("query", query, "--dir", join(root, "main")).json(),
       );
+      const snapshot = join(root, "export.db");
+      await cli("dump", "--bucket", snapshot);
+      const local = join(root, "imported");
+      await cli("import", "--dir", local, snapshot);
+      assert.deepEqual(
+        (await cli("query", query, "--dir", local).json()).rows,
+        [[42]],
+      );
       const listed = await client.send(new ListObjectsV2Command({ Bucket }));
       assert(!listed.IsTruncated);
       const keys = listed.Contents?.map(({ Key }) => Key!) ?? [];
@@ -99,17 +107,6 @@ describe("Database management", () => {
         .quiet();
   }
 
-  type Member = {
-    node: string;
-    status: {
-      write_ready: boolean;
-      local_ready: boolean;
-      applied_revision: number | null;
-      archived_revision?: number;
-    } | null;
-    error: string | null;
-  };
-
   test("a disk-only server reports local commits and rejects backup without an archive", async () => {
     const room = await workspace("direct-status");
     const server = await room.start(["--dir", join(room.root, "data")]);
@@ -134,17 +131,10 @@ describe("Database management", () => {
     "the shared auth token supports live replication and recoverable backups",
     () =>
       withArchive(async (env, { access, totals }) => {
-        const room = await workspace("manual-backup", "shop", env);
-        const start = (disk: string) => room.start(["--bucket", "--dir", disk]);
-        const writer = await start(join(room.root, "writer"));
-        const url = writer.url;
-        const replica = await room.start([
-          "--bucket",
-          "--dir",
-          join(room.root, "follower"),
-          "--primary-url",
-          writer.origin,
-        ]);
+        const room = await clusterWorkspace("manual-backup", ["main"], env);
+        const [url, reader] = nodeAddresses(2, "main");
+        const writer = await room.startNode(url);
+        const replica = await room.startNode(reader, { writerUrl: url });
         const cli = management(url);
         const schema = await eventually(() =>
           execute(
@@ -168,23 +158,10 @@ describe("Database management", () => {
             Number(payment.revision),
           );
         });
-        const rejected = await cli("backup").nothrow();
-        assert.notEqual(rejected.exitCode, 0);
         const status = await cli("status", "--json").json();
-        assert.equal(status.writer, "local");
-        assert.equal(status.node, "local");
-        const self: Member = status.members.find(
-          (m: Member) => m.node === status.node,
-        );
-        assert.equal(self.status?.applied_revision, Number(payment.revision));
-        assert.equal(self.status?.archived_revision, first.archived_revision);
-        assert.equal(status.archive.source, "writer");
-        assert.equal(status.archive.revision, first.archived_revision);
-        const summary = await cli("status").text();
-        assert.match(
-          summary,
-          new RegExp(`Backup\\s+revision ${first.archived_revision}\\b`),
-        );
+        assert.equal(status.raft.ready, true);
+        assert.equal(status.applied_revision, Number(payment.revision));
+        assert.equal(status.archived_revision, null);
         const refund = await execute(url, "INSERT INTO ledger VALUES (2,-95)");
 
         access.available = true;
@@ -203,11 +180,11 @@ describe("Database management", () => {
         await execute(url, "INSERT INTO ledger VALUES (3,37)");
         await writer.stop("SIGKILL");
         access.available = true;
-        const freshDisk = join(room.root, "recovered");
-        await Bun.$`${binary} recover --database main --storage-prefix shop --dir ${freshDisk}`
+        const freshDisk = join(room.nodeDir(url), "recovered");
+        await Bun.$`${binary} recover --database main --storage-prefix ${room.prefix} --dir ${freshDisk}`
           .env({ ...env, LIMEBASE_ENCRYPTION_KEY: encryptionKey })
           .quiet();
-        const replacement = await start(freshDisk);
+        const replacement = await room.start(["--dir", freshDisk]);
         await eventually(async () => {
           const { result } = await execute(
             replacement.url,
@@ -244,7 +221,7 @@ describe("Database management", () => {
         const writerCli = management(a, "orders");
         const replicaCli = management(b, "orders");
         const mount = "/sql/orders";
-        const aOrders = a + mount + "/";
+
         const orders = await eventually(() =>
           execute(a + mount, "CREATE TABLE orders(id INTEGER PRIMARY KEY)"),
         );
@@ -267,57 +244,23 @@ describe("Database management", () => {
         }
         await eventually(async () => {
           const report = await replicaCli("status", "--json").json();
-          assert.equal(report.writer, aOrders);
-          assert.equal(report.members.length, 2);
-          const writer: Member = report.members.find(
-            (m: Member) => m.node === aOrders,
-          );
-          const replica: Member = report.members.find(
-            (m: Member) => m.node === report.node,
-          );
-          assert.equal(writer.status?.write_ready, true);
-          assert.equal(
-            writer.status?.archived_revision,
-            Number(orders.revision),
-          );
-          assert.equal(
-            replica.status?.applied_revision,
-            Number(orders.revision),
-          );
+          assert.equal(report.raft.id, 0);
+          assert.equal(report.raft.leader, 1);
+          assert.equal(report.applied_revision, Number(orders.revision));
         });
         const fromWriter = await writerCli("status", "--json").json();
-        assert.equal(fromWriter.members.length, 1);
-        assert.equal(fromWriter.members[0].status?.write_ready, true);
-        assert.equal(
-          fromWriter.members[0].status?.applied_revision,
-          Number(orders.revision),
-        );
+        assert.equal(fromWriter.raft.ready, true);
+        assert.equal(fromWriter.archived_revision, Number(orders.revision));
         await writer.stop("SIGKILL");
-        const offline = await replicaCli("status", "--json").json();
-        assert.equal(offline.writer, aOrders);
-        assert.equal(offline.archive.source, "archive");
-        assert.equal(offline.archive.revision, Number(orders.revision));
-        const missing: Member = offline.members.find(
-          (m: Member) => m.node === aOrders,
-        );
-        const live: Member = offline.members.find(
-          (m: Member) => m.node === offline.node,
-        );
-        assert.equal(missing.status, null);
-        assert(missing.error);
-        assert.equal(live.status?.write_ready, false);
-        assert.equal(live.status?.applied_revision, Number(orders.revision));
-        const summary = await replicaCli("status").text();
-        assert(summary.includes(aOrders));
-        assert.match(summary, /verified from archive/i);
-        assert.match(summary, /unknown/i);
-        const unavailable = await replicaCli("backup").nothrow();
-        assert.notEqual(unavailable.exitCode, 0);
         access.available = false;
-        const isolated = await replicaCli("status", "--json").json();
-        assert.equal(isolated.archive.source, "unknown");
-        assert(isolated.archive.reason);
-        assert.equal(isolated.archive.revision, undefined);
+        await eventually(async () => {
+          const report = await replicaCli("status", "--json").json();
+          assert.equal(report.raft.leader, 0);
+          assert.equal(report.applied_revision, Number(orders.revision));
+          assert.equal(report.archived_revision, null);
+        });
+        assert.match(await replicaCli("status").text(), /Read replica/);
+        assert.notEqual((await replicaCli("backup").nothrow()).exitCode, 0);
         await replica.stop("SIGKILL");
       }),
     60_000,

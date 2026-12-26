@@ -1,0 +1,131 @@
+import { test } from "bun:test";
+import { relayPeers } from "../helpers/ha-relay";
+import assert from "node:assert/strict";
+import { buildTestServer } from "../helpers/fixtures";
+import {
+  raftFixture,
+  until,
+  type RaftFixture,
+  pipeline,
+  pipelinePath,
+} from "../helpers/ha";
+
+buildTestServer();
+
+async function caughtUp(lab: RaftFixture, reader: number, leader = 1) {
+  const target = (await lab.status(leader)).committed;
+  await until(async () => {
+    const s = await lab.status(reader);
+    return (
+      s.leader === leader &&
+      s.committed >= target &&
+      s.replica_lag_entries === 0
+    );
+  });
+  const s = await lab.status(reader);
+  assert.equal(s.role, "read-replica");
+  assert.equal(s.id, 0);
+  assert.equal(s.ready, false);
+  assert.equal(s.voter_lag_entries, null);
+  assert.equal(s.archive_lag_entries, null);
+}
+
+test("one voter serves independent SQL and KV readers without giving them a vote or a backup role", async () => {
+  await using lab = await raftFixture(1);
+  await lab.boot();
+  const ids = [2, 3, 4, 5, 6, 7];
+  await Promise.all(ids.map((id) => lab.reader(id)));
+  await caughtUp(lab, 2);
+  await lab.sql(2, "CREATE TABLE jobs(id INTEGER PRIMARY KEY)");
+  await lab.sql(3, "INSERT INTO jobs VALUES (1)");
+  await lab.request(2, "/kv/jobs/item", "hello", "PUT", 204);
+  await lab.flush(2);
+  await Promise.all(ids.map((id) => caughtUp(lab, id)));
+  assert.equal((await lab.status(1)).voter_lag_entries?.length, 1);
+  await lab.kill(1);
+  for (const id of ids) {
+    assert.equal(await lab.count(id, true), 1);
+    assert.equal(
+      await (await lab.request(id, "/kv/jobs-replica/item")).text(),
+      "hello",
+    );
+  }
+  await assert.rejects(lab.sql(3, "DELETE FROM jobs", true));
+  await lab.request(2, "/kv/jobs-replica/item", "bad", "PUT", 405);
+  await lab.request(3, pipelinePath, pipeline("DELETE FROM jobs"), "POST", 503);
+  await lab.kill(3);
+  await lab.reader(3);
+  assert.equal(await lab.count(3, true), 1);
+  await lab.start(1);
+  await caughtUp(lab, 3);
+  assert.equal(await lab.count(3), 1);
+}, 60_000);
+
+test("a reader behind the trim floor installs a committed snapshot, then resumes following", async () => {
+  await using lab = await raftFixture(1, { noArchive: true });
+  await using relay = await relayPeers(lab);
+  await lab.boot();
+  await lab.sql(1, "CREATE TABLE jobs(id INTEGER PRIMARY KEY)");
+  await lab.reader(2);
+  await caughtUp(lab, 2);
+  const before = (await lab.status(2)).committed;
+  await lab.kill(2);
+  for (let i = 0; i < 80; i++)
+    await lab.sql(1, "INSERT INTO jobs DEFAULT VALUES");
+  assert(lab.journal<[number]>("SELECT floor FROM state")[0][0] > before);
+  relay.interruptRebuild();
+  await lab.reader(2);
+  await until(() => relay.interrupted);
+  await caughtUp(lab, 2);
+  assert.equal(await lab.count(2, true), 80);
+  await lab.sql(2, "INSERT INTO jobs DEFAULT VALUES");
+  await caughtUp(lab, 2);
+  await lab.kill(1);
+  assert.equal(await lab.count(2, true), 81);
+}, 60_000);
+
+test("readers follow a new leader but cannot form a quorum with a single remaining voter", async () => {
+  await using lab = await raftFixture(3, { noArchive: true });
+  await lab.boot();
+  await lab.sql(1, "CREATE TABLE jobs(id INTEGER PRIMARY KEY)");
+  await lab.reader(4);
+  await lab.reader(5);
+  await caughtUp(lab, 4);
+  await caughtUp(lab, 5);
+  await lab.kill(1);
+  const leader = await lab.leader([2, 3]);
+  await caughtUp(lab, 4, leader);
+  await lab.sql(4, "INSERT INTO jobs DEFAULT VALUES");
+  await caughtUp(lab, 5, leader);
+  await lab.kill(5 - leader);
+  await until(async () => !(await lab.status(leader)).ready);
+  await lab.request(4, pipelinePath, pipeline("DELETE FROM jobs"), "POST", 503);
+  assert.equal(await lab.count(5, true), 1);
+  await lab.start(1);
+  await lab.start(5 - leader);
+  await lab.preferred();
+  await caughtUp(lab, 5);
+  assert.equal(await lab.count(5), 1);
+}, 90_000);
+
+test("reader credentials and disks are bound to the group and allowed databases", async () => {
+  await using lab = await raftFixture(1, { noArchive: true });
+  await lab.boot();
+  await lab.sql(1, "CREATE TABLE jobs(id INTEGER PRIMARY KEY)");
+  await lab.reader(2, [], crypto.randomUUID());
+  await lab.reader(3, ["--database", "shop"]);
+  await lab.reader(4);
+  await caughtUp(lab, 4);
+  await lab.request(2, pipelinePath, pipeline("SELECT 1"), "POST", 503);
+  for (const id of [2, 3]) {
+    assert.equal((await lab.status(id)).leader, 0);
+    assert.equal((await lab.status(id)).committed, 0);
+  }
+  await lab.kill(2);
+  await assert.rejects(lab.reader(2), /identity changed/);
+  await lab.kill(1);
+  await assert.rejects(
+    lab.reader(6, [], undefined, lab.root + "/1"),
+    /identity changed/,
+  );
+}, 40_000);

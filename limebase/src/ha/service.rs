@@ -29,6 +29,8 @@ pub(super) struct Node {
     pub group: Group,
     pub(super) flush: tokio::sync::Notify,
     pub(super) auth: String,
+    pub(super) reader_auth: String,
+    pub(super) reader_snapshots: Arc<tokio::sync::Semaphore>,
     pub(super) rebuilding: Arc<tokio::sync::Semaphore>,
     client: reqwest::Client,
     elections: tokio::sync::Semaphore,
@@ -66,6 +68,32 @@ pub(super) fn name_of(path: &str) -> Result<DatabaseName> {
     }
 }
 
+impl ReplicaConfig {
+    /// Start a read replica. It follows the current leader without joining
+    /// the voting group and accepts no Raft or archive management traffic.
+    pub fn router(self) -> Result<Router> {
+        let cfg = Config {
+            cluster_id: self.cluster_id,
+            id: 0,
+            peers: self.peers,
+            preferred: 1,
+            directory: self.directory,
+            key: self.key,
+            peer_secret: None,
+            client_token: self.client_token,
+            archive: None,
+            interval: None,
+            prune: false,
+            limits: self.limits,
+            databases: self.databases,
+        };
+        let lock = cfg.lock_directory()?;
+        let auth = replica::credential(&cfg)?;
+        let identity = repair::identity(&auth, 0, None);
+        cfg.activate(lock, auth, identity, None)
+    }
+}
+
 impl Config {
     /// Start one election group and return its application and peer routes.
     pub fn router(self) -> Result<Router> {
@@ -93,36 +121,20 @@ impl Config {
             matches!(n, 1 | 3) && (1..=n).contains(&self.id) && (1..=n).contains(&self.preferred),
             "expected one or three voters with valid IDs"
         );
-        ensure!(!self.cluster_id.is_nil(), "use a nonzero cluster ID");
+
         let secret = match (n, self.peer_secret.as_ref()) {
             (1, None) => &self.key,
             (3, Some(secret)) if *secret != self.key => secret,
             _ => anyhow::bail!("provide a distinct Raft secret only for three voters"),
         };
-        crate::cluster::validate_token(&self.client_token)?;
         ensure!(
             self.interval.is_none_or(|d| !d.is_zero()) && (!self.prune || self.interval.is_some()),
             "invalid backup settings"
         );
-        for (i, url) in self.peers.iter().enumerate() {
-            ensure!(
-                !self.peers[..i].contains(url)
-                    && url.host().is_some()
-                    && url.username().is_empty()
-                    && url.password().is_none()
-                    && url.query().is_none()
-                    && url.fragment().is_none()
-                    && url.path() == "/"
-                    && (url.scheme() == "http"
-                        || (url.scheme() == "https" && cfg!(feature = "replication-tls"))),
-                "expected distinct HTTP(S) voter origins"
-            );
-        }
         if let Some(db) = &self.archive {
             ensure!(self.key == db.key, "mismatched archive key");
-            crate::cluster::check_storage_paths(&self.directory, [(None, db)])?;
+            crate::cluster::check_storage_paths(&self.directory, db)?;
         }
-        crate::open_local_store(&self.directory)?;
         let mut mac = Hmac::<sha2::Sha256>::new_from_slice(secret)?;
         if n == 1 {
             mac.update(b"limebase/solo/v1");
@@ -146,14 +158,38 @@ impl Config {
                 .collect::<Vec<_>>(),
         ))?);
         let auth = hex::encode(mac.finalize().into_bytes());
+        Ok((self.lock_directory()?, auth))
+    }
+
+    fn lock_directory(&self) -> Result<std::fs::File> {
+        ensure!(
+            matches!(self.peers.len(), 1 | 3) && !self.cluster_id.is_nil(),
+            "expected one or three voters and a nonzero cluster ID"
+        );
+        crate::cluster::validate_token(&self.client_token)?;
+        for (index, db) in self.databases.iter().enumerate() {
+            ensure!(
+                !self.databases[..index].contains(db),
+                "duplicate database name: {}",
+                db.as_str()
+            );
+        }
+        for (i, url) in self.peers.iter().enumerate() {
+            ensure!(
+                !self.peers[..i].contains(url)
+                    && url.host().is_some()
+                    && url.username().is_empty()
+                    && url.password().is_none()
+                    && url.query().is_none()
+                    && url.fragment().is_none()
+                    && url.path() == "/"
+                    && (url.scheme() == "http"
+                        || (url.scheme() == "https" && cfg!(feature = "replication-tls"))),
+                "expected distinct HTTP(S) voter origins"
+            );
+        }
+        crate::open_local_store(&self.directory)?;
         let root = &self.directory;
-        let lock = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(root.join(".raft.lock"))?;
-        lock.try_lock().context("voter disk already in use")?;
         for e in std::fs::read_dir(root)? {
             let e = e?;
             ensure!(
@@ -171,7 +207,14 @@ impl Config {
                 "Raft requires a dedicated voter directory"
             );
         }
-        Ok((lock, auth))
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(root.join(".raft.lock"))?;
+        lock.try_lock().context("node disk already in use")?;
+        Ok(lock)
     }
     fn activate(
         self,
@@ -181,7 +224,8 @@ impl Config {
         guard: Option<repair::Guard>,
     ) -> Result<Router> {
         let root = &self.directory;
-        let n = self.peers.len() as u64;
+        let reader = self.id == 0;
+        let n = if reader { 0 } else { self.peers.len() as u64 };
         let mark = root.join("identity");
         if mark.try_exists()? {
             ensure!(
@@ -190,6 +234,7 @@ impl Config {
             );
         }
         let mut journal = Journal::open(root, n, &identity)?;
+        journal.directory_lock = Some(Arc::new(lock));
         if let Some(guard) = guard {
             journal.attach_guard(guard)?;
         }
@@ -215,19 +260,20 @@ impl Config {
                 std::fs::remove_file(item.path())?;
             }
         }
-        let group = Group::start(&self, journal, auth.clone(), lock)?;
-        let client = reqwest::Client::builder()
-            .http2_prior_knowledge()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
-            .connect_timeout(Duration::from_secs(2))
-            .build()?;
+        let reader_auth = replica::credential(&self)?;
+        let group = if reader {
+            replica::follow(&self, journal, reader_auth.clone())?
+        } else {
+            Group::start(&self, journal, auth.clone())?
+        };
+        let client = peer_client(&self.peers).build()?;
         let node = Arc::new(Node {
             cfg: self,
             group,
             flush: Default::default(),
             auth,
+            reader_auth,
+            reader_snapshots: Arc::new(tokio::sync::Semaphore::new(2)),
             rebuilding: Arc::new(tokio::sync::Semaphore::new(1)),
             client,
             elections: tokio::sync::Semaphore::new(128),
@@ -239,15 +285,22 @@ impl Config {
         if node.cfg.archive.is_some() {
             backup::start(&node);
         }
-        Ok(Router::new()
-            .route("/cluster/v1/raft/step", post(step))
+        let mut router = Router::new()
             .route("/cluster/v1/raft/status", get(status))
-            .route(
-                "/cluster/v1/raft/rebuild/{target}/{nonce}",
-                post(repair::serve),
-            )
-            .fallback(route)
-            .with_state(node))
+            .fallback(route);
+        if !reader {
+            router = router
+                .route("/cluster/v1/raft/step", post(step))
+                .route(
+                    "/cluster/v1/raft/follow/{after}/{nonce}",
+                    post(replica::serve),
+                )
+                .route(
+                    "/cluster/v1/raft/rebuild/{target}/{nonce}",
+                    post(repair::serve),
+                );
+        }
+        Ok(router.with_state(node))
     }
 }
 
@@ -257,6 +310,7 @@ async fn status(State(node): State<Arc<Node>>, req: Request) -> Response {
     }
     #[derive(serde::Serialize)]
     struct Diagnostics<'a> {
+        role: &'static str,
         latency: &'a Timing,
         routing: &'a Routing,
         #[serde(flatten)]
@@ -277,6 +331,13 @@ async fn status(State(node): State<Arc<Node>>, req: Request) -> Response {
     };
     let status = *node.group.status.borrow();
     Json(Diagnostics {
+        role: if node.cfg.id == 0 {
+            "read-replica"
+        } else if status.ready {
+            "leader"
+        } else {
+            "voter"
+        },
         latency: &node.group.journal.timing,
         routing: &node.routing,
         status,
@@ -466,7 +527,7 @@ impl Node {
         };
         let db = db.with_query_limits(self.cfg.limits);
         let router = if name.primitive == crate::cluster::Primitive::Kv {
-            let (rw, ro) = crate::http::kv::routers(db.clone(), None);
+            let (rw, ro) = crate::http::kv::routers(db.clone());
             Router::new()
                 .nest(&key, rw)
                 .nest(&format!("{key}-replica"), ro)
@@ -624,6 +685,10 @@ async fn dispatch(node: Arc<Node>, request: Request) -> Result<Response> {
     {
         return node.diagnostics(&name).await;
     }
+    if replica && status.replica_lag_entries.is_some_and(|lag| lag > 0) {
+        // Keep the read-only suffix when falling back during a rebuild.
+        return node.forward(request, status.leader).await;
+    }
     let status = if replica {
         status
     } else {
@@ -640,7 +705,15 @@ async fn dispatch(node: Arc<Node>, request: Request) -> Result<Response> {
         return Ok(StatusCode::NOT_FOUND.into_response());
     }
     let local = replica && !status.ready;
-    let opened = node.mount(&name, local, status.term).await?;
+    let opened = match node.mount(&name, local, status.term).await {
+        Ok(mount) => mount,
+        Err(_) if replica && status.id == 0 && status.leader != 0 => {
+            // Before the first committed image of a newly opened database,
+            // no local handler has consumed the request. Preserve -replica.
+            return node.forward(request, status.leader).await;
+        }
+        Err(err) => return Err(err),
+    };
     ensure!(
         local || {
             let s = *node.group.status.borrow();

@@ -29,29 +29,6 @@ pub(crate) struct Capture {
     pub(super) receipt: Option<Receipt>,
 }
 
-impl Capture {
-    /// A joining replica can use the shared seed while its successor still fits
-    /// the native replay window. Checking the cursor reads only a frame header.
-    pub(crate) fn reusable_seed(
-        &self,
-        conn: &turso::Connection,
-        previous: Option<&NativeTip>,
-        log_bytes: u64,
-    ) -> Result<bool> {
-        let floor = previous.and_then(NativeTip::receipt);
-        if log_bytes > super::MAX_REPLAY
-            || floor.is_some_and(|r| self.receipt.is_none_or(|s| s.revision < r.revision))
-        {
-            return Ok(false);
-        }
-        Ok(match conn.read_mvcc_replication_log(&self.end, 0)? {
-            MvccLogRead::Batch { .. } => true,
-            MvccLogRead::LimitExceeded { required_bytes } => required_bytes <= READ_BUDGET as u64,
-            _ => false,
-        })
-    }
-}
-
 pub(super) const CAPTURE_FILE: &str = "payload";
 
 #[derive(Clone)]

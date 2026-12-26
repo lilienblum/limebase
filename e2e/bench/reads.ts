@@ -122,9 +122,7 @@ async function limebase(trial: number) {
   const env = { PATH: Bun.env.PATH };
   await room.startNode(primary, { env });
   await room.startNode(replica, { env, writerUrl: primary });
-  await eventually(async () =>
-    assert.equal((await fetch(primary + "/ready/primary")).status, 204),
-  );
+
   await httpReads(
     trial,
     "limebase",

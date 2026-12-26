@@ -1,7 +1,7 @@
 import { createClient, type Client, type Transaction } from "@libsql/client";
 import { describe, expect, onTestFinished, test } from "bun:test";
 import {
-  advertisedPrimary,
+  raftStatus,
   appliedRevision,
   execute,
   nodeAddresses,
@@ -13,7 +13,6 @@ import {
   eventually,
   workspace,
 } from "../helpers/fixtures";
-import { streamRelay } from "../helpers/stream-relay";
 
 describe("libSQL client", () => {
   buildTestServer();
@@ -311,24 +310,11 @@ describe("libSQL client", () => {
     ]);
   });
 
-  test("the primary serves the named read-only endpoint locally", async () => {
+  test("the leader serves the named read-only endpoint locally", async () => {
     const { startNode } = await clusterWorkspace("primary-replica-reads");
-    const requests: string[] = [];
-    const [direct] = nodeAddresses(1, "main");
-    const relay = await streamRelay(direct, {
-      beforeForward(path) {
-        requests.push(path);
-        throw new Error("the primary should read locally");
-      },
-    });
-    onTestFinished(() => relay.close());
-    await startNode(direct, {
-      env: { ...Bun.env, ...relay.env },
-    });
-    await eventually(async () =>
-      expect((await fetch(direct + "/ready/primary")).status).toBe(204),
-    );
 
+    const [direct] = nodeAddresses(1, "main");
+    await startNode(direct);
     const primary = connect(direct);
     const reader = connect(direct + "-replica/");
     await primary.batch([createNotes, insert(1, "first")]);
@@ -357,22 +343,20 @@ describe("libSQL client", () => {
       code: "SQLITE_READONLY",
     });
     expect(await bodies(primary)).toEqual(["first", "second"]);
-    expect(requests).toEqual([]);
   }, 30_000);
 
-  test("a follower serves its installed empty checkpoint while the primary is offline", async () => {
+  test("a reader serves its installed empty checkpoint while the leader is offline", async () => {
     const { startNode } = await clusterWorkspace("empty-installed-replica");
     const [primary, follower] = nodeAddresses(2, "main");
     const writer = await startNode(primary);
+    await execute(primary, "SELECT 1");
     await startNode(follower, { writerUrl: primary });
     await eventually(async () => {
-      const response = await fetch(follower + "/cluster/v1/status", {
-        headers: { authorization: "Bearer " + authToken },
-      });
-      expect((await response.json()).seed_download_complete).toBe(true);
+      const status = await raftStatus(follower);
+      expect(status.committed).toBe((await raftStatus(primary)).committed);
+      expect(status.replica_lag_entries).toBe(0);
     });
     await writer.stop();
-    expect((await fetch(follower + "/ready/local")).status).toBe(204);
     const reader = connect(follower + "-replica/");
     expect((await reader.execute("SELECT 1 AS n")).rows[0].n).toBe(1);
     await expect(
@@ -384,11 +368,9 @@ describe("libSQL client", () => {
     const { startNode } = await clusterWorkspace("libsql-replica");
     const [writerUrl, followerUrl] = nodeAddresses(2, "main");
     const primary = await startNode(writerUrl);
-    await eventually(async () =>
-      expect((await fetch(writerUrl + "/ready/primary")).status).toBe(204),
-    );
+
     await startNode(followerUrl, { writerUrl });
-    expect(await advertisedPrimary(followerUrl)).toBe(writerUrl);
+    expect((await raftStatus(followerUrl)).leader).toBe(1);
 
     const writer = connect(writerUrl);
     const follower = connect(followerUrl);

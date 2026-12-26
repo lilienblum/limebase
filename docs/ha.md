@@ -1,18 +1,16 @@
 # Raft and point-in-time recovery
 
 Limebase v1 requires new directories and an empty v1 archive location.
-All members must run the same build. The default fixed-primary service and the
-Raft service have separate disk formats. This build uses voter format v2.
-It rejects pre-v2 voter identities on disk and on peer connections. There is
-no supported rolling upgrade or in-place conversion from earlier candidates.
-Earlier candidates also used voter format v2. The identity check alone cannot detect
-mixed builds.
+Use the same build on all nodes. Each journal has a persistent role and identity.
+Use a unique cluster ID for every new group, including after a disaster.
+Never point a retained reader at a new group with a reused cluster ID.
 
-| Mode                    | Successful write                 | SQL backup                                           | KV backup                                       |
-| ----------------------- | -------------------------------- | ---------------------------------------------------- | ----------------------------------------------- |
-| Default local server    | Local durable commit             | Optional native stream with an archive               | Changed stores get full backups with an archive |
-| One voter with `--pitr` | Local durable commit and journal | Interval recovery points                             | Full backups only                               |
-| Three voters            | Durable Raft majority (2 of 3)   | Interval recovery points if an archive is configured | Full backups only if an archive is configured   |
+| Deployment   | Durable acknowledgement    | Backups       |
+| ------------ | -------------------------- | ------------- |
+| Standalone   | Local database             | Manual export |
+| One voter    | Local database and journal | Optional      |
+| Three voters | Two voters                 | Optional      |
+| Read replica | Forwards to elected leader | None locally  |
 
 The three voters form **one election group** for all names. They each hold all
 databases. Either pair can elect a leader. A single survivor cannot accept
@@ -33,7 +31,7 @@ export CLUSTER_ID="$(bun -e 'console.log(crypto.randomUUID())')"
 
 start_voter() {
   limebase --dir "./node-$1" --node-id "$1" --listen "127.0.0.1:810$1" \
-    --cluster-id "$CLUSTER_ID" --preferred-primary 1 \
+    --cluster-id "$CLUSTER_ID" --preferred-leader 1 \
     --voter http://127.0.0.1:8101 --voter http://127.0.0.1:8102 \
     --voter http://127.0.0.1:8103 --archive-dir ./shared-archive \
     --full-backup-interval 86400 --prune-backups
@@ -52,7 +50,7 @@ public traffic. Voters send protobuf over pooled HTTP/2 connections. A proxy
 must support HTTP/2 to the backend and large request bodies.
 
 Replace `--archive-dir ./shared-archive` with `--bucket --storage-prefix <parent>`
-on **every** host and configure the same [object store](../README.md#quickstart).
+on **every voter** and configure the same [object store](../README.md#quickstart).
 S3 backups use `<parent>/limebase/v1/`. Omit `--storage-prefix` for
 `limebase/v1/` at the bucket root. An existing v0 bucket is fine if the v1
 subtree is unused. Filesystem archives keep their original layout.
@@ -65,9 +63,53 @@ For one voter, use a separate disk and archive with the same client-token and
 encryption-key environment variables. No Raft token or peer URLs are needed.
 
 ```sh
-limebase --pitr --dir ./solo --archive-dir ./solo-archive \
+limebase --dir ./solo --archive-dir ./solo-archive \
   --full-backup-interval 86400 --prune-backups
 ```
+
+## Non-voting read replicas
+
+Start a reader alongside the three voters above. Give each reader a unique
+disk and listen address. Pass the same ordered voter origins, cluster UUID,
+encryption key, client token and database allowlist in the same order.
+Readers never need the Raft token, a voter ID, a guard or bucket credentials.
+
+```sh
+limebase --read-replica --dir ./reader-a --listen 127.0.0.1:8110 \
+  --cluster-id "$CLUSTER_ID" \
+  --voter http://127.0.0.1:8101 --voter http://127.0.0.1:8102 \
+  --voter http://127.0.0.1:8103
+```
+
+For one voter with readers, configure its reachable origin explicitly
+**on first boot**. Give the pair a fresh, unique UUID.
+
+```sh
+GROUP="$(bun -e 'console.log(crypto.randomUUID())')"
+limebase --node-id 1 --cluster-id "$GROUP" --voter http://127.0.0.1:8201 \
+  --listen 127.0.0.1:8201 --dir ./one --archive-dir ./one-archive &
+limebase --read-replica --cluster-id "$GROUP" --voter http://127.0.0.1:8201 \
+  --listen 127.0.0.1:8202 --dir ./reader-b
+```
+
+Readers discover the elected leader and long-poll it over pooled HTTP/2.
+Each signed batch includes only committed entries. Readers cannot vote,
+lead or hold back log cleanup. A reader below the trim floor streams
+a replacement from the leader into a transaction. An interrupted copy
+leaves the previous verified view intact. During catch-up the node can
+forward read-only requests to the leader. A disconnected reader can
+serve installed data locally, which may be stale. An uninitialized view
+can return HTTP 503.
+
+The status endpoint reports role `read-replica` with reserved ID zero.
+`ready` indicates elected leadership, so it stays false on readers.
+`replica_lag_entries` is the distance to the last observed leader
+position. It is absent when disconnected. A zero value is not a
+freshness guarantee. Use the regular route for consistent reads.
+
+There is no configured reader count limit. Each reader stores all databases
+and consumes bandwidth and disk I/O on the leader. Only two full reader
+transfers run concurrently. Stagger large rollouts.
 
 ## Automatic repair after one voter loses its disk
 
@@ -96,7 +138,7 @@ surviving pair online and plan recovery into a fresh cluster.
 
 ## Routing and failover
 
-Use any reachable voter for `/sql/shop` or `/kv/jobs`. It forwards primary
+Use any reachable voter for `/sql/shop` or `/kv/jobs`. It forwards leader
 requests to the leader. Configure the client or load balancer to use another
 live address when a host disappears. A dead endpoint cannot reroute a client.
 If the voter has no known leader or loses its quorum check before dispatch,
@@ -116,7 +158,7 @@ The leader checks current quorum authority with Raft ReadIndex. Concurrent
 requests can share a check if they arrived before the leader issued it.
 Later requests need a new check. A change of term invalidates outstanding
 checks. A paused leader can miss an entire election, so the service never
-uses local heartbeat ticks as a lease for new primary reads.
+uses local heartbeat ticks as a lease for new leader reads.
 
 The leader executes SQL once and replicates the resulting encrypted Turso
 log bytes, including generated values and commit receipts. A SQL mount can
@@ -138,14 +180,14 @@ A stalled disk or saturated link can still cause a timeout or an election.
 
 A preferred node near a second voter usually avoids
 waiting for the distant voter. The surviving pair determines latency during
-an outage. The primary request barrier and write replication can cost separate
+an outage. The leader request barrier and write replication can cost separate
 round trips.
 
 Use `/sql/shop-replica` or `/kv/jobs-replica` for read-only local access when
 staleness is acceptable. A follower opens its latest known committed view.
 It reuses the checkpoint file and appends missing log bytes within a generation.
 A new generation needs a fresh local copy. Opening a changed view still costs
-engine startup and replay. Local reads can lag during a partition. Primary
+engine startup and replay. Local reads can lag during a partition. Leader
 requests fail without quorum.
 
 ```sh
@@ -158,7 +200,7 @@ limebase backup --url http://127.0.0.1:8102 --kv jobs
 
 The cluster status reports the local voter ID, last known leader, term,
 committed index and whether this node is the elected leader with a committed
-entry in its current term. Check write availability with a real primary request.
+entry in its current term. Check write availability with a real leader request.
 On the leader, `voter_lag_entries` lists the committed entries each voter
 has yet to acknowledge, in voter ID order. `archive_lag_entries` counts
 committed entries the exporter has yet to process. These are journal entries,
@@ -190,11 +232,11 @@ A null archive position means no confirmed position could be read.
 
 Many workers competing for the same first ready row can spend most of their
 time retrying MVCC conflicts. Use one dispatcher per queue partition. Claim
-a bounded set of jobs with an atomic update on the primary and dispatch the
+a bounded set of jobs with an atomic update on the leader and dispatch the
 returned IDs after the commit succeeds. Workers can then run in parallel.
 
 Give the claim a unique token and an expiry. If the outcome is unknown,
-look up that token on the current primary before retrying. Checking the
+look up that token on the current leader before retrying. Checking the
 token on completion prevents a late worker from completing a reassigned job.
 Use an idempotency key for external side effects. A backup restore can
 rewind the queue to a time before an external action already took place.
@@ -353,12 +395,13 @@ skip uploads. Leadership changes restart the timer.
 - **Fixed membership.** Restart each voter with its original configuration.
   Only a cluster provisioned with [voter guards](#automatic-repair-after-one-voter-loses-its-disk)
   can replace a lost disk. Never start an unguarded voter on an empty
-  replacement. Membership changes and additional nonvoting readers are
-  unsupported in Raft mode. Fence a lost cluster before disaster recovery. A complete
+  replacement. Voter membership is fixed. Add or remove read replicas independently.
+  Fence a lost cluster before disaster recovery. A complete
   quorum loss may require restoring standalone copies from the archive and
   rebuilding a fresh cluster through application-level import.
 - **Testing.** Install the test dependencies with `bun install --cwd e2e --frozen-lockfile`.
-  Run `bun test ./e2e/tests/ha.test.ts` for local and RustFS integration tests.
+  Run `bun test ./e2e/tests/ha.test.ts ./e2e/tests/ha-readers.test.ts` for integration tests.
+  Run `mise run e2e scale` for 3 voters and 97 independent readers on one host.
   After `cargo build --release --locked -p limebase-server`, run
   `bun e2e/manual/ha.ts` on Linux for process failures, minority isolation,
   checkpoint folding, bundle recovery and retention. Run `bun e2e/bench/ha.ts`
@@ -369,7 +412,7 @@ skip uploads. Leadership changes restart the timer.
   Add `--guarded` to enable voter guards on the candidate. The baseline
   always runs without guards. Stage counters include setup and warmup.
   The GitHub benchmark job on pull requests also checks disk replacement
-  and a stalled primary, then runs with and without a local archive at
+  and a stalled leader, then runs with and without a local archive at
   12 ms of added round-trip latency. This uses three processes on one host.
   On Linux, `--disk-io` also samples the kernel's `write_bytes` counters
   for all three voter processes during the measured writes. This includes

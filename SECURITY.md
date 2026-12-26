@@ -7,7 +7,7 @@ Report vulnerabilities privately through GitHub's
 Please do not open a public issue for an unpatched vulnerability.
 
 Include the affected version or commit, the deployment mode (embedded crate,
-standalone server, primary or replica), reproduction steps, and the impact you
+standalone server, voter or read replica), reproduction steps, and the impact you
 believe it has. The advisory thread is used to coordinate the fix and
 disclosure.
 

@@ -39,10 +39,8 @@ struct State {
     copy_pressure: Option<tokio::sync::watch::Receiver<()>>,
     #[cfg(feature = "cluster")]
     checkpoint_retries: u32,
-    #[cfg(feature = "cluster")]
+    #[cfg(all(test, feature = "cluster"))]
     last_application_write: Option<u64>,
-    #[cfg(feature = "cluster")]
-    peer_checkpoint: Option<crate::native_archive::Capture>,
     head: Option<Receipt>,
     available: bool,
 }
@@ -199,8 +197,21 @@ impl Database {
         Ok(())
     }
 
-    /// Open a standalone primary's `data/` directory.
-    /// The same files can seed a configured primary with an empty archive.
+    /// A voter or reader journal must never be interpreted as an empty
+    /// standalone catalog by local SQL, imports or exports.
+    #[cfg(feature = "http")]
+    pub fn check_standalone_root(root: &Path) -> Result<()> {
+        for marker in [".raft.lock", "raft.sqlite", "identity"] {
+            if root.join(marker).try_exists()? {
+                return Err(Error::Invalid(
+                    "Raft journal directory cannot be opened as standalone".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Open a standalone mount's data directory.
     #[cfg(feature = "http")]
     pub async fn open_node(directory: impl AsRef<Path>, key: [u8; 32]) -> Result<Self> {
         crate::open_local_store(&directory)?;
@@ -214,8 +225,7 @@ impl Database {
         Self::check_node_directory(directory)?;
         if crate::cluster::DatabaseName::retained(directory)? {
             return Err(Error::Invalid(
-                "this disk belongs to a configured node; use its primary and archive settings"
-                    .into(),
+                "unsupported database directory, use fresh v1 storage".into(),
             ));
         }
         if directory.join("control").try_exists()? || directory.join("archive").try_exists()? {
@@ -230,6 +240,7 @@ impl Database {
     #[cfg(feature = "http")]
     pub fn open_catalog(directory: impl AsRef<Path>, key: [u8; 32]) -> Result<Self> {
         let directory = directory.as_ref();
+        Self::check_standalone_root(directory)?;
         let store = Arc::new(crate::open_local_store(directory)?);
         let mut db = Self::new_local(store, Default::default(), key);
         db.native_catalog_directory = Some(directory.canonicalize()?.into());
@@ -424,10 +435,8 @@ impl Database {
                 copy_pressure: None,
                 #[cfg(feature = "cluster")]
                 checkpoint_retries: 0,
-                #[cfg(feature = "cluster")]
+                #[cfg(all(test, feature = "cluster"))]
                 last_application_write: None,
-                #[cfg(feature = "cluster")]
-                peer_checkpoint: None,
                 head,
                 available: true,
             }),
@@ -574,7 +583,7 @@ impl NativePrimary {
         Ok(state.head)
     }
 
-    #[cfg(feature = "cluster")]
+    #[cfg(all(test, feature = "cluster"))]
     /// Reopening a writer and pruning receipts do not start a new backup interval.
     pub(crate) async fn last_application_write(&self) -> Option<u64> {
         self.state.read().await.last_application_write
@@ -848,7 +857,7 @@ impl NativePrimary {
             return;
         }
         if let Some((request, receipt)) = pending.last() {
-            #[cfg(feature = "cluster")]
+            #[cfg(all(test, feature = "cluster"))]
             {
                 state.last_application_write = Some(receipt.revision);
             }
@@ -1034,25 +1043,6 @@ impl NativePrimary {
         previous: Option<&crate::native_archive::NativeTip>,
         scratch: &Path,
     ) -> anyhow::Result<Option<crate::native_archive::Capture>> {
-        self.capture(previous, scratch, false).await
-    }
-
-    #[cfg(all(feature = "cluster", any(feature = "http", test)))]
-    pub(super) async fn capture_for_peer(
-        &self,
-        previous: Option<&crate::native_archive::NativeTip>,
-        scratch: &Path,
-    ) -> anyhow::Result<Option<crate::native_archive::Capture>> {
-        self.capture(previous, scratch, true).await
-    }
-
-    #[cfg(feature = "cluster")]
-    async fn capture(
-        &self,
-        previous: Option<&crate::native_archive::NativeTip>,
-        scratch: &Path,
-        peer: bool,
-    ) -> anyhow::Result<Option<crate::native_archive::Capture>> {
         use crate::native_archive::{TailCapture, capture_tail, start_checkpoint};
         // Serialize competing snapshots without holding up admissions or commits.
         let _capture = self.captures.lock().await;
@@ -1061,12 +1051,6 @@ impl NativePrimary {
         if let Some(previous) = previous {
             if let Some(old) = previous.receipt() {
                 let exact = self.flush.mvcc_commit_receipt(old.revision)?;
-                if peer
-                    && exact.is_none()
-                    && crate::native_archive::receipt_expired(&self.engine, old)?
-                {
-                    anyhow::bail!(crate::native_archive::NativeHistoryExpired);
-                }
                 anyhow::ensure!(
                     exact == Some(*old.id.as_bytes()),
                     crate::native_archive::NativeHistoryConflict
@@ -1076,12 +1060,6 @@ impl NativePrimary {
                 TailCapture::CaughtUp => return Ok(None),
                 TailCapture::Captured(capture) => return Ok(Some(*capture)),
                 TailCapture::CheckpointRequired => {}
-            }
-        }
-        if peer && let Some(seed) = &state.peer_checkpoint {
-            let log_bytes = std::fs::metadata(self.directory.join("main.db-log"))?.len();
-            if seed.reusable_seed(&self.flush, previous, log_bytes)? {
-                return Ok(Some(seed.clone()));
             }
         }
         state = self.checkpoint_for_capture(state).await?;
@@ -1099,7 +1077,7 @@ impl NativePrimary {
             force_copy,
         )?;
         let mut roots = Vec::new();
-        if !peer && snapshot.size >= crate::native_archive::MIN_IMAGE {
+        if snapshot.size >= crate::native_archive::MIN_IMAGE {
             let mut rows = self
                 .flush
                 .query(
@@ -1149,9 +1127,6 @@ impl NativePrimary {
             drop(pin);
         }
         let checkpoint = snapshot.finish(roots)?;
-        if peer {
-            state.peer_checkpoint = Some(checkpoint.clone());
-        }
         Ok(Some(checkpoint))
     }
 }

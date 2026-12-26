@@ -156,7 +156,7 @@ pub(super) fn deserialize(body: &[u8]) -> Result<Manifest> {
         checkpoint_digest: delta.image,
         receipt: Some(Receipt { revision, id }),
         after: None,
-        peer_base: None,
+
         packed_v1: None,
     })
 }

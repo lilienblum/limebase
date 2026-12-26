@@ -11,12 +11,12 @@ use hyper::{
 };
 use hyper_util::rt::TokioIo;
 use limebase::{
-    ClusterConfig, Database, DatabaseConfig, Limebase, LimebaseConfig, log,
-    object_store::{ObjectStoreExt, memory::InMemory, path::Path},
+    Database, DatabaseConfig, Limebase, LimebaseConfig,
+    object_store::{memory::InMemory, path::Path},
 };
 use reqwest::Client;
 use serde_json::{Value, json};
-use tokio::{net::TcpListener, sync::mpsc};
+use tokio::net::TcpListener;
 
 fn test_key() -> [u8; 32] {
     let parts = [
@@ -120,7 +120,7 @@ async fn native_foreign_key_inspection_keeps_the_transaction_enforcing_constrain
     let key = test_key();
     let db = Database::open(disk.path(), key).await?;
     let mut config = LimebaseConfig::new().with_client_token("client");
-    config.set_databases([DatabaseConfig::primary("main", db.clone())])?;
+    config.set_databases([DatabaseConfig::new("main", db.clone())])?;
     let service = Limebase::open(config).await?;
     let execute = |sql: &str| json!({"type":"execute","stmt":{"sql":sql}});
     let request = Request::post("/sql/main/v3/pipeline")
@@ -165,131 +165,6 @@ async fn native_foreign_key_inspection_keeps_the_transaction_enforcing_constrain
     Ok(())
 }
 
-struct Capture(mpsc::UnboundedSender<String>);
-impl log::Log for Capture {
-    fn enabled(&self, meta: &log::Metadata<'_>) -> bool {
-        meta.level() == log::Level::Warn && meta.target().starts_with("limebase::cluster")
-    }
-    fn log(&self, record: &log::Record<'_>) {
-        assert!(self.enabled(record.metadata()));
-        assert_eq!(record.module_path(), Some(record.target()));
-        assert!(record.file().is_some() && record.line().is_some());
-        let _ = self.0.send(record.args().to_string());
-    }
-    fn flush(&self) {}
-}
-
-#[tokio::test]
-async fn embedded_services_send_background_warnings_to_their_own_loggers() -> anyhow::Result<()> {
-    let store = Arc::new(InMemory::new());
-    let dir = tempfile::tempdir()?;
-    let mut services = Vec::new();
-    for prefix in ["first", "second"] {
-        // Force a real warning in the named database's background preparation.
-        let marker = Path::from(format!("{prefix}/notes/storage-owner"));
-        store.put(&marker, "invalid".into()).await?;
-        let (tx, rx) = mpsc::unbounded_channel();
-        let db = database(&store, &format!("{prefix}/notes"));
-        let logger = Arc::new(Capture(tx));
-        let mut config = LimebaseConfig::new().with_client_token("client");
-        let db = if prefix == "first" {
-            db.with_logger(logger)
-        } else {
-            config = config.with_logger(logger);
-            db
-        };
-        config.set_databases([DatabaseConfig::primary("notes", db)])?;
-        config.cluster = Some(ClusterConfig::single_node(dir.path().join(prefix))?);
-        services.push((prefix, Limebase::open(config).await?, rx));
-    }
-    for (prefix, _service, mut rx) in services {
-        let warning = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv()).await?;
-        let warning = warning.expect("service logger dropped");
-        assert!(
-            warning.contains(&format!("Opening native primary {prefix}/notes:")),
-            "{warning}"
-        );
-        assert!(
-            warning.contains("invalid storage ownership marker"),
-            "{warning}"
-        );
-    }
-    Ok(())
-}
-
-#[tokio::test]
-async fn replacing_named_mounts_preserves_client_auth_logging_and_peer_settings()
--> anyhow::Result<()> {
-    let store = Arc::new(InMemory::new());
-    let dir = tempfile::tempdir()?;
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let addr = listener.local_addr()?;
-    let base = format!("http://{addr}");
-    let (tx, mut warnings) = mpsc::unbounded_channel();
-    let mut config = LimebaseConfig::new()
-        .with_client_token("mount-client")
-        .with_logger(Arc::new(Capture(tx)));
-    config.set_databases([DatabaseConfig::primary("old", database(&store, "old"))])?;
-    config.cluster = Some(ClusterConfig::new(base.parse()?, dir.path(), "mount-peers"));
-    store
-        .put(&Path::from("current/storage-owner"), "invalid".into())
-        .await?;
-    config.set_databases([
-        DatabaseConfig::primary("current", database(&store, "current")),
-        DatabaseConfig::primary("healthy", database(&store, "healthy")),
-    ])?;
-    let service = Limebase::open(config).await?;
-    let server = tokio::spawn(axum::serve(listener, service.router()).into_future());
-    let client = Client::new();
-    let status = |name: &str| client.get(format!("{base}/sql/{name}/cluster/v1/status"));
-    assert_eq!(
-        status("old")
-            .bearer_auth("mount-peers")
-            .send()
-            .await?
-            .status(),
-        404
-    );
-    let status: Value = status("healthy")
-        .bearer_auth("mount-peers")
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?;
-    assert_eq!(status["node"], format!("{base}/sql/healthy/"));
-    let sql = || {
-        client
-            .post(format!("{base}/sql/healthy/v1/pipeline"))
-            .json(&json!({"requests":[{"type":"execute","stmt":{"sql":"SELECT 42"}}]}))
-    };
-    assert_eq!(sql().send().await?.status(), 401);
-    let reply: Value = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        loop {
-            let response = sql().bearer_auth("mount-client").send().await?;
-            if response.status() != 503 {
-                return response.error_for_status()?.json().await;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-    })
-    .await??;
-    assert_eq!(
-        reply["results"][0]["response"]["result"]["rows"][0][0]["value"],
-        "42"
-    );
-    let warning = tokio::time::timeout(std::time::Duration::from_secs(5), warnings.recv())
-        .await?
-        .unwrap();
-    assert!(
-        warning.contains("Opening native primary current:")
-            && warning.contains("invalid storage ownership marker"),
-        "{warning}"
-    );
-    server.abort();
-    Ok(())
-}
-
 async fn query(addr: SocketAddr, mount: &str) -> anyhow::Result<Value> {
     let reply = Client::new()
         .post(format!("http://{addr}{mount}/v1/pipeline"))
@@ -307,10 +182,7 @@ async fn query(addr: SocketAddr, mount: &str) -> anyhow::Result<Value> {
 async fn axum_mount_preserves_host_routes_and_database_names() -> anyhow::Result<()> {
     let store = Arc::new(InMemory::new());
     let mut config = LimebaseConfig::new().with_client_token("client");
-    config.set_databases([DatabaseConfig::primary(
-        "notes",
-        database(&store, "app/notes"),
-    )])?;
+    config.set_databases([DatabaseConfig::new("notes", database(&store, "app/notes"))])?;
     let service = Limebase::open(config).await?;
     let app = Router::new()
         .route("/health", get(|| async { "host is up" }))
@@ -339,7 +211,7 @@ async fn axum_mount_preserves_host_routes_and_database_names() -> anyhow::Result
 async fn hyper_host_serves_its_own_route_and_forwards_sql() -> anyhow::Result<()> {
     let db = database(&Arc::new(InMemory::new()), "notes");
     let mut config = LimebaseConfig::new().with_client_token("client");
-    config.set_databases([DatabaseConfig::primary("notes", db)])?;
+    config.set_databases([DatabaseConfig::new("notes", db)])?;
     let service = Limebase::open(config).await?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
@@ -384,8 +256,8 @@ async fn standalone_named_routes_require_separate_histories() -> anyhow::Result<
     let store = Arc::new(InMemory::new());
     let mut config = LimebaseConfig::new().with_client_token("client");
     config.set_databases([
-        DatabaseConfig::primary("one", database(&store, "app/notes")),
-        DatabaseConfig::primary("two", database(&store, "app/notes")),
+        DatabaseConfig::new("one", database(&store, "app/notes")),
+        DatabaseConfig::new("two", database(&store, "app/notes")),
     ])?;
     let result = Limebase::open(config).await;
     assert!(
@@ -402,8 +274,8 @@ async fn named_databases_can_use_the_root_of_separate_stores() -> anyhow::Result
     let second = Arc::new(InMemory::new());
     let mut config = LimebaseConfig::new().with_client_token("client");
     config.set_databases([
-        DatabaseConfig::primary("one", database(&first, "")),
-        DatabaseConfig::primary("two", database(&second, "")),
+        DatabaseConfig::new("one", database(&first, "")),
+        DatabaseConfig::new("two", database(&second, "")),
     ])?;
     Limebase::open(config).await?;
     Ok(())
@@ -423,8 +295,8 @@ async fn named_databases_reject_separate_clients_for_one_local_history() -> anyh
     };
     let mut config = LimebaseConfig::new().with_client_token("client");
     config.set_databases([
-        DatabaseConfig::primary("one", open()?),
-        DatabaseConfig::primary("two", open()?),
+        DatabaseConfig::new("one", open()?),
+        DatabaseConfig::new("two", open()?),
     ])?;
     assert!(
         Limebase::open(config)
@@ -441,8 +313,8 @@ async fn named_sql_uses_the_configured_authority() -> anyhow::Result<()> {
     let authority = database(&store, "notes");
     let mut config = LimebaseConfig::new().with_client_token("client");
     config.set_databases([
-        DatabaseConfig::primary("notes", database(&store, "notes")),
-        DatabaseConfig::primary(
+        DatabaseConfig::new("notes", database(&store, "notes")),
+        DatabaseConfig::new(
             "local-copy",
             limebase::ReadReplica::local_handle(&authority, Arc::new(InMemory::new())),
         ),
@@ -523,7 +395,7 @@ async fn standalone_replica_is_read_only_and_cannot_consume_a_writer_baton() -> 
     let db = database(&Arc::new(InMemory::new()), "batons");
     db.execute("CREATE TABLE events(n INTEGER)", ()).await?;
     let mut config = LimebaseConfig::new().with_client_token("client");
-    config.set_databases([DatabaseConfig::primary("batons", db)])?;
+    config.set_databases([DatabaseConfig::new("batons", db)])?;
     let service = Limebase::open(config).await?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let base = format!("http://{}", listener.local_addr()?);
@@ -587,27 +459,27 @@ async fn invalid_database_lists_leave_the_previous_mounts_in_place() -> anyhow::
     let db = || database(&store, "notes");
     let mut config = LimebaseConfig::new().with_client_token("client");
     config.set_databases([])?;
-    config.set_databases([DatabaseConfig::primary("notes", db())])?;
+    config.set_databases([DatabaseConfig::new("notes", db())])?;
     assert!(
         config
-            .set_databases([DatabaseConfig::primary("../notes", db())])
+            .set_databases([DatabaseConfig::new("../notes", db())])
             .is_err()
     );
     assert!(
         config
-            .set_databases([DatabaseConfig::primary("NOTES", db())])
+            .set_databases([DatabaseConfig::new("NOTES", db())])
             .is_err()
     );
     assert!(
         config
-            .set_databases([DatabaseConfig::primary("notes-replica", db())])
+            .set_databases([DatabaseConfig::new("notes-replica", db())])
             .is_err()
     );
     assert!(
         config
             .set_databases([
-                DatabaseConfig::primary("duplicate", db()),
-                DatabaseConfig::primary("duplicate", db())
+                DatabaseConfig::new("duplicate", db()),
+                DatabaseConfig::new("duplicate", db())
             ])
             .is_err()
     );
@@ -626,117 +498,6 @@ async fn invalid_database_lists_leave_the_previous_mounts_in_place() -> anyhow::
         404
     );
     server.abort();
-    Ok(())
-}
-
-#[tokio::test]
-async fn archive_cannot_share_native_data_or_control_in_another_mount() -> anyhow::Result<()> {
-    use limebase::{ClusterConfig, cluster::DatabaseName, object_store::local::LocalFileSystem};
-    let first = "one".parse::<DatabaseName>()?;
-    for name in ["data", "control"] {
-        let dir = tempfile::tempdir()?;
-        let archive_path = first.replica_directory(dir.path()).join(name);
-        std::fs::create_dir_all(&archive_path)?;
-        let local = Database::new_local(
-            Arc::new(LocalFileSystem::new_with_prefix(archive_path)?),
-            Path::default(),
-            [42; 32],
-        );
-        let mut config = LimebaseConfig::new().with_client_token("client");
-        config.set_databases([
-            DatabaseConfig::primary("one", database(&Arc::new(InMemory::new()), "remote")),
-            DatabaseConfig::primary("two", local),
-        ])?;
-        config.cluster = Some(ClusterConfig::single_node(dir.path().into())?);
-        assert!(
-            matches!(Limebase::open(config).await, Err(err) if err.to_string().contains("overlaps shared storage"))
-        );
-    }
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn native_transactions_use_the_named_primary_and_read_only_replica() -> anyhow::Result<()> {
-    use tokio::time::{Duration, sleep, timeout};
-
-    let dir = tempfile::tempdir()?;
-    let archive = database(&Arc::new(InMemory::new()), "native");
-    let writer_listener = TcpListener::bind("127.0.0.1:0").await?;
-    let writer_url: reqwest::Url = format!("http://{}/", writer_listener.local_addr()?).parse()?;
-    let replica_listener = TcpListener::bind("127.0.0.1:0").await?;
-    let replica_url = format!("http://{}/", replica_listener.local_addr()?).parse()?;
-    let config = |cluster, database| -> anyhow::Result<_> {
-        let mut config = LimebaseConfig::new()
-            .with_client_token("client")
-            .with_cluster(cluster);
-        config.set_databases([database])?;
-        Ok(config)
-    };
-    let primary = Limebase::open(config(
-        ClusterConfig::new(writer_url.clone(), dir.path().join("primary"), "peers"),
-        DatabaseConfig::primary("notes", archive.clone()),
-    )?)
-    .await?;
-    let writer_server = tokio::spawn(axum::serve(writer_listener, primary.router()).into_future());
-    let replica = Limebase::open(config(
-        ClusterConfig::new(replica_url, dir.path().join("replica"), "peers"),
-        DatabaseConfig::replica("notes", archive, writer_url),
-    )?)
-    .await?;
-    let replica_server =
-        tokio::spawn(axum::serve(replica_listener, replica.router()).into_future());
-
-    let empty = timeout(Duration::from_secs(10), async {
-        loop {
-            if let Ok(tx) = replica.begin("notes").await {
-                break tx;
-            }
-            sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await?;
-    assert_eq!(empty.run("SELECT 1", ()).await?.rows()[0].get::<i64>(0)?, 1);
-    assert!(
-        empty
-            .execute("CREATE TABLE forbidden(x)", ())
-            .await
-            .is_err()
-    );
-    drop(empty);
-
-    let tx = primary.begin("notes").await?;
-    tx.execute("CREATE TABLE notes(body TEXT)", ()).await?;
-    tx.execute("INSERT INTO notes VALUES (?)", ["local commit"])
-        .await?;
-    tx.commit().await?;
-
-    let snapshot = timeout(Duration::from_secs(10), async {
-        loop {
-            if let Ok(tx) = replica.begin("notes").await
-                && tx
-                    .run("SELECT body FROM notes", ())
-                    .await
-                    .is_ok_and(|result| result.rows().len() == 1)
-            {
-                break tx;
-            }
-            sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await?;
-    assert_eq!(
-        snapshot.run("SELECT body FROM notes", ()).await?.rows()[0].get::<String>(0)?,
-        "local commit"
-    );
-    assert!(snapshot.execute("DELETE FROM notes", ()).await.is_err());
-    drop(snapshot);
-    let current = primary.begin("notes").await?;
-    assert_eq!(
-        current.run("SELECT count(*) FROM notes", ()).await?.rows()[0].get::<i64>(0)?,
-        1
-    );
-    writer_server.abort();
-    replica_server.abort();
     Ok(())
 }
 
@@ -794,7 +555,7 @@ async fn check_upsert_rowids(endpoint: &str) -> anyhow::Result<()> {
     let key = test_key();
     let db = Database::open(disk.path(), key).await?;
     let mut config = LimebaseConfig::new().with_client_token("client");
-    config.set_databases([DatabaseConfig::primary("notes", db)])?;
+    config.set_databases([DatabaseConfig::new("notes", db)])?;
     let mut router = Limebase::open(config).await?.router();
     let body = if endpoint == "pipeline" {
         let requests: Vec<_> = statements
@@ -865,14 +626,14 @@ async fn hosted_hrana_isolates_tokens_and_bounds_pipelines_and_cursors() -> anyh
     let store = Arc::new(InMemory::new());
     let mut config = LimebaseConfig::new().with_client_token("default");
     config.set_databases([
-        DatabaseConfig::primary("one", database(&store, "one"))
+        DatabaseConfig::new("one", database(&store, "one"))
             .with_client_token("first")
             .with_query_limits(QueryLimits {
                 max_result_bytes: 2048,
                 statement_timeout: std::time::Duration::from_millis(50),
                 ..Default::default()
             }),
-        DatabaseConfig::primary("two", database(&store, "two")).with_client_token("second"),
+        DatabaseConfig::new("two", database(&store, "two")).with_client_token("second"),
     ])?;
     let service = Limebase::open(config).await?;
     let mut router = service.router();
@@ -964,9 +725,8 @@ async fn retained_mount_rotates_credentials_on_probes_and_pipelines() -> anyhow:
     let db = database(&store, "rotated");
     let config = |token: &str| -> anyhow::Result<_> {
         let mut config = LimebaseConfig::new().with_client_token("default");
-        config.set_databases([
-            DatabaseConfig::primary("rotated", db.clone()).with_client_token(token)
-        ])?;
+        config
+            .set_databases([DatabaseConfig::new("rotated", db.clone()).with_client_token(token)])?;
         Ok(config)
     };
     let service = Limebase::open(config("before")?).await?;

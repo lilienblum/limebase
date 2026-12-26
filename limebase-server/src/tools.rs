@@ -13,20 +13,15 @@ pub(super) async fn query(
 ) -> Result<()> {
     let result = match url {
         Some(url) => {
-            let url = sql_url(url, target.database.as_ref())?;
+            let url = sql_url(url, target.local.database.as_ref())?;
             remote_query(url, sql).await?
         }
         None => {
             let connection = target.connect()?;
             match &connection.backend {
                 crate::Backend::Local(_) => {
-                    limebase::sql::query_once(
-                        connection
-                            .database(target.local_path(), Some(&target.name()))
-                            .await?,
-                        sql,
-                    )
-                    .await?
+                    limebase::sql::query_once(connection.database(target.local_path()).await?, sql)
+                        .await?
                 }
                 #[cfg(feature = "s3")]
                 crate::Backend::Bucket { .. } => {
