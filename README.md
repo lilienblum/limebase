@@ -1,16 +1,16 @@
-![Limebase logo and a block of limestone, each crossed by a lime-green mineral vein](docs/brand/readme-header.webp)
+![Limebase beside a block of limestone with a lime-green mineral vein](docs/brand/readme-header.webp)
 
 # Limebase
 
 Limebase is a self-hosted SQL and key-value database built on [Turso MVCC](https://github.com/tursodatabase/turso). Run it as a server or embed it in Rust.
 
-One Raft group serves all databases in a cluster. **Three voters elect one leader** and can keep serving writes if one voter fails. A single voter works when you can tolerate downtime. Add non-voting read replicas wherever you want local reads.
+Keep reads local, fail over automatically, and restore SQL to a point in time from S3.
 
 [Cluster setup](docs/ha.md) · [KV API](docs/kv.md) · [Storage and recovery](docs/storage-format.md) · [Q&A](#qa)
 
 ## Quickstart
 
-Build from this checkout. Generate the secrets once and keep them for restarts. Save the encryption key separately from the backups.
+Build from this checkout. Generate the secrets once and keep them for restarts. Store the encryption key separately from your backups.
 
 ```sh
 cargo build --locked --release -p limebase-server --bin limebase
@@ -19,11 +19,12 @@ export LIMEBASE_AUTH_TOKEN="$(openssl rand -base64 32)"
 export LIMEBASE_ENCRYPTION_KEY="$(openssl rand -base64 32)"
 export LIMEBASE_URL=http://127.0.0.1:8080
 
-# One voter with a local filesystem archive
-limebase --dir ./node --archive-dir ./backups &
+limebase --dir ./node &
 ```
 
-Once the voter has elected itself, run these commands in the same shell.
+This starts a standalone server without backups. To [back up to S3](#s3-compatible-storage), replace the last command with the bucket setup below.
+
+Once the server is ready, run these commands in the same shell.
 
 ```sh
 limebase query --url "$LIMEBASE_URL" "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)"
@@ -31,7 +32,7 @@ limebase query --url "$LIMEBASE_URL" "INSERT INTO notes (body) VALUES ('hello')"
 limebase query --url "$LIMEBASE_URL" "SELECT * FROM notes"
 ```
 
-This example keeps both copies on one host. For failover, [start three voters](docs/ha.md#try-three-voters-on-one-machine) on independent hosts. Use a private network with encrypted transport.
+For automatic failover, [run three voters](docs/ha.md#try-three-voters-on-one-machine) on separate hosts. Use [WireGuard](https://www.wireguard.com/) for a private, encrypted network between them.
 
 **Start v1 with fresh data directories and an empty archive location.** There is no in-place upgrade. [Moving data from an older release](docs/storage-format.md#starting-v1)
 
@@ -49,44 +50,63 @@ console.log(await db.all("SELECT * FROM notes"));
 db.close();
 ```
 
-| Route                                       | Behavior                                                           |
+| Route                                       | Cluster behavior                                                   |
 | ------------------------------------------- | ------------------------------------------------------------------ |
 | `/sql/<name>`, `/kv/<name>`                 | Any node routes writes and consistent reads to the elected leader. |
 | `/sql/<name>-replica`, `/kv/<name>-replica` | Read-only access to a local copy that can lag behind the leader.   |
 
-For KV, use HTTP or [Unstorage](https://unstorage.unjs.io/drivers/http). This session expires after 60 seconds.
+Use [Unstorage](https://unstorage.unjs.io/drivers/http) for KV. This session expires after 60 seconds.
 
-```sh
-curl -fsS -X PUT "$LIMEBASE_URL/kv/sessions/42" \
-  -H "Authorization: Bearer $LIMEBASE_AUTH_TOKEN" -H "x-ttl: 60" --data 'alice'
-curl -fsS "$LIMEBASE_URL/kv/sessions/42" -H "Authorization: Bearer $LIMEBASE_AUTH_TOKEN"
+```ts
+import { createStorage } from "unstorage";
+import httpDriver from "unstorage/drivers/http";
+
+const sessions = createStorage({
+  driver: httpDriver({
+    base: process.env.LIMEBASE_URL + "/kv/sessions/",
+    headers: { Authorization: `Bearer ${process.env.LIMEBASE_AUTH_TOKEN}` },
+  }),
+});
+
+await sessions.setItem("42", { user: "alice" }, { ttl: 60 });
+console.log(await sessions.getItem("42")); // { user: "alice" }
 ```
 
 ## Backups and recovery
 
-The leader compresses and uploads backups asynchronously. Idle databases skip scheduled uploads.
+The leader compresses and uploads backups asynchronously. Unchanged databases skip scheduled uploads.
 
-| Data | Recovery points                                                            | Default full backup for changed data |
-| ---- | -------------------------------------------------------------------------- | ------------------------------------ |
-| SQL  | Initial full image, then compressed changes to each page once per interval | Daily                                |
-| KV   | Full images only                                                           | Hourly                               |
+| Data | Recovery points                        | Default full backup for changed data |
+| ---- | -------------------------------------- | ------------------------------------ |
+| SQL  | Initial full image, then changed pages | Daily                                |
+| KV   | Full images only                       | Hourly                               |
 
-SQL export runs roughly once a second. If a page changes several times in an interval, only its final contents go into that recovery point. Check the confirmed position before a risky operation.
+SQL export runs roughly once a second and saves the final version of each changed page. KV recovery stops at the last confirmed full backup.
+
+### S3-compatible storage
+
+Set `LIMEBASE_STORAGE_BUCKET` and `LIMEBASE_STORAGE_REGION` on every voter. For static credentials, set `LIMEBASE_STORAGE_ACCESS_KEY_ID` and `LIMEBASE_STORAGE_SECRET_ACCESS_KEY`. Temporary credentials also need `LIMEBASE_STORAGE_SESSION_TOKEN`. Set `LIMEBASE_STORAGE_ENDPOINT` for a custom provider.
+
+Start a single voter with a fresh directory.
+
+```sh
+limebase --dir ./voter --bucket &
+```
+
+Limebase writes under `limebase/v1/` in the bucket. With `--storage-prefix prod`, backups for `main` go under `prod/limebase/v1/sql/main/`. Earlier unversioned objects stay untouched.
+
+### Restore a SQL database
+
+After running the SQL example on the voter, request a backup and check its confirmed position. Use the same bucket settings, storage prefix and encryption key for recovery.
 
 ```sh
 limebase backup --url "$LIMEBASE_URL" --database main
 limebase status --url "$LIMEBASE_URL" --database main --json
-limebase recover --database main --archive-dir ./backups --dir ./restored
+limebase recover --database main --dir ./restored
 limebase query --dir ./restored "SELECT * FROM notes"
 ```
 
 `recover` creates an independent standalone copy in a fresh directory. Use [`--at` for SQL](docs/ha.md#recover-a-sql-point) to select the last confirmed point at or before a time within retained history. Keep the copy separate from the original cluster and archive.
-
-### S3-compatible storage
-
-For a new deployment, replace `--archive-dir ./backups` with `--bucket`. Set `LIMEBASE_STORAGE_BUCKET` and `LIMEBASE_STORAGE_REGION` on each voter. For static credentials, set `LIMEBASE_STORAGE_ACCESS_KEY_ID` and `LIMEBASE_STORAGE_SECRET_ACCESS_KEY`. Temporary credentials also take `LIMEBASE_STORAGE_SESSION_TOKEN`. Set `LIMEBASE_STORAGE_ENDPOINT` for a custom provider.
-
-The CLI adds `limebase/v1/` under your optional `--storage-prefix`. For example, `--storage-prefix prod` puts `main` under `prod/limebase/v1/sql/main/`. Earlier unversioned objects stay untouched. To recover from S3, omit `--archive-dir` and use the same bucket, parent prefix and encryption key.
 
 ## Embed Limebase in Rust
 
@@ -139,11 +159,11 @@ See the [query limits](docs/storage-format.md#sql-execution-limits) and [stateme
 
 ### What does the encryption key protect?
 
-It protects database pages, log payloads and backups. Journal metadata such as database names and revisions remains visible on disk. [Files exported with `limebase dump`](docs/storage-format.md#database-transfers) are unencrypted.
+It protects database pages, log payloads and backups. Database names appear in URLs, local paths, journal metadata and S3 object keys. Use opaque IDs for sensitive names. [Files exported with `limebase dump`](docs/storage-format.md#database-transfers) are unencrypted.
 
 ### Why is it called Limebase?
 
-The “lime” comes from limestone. Mineral-rich water can deposit calcite in a crack, sealing it and leaving a vein in the rock. The green seam in our logo is a nod to that kind of repair. In Limebase, a [read replica](#how-do-read-replicas-catch-up) can rebuild its local copy from the leader after a long outage.
+Limestone can seal its own cracks. Limebase can elect a new leader and rebuild a replica after an outage.
 
 ## License
 

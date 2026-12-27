@@ -68,7 +68,8 @@ URL in canonical sort order. Use a common preference across all voters.
 
 For real redundancy use independent hosts and durable disks. Replace the
 loopback addresses with reachable origins and bind each server accordingly.
-Use a trusted private network with encrypted transport. Plain HTTP exposes
+Use a private network such as [WireGuard](https://www.wireguard.com/) to
+encrypt traffic between hosts. Plain HTTP outside the tunnel exposes
 bearer credentials and application requests. Protect the peer endpoint from
 public traffic. Voters send protobuf over pooled HTTP/2 connections. A proxy
 must support HTTP/2 to the backend and large request bodies.
@@ -83,12 +84,11 @@ All voters need access to the same namespace with consistent reads and listing.
 Only the elected leader runs the exporter. Omitting both archive options
 disables off-host backups. In that case omit the interval and pruning flags too.
 
-For one voter, use a separate disk and archive with the same client-token and
-encryption-key environment variables. No Raft token or peer URLs are needed.
+For one voter, set the client token, encryption key and [bucket settings](../README.md#s3-compatible-storage).
+No Raft token or peer URLs are needed.
 
 ```sh
-limebase --dir ./solo --archive-dir ./solo-archive \
-  --full-backup-interval 86400 --prune-backups
+limebase --dir ./solo --bucket
 ```
 
 ## Discover voters from a seed

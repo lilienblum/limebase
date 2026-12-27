@@ -25,15 +25,15 @@ A KV restore recovers the latest confirmed full backup. Loss of the voting group
 
 To bound storage, set an explicit interval and add `--prune-backups`. This keeps two verified generations for both SQL and KV. Omitting the flag retains all backups. Each KV checkpoint can cost up to a full store upload, so choose an interval that fits both recovery needs and write volume.
 
-For an archive under `./backups`, request a full image and restore it to a fresh standalone directory.
+With the original [S3 settings](../README.md#s3-compatible-storage), prefix and encryption key, request a full image and restore it to a fresh standalone directory.
 
 ```sh
 limebase backup --url http://127.0.0.1:8080 --kv sessions
 limebase status --url http://127.0.0.1:8080 --kv sessions --json
-limebase recover --archive-dir ./backups --kv sessions --dir ./kv-copy
+limebase recover --kv sessions --dir ./kv-copy
 ```
 
-For S3, omit `--archive-dir` and supply the original bucket settings and prefix. Keep the restored copy separate from the voting group. [Storage and recovery](storage-format.md#commits-and-recovery)
+Keep the restored copy separate from the voting group. [Storage and recovery](storage-format.md#commits-and-recovery)
 
 ## Embed KV in Rust
 
