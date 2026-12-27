@@ -564,6 +564,8 @@ mod tests {
     use crate::tests::test_key;
     use raft::Storage;
 
+    const VOTERS: std::ops::RangeInclusive<u64> = 1..=3;
+
     fn state(term: u64, vote: u64) -> HardState {
         HardState {
             term,
@@ -575,13 +577,20 @@ mod tests {
 
     #[test]
     fn vote_is_monotone_and_bound_to_disk_and_cluster() -> Result<()> {
+        for id in VOTERS {
+            check_vote_guard(id)?;
+        }
+        Ok(())
+    }
+
+    fn check_vote_guard(id: u64) -> Result<()> {
         let dir = tempfile::tempdir()?;
         let auth = hex::encode(test_key());
         let generation = Uuid::new_v4();
         let mut g = Guard {
             _lock: tempfile::tempfile()?,
             dir: dir.path().into(),
-            id: 2,
+            id,
             generation,
             auth: auth.clone(),
         };
@@ -595,9 +604,11 @@ mod tests {
         g.generation = Uuid::new_v4();
         assert!(g.observe(&state(6, 2)).is_err());
         g.generation = generation;
-        g.id = 1;
-        assert!(g.load().is_err());
-        g.id = 2;
+        for other in VOTERS.filter(|&other| other != id) {
+            g.id = other;
+            assert!(g.load().is_err());
+        }
+        g.id = id;
         g.auth = hex::encode(test_key());
         assert!(g.load().is_err());
         g.auth = auth;
@@ -612,6 +623,15 @@ mod tests {
 
     #[test]
     fn recovery_transfers_committed_history_but_never_a_donors_vote() -> Result<()> {
+        for donor in VOTERS {
+            for recipient in VOTERS.filter(|&id| id != donor) {
+                check_recovery(donor, recipient)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn check_recovery(donor: u64, recipient: u64) -> Result<()> {
         let root = tempfile::tempdir()?;
         let journal = Journal::open(root.path(), 3, &test_key())?;
         let entries = [1, 2].map(|index| Entry {
@@ -619,10 +639,10 @@ mod tests {
             term: 5,
             ..Default::default()
         });
-        journal.save(&entries, Some(&state(5, 1)))?;
+        journal.save(&entries, Some(&state(5, donor)))?;
         let nonce = Uuid::new_v4();
         let auth = hex::encode(test_key());
-        let key = || stream_key(&auth, 1, 3, nonce);
+        let key = || stream_key(&auth, donor, recipient, nonce);
         let mut buf = Vec::new();
         assert!(send(&journal, 2, 5, key(), io::sink()).is_err());
         assert!(send(&journal, 1, 4, key(), io::sink()).is_err());
@@ -639,7 +659,7 @@ mod tests {
             Some(&old),
         )?;
         assert!(reader.replace_reader(key(), &buf[..buf.len() - 1]).is_err());
-        let wrong_key = stream_key(&hex::encode(test_key()), 1, 3, nonce);
+        let wrong_key = stream_key(&hex::encode(test_key()), donor, recipient, nonce);
         assert!(reader.replace_reader(wrong_key, buf.as_slice()).is_err());
         assert_eq!(reader.hard()?, old);
         assert_eq!(reader.term(1)?, 4);
@@ -674,8 +694,11 @@ mod tests {
         for cut in [0, 31, 36, buf.len() - 1] {
             reject(&buf[..cut], key())?;
         }
-        reject(&buf, stream_key(&auth, 1, 3, Uuid::new_v4()))?;
-        reject(&buf, stream_key(&auth, 1, 2, nonce))?;
+        reject(&buf, stream_key(&auth, donor, recipient, Uuid::new_v4()))?;
+        for other in VOTERS.filter(|&id| id != donor && id != recipient) {
+            reject(&buf, stream_key(&auth, other, recipient, nonce))?;
+            reject(&buf, stream_key(&auth, donor, other, nonce))?;
+        }
         buf.push(0);
         reject(&buf, key())?;
         buf.pop();

@@ -2,8 +2,8 @@
 //! changed pages against the corresponding pages of the preceding point.
 //! All processing of plaintext is in memory. Scratch files stay encrypted.
 use super::*;
-use aes_gcm::{Aes256Gcm, KeyInit as _, aead::AeadInPlace};
-use hmac::{Hmac, KeyInit as _};
+use aes_gcm::{AeadInOut, Aes256Gcm, KeyInit as _};
+use hmac::Hmac;
 use prost::encoding::{decode_varint, encode_varint};
 use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use turso::core::{CipherMode, EncryptionContext, EncryptionKey};

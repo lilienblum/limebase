@@ -55,8 +55,8 @@ jobs:
       - name: Install verified Bencher CLI
         if: steps.results.outputs.branch
         run: |
-          curl -fsSL --retry 3 https://github.com/bencherdev/bencher/releases/download/v0.6.22/bencher-v0.6.22-linux-x86-64 -o bencher
-          echo '7383f3dd92b77b014bee84440580c174662eddd7119dce7a5f37f5894ba97f59  bencher' | sha256sum -c -
+          curl -fsSL --retry 3 https://github.com/bencherdev/bencher/releases/download/v0.6.23/bencher-v0.6.23-linux-x86-64 -o bencher
+          echo '5e8031c6d23436623f5bb2e63eb88e4777fb584af1b65dd024a2c698eb341afa  bencher' | sha256sum -c -
           chmod +x bencher
 
       - name: Package the benchmark without executing it

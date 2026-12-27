@@ -9,7 +9,7 @@ import { storageConnection } from "./storage";
 
 export class RustFSContainer extends GenericContainer {
   constructor() {
-    super("rustfs/rustfs:1.0.7");
+    super("rustfs/rustfs:1.1.0");
     this.withExposedPorts(9000);
     // Keep the loopback endpoint stable across a container restart.
     const socket = Bun.listen({
@@ -87,7 +87,7 @@ export async function withRustFS(
   const { endpoint } = server;
   const bucket = "limebase-integration";
   const { env, client } = storageConnection({
-    backend: "RustFS 1.0.7",
+    backend: "RustFS 1.1.0",
     allowHttp: true,
     endpoint,
     bucket,
