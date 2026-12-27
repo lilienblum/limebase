@@ -10,7 +10,7 @@ use axum::{
 };
 use consensus::Status;
 use hmac::{Hmac, KeyInit, Mac};
-use protobuf::Message as _;
+use prost::Message as _;
 use raft::prelude::{Entry, HardState};
 use service::Node;
 use sha2::Sha256;
@@ -183,7 +183,7 @@ fn apply(
         ensure!(body.len() >= 4, "short reader frame");
         let n = body.get_u32_le() as usize;
         let (entry, rest) = body.split_at_checked(n).context("short reader entry")?;
-        let entry = Entry::parse_from_bytes(entry)?;
+        let entry = Entry::decode(entry)?;
         index = index.checked_add(1).context("reader index overflow")?;
         ensure!(
             entry.index == index && entry.term > 0 && entry.term <= term,

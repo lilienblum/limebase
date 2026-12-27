@@ -73,29 +73,53 @@ impl Reads {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use raft::{RawNode, ReadOnlyOption, storage::MemStorage};
     use tokio::sync::oneshot::{channel, error::TryRecvError};
+
+    fn leader(option: ReadOnlyOption) -> RawNode<MemStorage> {
+        let mut node = RawNode::new(
+            &raft::Config {
+                id: 1,
+                check_quorum: true,
+                read_only_option: option,
+                ..Default::default()
+            },
+            MemStorage::new_with_conf_state((vec![1, 2, 3], vec![])),
+            &slog::Logger::root(slog::Discard, slog::o!()),
+        )
+        .unwrap();
+        node.raft.become_candidate();
+        node.raft.become_leader();
+        // Commit the current-term no-op.
+        let last = node.raft.raft_log.last_index();
+        node.raft.raft_log.commit_to(last);
+        node
+    }
+
+    #[test]
+    fn delayed_heartbeat_from_a_protobuf_2_voter_cannot_confirm_a_later_read() {
+        use crate::ha::consensus::parse;
+
+        // MsgHeartbeatResponse from voter 2 to leader 1, term 1, encoded
+        // with raft 0.7.0 and protobuf 2.28. The last byte is the read key.
+        let ack = |key| parse(&[0x08, 9, 0x10, 1, 0x18, 2, 0x20, 1, 0x62, 1, key], 1, 3).unwrap();
+        let mut node = leader(MODE);
+        node.read_index(vec![b'a']);
+        node.read_index(vec![b'b']);
+        node.step(ack(b'a')).unwrap();
+        node.step(ack(b'a')).unwrap();
+        assert_eq!(node.raft.read_states.len(), 1);
+        assert_eq!(node.raft.read_states[0].request_ctx.as_slice(), b"a");
+        node.step(ack(b'b')).unwrap();
+        assert_eq!(node.raft.read_states.len(), 2);
+        assert_eq!(node.raft.read_states[1].request_ctx.as_slice(), b"b");
+    }
 
     #[test]
     fn a_paused_leader_cannot_answer_a_new_read_without_its_peers() {
-        use raft::{RawNode, ReadOnlyOption, storage::MemStorage};
         fn immediate_answer(option: ReadOnlyOption) -> bool {
-            let mut node = RawNode::new(
-                &raft::Config {
-                    id: 1,
-                    check_quorum: true,
-                    read_only_option: option,
-                    ..Default::default()
-                },
-                MemStorage::new_with_conf_state((vec![1, 2, 3], vec![])),
-                &slog::Logger::root(slog::Discard, slog::o!()),
-            )
-            .unwrap();
-            node.raft.become_candidate();
-            node.raft.become_leader();
-            // Commit the current-term no-op. A suspended process observes
-            // neither ticks nor a new election on the other two voters.
-            let last = node.raft.raft_log.last_index();
-            node.raft.raft_log.commit_to(last);
+            // A suspended process observes neither ticks nor a new election.
+            let mut node = leader(option);
             node.read_index(b"after pause".to_vec());
             !node.ready().take_read_states().is_empty()
         }

@@ -9,7 +9,7 @@ Limebase is a self-hosted SQL and key-value database built on [Turso MVCC](https
 - Keep local reads fast with Turso MVCC, even during writes.
 - Reduce network latency by placing read replicas near your app.
 - Fail over automatically if one of three voters goes down.
-- Restore SQL databases to a point in time from S3-compatible storage.
+- Restore SQL databases to a point in time using backups in object storage.
 
 [Cluster setup](docs/ha.md) · [KV API](docs/kv.md) · [Storage and recovery](docs/storage-format.md) · [Q&A](#qa)
 
@@ -27,7 +27,7 @@ export LIMEBASE_URL=http://127.0.0.1:8080
 limebase --dir ./node &
 ```
 
-This starts a standalone server without backups. To [back up to S3](#s3-compatible-storage), replace the last command with the bucket setup below.
+This starts a standalone server without backups. To [back up to object storage](#object-storage), replace the last command with the bucket setup below.
 
 Once the server is ready, run these commands in the same shell.
 
@@ -88,7 +88,7 @@ The leader compresses and uploads backups asynchronously. Unchanged databases sk
 
 SQL export runs roughly once a second and saves the final version of each changed page. KV recovery stops at the last confirmed full backup.
 
-### S3-compatible storage
+### Object storage
 
 Set `LIMEBASE_STORAGE_BUCKET` and `LIMEBASE_STORAGE_REGION` on every voter. For static credentials, set `LIMEBASE_STORAGE_ACCESS_KEY_ID` and `LIMEBASE_STORAGE_SECRET_ACCESS_KEY`. Temporary credentials also need `LIMEBASE_STORAGE_SESSION_TOKEN`. Set `LIMEBASE_STORAGE_ENDPOINT` for a custom provider.
 
@@ -164,7 +164,7 @@ See the [query limits](docs/storage-format.md#sql-execution-limits) and [stateme
 
 ### What does the encryption key protect?
 
-It protects database pages, log payloads and backups. Database names appear in URLs, local paths, journal metadata and S3 object keys. Use opaque IDs for sensitive names. [Files exported with `limebase dump`](docs/storage-format.md#database-transfers) are unencrypted.
+It protects database pages, log payloads and backups. Database names appear in URLs, local paths, journal metadata and object keys. Use opaque IDs for sensitive names. [Files exported with `limebase dump`](docs/storage-format.md#database-transfers) are unencrypted.
 
 ### Why is it called Limebase?
 

@@ -25,14 +25,12 @@ async fn gate(network: Arc<Network>, request: Request, next: Next) -> Response {
     let Ok(buf) = to_bytes(body, 36 * 1024 * 1024).await else {
         return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    let msg = Message::parse_from_bytes(&buf).unwrap();
+    let msg = Message::decode(&buf[..]).unwrap();
     let blocked = network.isolate.load(Ordering::SeqCst);
     let leave = network.hold_leave.load(Ordering::SeqCst)
         && msg.entries.iter().any(|e| {
             e.get_entry_type() == EntryType::EntryConfChangeV2
-                && ConfChangeV2::parse_from_bytes(&e.data)
-                    .unwrap()
-                    .leave_joint()
+                && ConfChangeV2::decode(&e.data[..]).unwrap().leave_joint()
         });
     if leave || blocked & ((1 << msg.from) | (1 << msg.to)) != 0 {
         return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();

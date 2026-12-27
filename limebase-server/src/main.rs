@@ -81,7 +81,7 @@ enum Command {
         /// Use an existing filesystem archive. The default source is LIMEBASE_STORAGE_BUCKET.
         #[arg(long)]
         archive_dir: Option<PathBuf>,
-        /// Original storage prefix. S3 adds limebase/v1/ beneath it automatically.
+        /// Original storage prefix. Limebase appends limebase/v1/ automatically.
         #[arg(long, value_name = "PREFIX")]
         storage_prefix: Option<String>,
         #[command(flatten)]
@@ -204,11 +204,11 @@ struct Serve {
 
 #[derive(clap::Args)]
 struct Storage {
-    /// Use the S3-compatible bucket named by LIMEBASE_STORAGE_BUCKET.
+    /// Use the object storage bucket named by LIMEBASE_STORAGE_BUCKET.
     #[cfg(feature = "s3")]
     #[arg(long)]
     bucket: bool,
-    /// Parent prefix for archive objects. S3 adds limebase/v1/ beneath it automatically.
+    /// Parent prefix for archive objects. Limebase appends limebase/v1/ automatically.
     #[arg(long, value_name = "PREFIX")]
     storage_prefix: Option<String>,
 }

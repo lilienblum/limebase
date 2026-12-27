@@ -1,4 +1,4 @@
-//! S3-compatible storage settings for the standalone CLI.
+//! Object storage settings for the standalone CLI.
 use std::{env, sync::Arc};
 
 use anyhow::{Context, Result, ensure};

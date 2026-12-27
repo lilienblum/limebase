@@ -1,4 +1,4 @@
-//! Construct a shared S3-compatible store from the embedding application's settings.
+//! Create a shared object storage client from the embedding application's settings.
 use object_store::{
     ClientOptions, Result,
     aws::{AmazonS3, AmazonS3Builder, AwsCredentialProvider},
@@ -27,7 +27,7 @@ pub fn s3_store(
     s3_store_builder(bucket, region, endpoint, credentials, http).build()
 }
 
-/// Configure the S3 address and host-owned client before applying additional
+/// Configure the storage endpoint and host-owned client before applying additional
 /// provider settings, such as virtual-hosted addressing.
 pub fn s3_store_builder(
     bucket: &str,

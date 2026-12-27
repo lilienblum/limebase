@@ -12,7 +12,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use hmac::{Hmac, KeyInit, Mac};
-use protobuf::Message as _;
+use prost::Message as _;
 use raft::prelude::{Entry, HardState};
 use service::Node;
 use sha2::{Digest, Sha256};
@@ -495,7 +495,6 @@ pub(super) fn receive_into(
         term: term.max(prior.term),
         vote: if term > prior.term { 0 } else { prior.vote },
         commit,
-        ..Default::default()
     };
     let tx = c.transaction()?;
     // A reader may have been offline past the trim floor. Keep its last
@@ -532,7 +531,7 @@ pub(super) fn receive_into(
         ensure!(len <= 36 * 1024 * 1024, "oversized recovery entry");
         raw.resize(len, 0);
         take(&mut raw)?;
-        let e = Entry::parse_from_bytes(&raw)?;
+        let e = Entry::decode(&raw[..])?;
         ensure!(
             e.index > previous
                 && e.index <= commit
@@ -552,7 +551,7 @@ pub(super) fn receive_into(
     );
     tx.execute(
         "UPDATE state SET hard=?,floor=?,floor_term=?",
-        params![h.write_to_bytes()?, floor, floor_term],
+        params![h.encode_to_vec(), floor, floor_term],
     )?;
     tx.commit()?;
     Ok(h)
@@ -571,7 +570,6 @@ mod tests {
             term,
             vote,
             commit: 1,
-            ..Default::default()
         }
     }
 

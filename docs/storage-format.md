@@ -59,7 +59,7 @@ Use the same build for recovery as for the voters. See [what goes into the bucke
 
 Use a dedicated directory for each voter, read replica or standalone server. Voters and readers authenticate the same set of original voter URLs in canonical order. The internal voter identity binds a journal to one member of that set. Route changes preserve this binding. There is no in-place upgrade from a previous deployment.
 
-The CLI appends `limebase/v1/` to the configured S3 parent prefix. An existing v0 bucket can be reused if this new subtree is empty. The server, recovery tools and cleanup commands leave unversioned objects alone. They never fall back to an older layout. An incompatible owner inside the v1 subtree still stops the operation. Use the original build to export data from older releases or unversioned pre-release builds.
+The CLI appends `limebase/v1/` to the configured storage prefix. An existing v0 bucket can be reused if this new subtree is empty. The server, recovery tools and cleanup commands leave unversioned objects alone. They never fall back to an older layout. An incompatible owner inside the v1 subtree still stops the operation. Use the original build to export data from older releases or unversioned pre-release builds.
 
 To move SQL data to a standalone database, export with the matching old binary and import the unencrypted Turso file into a new directory. Protect the exported file.
 
@@ -74,7 +74,7 @@ The import starts a new history. To populate a new voting group, write through i
 
 A signed `storage-owner` marker identifies the format, namespace and owner. The leader checks ownership before creating a database and will refuse an existing archive at a fresh journal location.
 
-Each database has a separate archive prefix. The CLI uses the same 32-byte encryption key across the group. Keep the key separately from the bucket. Object storage must support strongly consistent reads and atomic create-if-absent writes. [Storage configuration](../README.md#s3-compatible-storage)
+Each database has a separate archive prefix. The CLI uses the same 32-byte encryption key across the group. Keep the key separately from the bucket. The CLI connects to object storage through the S3 API. Choose a provider that supports strongly consistent reads and atomic create-if-absent writes. [Storage configuration](../README.md#object-storage)
 
 ## Commits and recovery
 
@@ -155,7 +155,7 @@ In Rust, `db.dump(&path).await?` writes the unencrypted file and returns the sna
 
 With the `cluster` feature, both `db.backup(&archive).await?` and `kv.backup(&archive).await?` confirm encrypted backups. SQL can publish a log suffix. KV only publishes full checkpoints and preserves absolute expiration times. Calling `kv.backup` again at the same revision reuses the confirmed checkpoint. Use `kv.backup_full` to force a new one. Call `archive.backup_info().await?` for the latest confirmed revision and restore size in bytes. It returns `None` if there is no confirmation. To restore KV, use `archive.restore(&directory).await?`, drop the returned database handle and call `Kv::open(&directory, key).await?`.
 
-For S3-compatible storage, build an `object_store::aws::AmazonS3` client and pass `Database::new(Arc::new(client), prefix, key)` as the archive. Enable the `s3` and `cluster` features. The result of `writer.backup(&archive).await?` is the confirmed `Option<Receipt>`. An empty checkpoint can return `None`. Keep each database's prefix separate.
+For object storage, build an `object_store::aws::AmazonS3` client and pass `Database::new(Arc::new(client), prefix, key)` as the archive. Enable the `s3` and `cluster` features. The result of `writer.backup(&archive).await?` is the confirmed `Option<Receipt>`. An empty checkpoint can return `None`. Keep each database's prefix separate.
 
 Rust's `Database::new` takes an exact object path. To share the CLI layout, use `let root = limebase::cluster::s3_archive_prefix(&parent);` with the original storage prefix as an `object_store::path::Path`. Use `root` for a voter archive or on-demand catalog and `name.storage_prefix(&root)` for one `DatabaseName`. Apply the helper once, before adding the SQL or KV name.
 
