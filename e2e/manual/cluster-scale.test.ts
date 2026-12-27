@@ -16,14 +16,17 @@ test("100 nodes, three voters and 97 unregistered readers, survive leader failur
   const readers = Array.from({ length: 97 }, (_, i) => i + 4);
   const sync = async (leader: number, count: number) => {
     const target = (await lab.status(leader)).committed;
-    assert.equal((await lab.status(leader)).voter_lag_entries?.length, 3);
+    assert.equal(
+      Object.keys((await lab.status(leader)).voter_lag_entries!).length,
+      3,
+    );
     await Promise.all(
       readers.map(async (id) => {
         await until(async () => {
           const s = await lab.status(id);
           return (
             s.role === "read-replica" &&
-            s.leader === leader &&
+            s.leader === new URL(lab.peers[leader - 1]).href &&
             s.committed >= target &&
             s.replica_lag_entries === 0
           );

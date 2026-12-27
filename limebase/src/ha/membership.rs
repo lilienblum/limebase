@@ -12,8 +12,7 @@ use raft::{
 use std::sync::{Weak, mpsc::SyncSender};
 use tokio::sync::{oneshot, watch};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(untagged)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Voters {
     One([u64; 1]),
     Three([u64; 3]),
@@ -43,17 +42,48 @@ impl Voters {
     }
 }
 
-/// Last committed configuration on this machine. During a transition,
-/// majorities of both `voters()` and `outgoing()` are required.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+/// Committed voting addresses on this machine. Both sets need a majority
+/// during a joint transition. The revision is the Raft configuration index.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct MembershipState {
-    /// Log position of this configuration, or zero at bootstrap.
+    pub revision: u64,
+    voters: Vec<Url>,
+    outgoing: Option<Vec<Url>>,
+}
+
+impl MembershipState {
+    pub fn voters(&self) -> &[Url] {
+        &self.voters
+    }
+    pub fn outgoing(&self) -> Option<&[Url]> {
+        self.outgoing.as_deref()
+    }
+    pub fn is_voter(&self, address: &Url) -> bool {
+        self.voters.contains(address) || self.outgoing().is_some_and(|v| v.contains(address))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct VotingState {
     pub revision: u64,
     voters: Voters,
     outgoing: Option<Voters>,
 }
 
-impl MembershipState {
+impl VotingState {
+    pub(super) fn describe(&self, endpoints: &Endpoints) -> MembershipState {
+        let addresses = |ids: &[u64]| {
+            ids.iter()
+                .map(|&id| endpoints.voters[id as usize - 1].clone())
+                .collect()
+        };
+        MembershipState {
+            revision: self.revision,
+            voters: addresses(self.voters()),
+            outgoing: self.outgoing().map(addresses),
+        }
+    }
+
     pub fn voters(&self) -> &[u64] {
         self.voters.ids()
     }
@@ -124,39 +154,48 @@ fn normalized(mut conf: ConfState) -> ConfState {
 pub struct Membership {
     events: Weak<SyncSender<Event>>,
     status: watch::Receiver<Status>,
-    n: u64,
+    topology: Topology,
 }
 
 impl Membership {
-    pub(super) fn new(group: &Group, n: u64) -> Self {
+    pub(super) fn new(group: &Group, topology: &Topology) -> Self {
         Self {
             events: Arc::downgrade(&group.events),
             status: group.status.clone(),
-            n,
+            topology: topology.clone(),
         }
     }
 
     /// Observe this machine through the same local snapshot as [Topology::status].
     pub fn status(&self) -> NodeStatus {
-        Status::observe(&self.status).into()
+        self.topology.describe(Status::observe(&self.status))
     }
 
     /// Local observation. Use the elected leader to submit a change.
     pub fn current(&self) -> Result<MembershipState> {
-        let s = Status::observe(&self.status);
-        ensure!(!s.stopped, "membership worker stopped");
+        let s = self.status();
+        ensure!(s.state != NodeState::Stopped, "membership worker stopped");
         s.membership.context("membership worker stopped")
     }
 
-    pub fn leader(&self) -> Option<u64> {
-        let id = self.status().leader;
-        (id != 0).then_some(id)
+    pub fn leader(&self) -> Option<Url> {
+        self.status().leader
     }
 
-    /// Non-voting members of the current roster, excluding outgoing voters.
-    pub fn learners(&self) -> Result<Vec<u64>> {
-        let current = self.current()?;
-        Ok((1..=self.n).filter(|&id| !current.is_voter(id)).collect())
+    /// Eligible machines outside both voting sets.
+    pub fn learners(&self) -> Result<Vec<Url>> {
+        let active = self.topology.active();
+        let s = Status::observe(&self.status);
+        ensure!(!s.stopped, "membership worker stopped");
+        let current = s.membership.context("missing membership")?;
+        Ok(active
+            .endpoints
+            .voters
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !current.is_voter(*i as u64 + 1))
+            .map(|(_, url)| url.clone())
+            .collect())
     }
 
     fn send(&self, event: Event) -> Result<()> {
@@ -168,16 +207,24 @@ impl Membership {
     }
 
     /// Replace the voting set using a revision from `current()`. All other
-    /// eligible IDs are learners. Call on the current leader only. A timeout
+    /// eligible machines are learners. Call on the current leader only. A timeout
     /// after submission is ambiguous. Inspect the latest committed state.
-    pub async fn reload(&self, revision: u64, voters: &[u64]) -> Result<MembershipState> {
-        let target = Voters::new(voters, self.n)?;
-        tokio::time::timeout(Duration::from_secs(30), self.change(revision, target))
+    pub async fn reload(&self, revision: u64, voters: &[Url]) -> Result<MembershipState> {
+        // Resolve the entire request against one routing snapshot. A later move
+        // cannot retarget an in-flight proposal to a different machine.
+        let active = self.topology.active();
+        let peers = &active.endpoints.voters;
+        let target = Voters::new(
+            &topology::resolve_voters(peers, voters)?,
+            peers.len() as u64,
+        )?;
+        let state = tokio::time::timeout(Duration::from_secs(30), self.change(revision, target))
             .await
-            .context("membership timeout, check committed membership before retrying")?
+            .context("membership timeout, check committed membership before retrying")??;
+        Ok(state.describe(&self.topology.active().endpoints))
     }
 
-    async fn change(&self, revision: u64, target: Voters) -> Result<MembershipState> {
+    async fn change(&self, revision: u64, target: Voters) -> Result<VotingState> {
         let initial = self.current()?;
         ensure!(
             initial.revision == revision && initial.outgoing.is_none(),
@@ -236,7 +283,7 @@ impl Change {
     pub(super) fn propose(
         self,
         node: &mut RawNode<Journal>,
-        current: Option<MembershipState>,
+        current: Option<VotingState>,
         ready: bool,
     ) {
         if self.tx.is_closed() {
@@ -249,7 +296,7 @@ impl Change {
     fn try_propose(
         &self,
         node: &mut RawNode<Journal>,
-        current: Option<MembershipState>,
+        current: Option<VotingState>,
         ready: bool,
     ) -> Result<Option<u64>> {
         let current = current.context("fixed voting set")?;
@@ -322,9 +369,9 @@ fn propose(node: &mut RawNode<Journal>, cc: ConfChangeV2) -> Result<u64> {
     Ok(index)
 }
 
-pub(super) fn apply(node: &mut RawNode<Journal>, entry: &Entry, n: u64) -> Result<MembershipState> {
+pub(super) fn apply(node: &mut RawNode<Journal>, entry: &Entry, n: u64) -> Result<VotingState> {
     let cc = ConfChangeV2::parse_from_bytes(&entry.data)?;
-    let state = MembershipState::decode(entry.index, &entry.context, n)?;
+    let state = VotingState::decode(entry.index, &entry.context, n)?;
     ensure!(
         normalized(node.apply_conf_change(&cc)?) == state.conf(n),
         "inconsistent membership transition"
@@ -334,7 +381,7 @@ pub(super) fn apply(node: &mut RawNode<Journal>, entry: &Entry, n: u64) -> Resul
 
 // Only an incoming leader exits joint consensus. This keeps the live leader
 // in the final group. A replacement leader resumes this work after a crash.
-pub(super) fn finish(node: &mut RawNode<Journal>, state: MembershipState) -> Result<()> {
+pub(super) fn finish(node: &mut RawNode<Journal>, state: VotingState) -> Result<()> {
     let r = &node.raft;
     if state.outgoing.is_none() || r.has_pending_conf() || r.lead_transferee.is_some() {
         return Ok(());

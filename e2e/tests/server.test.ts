@@ -50,7 +50,9 @@ describe("Server configuration", () => {
       "--listen",
       "--read-replica",
       "--voter",
-      "--node-id",
+      "--address",
+      "--init-voter",
+      "--voter-route",
       "--cluster-id",
       "--preferred-leader",
       "--storage-prefix",
@@ -61,6 +63,7 @@ describe("Server configuration", () => {
       expect(help).toContain(flag);
     }
     for (const retired of [
+      "--node-id",
       "--primary-url",
       "--peer-http1",
       "--preferred-primary",

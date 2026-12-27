@@ -58,6 +58,48 @@ test("a guarded follower recovers without a backup and can form a new majority",
   );
 }, 60_000);
 
+test("a voter address cannot silently reinitialize a missing disk or take another vote", async () => {
+  await using lab = await raftFixture(3, { noArchive: true });
+  await lab.boot();
+  await lab.kill(3);
+  await assert.rejects(lab.start(3, ["--init-voter"]), /fresh member disk/);
+  renameSync(join(lab.root, "3"), join(lab.root, "lost"));
+  await assert.rejects(lab.start(3), /missing member journal/);
+  renameSync(join(lab.root, "3"), join(lab.root, "blank"));
+  await lab.kill(2);
+  renameSync(join(lab.root, "2"), join(lab.root, "3"));
+  await assert.rejects(lab.start(3), /member identity changed/);
+}, 60_000);
+
+test("a guarded replacement at a new URL rejoins and can form a quorum", async () => {
+  await using lab = await raftFixture(3, { noArchive: true, guarded: true });
+  await lab.boot();
+  await lab.sql(1, table);
+  await lab.sql(1, "INSERT INTO jobs VALUES(1,'saved')");
+  const replacement = Bun.listen({
+    hostname: "127.0.0.1",
+    port: 0,
+    socket: { data() {} },
+  });
+  lab.addresses[2] = "127.0.0.1:" + replacement.port;
+  const url = "http://" + lab.addresses[2];
+  const moved = ["--voter-route", lab.peers[2] + "=" + url];
+  replacement.stop(true);
+  await Promise.all(lab.ids.map((id) => lab.kill(id)));
+  renameSync(join(lab.root, "3"), join(lab.root, "lost"));
+  await lab.start(1, moved);
+  await lab.start(2, moved);
+  await lab.leader();
+  await lab.start(3, moved);
+  await lab.preferred();
+  await until(async () => (await lab.count(3, true)) === 1);
+  assert.equal((await lab.status(3)).address, new URL(url).href);
+  await lab.kill(1);
+  const leader = await lab.leader([2, 3]);
+  await lab.sql(leader, "INSERT INTO jobs VALUES(2,'new')");
+  assert.equal(await lab.count(leader), 2);
+}, 90_000);
+
 async function failover(voters: 1 | 3, rustfs?: NodeJS.ProcessEnv) {
   await using lab = await raftFixture(voters, { rustfs });
   await lab.boot();
@@ -92,8 +134,10 @@ async function failover(voters: 1 | 3, rustfs?: NodeJS.ProcessEnv) {
     return (
       status.archive_lag_entries === 0 &&
       status.journal_bytes > 0 &&
-      status.voter_lag_entries?.length === voters &&
-      status.voter_lag_entries.every((n) => n === 0)
+      status.voter_lag_entries !== null &&
+      lab.peers.every(
+        (url) => status.voter_lag_entries![new URL(url).href] === 0,
+      )
     );
   });
   if (voters === 3) {

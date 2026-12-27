@@ -7,7 +7,7 @@ On each voter, `raft.sqlite` holds hard state, ordered entries and the folded en
 For [live voting changes](ha.md#changing-votes-in-embedded-rust), the journal retains the last committed membership at the trim boundary. Restart and repair use committed entries, including both voter sets during a transition. Keep the original roster and bootstrap votes when reopening a group.
 
 With [voter guards](ha.md#automatic-repair-after-one-voter-loses-its-disk),
-the independent `vote` file authenticates the voter ID, disk generation,
+the independent `vote` file authenticates the internal voter ID, disk generation,
 term and vote. Changes to term or vote must reach both the journal and
 guard before a reply. Ordinary commits require no guard write. A replacement
 keeps its own election state, verifies a fresh authenticated stream of the
@@ -41,7 +41,7 @@ Use the same build for recovery as for the voters. See [what goes into the bucke
 
 ## Starting v1
 
-Use a dedicated directory for each voter, read replica or standalone server. Voter identities, ordered addresses and journal formats must match. There is no in-place upgrade from a previous deployment.
+Use a dedicated directory for each voter, read replica or standalone server. Voters and readers authenticate the same set of original voter URLs in canonical order. The internal voter identity binds a journal to one member of that set. Route changes preserve this binding. There is no in-place upgrade from a previous deployment.
 
 The CLI appends `limebase/v1/` to the configured S3 parent prefix. An existing v0 bucket can be reused if this new subtree is empty. The server, recovery tools and cleanup commands leave unversioned objects alone. They never fall back to an older layout. An incompatible owner inside the v1 subtree still stops the operation. Use the original build to export data from older releases or unversioned pre-release builds.
 

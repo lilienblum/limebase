@@ -25,14 +25,14 @@ struct Routing {
 }
 
 pub(super) struct Node {
-    pub cfg: Config,
+    pub cfg: LocalConfig,
     pub group: Group,
     pub(super) flush: tokio::sync::Notify,
     pub(super) auth: String,
     pub(super) reader_auth: String,
     pub(super) reader_snapshots: Arc<tokio::sync::Semaphore>,
     pub(super) rebuilding: Arc<tokio::sync::Semaphore>,
-    topology: Topology,
+    pub(super) topology: Topology,
     elections: tokio::sync::Semaphore,
     routing: Routing,
     slots: Mutex<HashMap<(String, bool), Slot>>,
@@ -77,13 +77,13 @@ impl ReplicaConfig {
     }
 
     /// Attach an independent reader to live voter addresses.
-    pub fn router_with_topology(self, topology: &Topology) -> Result<Router> {
+    pub fn router_with_topology(mut self, topology: &Topology) -> Result<Router> {
+        self.peers.sort_unstable();
         topology.check(&self.peers)?;
-        let cfg = Config {
+        let cfg = LocalConfig {
             cluster_id: self.cluster_id,
             id: 0,
             peers: self.peers,
-            preferred: 1,
             directory: self.directory,
             key: self.key,
             peer_secret: None,
@@ -103,18 +103,43 @@ impl ReplicaConfig {
 }
 
 impl Config {
-    /// Start one election group and return its application and peer routes.
+    fn resolve(mut self, topology: &Topology) -> Result<LocalConfig> {
+        self.peers.sort_unstable();
+        topology.check(&self.peers)?;
+        topology::resolve(&self.peers, &self.preferred)?;
+        Ok(LocalConfig {
+            id: topology::resolve(&self.peers, &self.address)?,
+            peers: self.peers,
+            cluster_id: self.cluster_id,
+            directory: self.directory,
+            key: self.key,
+            peer_secret: self.peer_secret,
+            client_token: self.client_token,
+            archive: self.archive,
+            interval: self.interval,
+            prune: self.prune,
+            limits: self.limits,
+            databases: self.databases,
+        })
+    }
+
+    /// Open a single voter or restart an existing three-voter member.
     pub fn router(self) -> Result<Router> {
         let topology = self.topology()?;
         self.router_with_topology(&topology)
     }
 
-    /// Start a voter whose peer connections and leadership preference follow this handle.
+    /// As [Config::router], with a live routing and status handle.
     pub fn router_with_topology(self, topology: &Topology) -> Result<Router> {
-        topology.check(&self.peers)?;
-        let (lock, auth) = self.prepare(false, None)?;
-        let identity = repair::identity(&auth, self.id, None);
-        self.activate(lock, auth, identity, None, topology, None)
+        self.resolve(topology)?
+            .start(topology, None, false)
+            .map(|pair| pair.0)
+    }
+
+    /// First boot only. Never use this to replace a lost disk in an existing group.
+    pub fn initialize_voter(self, topology: &Topology) -> Result<Router> {
+        self.resolve(topology)?
+            .start(topology, None, true)
             .map(|pair| pair.0)
     }
 
@@ -137,40 +162,89 @@ impl Config {
         initialize: bool,
         topology: &Topology,
     ) -> Result<Router> {
-        topology.check(&self.peers)?;
-        ensure!(self.peers.len() == 3, "a voter guard requires three voters");
-        let (lock, auth) = self.prepare(true, None)?;
-        let guard =
-            repair::Guard::open(&self, &auth, directory.as_ref(), initialize, topology).await?;
-        self.activate(lock, auth, guard.identity(), Some(guard), topology, None)
+        let local = self.resolve(topology)?;
+        ensure!(
+            local.peers.len() == 3,
+            "a voter guard requires three voters"
+        );
+        local
+            .guarded(directory.as_ref(), initialize, topology, None)
+            .await
             .map(|pair| pair.0)
     }
 
     /// Start a voting member or promotable learner. All machines use the
-    /// same ordered roster and original bootstrap votes, even after restart.
+    /// same bootstrap addresses and original bootstrap votes, even after restart.
     /// Use a distinct peer secret and give each member its own durable disk.
     /// Set `initialize` only when provisioning the original group. Never
-    /// initialize a lost volume or a second process with the same ID.
+    /// initialize a lost volume or a second copy of the same member.
     pub fn router_with_membership(
         self,
         topology: &Topology,
-        initial_voters: &[u64],
+        initial_voters: &[Url],
         initialize: bool,
     ) -> Result<(Router, Membership)> {
-        topology.check(&self.peers)?;
-        let initial = MembershipState::bootstrap(initial_voters, self.peers.len() as u64)?;
-        let (lock, auth) = self.prepare(false, Some(initial))?;
+        let local = self.resolve(topology)?;
+        let initial = local.bootstrap(initial_voters)?;
+        local.start(topology, Some(initial), initialize)
+    }
+
+    /// Guarded variant of [Config::router_with_membership]. Initialize once,
+    /// on a fresh disk. Repair still requires a surviving committed quorum.
+    pub async fn router_with_guard_and_membership(
+        self,
+        directory: impl AsRef<Path>,
+        initialize: bool,
+        topology: &Topology,
+        initial_voters: &[Url],
+    ) -> Result<(Router, Membership)> {
+        let local = self.resolve(topology)?;
+        let initial = local.bootstrap(initial_voters)?;
+        local
+            .guarded(directory.as_ref(), initialize, topology, Some(initial))
+            .await
+    }
+}
+
+impl LocalConfig {
+    fn bootstrap(&self, voters: &[Url]) -> Result<VotingState> {
+        let ids = topology::resolve_voters(&self.peers, voters)?;
+        VotingState::bootstrap(&ids, self.peers.len() as u64)
+    }
+
+    async fn guarded(
+        self,
+        directory: &Path,
+        initialize: bool,
+        topology: &Topology,
+        initial: Option<VotingState>,
+    ) -> Result<(Router, Membership)> {
+        let (lock, auth) = self.prepare(true, initial)?;
+        let guard = repair::Guard::open(&self, &auth, directory, initialize, topology).await?;
+        self.activate(lock, auth, guard.identity(), Some(guard), topology, initial)
+    }
+
+    fn start(
+        self,
+        topology: &Topology,
+        initial: Option<VotingState>,
+        initialize: bool,
+    ) -> Result<(Router, Membership)> {
+        let (lock, auth) = self.prepare(false, initial)?;
         let identity = repair::identity(&auth, self.id, None);
         if initialize {
             ensure!(
                 repair::empty(&self.directory)?,
                 "initialize only a fresh member disk"
             );
-        } else {
+        } else if self.peers.len() > 1 {
             // Never re-create the bootstrap quorum on a lost or partial volume.
             // A former single voter might now be a learner.
             let disk = self.directory.join("raft.sqlite");
-            ensure!(disk.is_file(), "missing member journal");
+            ensure!(
+                disk.is_file(),
+                "missing member journal. Initialize only on the first boot of a new group"
+            );
             let c = rusqlite::Connection::open_with_flags(
                 disk,
                 rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
@@ -181,44 +255,18 @@ impl Config {
                 })?;
             ensure!(found == identity, "member identity changed");
         }
-        self.activate(lock, auth, identity, None, topology, Some(initial))
-    }
-
-    /// Guarded variant of [Config::router_with_membership]. Initialize once,
-    /// on a fresh disk. Repair still requires a surviving committed quorum.
-    pub async fn router_with_guard_and_membership(
-        self,
-        directory: impl AsRef<Path>,
-        initialize: bool,
-        topology: &Topology,
-        initial_voters: &[u64],
-    ) -> Result<(Router, Membership)> {
-        topology.check(&self.peers)?;
-        let initial = MembershipState::bootstrap(initial_voters, self.peers.len() as u64)?;
-        let (lock, auth) = self.prepare(true, Some(initial))?;
-        let guard =
-            repair::Guard::open(&self, &auth, directory.as_ref(), initialize, topology).await?;
-        self.activate(
-            lock,
-            auth,
-            guard.identity(),
-            Some(guard),
-            topology,
-            Some(initial),
-        )
+        self.activate(lock, auth, identity, None, topology, initial)
     }
 
     fn prepare(
         &self,
         guarded: bool,
-        initial: Option<MembershipState>,
+        initial: Option<VotingState>,
     ) -> Result<(std::fs::File, String)> {
         let n = self.peers.len() as u64;
         ensure!(
-            (initial.is_some() || matches!(n, 1 | 3))
-                && (1..=n).contains(&self.id)
-                && (1..=n).contains(&self.preferred),
-            "expected one or three voters with valid IDs"
+            (initial.is_some() || matches!(n, 1 | 3)) && (1..=n).contains(&self.id),
+            "expected one or three voters with valid addresses"
         );
 
         let secret = match (n, self.peer_secret.as_ref()) {
@@ -238,7 +286,7 @@ impl Config {
         if n == 1 {
             mac.update(b"limebase/solo/v1");
         } else {
-            mac.update(b"limebase/voter/v2");
+            mac.update(b"limebase/voter/v3");
         }
         if let Some(state) = initial {
             // A static peer cannot participate without applying committed configuration changes.
@@ -252,7 +300,6 @@ impl Config {
         mac.update(&self.key);
         mac.update(&serde_json::to_vec(&(
             &self.peers,
-            self.preferred,
             self.archive
                 .as_ref()
                 .map(|a| a.storage_prefix().to_string()),
@@ -314,7 +361,7 @@ impl Config {
         identity: [u8; 32],
         guard: Option<repair::Guard>,
         topology: &Topology,
-        initial: Option<MembershipState>,
+        initial: Option<VotingState>,
     ) -> Result<(Router, Membership)> {
         let root = &self.directory;
         let reader = self.id == 0;
@@ -393,7 +440,7 @@ impl Config {
                     post(repair::serve),
                 );
         }
-        let membership = Membership::new(&node.group, n);
+        let membership = Membership::new(&node.group, topology);
         topology.attach(&node);
         Ok((router.with_state(node), membership))
     }
@@ -409,7 +456,7 @@ async fn status(State(node): State<Arc<Node>>, req: Request) -> Response {
         routing: &'a Routing,
         #[serde(flatten)]
         status: NodeStatus,
-        voter_lag_entries: Option<Vec<u64>>,
+        voter_lag_entries: Option<std::collections::BTreeMap<Url, u64>>,
         archive_lag_entries: Option<u64>,
         journal_bytes: Option<u64>,
     }
@@ -424,19 +471,24 @@ async fn status(State(node): State<Arc<Node>>, req: Request) -> Response {
         Err(_) => None,
     };
     let status = consensus::Status::observe(&node.group.status);
+    let active = node.topology.active();
+    let observation = NodeStatus::new(status, &active.endpoints);
     Json(Diagnostics {
         latency: &node.group.journal.timing,
         routing: &node.routing,
-        status: status.into(),
         voter_lag_entries: status.ready.then(|| {
-            let count = status
+            let voters = observation
                 .membership
-                .map_or(node.cfg.peers.len(), |m| m.voters().len());
-            status.matched[..count]
+                .as_ref()
+                .map_or(active.endpoints.voters.as_slice(), MembershipState::voters);
+            voters
                 .iter()
-                .map(|&index| status.committed.saturating_sub(index))
+                .cloned()
+                .zip(status.matched)
+                .map(|(url, index)| (url, status.committed.saturating_sub(index)))
                 .collect()
         }),
+        status: observation,
         archive_lag_entries: (status.ready && node.cfg.archive.is_some()).then(|| {
             status
                 .committed

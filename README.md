@@ -97,7 +97,7 @@ Use `Database::open(directory, key).await?` for standalone SQL and [`Kv::open`](
 limebase = { path = "../limebase/limebase", features = ["ha"] }
 ```
 
-`ha::Config::router()` and `ha::ReplicaConfig::router()` return Axum routers for a voter and a reader respectively. The embedded API can [reload addresses and leader preference](docs/ha.md#live-routing-in-embedded-rust) and [promote or demote eligible machines](docs/ha.md#changing-votes-in-embedded-rust) without restarting the application.
+Use `ha::Config::initialize_voter(&topology)` once per member of a new unguarded three-voter cluster. Use `ha::Config::router()` to restart a voter or start a single voter and `ha::ReplicaConfig::router()` for readers. The embedded API can [reload addresses and leader preference](docs/ha.md#live-routing-in-embedded-rust) and [promote or demote eligible machines](docs/ha.md#changing-votes-in-embedded-rust) without restarting the application.
 
 ## Q&A
 
@@ -107,7 +107,7 @@ Voters elect one of their own to lead. A three-voter cluster has one leader and 
 
 ### Can I add or replace a server?
 
-Start a new reader at any time. Moving a voter requires preserving its identity or explicitly changing the voting set. See [adding or replacing a server](docs/ha.md#adding-or-replacing-a-server).
+Start a reader at any time. Configure voters by URL in any order. To move a voter, keep its disk and change its route. Rebuilding a lost disk requires its separate voter guard and a surviving quorum. See [adding or replacing a server](docs/ha.md#adding-or-replacing-a-server).
 
 ### What happens if the leader fails?
 
@@ -115,7 +115,7 @@ With three voters, the other two can elect a leader and continue. Clients must r
 
 ### Can I choose the leader?
 
-Set `--preferred-leader` to a voter ID. Once that voter is reachable and caught up, the group can transfer leadership back to it.
+Set `--preferred-leader` to the same voter URL on each host. Once that voter is reachable and caught up, the group can transfer leadership back to it.
 
 ### How do read replicas catch up?
 

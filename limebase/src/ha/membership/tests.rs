@@ -61,6 +61,11 @@ impl Cluster {
             peers.push(format!("http://{}/", listener.local_addr()?).parse()?);
             sockets.push(listener);
         }
+        // Keep the fault injector's per-machine socket labels aligned with the
+        // canonical internal slots. Hosts below supply different input orders.
+        let mut pairs: Vec<_> = peers.into_iter().zip(sockets).collect();
+        pairs.sort_unstable_by(|a, b| Url::cmp(&a.0, &b.0));
+        let (peers, sockets) = pairs.into_iter().unzip();
         Ok(Self {
             dir: tempfile::tempdir()?,
             sockets,
@@ -73,12 +78,20 @@ impl Cluster {
         })
     }
 
+    fn origins(&self, ids: &[u64]) -> Vec<Url> {
+        ids.iter()
+            .map(|id| self.peers[*id as usize - 1].clone())
+            .collect()
+    }
+
     fn config(&self, id: u64) -> Config {
+        let mut peers = self.peers.clone();
+        peers.rotate_left((id - 1) as usize);
         Config {
             cluster_id: self.id,
-            id,
-            peers: self.peers.clone(),
-            preferred: 1,
+            address: self.peers[id as usize - 1].clone(),
+            peers,
+            preferred: self.peers[0].clone(),
             directory: self.dir.path().join(id.to_string()),
             key: self.key,
             peer_secret: Some(self.secret),
@@ -101,16 +114,17 @@ impl Cluster {
         initialize: bool,
         guarded: bool,
     ) -> Result<Vec<Membership>> {
+        let initial = self.origins(initial);
         let mut members = vec![];
         for (i, listener) in self.sockets.iter().enumerate() {
             let cfg = self.config(i as u64 + 1);
             let routes = cfg.topology()?;
             let guard = self.dir.path().join(format!("guard{i}"));
             let (router, handle) = if guarded {
-                cfg.router_with_guard_and_membership(guard, initialize, &routes, initial)
+                cfg.router_with_guard_and_membership(guard, initialize, &routes, &initial)
                     .await?
             } else {
-                cfg.router_with_membership(&routes, initial, initialize)?
+                cfg.router_with_membership(&routes, &initial, initialize)?
             };
             let network = self.network.clone();
             let router = router.layer(middleware::from_fn(move |request, next| {
@@ -186,7 +200,7 @@ async fn settled(members: &[Membership], voters: &[u64]) -> usize {
             })
     })
     .await;
-    members[0].leader().unwrap() as usize
+    members[0].status.borrow().leader as usize
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -198,49 +212,70 @@ async fn promote_swap_demote_and_enforce_quorums() -> Result<()> {
     assert!(members[0].status().is_leader);
     assert_eq!(members[1].status().role, NodeRole::Learner);
     cluster.put(4, "first").await?;
-    for invalid in [&[1, 2][..], &[2, 1, 2], &[2, 3, 5], &[], &[0]] {
-        assert!(members[0].reload(0, invalid).await.is_err());
+    for invalid in [&[1, 2][..], &[2, 1, 2], &[]] {
+        assert!(
+            members[0]
+                .reload(0, &cluster.origins(invalid))
+                .await
+                .is_err()
+        );
     }
-    assert!(members[1].reload(0, &[1, 2, 3]).await.is_err());
-    // A previously caught-up learner cannot be promoted on stale progress.
-    cluster.network.isolate.store(1 << 3, Ordering::SeqCst);
     assert!(
-        timeout(Duration::from_millis(600), members[0].reload(0, &[1, 2, 3]))
+        members[0]
+            .reload(0, &["http://unlisted".parse()?])
             .await
             .is_err()
     );
+    assert!(members[1].reload(0, &cluster.peers[..3]).await.is_err());
+    // A previously caught-up learner cannot be promoted on stale progress.
+    cluster.network.isolate.store(1 << 3, Ordering::SeqCst);
+    assert!(
+        timeout(
+            Duration::from_millis(600),
+            members[0].reload(0, &cluster.origins(&[1, 2, 3]))
+        )
+        .await
+        .is_err()
+    );
     assert_eq!(members[0].current()?.revision, 0);
     cluster.network.isolate.store(0, Ordering::SeqCst);
-    let first = members[0].reload(0, &[1, 2, 3]).await?;
+    let first = members[0].reload(0, &cluster.origins(&[1, 2, 3])).await?;
     assert_eq!(settled(&members, &[1, 2, 3]).await, 1);
-    assert_eq!(members[0].learners()?, [4]);
+    assert_eq!(members[0].learners()?, cluster.origins(&[4]));
     let follower = members[1].status();
     assert_eq!(follower.role, NodeRole::Voter);
     assert_eq!(follower.state, NodeState::Operating);
     assert!(!follower.is_leader);
-    assert!(members[0].reload(0, &[1]).await.is_err());
+    assert!(members[0].reload(0, &cluster.origins(&[1])).await.is_err());
     // A learner plus one surviving voter cannot authorize a downgrade.
     cluster
         .network
         .isolate
         .store((1 << 2) | (1 << 3), Ordering::SeqCst);
     wait(&members, |s| !s[0].ready).await;
-    assert!(members[0].reload(first.revision, &[1]).await.is_err());
+    assert!(
+        members[0]
+            .reload(first.revision, &cluster.origins(&[1]))
+            .await
+            .is_err()
+    );
     assert!(cluster.put(1, "minority").await.is_err());
     cluster.network.isolate.store(0, Ordering::SeqCst);
     let leader = settled(&members, &[1, 2, 3]).await;
     assert_eq!(cluster.read(leader).await?, "first");
     let next = members[leader - 1]
-        .reload(first.revision, &[2, 3, 4])
+        .reload(first.revision, &cluster.origins(&[2, 3, 4]))
         .await?;
     let leader = settled(&members, &[2, 3, 4]).await;
     assert_ne!(leader, 1);
-    assert_eq!(members[0].learners()?, [1]);
+    assert_eq!(members[0].learners()?, cluster.origins(&[1]));
     assert_eq!(members[0].status().role, NodeRole::Learner);
     assert!(!members[0].status().is_leader);
     cluster.put(1, "demoted").await?;
     let target = if leader == 4 { 2 } else { 4 };
-    members[leader - 1].reload(next.revision, &[target]).await?;
+    members[leader - 1]
+        .reload(next.revision, &cluster.origins(&[target]))
+        .await?;
     assert_eq!(settled(&members, &[target]).await, target as usize);
     assert_eq!(cluster.read(1).await?, "demoted");
     cluster.network.isolate.store(1 << target, Ordering::SeqCst);
@@ -287,7 +322,8 @@ fn restart_in_joint_state_then_restart_past_trim_and_rebuild() -> Result<()> {
         settled(&nodes, &[1]).await;
         cluster.put(1, "before").await?;
         let control = nodes[0].clone();
-        let change = tokio::spawn(async move { control.reload(0, &[1, 2, 3]).await });
+        let voters = cluster.peers.clone();
+        let change = tokio::spawn(async move { control.reload(0, &voters).await });
         wait(&nodes, |s| {
             s.iter()
                 .all(|m| m.membership.is_some_and(|c| c.outgoing() == Some(&[1][..])))
@@ -341,20 +377,31 @@ fn concurrent_replacements_cannot_reactivate_the_old_single_voter() -> Result<()
         assert!(
             cluster
                 .config(1)
-                .router_with_membership(&routes, &[1], false)
+                .router_with_membership(&routes, &cluster.origins(&[1]), false)
                 .is_err()
         );
         let nodes = cluster.start_with(&[1], true, false).await?;
         settled(&nodes, &[1]).await;
         cluster.put(1, "original").await?;
-        let (left, right) = tokio::join!(nodes[0].reload(0, &[2]), nodes[0].reload(0, &[3]));
+        let (left, right) = tokio::join!(
+            nodes[0].reload(0, &cluster.peers[1..2]),
+            nodes[0].reload(0, &cluster.peers[2..3])
+        );
         assert_ne!(left.is_ok(), right.is_ok(), "{left:?} {right:?}");
         let next = left.or(right)?;
-        let leader = settled(&nodes, next.voters()).await;
+        let leader = settled(
+            &nodes,
+            &topology::resolve_voters(&cluster.peers, next.voters())?,
+        )
+        .await;
         assert_ne!(leader, 1);
         assert_eq!(cluster.read(leader).await?, "original");
         cluster.put(1, "moved").await?;
-        settled(&nodes, next.voters()).await;
+        settled(
+            &nodes,
+            &topology::resolve_voters(&cluster.peers, next.voters())?,
+        )
+        .await;
         Ok(next)
     })?;
     run(&cluster, async {
@@ -362,27 +409,28 @@ fn concurrent_replacements_cannot_reactivate_the_old_single_voter() -> Result<()
         assert!(
             cluster
                 .config(1)
-                .router_with_membership(&routes, &[1], true)
+                .router_with_membership(&routes, &cluster.origins(&[1]), true)
                 .is_err()
         );
         assert!(
             cluster
                 .config(1)
-                .router_with_membership(&routes, &[2], false)
+                .router_with_membership(&routes, &cluster.origins(&[2]), false)
                 .is_err()
         );
         // The old sole voter must still be a learner when booted in isolation.
         cluster.network.isolate.store(1 << 1, Ordering::SeqCst);
         let nodes = cluster.start_with(&[1], false, false).await?;
-        wait(&nodes, |s| s[stable.voters()[0] as usize - 1].ready).await;
+        let votes = topology::resolve_voters(&cluster.peers, stable.voters())?;
+        wait(&nodes, |s| s[votes[0] as usize - 1].ready).await;
         assert_eq!(nodes[0].current()?, stable);
         assert!(!nodes[0].status.borrow().ready);
         assert!(cluster.put(1, "fork").await.is_err());
         cluster.network.isolate.store(0, Ordering::SeqCst);
-        let leader = settled(&nodes, stable.voters()).await;
+        let leader = settled(&nodes, &votes).await;
         assert_eq!(cluster.read(leader).await?, "moved");
         nodes[leader - 1]
-            .reload(stable.revision, &[1, 2, 3])
+            .reload(stable.revision, &cluster.origins(&[1, 2, 3]))
             .await?;
         settled(&nodes, &[1, 2, 3]).await;
         Ok(())
@@ -434,7 +482,7 @@ async fn reader_and_sql_recovery_follow_a_new_single_voter() -> Result<()> {
                     .error_for_status()?
                     .json::<Value>()
                     .await?;
-                if s["leader"] == id
+                if s["leader"] == cluster.peers[id - 1].as_str()
                     && s["committed"].as_u64().unwrap() >= floor
                     && s["replica_lag_entries"] == 0
                 {
@@ -472,7 +520,7 @@ async fn reader_and_sql_recovery_follow_a_new_single_voter() -> Result<()> {
     sql("shop", "CREATE TABLE ledger AS SELECT 1 AS amount").await?;
     let first = point().await?;
     // Move every vote to a machine that began as a learner.
-    nodes[leader - 1].reload(0, &[4]).await?;
+    nodes[leader - 1].reload(0, &cluster.origins(&[4])).await?;
     assert_eq!(settled(&nodes, &[4]).await, 4);
     wait_reader(4, nodes[3].current()?.revision).await?;
     sql("shop", "UPDATE ledger SET amount=2").await?;
@@ -504,7 +552,8 @@ fn restart_with_all_original_voters_pending_demotion() -> Result<()> {
         let leader = settled(&nodes, initial).await;
         cluster.put(leader, "before shrink").await?;
         let handle = nodes[leader - 1].clone();
-        let task = tokio::spawn(async move { handle.reload(0, &[4]).await });
+        let voters = cluster.origins(&[4]);
+        let task = tokio::spawn(async move { handle.reload(0, &voters).await });
         wait(&nodes, |s| {
             s[3].ready
                 && s.iter().all(|m| {
@@ -527,7 +576,7 @@ fn restart_with_all_original_voters_pending_demotion() -> Result<()> {
         assert!(cluster.put(4, "fork").await.is_err());
         cluster.network.isolate.store(0, Ordering::SeqCst);
         assert_eq!(settled(&nodes, &[4]).await, 4);
-        assert_eq!(nodes[3].learners()?, [1, 2, 3]);
+        assert_eq!(nodes[3].learners()?, cluster.origins(&[1, 2, 3]));
         assert_eq!(cluster.read(4).await?, "before shrink");
         Ok(())
     })

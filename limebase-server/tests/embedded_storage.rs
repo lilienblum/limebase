@@ -87,8 +87,8 @@ async fn embedded_configuration() -> Result<()> {
     let token = String::from("embedded-client");
     let writer = Config {
         cluster_id,
-        id: 1,
-        preferred: 1,
+        address: a.clone(),
+        preferred: a.clone(),
         peers: peers.clone(),
         directory: directory.path().join("one"),
         key: settings.key,
@@ -127,7 +127,7 @@ async fn embedded_configuration() -> Result<()> {
                 .error_for_status()?
                 .json::<serde_json::Value>()
                 .await?;
-            if status["leader"] == 1 {
+            if status["leader"] == a.as_str() {
                 break;
             }
             sleep(Duration::from_millis(25)).await;

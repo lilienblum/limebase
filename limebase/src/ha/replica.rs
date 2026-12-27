@@ -22,10 +22,10 @@ const POLL: Duration = Duration::from_secs(8);
 
 // Readers have the database key but never need a Raft voting credential.
 // Bind the ordered set and allowlist so a misrouted reader fails closed.
-pub(super) fn credential(cfg: &Config) -> Result<String> {
+pub(super) fn credential(cfg: &LocalConfig) -> Result<String> {
     let key = hmac::Key::new(hmac::HMAC_SHA256, &cfg.key);
     let mut mac = hmac::Context::with_key(&key);
-    mac.update(b"limebase/read-replica/v1");
+    mac.update(b"limebase/read-replica/v2");
     mac.update(cfg.cluster_id.as_bytes());
     mac.update(&serde_json::to_vec(&(
         &cfg.peers,
@@ -199,7 +199,7 @@ fn apply(
 }
 
 pub(super) fn follow(
-    cfg: &Config,
+    cfg: &LocalConfig,
     journal: Journal,
     auth: String,
     topology: &Topology,
@@ -215,7 +215,7 @@ pub(super) fn follow(
     let secret = cfg.key;
     let disk = journal.clone();
     tokio::spawn(async move {
-        let mut i = routes.borrow().endpoints.preferred as usize - 1;
+        let mut i = routes.borrow().preferred_id as usize - 1;
         while !state.is_closed() {
             let prior = *state.borrow();
             let donor = i as u64 + 1;

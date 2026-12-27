@@ -59,7 +59,7 @@ export async function clusterWorkspace(
         ...databases.flatMap((name) => ["--database", name]),
         ...(options.writerUrl
           ? ["--read-replica"]
-          : ["--node-id", "1", ...store]),
+          : ["--address", new URL(url).origin, ...store]),
       ],
       {
         cwd,
@@ -68,7 +68,11 @@ export async function clusterWorkspace(
       },
     );
     await eventually(
-      async () => assert.equal((await raftStatus(url)).leader, 1),
+      async () =>
+        assert.equal(
+          (await raftStatus(url)).leader,
+          new URL("/", options.writerUrl ?? url).href,
+        ),
       20_000,
     );
     return { ...node, url };
@@ -122,7 +126,9 @@ export async function leaderOf(urls: string[]) {
   return eventually(async () => {
     const states = await Promise.all(urls.map(raftStatus));
     const leader = states.findIndex((s) => s.ready);
-    assert(leader >= 0 && states.every((s) => s.leader === states[leader].id));
+    assert(
+      leader >= 0 && states.every((s) => s.leader === states[leader].address),
+    );
     return urls[leader];
   }, 60_000);
 }

@@ -95,7 +95,7 @@ impl Guard {
         Ok(())
     }
     pub(super) async fn open(
-        cfg: &Config,
+        cfg: &LocalConfig,
         auth: &str,
         dir: &Path,
         initialize: bool,

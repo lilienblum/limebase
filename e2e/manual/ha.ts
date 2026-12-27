@@ -347,7 +347,7 @@ async function quorumRounds(lab: RaftFixture) {
 }
 
 async function restart(lab: RaftFixture) {
-  for (const i of [2, 3, 1]) await lab.start(i);
+  for (const i of [2, 3, 1]) await lab.start(i, ["--init-voter"]);
   await lab.preferred();
   await lab.sql(2, schema);
   const kv = "/kv/jobs/first";

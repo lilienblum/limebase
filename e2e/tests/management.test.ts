@@ -246,8 +246,8 @@ describe("Database management", () => {
         }
         await eventually(async () => {
           const report = await replicaCli("status", "--json").json();
-          assert.equal(report.raft.id, 0);
-          assert.equal(report.raft.leader, 1);
+          assert.equal(report.raft.address, null);
+          assert.equal(report.raft.leader, new URL("/", a).href);
           assert.equal(report.applied_revision, Number(orders.revision));
         });
         const fromWriter = await writerCli("status", "--json").json();
@@ -257,7 +257,7 @@ describe("Database management", () => {
         access.available = false;
         await eventually(async () => {
           const report = await replicaCli("status", "--json").json();
-          assert.equal(report.raft.leader, 0);
+          assert.equal(report.raft.leader, null);
           assert.equal(report.applied_revision, Number(orders.revision));
           assert.equal(report.archived_revision, null);
         });

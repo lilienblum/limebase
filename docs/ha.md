@@ -20,7 +20,7 @@ The CLI uses a fixed voting set. The embedded Rust API also supports
 | -------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | One of three voters goes offline       | Let the other two elect a leader if needed. Restart the failed voter with its own disk and identity.                                                              |
 | You need more local reads              | [Start a read replica](#non-voting-read-replicas) on a fresh disk. The voting set stays the same.                                                                 |
-| You are moving a voter to new hardware | Stop and fence the old process. Move its disk and any separate guard together. Keep the ID and [update the address](#live-routing-in-embedded-rust) if needed.    |
+| You are moving a voter to new hardware | Stop and fence the old process. Move its disk and any separate guard together. Keep the original bootstrap URL and [update the route](#moving-a-voter) if needed. |
 | A voter lost its disk                  | With the original guard and a surviving quorum, [rebuild the voter](#automatic-repair-after-one-voter-loses-its-disk).                                            |
 | A different machine should have a vote | In a managed Rust group, [submit the new voting set](#changing-votes-in-embedded-rust) on the elected leader. The replacement must already be an eligible member. |
 
@@ -42,19 +42,31 @@ export LIMEBASE_RAFT_TOKEN="$(openssl rand -base64 32)"
 export CLUSTER_ID="$(bun -e 'console.log(crypto.randomUUID())')"
 
 start_voter() {
-  limebase --dir "./node-$1" --node-id "$1" --listen "127.0.0.1:810$1" \
-    --cluster-id "$CLUSTER_ID" --preferred-leader 1 \
+  port="810$1"
+  shift
+  limebase --dir "./node-$port" --address "http://127.0.0.1:$port" --listen "127.0.0.1:$port" \
+    --cluster-id "$CLUSTER_ID" --preferred-leader http://127.0.0.1:8101 \
     --voter http://127.0.0.1:8101 --voter http://127.0.0.1:8102 \
     --voter http://127.0.0.1:8103 --archive-dir ./shared-archive \
-    --full-backup-interval 86400 --prune-backups
+    --full-backup-interval 86400 --prune-backups "$@"
 }
-start_voter 1 &
-start_voter 2 &
-start_voter 3 &
+start_voter 1 --init-voter &
+start_voter 2 --init-voter &
+start_voter 3 --init-voter &
 ```
 
-For real redundancy use independent hosts and durable disks. Keep the voter
-list in the same order on every host. Voter IDs are one-based. Replace the
+Use `--init-voter` **only for the first boot of a new unguarded group**.
+Restart with `start_voter 1` and its equivalents. A missing journal stops
+startup. Never initialize a replacement disk to bypass this check.
+For automatic disk repair, [provision guards](#automatic-repair-after-one-voter-loses-its-disk)
+when creating the group.
+
+Supply the same set of voter URLs in any order. Each voter's `--address`
+selects its own URL from that set. The numbers in the shell example only
+select ports. If you omit `--preferred-leader`, Limebase prefers the first
+URL in canonical sort order. Use a common preference across all voters.
+
+For real redundancy use independent hosts and durable disks. Replace the
 loopback addresses with reachable origins and bind each server accordingly.
 Use a trusted private network with encrypted transport. Plain HTTP exposes
 bearer credentials and application requests. Protect the peer endpoint from
@@ -82,9 +94,9 @@ limebase --dir ./solo --archive-dir ./solo-archive \
 ## Non-voting read replicas
 
 Start a reader alongside the three voters above. Give each reader a unique
-disk and listen address. Pass the same ordered voter origins, cluster UUID,
-encryption key, client token and database allowlist in the same order.
-Readers never need the Raft token, a voter ID, a guard or bucket credentials.
+disk and listen address. Pass the same set of voter origins, cluster UUID,
+encryption key, client token and ordered database allowlist.
+Readers never need the Raft token, `--address`, a guard or bucket credentials.
 
 ```sh
 limebase --read-replica --dir ./reader-a --listen 127.0.0.1:8110 \
@@ -98,7 +110,7 @@ For one voter with readers, configure its reachable origin explicitly
 
 ```sh
 GROUP="$(bun -e 'console.log(crypto.randomUUID())')"
-limebase --node-id 1 --cluster-id "$GROUP" --voter http://127.0.0.1:8201 \
+limebase --cluster-id "$GROUP" --voter http://127.0.0.1:8201 \
   --listen 127.0.0.1:8201 --dir ./one --archive-dir ./one-archive &
 limebase --read-replica --cluster-id "$GROUP" --voter http://127.0.0.1:8201 \
   --listen 127.0.0.1:8202 --dir ./reader-b
@@ -113,7 +125,7 @@ forward read-only requests to the leader. A disconnected reader can
 serve installed data locally, which may be stale. An uninitialized view
 can return HTTP 503.
 
-The status endpoint reports role `read-replica` with reserved ID zero.
+The status endpoint reports role `read-replica` with `address: null`.
 `ready` indicates elected leadership, so it stays false on readers.
 `replica_lag_entries` is the distance to the last observed leader
 position. It is absent when disconnected. A zero value is not a
@@ -123,9 +135,26 @@ There is no configured reader count limit. Each reader stores all databases
 and consumes bandwidth and disk I/O on the leader. Only two full reader
 transfers run concurrently. Stagger large rollouts.
 
+## Moving a voter
+
+Use stable DNS names when possible. If the URL changes, keep the original
+`--voter`, `--address` and `--preferred-leader` URLs. Supply the new route on
+**every voter and reader**, including the moved node, on each restart.
+
+```sh
+--voter-route https://sfo.example.com=https://new-sfo.example.com
+```
+
+This changes where to connect. The moved server still needs its original
+disk or [a surviving guard](#automatic-repair-after-one-voter-loses-its-disk).
+Fence the old instance before starting a replacement. Keep a quorum online
+during rolling restarts. Embedded hosts can [update live routes](#live-routing-in-embedded-rust).
+
 ## Check the local node in Rust
 
 Keep one `Topology` per node. Both `Config` and `ReplicaConfig` support this API.
+On first boot of a fresh unguarded three-voter group, use
+`config.initialize_voter(&topology)?` in place of `router_with_topology`.
 
 ```rust
 let topology = config.topology()?;
@@ -157,20 +186,17 @@ The same API works with `ha::Config` and `ha::ReplicaConfig`. Keep a clone
 of the handle in your application's configuration watcher.
 
 ```rust
-use limebase::ha::Endpoints;
-
 let topology = config.topology()?;
 let router = config.router_with_topology(&topology)?;
-// Serve this router once. Call reload from the configuration watcher.
-topology.reload(Endpoints {
-    voters: vec![
-        "https://voter-1.example.com".parse()?,
-        "https://voter-2.example.com".parse()?,
-        "https://voter-3.example.com".parse()?,
-    ],
-    preferred: 2,
-    replicas: vec!["https://reader.example.com".parse()?],
-})?;
+// Later, apply the same update in each host's configuration watcher.
+let mut endpoints = topology.current();
+endpoints.move_address(
+    &"https://sfo.example.com".parse()?,
+    "https://new-sfo.example.com".parse()?,
+)?;
+endpoints.preferred = "https://new-sfo.example.com".parse()?;
+endpoints.replicas = vec!["https://reader.example.com".parse()?];
+topology.reload(endpoints)?;
 ```
 
 Enable `replication-tls` for HTTPS. Guarded voters use
@@ -181,49 +207,51 @@ Enable `replication-tls` for HTTPS. Guarded voters use
   run before publication. Reload does not test connectivity. Bring up the new
   routes before retiring the old ones. In-flight writes can finish on an old
   connection. Limebase never retries a forwarded write during a reload.
-- **Keep machine IDs fixed.** Each slot must reach the same machine and journal.
-  Set `preferred` to the one-based ID of a voter to request leadership once it
-  catches up. Use [voting membership](#changing-votes-in-embedded-rust) to
-  promote or demote machines. Never give two nodes the same identity.
+- **Preserve identities.** Edit `topology.current()` with `move_address`. It updates
+  the preference if that member moves. Do not sort or swap the live routes.
+  Use [voting membership](#changing-votes-in-embedded-rust) to promote or
+  demote machines.
 - **Pick read endpoints explicitly.** `topology.next_replica()` rotates through
   the published list or returns `None` when it is empty. Use it for
   potentially stale `-replica` requests. Your app checks health. Editing the
   list does not launch, stop or authorize readers. They independently follow
   committed data. Regular routes still use the elected leader.
-- **On restart**, keep the original `Config.peers` and `Config.preferred`
-  (or `ReplicaConfig.peers`) because they identify the original group on disk.
-  Supply the latest addresses with `Topology::new(endpoints)?` before starting
-  the router. The host owns persistence and distribution. Use
-  `topology.current()` to inspect the active configuration.
+- **On restart**, build the topology from the original set of `peers` and
+  each member's original `Config.address`. Reapply route and preference
+  changes before starting the router. Your application persists and
+  distributes these changes.
 
 ## Changing votes in embedded Rust
 
 Provision a fresh group with at least three trusted machines. Give each one
-a permanent one-based ID, a durable disk, the same ordered `Config.peers`
+a distinct `Config.address` from the same set of `Config.peers`, a durable disk
 and a shared Raft secret distinct from the encryption key. If using backups,
 configure the same archive on every eligible machine.
 In this mode `Endpoints.voters` contains the whole eligible roster, including
 learners. Use `Endpoints.replicas` for independent read endpoints.
 
 ```rust
-// Start each machine with the same original voter list.
+// On every member, supply the same original voting addresses.
 let routes = config.topology()?;
-let (router, membership) = config.router_with_membership(&routes, &[1], initialize)?;
-// Serve the router. Keep the handle for the app's administrative commands.
-
-// Later, on the elected leader, promote machines 2 and 3.
+let initial = ["https://lax.example.com".parse()?];
+let (router, membership) = config.router_with_membership(&routes, &initial, initialize)?;
+// Serve the router. Later, on the leader, use the members' current URLs.
 let state = membership.current()?;
-let three = membership.reload(state.revision, &[1, 2, 3]).await?;
+let voters = [
+    "https://lax.example.com".parse()?,
+    "https://sfo.example.com".parse()?,
+    "https://tyo.example.com".parse()?,
+];
+let three = membership.reload(state.revision, &voters).await?;
 
-// A subsequent command can move the only vote to machine 2.
-// Submit it on the current leader after checking that the revision still matches.
-let one = membership.reload(three.revision, &[2]).await?;
+// A subsequent command on the current leader can leave SFO as sole voter.
+let one = membership.reload(three.revision, &["https://sfo.example.com".parse()?]).await?;
 ```
 
 Use `initialize = true` only when first provisioning each member. On restart
-use `false`, the same original roster, original preference and original
-bootstrap votes. The journal restores the latest committed voting set. For
-guarded disks use `router_with_guard_and_membership(path, initialize, &routes, &[1]).await?`.
+use `false`, the same original roster and original bootstrap votes. The journal
+restores the latest committed voting set. For guarded disks use
+`router_with_guard_and_membership(path, initialize, &routes, &initial).await?`.
 The CLI and ordinary `router()` retain fixed membership. An existing fixed
 group cannot opt in by changing flags or reopening its disks.
 
@@ -244,15 +272,14 @@ requests and become voters. Demoted machines remain learners. Inspect
 These machines hold privileged credentials and retain a full Raft journal.
 An offline learner delays log cleanup, so keep this roster small and online.
 For additional readers use `ReplicaConfig`. Those readers have no voting
-identity and can come and go freely. Adding eligible IDs to the roster or
+identity and can come and go freely. Adding eligible members to the roster or
 permanently removing them requires a new group.
 
 ## Automatic repair after one voter loses its disk
 
 For a fresh three-voter cluster, provision a small **separate durable volume**
-for each voter. Mount it before starting the server. Add
-`--voter-guard /mnt/guard/limebase --init-voter-guard` to each voter's first
-start. Remove **only** `--init-voter-guard` for subsequent starts. Each guard
+for each voter. Mount it before starting the server. Replace `--init-voter`
+with `--voter-guard /mnt/guard/limebase --init-voter-guard` on first boot. Remove **only** `--init-voter-guard` for subsequent starts. Each guard
 belongs to exactly one voter. Rust callers use
 `config.router_with_guard(path, initialize).await?`. Guarded voters use
 separate peer authentication and cannot join an unguarded cluster.
@@ -302,12 +329,13 @@ limebase backup --url http://127.0.0.1:8102 --database shop
 limebase backup --url http://127.0.0.1:8102 --kv jobs
 ```
 
-The Raft status endpoint reports the local ID, role, state, term, known leader
-and committed index. The elected voter reports `role: "voter"` and `ready: true`
+The Raft status endpoint reports the local `address` (null on independent
+readers), role, state, term, `leader` URL (null when unknown) and committed
+index. URLs include the trailing slash. The elected voter reports `role: "voter"` and `ready: true`
 after committing in its term. A healthy follower can report `state: "operating"`
 with `ready: false`. The HTTP field `ready` corresponds to Rust's `is_leader`.
 
-On the leader, `voter_lag_entries` reports lag in voter ID order.
+On the leader, `voter_lag_entries` maps voter URLs to their lag.
 `archive_lag_entries` counts journal entries the exporter has yet to process.
 A single transaction can span several entries. KV can show zero archive lag
 between full backups even when the latest writes are absent from the archive.

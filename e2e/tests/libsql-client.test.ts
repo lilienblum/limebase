@@ -370,7 +370,9 @@ describe("libSQL client", () => {
     const primary = await startNode(writerUrl);
 
     await startNode(followerUrl, { writerUrl });
-    expect((await raftStatus(followerUrl)).leader).toBe(1);
+    expect((await raftStatus(followerUrl)).leader).toBe(
+      new URL("/", writerUrl).href,
+    );
 
     const writer = connect(writerUrl);
     const follower = connect(followerUrl);

@@ -17,7 +17,7 @@ async function caughtUp(lab: RaftFixture, reader: number, leader = 1) {
   await until(async () => {
     const s = await lab.status(reader);
     return (
-      s.leader === leader &&
+      s.leader === new URL(lab.peers[leader - 1]).href &&
       s.committed >= target &&
       s.replica_lag_entries === 0
     );
@@ -25,7 +25,7 @@ async function caughtUp(lab: RaftFixture, reader: number, leader = 1) {
   const s = await lab.status(reader);
   assert.equal(s.role, "read-replica");
   assert.equal(s.state, "operating");
-  assert.equal(s.id, 0);
+  assert.equal(s.address, null);
   assert.equal(s.ready, false);
   assert.equal(s.voter_lag_entries, null);
   assert.equal(s.archive_lag_entries, null);
@@ -42,7 +42,7 @@ test("one voter serves independent SQL and KV readers without giving them a vote
   await lab.request(2, "/kv/jobs/item", "hello", "PUT", 204);
   await lab.flush(2);
   await Promise.all(ids.map((id) => caughtUp(lab, id)));
-  assert.equal((await lab.status(1)).voter_lag_entries?.length, 1);
+  assert.equal(Object.keys((await lab.status(1)).voter_lag_entries!).length, 1);
   await lab.kill(1);
   await until(async () => (await lab.status(2)).state === "waiting-for-leader");
   for (const id of ids) {
@@ -120,7 +120,7 @@ test("reader credentials and disks are bound to the group and allowed databases"
   await caughtUp(lab, 4);
   await lab.request(2, pipelinePath, pipeline("SELECT 1"), "POST", 503);
   for (const id of [2, 3]) {
-    assert.equal((await lab.status(id)).leader, 0);
+    assert.equal((await lab.status(id)).leader, null);
     assert.equal((await lab.status(id)).committed, 0);
   }
   await lab.kill(2);

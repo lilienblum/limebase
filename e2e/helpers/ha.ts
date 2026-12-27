@@ -16,7 +16,7 @@ type Member = Awaited<
 type Status = {
   role: "voter" | "learner" | "read-replica";
   state: "loading" | "operating" | "waiting-for-leader" | "stopped";
-  id: number;
+  address: string | null;
   committed: number;
   replica_lag_entries?: number;
   routing?: {
@@ -37,8 +37,8 @@ type Status = {
   >;
   ready: boolean;
   term: number;
-  leader: number;
-  voter_lag_entries: number[] | null;
+  leader: string | null;
+  voter_lag_entries: Record<string, number> | null;
   archive_lag_entries: number | null;
   journal_bytes: number;
 };
@@ -133,8 +133,10 @@ export async function raftFixture(
           ...storage,
           "--cluster-id",
           cluster,
-          "--node-id",
-          String(id),
+          "--address",
+          peers[id - 1],
+          "--preferred-leader",
+          peers[0],
           ...(options.guarded
             ? ["--voter-guard", join(root, "guard-" + id)]
             : []),
@@ -255,7 +257,10 @@ export async function raftFixture(
       const states = await Promise.all(ids.map(status));
       assert(
         states[0].ready &&
-          states.every((s) => s.term === states[0].term && s.leader === 1),
+          states.every(
+            (s) =>
+              s.term === states[0].term && s.leader === new URL(peers[0]).href,
+          ),
       );
     }, seconds * 1000);
   }
@@ -263,7 +268,11 @@ export async function raftFixture(
     for (const id of ids)
       await start(
         id,
-        options.guarded ? ["--init-voter-guard", ...extra] : extra,
+        options.guarded
+          ? ["--init-voter-guard", ...extra]
+          : voters === 3
+            ? ["--init-voter", ...extra]
+            : extra,
       );
     await preferred();
   }

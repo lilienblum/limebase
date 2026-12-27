@@ -22,7 +22,7 @@ pub(super) struct Journal {
     pub timing: Arc<Timing>,
     path: PathBuf,
     voters: u64,
-    pub(super) bootstrap: Option<MembershipState>,
+    pub(super) bootstrap: Option<VotingState>,
     guard: Option<Arc<repair::Guard>>,
     // In-flight blocking copies can outlive the async worker.
     pub(super) directory_lock: Option<Arc<File>>,
@@ -132,7 +132,7 @@ impl Journal {
 
     // A membership record is a nameless log entry with ConfState metadata.
     // Only records covered by the durable HardState can affect elections.
-    pub(super) fn membership(&self) -> Result<Option<MembershipState>> {
+    pub(super) fn membership(&self) -> Result<Option<VotingState>> {
         let Some(initial) = self.bootstrap else {
             return Ok(None);
         };
@@ -144,7 +144,7 @@ impl Journal {
         ).optional()?;
         match last {
             None => Ok(Some(initial)),
-            Some((i, bytes)) => MembershipState::decode(i, &bytes, self.voters).map(Some),
+            Some((i, bytes)) => VotingState::decode(i, &bytes, self.voters).map(Some),
         }
     }
 

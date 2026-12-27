@@ -130,22 +130,28 @@ impl StoreSelector {
 
 #[derive(clap::Args)]
 struct Serve {
-    /// Ordered voter origin. Supply one or three in identical order on every node.
+    /// Bootstrap origin. Supply the same set of one or three voters on every node.
     #[arg(long, requires = "cluster_id")]
     voter: Vec<reqwest::Url>,
     /// Follow the elected leader without joining the voting group.
-    #[arg(long, requires="voter", conflicts_with_all=["node_id", "preferred_leader", "voter_guard", "archive_dir", "storage_prefix", "full_backup_interval"])]
+    #[arg(long, requires="voter", conflicts_with_all=["address", "init_voter", "preferred_leader", "voter_guard", "archive_dir", "storage_prefix", "full_backup_interval"])]
     #[cfg_attr(feature = "s3", arg(conflicts_with = "bucket"))]
     read_replica: bool,
-    /// One-based index into the voter list.
-    #[arg(long, requires = "voter")]
-    node_id: Option<u64>,
+    /// This machine's bootstrap URL. Required with three voters.
+    #[arg(long, requires = "voter", value_name = "URL")]
+    address: Option<reqwest::Url>,
+    /// Initialize a fresh unguarded voter once. Never use after disk loss.
+    #[arg(long, requires = "voter", conflicts_with = "voter_guard")]
+    init_voter: bool,
+    /// Move a bootstrap origin to a different address without changing its identity.
+    #[arg(long, requires = "voter", value_name = "FROM=TO")]
+    voter_route: Vec<String>,
     /// Unique UUID shared by all voters and read replicas.
     #[arg(long, requires = "voter")]
     cluster_id: Option<String>,
-    /// Prefer this caught-up voter for leadership. Defaults to the first voter.
+    /// Preferred voter URL. Defaults to the first origin in canonical order.
     #[arg(long, requires = "voter")]
-    preferred_leader: Option<u64>,
+    preferred_leader: Option<reqwest::Url>,
     /// Independent durable directory for automatic repair of a lost voter volume.
     #[arg(long, requires = "voter")]
     voter_guard: Option<PathBuf>,
@@ -353,6 +359,27 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+fn apply_routes(topology: &limebase::ha::Topology, routes: &[String]) -> Result<()> {
+    if routes.is_empty() {
+        return Ok(());
+    }
+    let mut endpoints = topology.current();
+    let mut remaining = endpoints.voters.clone();
+    for route in routes {
+        let (from, to) = route
+            .split_once('=')
+            .context("expected --voter-route FROM=TO")?;
+        let from: reqwest::Url = from.parse()?;
+        let index = remaining
+            .iter()
+            .position(|p| *p == from)
+            .context("expected a distinct bootstrap address")?;
+        remaining.swap_remove(index);
+        endpoints.move_address(&from, to.parse()?)?;
+    }
+    topology.reload(endpoints)
+}
+
 impl Serve {
     fn query_limits(&self) -> QueryLimits {
         QueryLimits {
@@ -394,18 +421,29 @@ impl Serve {
                 limits,
                 databases: self.databases,
             };
-            return Ok(reader.router()?.route("/v1/statement-cache", diagnostics));
+            let topology = reader.topology()?;
+            apply_routes(&topology, &self.voter_route)?;
+            return Ok(reader
+                .router_with_topology(&topology)?
+                .route("/v1/statement-cache", diagnostics));
         }
         if archived || !self.voter.is_empty() {
-            let solo = self.voter.is_empty();
+            let peers = if self.voter.is_empty() {
+                vec!["http://localhost/".parse()?]
+            } else {
+                self.voter
+            };
             ensure!(
-                solo || self.node_id.is_some(),
-                "supply --node-id for a voter or --read-replica for a reader"
-            );
-            ensure!(
-                solo || matches!(self.voter.len(), 1 | 3),
+                matches!(peers.len(), 1 | 3),
                 "expected one or three --voter origins"
             );
+            let address = self
+                .address
+                .or_else(|| (peers.len() == 1).then(|| peers[0].clone()))
+                .context("supply --address for a voter or --read-replica for a reader")?;
+            let preferred = self
+                .preferred_leader
+                .unwrap_or_else(|| peers.iter().min().unwrap().clone());
             let archive = if archived {
                 Some(
                     self.storage
@@ -415,7 +453,7 @@ impl Serve {
             } else {
                 None
             };
-            let peer_secret = if self.voter.len() <= 1 {
+            let peer_secret = if peers.len() == 1 {
                 None
             } else {
                 let secret = env_setting("LIMEBASE_RAFT_TOKEN")?;
@@ -428,13 +466,9 @@ impl Serve {
                     .as_deref()
                     .unwrap_or("13b17521-78d9-409b-9f9d-829f10fa430a")
                     .parse()?,
-                id: self.node_id.unwrap_or(1),
-                preferred: self.preferred_leader.unwrap_or(1),
-                peers: if solo {
-                    vec!["http://localhost/".parse()?]
-                } else {
-                    self.voter
-                },
+                address,
+                preferred,
+                peers,
                 directory: self.dir.unwrap_or_else(|| PathBuf::from("limebase-raft")),
                 key,
                 peer_secret,
@@ -447,9 +481,15 @@ impl Serve {
                 limits,
                 databases: self.databases,
             };
+            let topology = raft.topology()?;
+            apply_routes(&topology, &self.voter_route)?;
             let raft = match self.voter_guard {
-                Some(path) => raft.router_with_guard(path, self.init_voter_guard).await?,
-                None => raft.router()?,
+                Some(path) => {
+                    raft.router_with_guard_and_topology(path, self.init_voter_guard, &topology)
+                        .await?
+                }
+                None if self.init_voter => raft.initialize_voter(&topology)?,
+                None => raft.router_with_topology(&topology)?,
             };
             return Ok(raft.route("/v1/statement-cache", diagnostics));
         }
@@ -746,7 +786,7 @@ mod cli_tests {
         assert!(Cli::try_parse_from(reader).unwrap().server.read_replica);
         assert!(Cli::try_parse_from(["limebase", "--read-replica"]).is_err());
         for other in [
-            "--node-id",
+            "--address",
             "--voter-guard",
             "--preferred-leader",
             "--archive-dir",
@@ -759,6 +799,7 @@ mod cli_tests {
 
     #[test]
     fn removed_topology_flags_are_rejected() {
+        assert!(Cli::try_parse_from(["limebase", "--node-id", "1"]).is_err());
         assert!(Cli::try_parse_from(["limebase", "import", "db", "--bucket"]).is_err());
         for arg in [
             "--primary-url",

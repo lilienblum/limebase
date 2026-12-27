@@ -26,14 +26,14 @@ pub enum NodeState {
 }
 
 /// A single in-memory observation of this node, shared by Rust and HTTP diagnostics.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct NodeStatus {
     pub role: NodeRole,
     pub state: NodeState,
-    /// One-based Raft ID, or zero on an independent reader.
-    pub id: u64,
-    /// Last known leader ID, or zero during discovery or election.
-    pub leader: u64,
+    /// Current member address. Independent readers have no Raft address.
+    pub address: Option<Url>,
+    /// Last known leader, absent during discovery or election.
+    pub leader: Option<Url>,
     /// This voter has won an election and committed an entry in its current term.
     #[serde(rename = "ready")]
     pub is_leader: bool,
@@ -65,8 +65,8 @@ impl consensus::Status {
     }
 }
 
-impl From<consensus::Status> for NodeStatus {
-    fn from(s: consensus::Status) -> Self {
+impl NodeStatus {
+    pub(super) fn new(s: consensus::Status, endpoints: &Endpoints) -> Self {
         let role = if s.id == 0 {
             NodeRole::ReadReplica
         } else if s.membership.is_some_and(|m| !m.is_voter(s.id)) {
@@ -91,12 +91,12 @@ impl From<consensus::Status> for NodeStatus {
         Self {
             role,
             state,
-            id: s.id,
-            leader: s.leader,
+            address: endpoints.address(s.id),
+            leader: endpoints.address(s.leader),
             is_leader: s.ready,
             term: s.term,
             committed: s.committed,
-            membership: s.membership,
+            membership: s.membership.map(|m| m.describe(endpoints)),
             replica_lag_entries: s.replica_lag_entries,
         }
     }
@@ -107,21 +107,35 @@ mod tests {
     use super::*;
     use consensus::Status;
 
+    fn sample_status(s: Status) -> NodeStatus {
+        let voters: Vec<Url> = (1..=3)
+            .map(|i| format!("http://node-{i}").parse().unwrap())
+            .collect();
+        NodeStatus::new(
+            s,
+            &Endpoints {
+                preferred: voters[0].clone(),
+                voters,
+                replicas: vec![],
+            },
+        )
+    }
+
     #[test]
     fn a_learner_can_have_a_partial_log_while_loading() {
         let mut s = Status {
             id: 2,
             leader: 1,
             committed: 10,
-            membership: Some(MembershipState::bootstrap(&[1], 3).unwrap()),
+            membership: Some(VotingState::bootstrap(&[1], 3).unwrap()),
             catching_up: true,
             ..Default::default()
         };
-        let partial = NodeStatus::from(s);
+        let partial = sample_status(s);
         assert_eq!(partial.state, NodeState::Loading);
         assert_eq!(partial.role, NodeRole::Learner);
         s.catching_up = false;
-        assert_eq!(NodeStatus::from(s).state, NodeState::Operating);
+        assert_eq!(sample_status(s).state, NodeState::Operating);
     }
 
     #[test]
@@ -132,12 +146,12 @@ mod tests {
             replica_lag_entries: Some(2),
             ..Default::default()
         };
-        assert_eq!(NodeStatus::from(s).state, NodeState::Loading);
+        assert_eq!(sample_status(s).state, NodeState::Loading);
         s.replica_lag_entries = Some(0);
-        assert_eq!(NodeStatus::from(s).state, NodeState::Operating);
+        assert_eq!(sample_status(s).state, NodeState::Operating);
         s.leader = 0;
         s.replica_lag_entries = None;
-        assert_eq!(NodeStatus::from(s).state, NodeState::WaitingForLeader);
+        assert_eq!(sample_status(s).state, NodeState::WaitingForLeader);
     }
 
     #[test]
@@ -148,7 +162,7 @@ mod tests {
             committed: 7,
             ..Default::default()
         });
-        let sample = || NodeStatus::from(Status::observe(&rx));
+        let sample = || sample_status(Status::observe(&rx));
         assert_eq!(sample().state, NodeState::Loading);
         tx.send_modify(|s| s.ready = true);
         assert!(sample().is_leader);
@@ -156,8 +170,8 @@ mod tests {
         let stopped = sample();
         assert_eq!(stopped.state, NodeState::Stopped);
         assert_eq!(stopped.role, NodeRole::Voter);
-        assert_eq!(stopped.id, 2);
-        assert_eq!(stopped.leader, 0);
+        assert_eq!(stopped.address.unwrap().as_str(), "http://node-2/");
+        assert!(stopped.leader.is_none());
         assert!(!stopped.is_leader);
     }
 }

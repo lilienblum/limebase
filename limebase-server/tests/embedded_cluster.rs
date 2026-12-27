@@ -17,8 +17,8 @@ fn voter(path: &Path, key: [u8; 32]) -> Config {
     Config {
         cluster_id: "19715bec-b4da-4cb1-b0ce-0ad5d8b16012".parse().unwrap(),
         peers: vec!["http://localhost:8080".parse().unwrap()],
-        id: 1,
-        preferred: 1,
+        address: "http://localhost:8080".parse().unwrap(),
+        preferred: "http://localhost:8080".parse().unwrap(),
         directory: path.into(),
         key,
         peer_secret: None,
@@ -106,8 +106,15 @@ async fn invalid_voting_sets_and_overlapping_archives_are_rejected() -> Result<(
     let key = test_key();
     let peer_secret = Some(test_key());
     let cfg = || voter(root.path(), key);
-    for id in [0, 2, 3] {
-        assert!(Config { id, ..cfg() }.router().is_err());
+    for address in ["http://elsewhere", "http://localhost:8080/invalid"] {
+        assert!(
+            Config {
+                address: address.parse()?,
+                ..cfg()
+            }
+            .router()
+            .is_err()
+        );
     }
     let peers = |n| -> Vec<reqwest::Url> {
         (0..n)
@@ -117,6 +124,8 @@ async fn invalid_voting_sets_and_overlapping_archives_are_rejected() -> Result<(
     for n in [0, 2, 4, 5] {
         assert!(
             Config {
+                address: peers(1)[0].clone(),
+                preferred: peers(1)[0].clone(),
                 peers: peers(n),
                 peer_secret,
                 ..cfg()
@@ -126,15 +135,20 @@ async fn invalid_voting_sets_and_overlapping_archives_are_rejected() -> Result<(
         );
     }
     let mut duplicate = peers(3);
-    duplicate[1] = duplicate[0].clone();
+    duplicate[0] = "http://LOCALHOST:80".parse()?;
+    duplicate[1] = "http://localhost/".parse()?;
     assert!(
         Config {
+            address: duplicate[0].clone(),
+            preferred: duplicate[0].clone(),
             peers: duplicate,
             peer_secret,
             ..cfg()
         }
         .router()
-        .is_err()
+        .unwrap_err()
+        .to_string()
+        .contains("distinct HTTP(S) origins")
     );
     let local = Arc::new(LocalFileSystem::new_with_prefix(root.path())?);
     for (disk, prefix) in [
@@ -167,7 +181,7 @@ fn topology_reload_rejects_invalid_replacements_atomically() -> Result<()> {
     };
     let initial = Endpoints {
         voters: vec![urls(9001), urls(9002), urls(9003)],
-        preferred: 1,
+        preferred: urls(9001),
         replicas: vec![urls(9004), urls(9005)],
     };
     let topology = Topology::new(initial.clone())?;
@@ -183,18 +197,28 @@ fn topology_reload_rejects_invalid_replacements_atomically() -> Result<()> {
     update(|e| e.voters.truncate(1));
     update(|e| e.voters.swap(1, 2));
     update(|e| std::mem::swap(&mut e.voters[2], &mut e.replicas[0]));
-    update(|e| e.preferred = 0);
-    update(|e| e.preferred = 4);
+    update(|e| e.preferred = e.replicas[0].clone());
     update(|e| e.replicas.push(e.voters[0].clone()));
     update(|e| e.replicas.push(e.replicas[0].clone()));
     update(|e| e.voters[2].set_path("/wrong"));
     update(|e| e.replicas[0].set_query(Some("unexpected")));
     update(|e| e.voters[1].set_username("user").unwrap());
     let mut changed = initial.clone();
+    assert!(changed.move_address(&urls(9001), urls(9004)).is_err());
+    assert_eq!(changed, initial);
+    // A route that now sorts last must still represent the first voter.
+    changed.move_address(&urls(9001), urls(9999))?;
+    assert_eq!(changed.preferred, urls(9999));
+    assert_eq!(changed.voters[0], urls(9999));
     changed.replicas.clear();
     topology.reload(changed.clone())?;
     assert_eq!(app.current(), changed);
     assert_eq!(app.next_replica(), None);
+    // A later reload cannot reuse the first voter's original URL for another voter.
+    let mut reused = app.current();
+    reused.move_address(&urls(9002), urls(9001))?;
+    assert!(topology.reload(reused).is_err());
+    assert_eq!(app.current(), changed);
     Ok(())
 }
 
@@ -221,7 +245,7 @@ async fn running_routers_follow_address_changes_and_transfer_leadership() -> Res
         Ok((socket, url))
     }
 
-    async fn wait_for(client: &Client, url: &Url, leader: u64, min_commit: u64) -> Result<u64> {
+    async fn wait_for(client: &Client, url: &Url, leader: &Url, min_commit: u64) -> Result<u64> {
         timeout(Duration::from_secs(30), async {
             loop {
                 let status = client
@@ -233,7 +257,7 @@ async fn running_routers_follow_address_changes_and_transfer_leadership() -> Res
                     .json::<serde_json::Value>()
                     .await?;
                 let commit = status["committed"].as_u64().unwrap();
-                if status["leader"] == leader
+                if status["leader"] == leader.as_str()
                     && commit >= min_commit
                     && (status["ready"] == true || status["replica_lag_entries"] == 0)
                 {
@@ -264,8 +288,13 @@ async fn running_routers_follow_address_changes_and_transfer_leadership() -> Res
     let release = Arc::new(tokio::sync::Notify::new());
     for (i, (a, b)) in listeners.into_iter().enumerate() {
         let cfg = Config {
-            id: i as u64 + 1,
-            peers: old.clone(),
+            address: old[i].clone(),
+            preferred: old[0].clone(),
+            peers: {
+                let mut peers = old.clone();
+                peers.rotate_left(i);
+                peers
+            },
             peer_secret,
             ..voter(&dir.path().join(format!("voter{i}")), key)
         };
@@ -322,8 +351,8 @@ async fn running_routers_follow_address_changes_and_transfer_leadership() -> Res
         .no_proxy()
         .timeout(Duration::from_secs(5))
         .build()?;
-    wait_for(&client, &old[0], 1, 1).await?;
-    wait_for(&client, &reader, 1, 1).await?;
+    wait_for(&client, &old[0], &old[0], 1).await?;
+    wait_for(&client, &reader, &old[0], 1).await?;
     let leader = handles[0].status()?;
     assert_eq!(
         (leader.role, leader.state),
@@ -342,7 +371,9 @@ async fn running_routers_follow_address_changes_and_transfer_leadership() -> Res
             .send()
     };
     let mut next = handles[0].current();
-    next.voters = new.clone();
+    for (from, to) in old.iter().zip(&new) {
+        next.move_address(from, to.clone())?;
+    }
     next.replicas = vec![reader.clone()];
     // Switch addresses while a committed write is awaiting its reply.
     // The reader must return the original reply without repeating the PUT.
@@ -359,25 +390,26 @@ async fn running_routers_follow_address_changes_and_transfer_leadership() -> Res
     assert_eq!(first?.error_for_status()?.headers()["x-old-route"], "1");
     let endpoint = handles[0].next_replica().unwrap();
     put(&endpoint, "moved").await?.error_for_status()?;
-    let commit = wait_for(&client, &new[0], 1, 2).await?;
-    wait_for(&client, &reader, 1, commit).await?;
+    let commit = wait_for(&client, &new[0], &new[0], 2).await?;
+    wait_for(&client, &reader, &new[0], commit).await?;
 
-    next.preferred = 2;
+    next.preferred = new[1].clone();
     next.replicas.clear();
     for handle in &handles {
         handle.reload(next.clone())?;
     }
     assert!(handles[0].next_replica().is_none());
-    wait_for(&client, &new[1], 2, commit).await?;
-    wait_for(&client, &reader, 2, commit).await?;
+    wait_for(&client, &new[1], &new[1], commit).await?;
+    wait_for(&client, &reader, &new[1], commit).await?;
     put(&new[2], "after").await?.error_for_status()?;
-    let latest = wait_for(&client, &new[1], 2, commit + 1).await?;
-    wait_for(&client, &reader, 2, latest).await?;
+    let latest = wait_for(&client, &new[1], &new[1], commit + 1).await?;
+    wait_for(&client, &reader, &new[1], latest).await?;
     assert_eq!(handles[0].status()?.role, NodeRole::Voter);
     assert!(!handles[0].status()?.is_leader);
     assert_eq!(handles[1].status()?.role, NodeRole::Voter);
     assert!(handles[1].status()?.is_leader);
-    assert_eq!(handles[3].status()?.leader, 2);
+    assert_eq!(handles[3].status()?.leader.as_ref(), Some(&new[1]));
+    assert_eq!(handles[0].status()?.address.as_ref(), Some(&new[0]));
     let response = client
         .get(reader.join("kv/jobs-replica/item")?)
         .bearer_auth("clients")
@@ -396,12 +428,13 @@ async fn a_solo_journal_reopens_with_updated_routes_and_the_same_identity() -> R
     let topology = cfg().topology()?;
     let router = cfg().router_with_topology(&topology)?;
     let mut latest = topology.current();
-    latest.voters[0] = "http://127.0.0.1:9911".parse()?;
+    latest.move_address(&latest.preferred.clone(), "http://127.0.0.1:9911".parse()?)?;
     topology.reload(latest.clone())?;
     drop(router);
     drop(topology);
 
-    let restarted = limebase::ha::Topology::new(latest.clone())?;
+    let restarted = cfg().topology()?;
+    restarted.reload(latest.clone())?;
     let _router = tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {
             match cfg().router_with_topology(&restarted) {

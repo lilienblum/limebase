@@ -31,7 +31,7 @@ pub(super) struct Status {
     pub ready: bool,
     pub stopped: bool,
     pub catching_up: bool,
-    pub membership: Option<MembershipState>,
+    pub membership: Option<VotingState>,
     pub replica_lag_entries: Option<u64>,
     pub matched: [u64; 3],
 }
@@ -44,7 +44,7 @@ pub(super) struct Group {
 }
 impl Group {
     pub fn start(
-        cfg: &Config,
+        cfg: &LocalConfig,
         journal: Journal,
         auth: String,
         topology: &Topology,
@@ -240,7 +240,7 @@ struct Worker {
     clock: u64,
     n: u64,
     topology: watch::Receiver<Arc<topology::Active>>,
-    membership: Option<MembershipState>,
+    membership: Option<VotingState>,
     writes: HashMap<Vec<u8>, Reply>,
     reads: reads::Reads,
     unreachable: Vec<u64>,
@@ -259,7 +259,7 @@ impl Worker {
     fn run(&mut self) -> Result<()> {
         let start = Instant::now();
         let mut last = start;
-        let mut preferred = self.topology.borrow_and_update().endpoints.preferred;
+        let mut preferred = self.topology.borrow_and_update().preferred_id;
         let mut campaign = false;
         let mut contact = None;
         let mut recent = start;
@@ -274,7 +274,7 @@ impl Worker {
             let now = Instant::now();
             if now.duration_since(last) >= Duration::from_millis(50) {
                 last = now;
-                let target = self.topology.borrow_and_update().endpoints.preferred;
+                let target = self.topology.borrow_and_update().preferred_id;
                 if target != preferred {
                     // Contact with the old preferred voter proves nothing about this one.
                     preferred = target;

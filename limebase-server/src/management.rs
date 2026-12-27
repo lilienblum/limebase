@@ -66,17 +66,15 @@ impl Target {
             println!("{}", serde_json::to_string_pretty(&report)?);
         } else if report["storage_mode"] == "raft" {
             let node = &report["raft"];
+            let address = node["address"].as_str().unwrap_or("unknown");
             let role = match node["role"].as_str() {
                 Some("read-replica") => String::from("Read replica"),
-                Some("learner") => format!("Learner {}", node["id"]),
-                Some("voter") => format!("Voter {}", node["id"]),
+                Some("learner") => format!("Learner {address}"),
+                Some("voter") => format!("Voter {address}"),
                 _ => bail!("unknown Raft role"),
             };
             let state = node["state"].as_str().unwrap_or("unknown");
-            let leader = match node["leader"].as_u64() {
-                Some(id) if id > 0 => id.to_string(),
-                _ => "unknown".to_owned(),
-            };
+            let leader = node["leader"].as_str().unwrap_or("unknown");
             println!(
                 "{role} ({state})  Leader {leader}  Term {}  Committed index {}",
                 node["term"], node["committed"]

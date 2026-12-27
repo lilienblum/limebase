@@ -1,17 +1,17 @@
 //! Mutable network addresses are independent of the journal, vote and guard identities.
 use super::*;
-use reqwest::{Client, Url};
+use reqwest::Client;
 use std::{collections::HashSet, sync::atomic::AtomicUsize};
 use tokio::sync::watch;
 
 /// A complete replacement for the live network configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Endpoints {
-    /// Reachable origins in original ID order. With dynamic membership this
-    /// includes all eligible learners, including demoted voters.
+    /// Reachable origins, including eligible learners. Start a reload from
+    /// Topology::current() and use move_address() to preserve identity.
     pub voters: Vec<Url>,
-    /// One-based voter ID. Transfer still requires a healthy, caught-up target.
-    pub preferred: u64,
+    /// Leadership transfer requires a healthy, caught-up voter.
+    pub preferred: Url,
     /// Optional read endpoints for the embedding application's service discovery.
     /// Readers pull from voters independently of this list.
     pub replicas: Vec<Url>,
@@ -36,12 +36,52 @@ pub(super) fn validate_origins<'a>(origins: impl Iterator<Item = &'a Url>) -> Re
     Ok(())
 }
 
+pub(super) fn resolve(peers: &[Url], address: &Url) -> Result<u64> {
+    peers
+        .iter()
+        .position(|p| p == address)
+        .map(|i| i as u64 + 1)
+        .context("address is not a member of this cluster")
+}
+
+pub(super) fn resolve_voters(peers: &[Url], voters: &[Url]) -> Result<Vec<u64>> {
+    ensure!(
+        matches!(voters.len(), 1 | 3),
+        "expected one or three voters"
+    );
+    voters.iter().map(|url| resolve(peers, url)).collect()
+}
+
 impl Endpoints {
+    /// Move one member's network route, preserving its vote and preference.
+    /// Publish the edited endpoints with [Topology::reload].
+    pub fn move_address(&mut self, from: &Url, to: Url) -> Result<()> {
+        let index = resolve(&self.voters, from)? as usize - 1;
+        if *from == to {
+            return Ok(());
+        }
+        validate_origins(self.voters.iter().chain(&self.replicas).chain([&to]))?;
+        ensure!(
+            from.scheme() != "https" || to.scheme() == "https",
+            "cannot downgrade voter transport"
+        );
+        if self.preferred == *from {
+            self.preferred = to.clone();
+        }
+        self.voters[index] = to;
+        Ok(())
+    }
+
+    pub(super) fn address(&self, id: u64) -> Option<Url> {
+        id.checked_sub(1)
+            .and_then(|i| self.voters.get(i as usize))
+            .cloned()
+    }
+
     fn validate(&self) -> Result<()> {
         ensure!(
-            matches!(self.voters.len(), 1 | 3..)
-                && (1..=self.voters.len() as u64).contains(&self.preferred),
-            "expected one or at least three member endpoints and a valid preferred ID"
+            matches!(self.voters.len(), 1 | 3..) && self.voters.contains(&self.preferred),
+            "expected one or at least three member endpoints and a valid preferred address"
         );
         validate_origins(self.voters.iter().chain(&self.replicas))
     }
@@ -54,7 +94,7 @@ impl Endpoints {
         for (i, url) in old.iter().enumerate() {
             ensure!(
                 self.voters[i] == *url || !self.voters.contains(url),
-                "reload cannot reorder voter IDs"
+                "reload cannot reorder members"
             );
             ensure!(
                 url.scheme() != "https" || self.voters[i].scheme() == "https",
@@ -94,6 +134,7 @@ impl Clients {
 
 pub(super) struct Active {
     pub endpoints: Endpoints,
+    pub preferred_id: u64,
     pub clients: Arc<Clients>,
 }
 
@@ -102,6 +143,7 @@ pub(super) struct Active {
 /// Hosts distribute updates to each process and supply the latest addresses at startup.
 #[derive(Clone)]
 pub struct Topology {
+    bootstrap: Arc<[Url]>,
     tx: watch::Sender<Arc<Active>>,
     next: Arc<AtomicUsize>,
     // A routing handle can be shared. Never pick an arbitrary node or keep
@@ -111,11 +153,21 @@ pub struct Topology {
 
 impl Topology {
     /// Create a handle from the current directory of trusted origins.
-    pub fn new(endpoints: Endpoints) -> Result<Self> {
+    pub fn new(mut endpoints: Endpoints) -> Result<Self> {
         endpoints.validate()?;
+        // Only bootstrap assigns slots. Re-sorting live routes would silently
+        // reassign votes when a replacement address sorts differently.
+        endpoints.voters.sort_unstable();
+        let bootstrap = Arc::from(endpoints.voters.as_slice());
+        let preferred_id = resolve(&endpoints.voters, &endpoints.preferred)?;
         let clients = Arc::new(Clients::new(&endpoints.voters)?);
-        let (tx, _) = watch::channel(Arc::new(Active { endpoints, clients }));
+        let (tx, _) = watch::channel(Arc::new(Active {
+            endpoints,
+            preferred_id,
+            clients,
+        }));
         Ok(Self {
+            bootstrap,
             tx,
             next: Default::default(),
             nodes: Default::default(),
@@ -127,7 +179,9 @@ impl Topology {
     /// local routing, never a vote transfer or a Raft membership operation.
     pub fn reload(&self, endpoints: Endpoints) -> Result<()> {
         endpoints.validate()?;
+        let preferred_id = resolve(&endpoints.voters, &endpoints.preferred)?;
         let old = self.active();
+        endpoints.check_ids(&self.bootstrap)?;
         endpoints.check_ids(&old.endpoints.voters)?;
         ensure!(
             endpoints
@@ -154,7 +208,11 @@ impl Topology {
             if !Arc::ptr_eq(&old, current) {
                 return false;
             }
-            *current = Arc::new(Active { endpoints, clients });
+            *current = Arc::new(Active {
+                endpoints,
+                preferred_id,
+                clients,
+            });
             true
         });
         ensure!(
@@ -180,7 +238,7 @@ impl Topology {
             live.next().is_none(),
             "multiple local nodes share this topology"
         );
-        Ok(consensus::Status::observe(&node.group.status).into())
+        Ok(self.describe(consensus::Status::observe(&node.group.status)))
     }
 
     pub(super) fn attach(&self, node: &Arc<service::Node>) {
@@ -200,8 +258,16 @@ impl Topology {
         Some(replicas[self.next.fetch_add(1, Ordering::Relaxed) % replicas.len()].clone())
     }
 
+    pub(super) fn describe(&self, status: consensus::Status) -> NodeStatus {
+        NodeStatus::new(status, &self.active().endpoints)
+    }
+
     pub(super) fn check(&self, peers: &[Url]) -> Result<()> {
-        self.active().endpoints.check_ids(peers)
+        ensure!(
+            peers == &*self.bootstrap,
+            "topology does not match the bootstrap addresses"
+        );
+        Ok(())
     }
 
     pub(super) fn active(&self) -> Arc<Active> {
@@ -216,9 +282,10 @@ impl Topology {
 impl Config {
     /// Make a live handle initialized from the immutable bootstrap configuration.
     pub fn topology(&self) -> Result<Topology> {
+        resolve(&self.peers, &self.address)?;
         Topology::new(Endpoints {
             voters: self.peers.clone(),
-            preferred: self.preferred,
+            preferred: self.preferred.clone(),
             replicas: vec![],
         })
     }
@@ -229,7 +296,7 @@ impl ReplicaConfig {
     pub fn topology(&self) -> Result<Topology> {
         Topology::new(Endpoints {
             voters: self.peers.clone(),
-            preferred: 1,
+            preferred: self.peers.first().context("missing voter address")?.clone(),
             replicas: vec![],
         })
     }

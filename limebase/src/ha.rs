@@ -19,7 +19,9 @@ mod backup;
 mod checkpoint;
 mod consensus;
 mod membership;
+use membership::VotingState;
 pub use membership::{Membership, MembershipState};
+use reqwest::Url;
 pub(crate) mod projection;
 mod reads;
 mod repair;
@@ -35,18 +37,19 @@ use storage::Journal;
 pub(crate) use storage::Record;
 pub use topology::{Endpoints, Topology};
 
-/// Bootstrap URLs are ordered by 1-based member ID. Every member uses the same order,
-/// cluster ID, key, archive and replication secret. A fresh disk needs a fresh
-/// identity. Never replace a voter by starting a second copy with the same ID.
-/// Keep `peers` and `preferred` stable. Use [Topology] for live changes.
+/// Use a stable bootstrap origin for each machine. The order of peers does
+/// not matter. A group has one preferred address shared by all its members.
+/// Use [Topology] to move routes or change preference while running.
 pub struct Config {
     pub cluster_id: Uuid,
-    pub id: u64,
-    pub peers: Vec<reqwest::Url>,
-    pub preferred: u64,
+    /// This machine's bootstrap origin, including scheme and port.
+    pub address: Url,
+    /// All eligible machine origins, including this one.
+    pub peers: Vec<Url>,
+    pub preferred: Url,
     pub directory: PathBuf,
     pub key: [u8; 32],
-    /// Required for three voters. A one-voter journal has no peer credential.
+    /// Required when the roster contains multiple eligible machines.
     pub peer_secret: Option<[u8; 32]>,
     pub client_token: String,
     pub archive: Option<Database>,
@@ -56,7 +59,22 @@ pub struct Config {
     pub databases: Vec<DatabaseName>,
 }
 
-/// An independent reader. Use the same cluster ID, ordered voter origins,
+struct LocalConfig {
+    cluster_id: Uuid,
+    id: u64,
+    peers: Vec<reqwest::Url>,
+    directory: PathBuf,
+    key: [u8; 32],
+    peer_secret: Option<[u8; 32]>,
+    client_token: String,
+    archive: Option<Database>,
+    interval: Option<Duration>,
+    prune: bool,
+    limits: QueryLimits,
+    databases: Vec<DatabaseName>,
+}
+
+/// An independent reader. Use the same cluster ID, voter origins,
 /// database allowlist, encryption key and client token as the voters.
 /// Each reader needs its own directory. It has no vote or archive credentials.
 pub struct ReplicaConfig {
@@ -316,9 +334,8 @@ pub fn parse_time(value: &str) -> Result<u64> {
 #[tokio::test]
 async fn multipart_commits_are_invisible_until_complete() -> Result<()> {
     let root = tempfile::tempdir()?;
-    let cfg = Config {
+    let cfg = LocalConfig {
         id: 1,
-        preferred: 1,
         peers: vec!["http://127.0.0.1/".parse()?],
         cluster_id: Uuid::new_v4(),
         directory: root.path().into(),
@@ -332,7 +349,11 @@ async fn multipart_commits_are_invisible_until_complete() -> Result<()> {
         databases: vec![],
     };
     let journal = Journal::open(root.path(), 1, b"test")?;
-    let topology = cfg.topology()?;
+    let topology = Topology::new(Endpoints {
+        voters: cfg.peers.clone(),
+        preferred: cfg.peers[0].clone(),
+        replicas: vec![],
+    })?;
     let mut group = Group::start(&cfg, journal.clone(), String::new(), &topology)?;
     let term = tokio::time::timeout(Duration::from_secs(10), group.status.wait_for(|s| s.ready))
         .await??
