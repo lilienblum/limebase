@@ -3,6 +3,7 @@ import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";
 import { delta } from "./results";
 
 const marker = "<!-- limebase-oltp -->";
+const checkName = "Bencher Report (Limebase)";
 
 const maxBuildBytes = 128 * 1024 * 1024;
 
@@ -29,44 +30,23 @@ function api(
 
 type Pull = {
   number: number;
+  state: string;
   head: { sha: string; ref: string; repo: { id: number } | null };
   base: { sha: string; ref: string };
 };
 
-type Run = {
+type BuildRun = {
   id: number;
   run_attempt: number;
+  path: string;
+  status: string;
+  conclusion: string;
   event: string;
   head_sha: string;
   head_branch: string;
   head_repository: { id: number };
-  pull_requests: Pull[];
+  pull_requests: { number: number; base: Pull["base"] }[];
 };
-
-export function revision(run: Run, github = api) {
-  if (run.event === "push" || run.event === "workflow_dispatch")
-    return run.head_branch === "master"
-      ? { branch: "master", base: "" }
-      : undefined;
-  if (run.event !== "pull_request") throw new Error("Unexpected event");
-
-  // Fork runs can omit pull_requests. Only trust an exact match from GitHub.
-  const pulls: Pull[] = run.pull_requests.length
-    ? run.pull_requests
-    : JSON.parse(github(`commits/${run.head_sha}/pulls`).toString());
-  const matches = pulls.filter(
-    ({ head }) =>
-      head.sha === run.head_sha &&
-      head.ref === run.head_branch &&
-      head.repo?.id === run.head_repository.id,
-  );
-  if (matches.length !== 1) return;
-  const { number, base } = matches[0];
-  return {
-    branch: `pr-${number}`,
-    base: base.ref === "master" ? base.sha : "",
-  };
-}
 
 const workloads = [
   "read (64 clients)",
@@ -107,16 +87,105 @@ export function bencherMetrics(
   );
 }
 
+type CommentEvent = {
+  issue: { number: number; pull_request?: object };
+  comment: { body: string; user: { login: string } };
+};
+
+type CheckRun = {
+  name: string;
+  app?: { slug: string };
+  status: string;
+  conclusion: string;
+  external_id?: string | null;
+};
+
+export function selectBuild(
+  event: { workflow_run: BuildRun } | CommentEvent,
+  github = api,
+) {
+  if ("workflow_run" in event) {
+    const run = event.workflow_run;
+    if (
+      run.head_branch !== "master" ||
+      !["push", "workflow_dispatch"].includes(run.event)
+    )
+      return { reason: "Automatic benchmarks require a master build." };
+    return { run, branch: "master", base: "" };
+  }
+
+  const { issue, comment } = event;
+  if (!issue.pull_request || comment.body !== "/bench")
+    return { reason: "Not a benchmark request." };
+
+  const get = (path: string) => JSON.parse(github(path).toString());
+  // Check actual repository permissions; association alone can include readers.
+  const { permission } = get(
+    `collaborators/${encodeURIComponent(comment.user.login)}/permission`,
+  );
+  if (!["admin", "maintain", "write"].includes(permission))
+    return { reason: "Only maintainers can request a benchmark." };
+
+  const pull: Pull = get(`pulls/${issue.number}`);
+  if (pull.state !== "open" || pull.base.ref !== "master" || !pull.head.repo)
+    return { reason: "Benchmarks require an open PR targeting master." };
+
+  const branch = `pr-${pull.number}`;
+  const sha = pull.head.sha;
+  const { check_runs }: { check_runs: CheckRun[] } = get(
+    `commits/${sha}/check-runs?check_name=${encodeURIComponent(checkName)}&filter=all&per_page=100`,
+  );
+  if (
+    check_runs.some(
+      (check) =>
+        check.name === checkName &&
+        check.app?.slug === "github-actions" &&
+        check.status === "completed" &&
+        ["success", "neutral"].includes(check.conclusion) &&
+        (!check.external_id || check.external_id === branch),
+    )
+  )
+    return { reason: "This PR revision already has a benchmark report." };
+
+  const { workflow_runs }: { workflow_runs: BuildRun[] } = get(
+    `actions/workflows/benchmarks.yml/runs?event=pull_request&head_sha=${sha}&status=success&per_page=100`,
+  );
+  for (const run of workflow_runs) {
+    if (
+      run.path !== ".github/workflows/benchmarks.yml" ||
+      run.event !== "pull_request" ||
+      run.status !== "completed" ||
+      run.conclusion !== "success" ||
+      run.head_sha !== sha ||
+      run.head_branch !== pull.head.ref ||
+      run.head_repository?.id !== pull.head.repo.id
+    )
+      continue;
+
+    // Fork runs can omit pull_requests. Reject builds made before a retarget to master.
+    const linked = run.pull_requests.find(
+      ({ number }) => number === pull.number,
+    );
+    if (run.pull_requests.length && linked?.base.ref !== pull.base.ref)
+      continue;
+    return { run, branch, base: linked?.base.sha ?? pull.base.sha };
+  }
+  return {
+    reason:
+      "No successful OLTP build for this PR head against master. Request /bench after a matching build succeeds.",
+  };
+}
+
 async function prepare() {
-  const { workflow_run: run }: { workflow_run: Run } = await Bun.file(
-    Bun.env.GITHUB_EVENT_PATH!,
-  ).json();
-  const target = revision(run);
-  if (!target) {
-    console.log("No unique matching PR head. Skipping publication.");
+  const event = await Bun.file(Bun.env.GITHUB_EVENT_PATH!).json();
+  const selection = selectBuild(event);
+  if ("reason" in selection) {
+    console.log(selection.reason);
+    appendFileSync(Bun.env.GITHUB_STEP_SUMMARY!, selection.reason + "\n");
     return;
   }
 
+  const { run, branch, base } = selection;
   const name = `oltp-build-${run.run_attempt}`;
   const { artifacts } = JSON.parse(
     api(`actions/runs/${run.id}/artifacts?name=${name}`).toString(),
@@ -124,6 +193,7 @@ async function prepare() {
   if (
     artifacts.length !== 1 ||
     artifacts[0].name !== name ||
+    artifacts[0].expired ||
     artifacts[0].size_in_bytes > maxBuildBytes
   )
     throw new Error("Unexpected benchmark artifact");
@@ -149,7 +219,7 @@ async function prepare() {
   }
   appendFileSync(
     Bun.env.GITHUB_OUTPUT!,
-    `branch=${target.branch}\nbase=${target.base}\n`,
+    `branch=${branch}\nbase=${base}\nsha=${run.head_sha}\n`,
   );
 }
 
@@ -294,15 +364,25 @@ export function publish(
   if (!pr && branch !== "master")
     throw new Error("Unexpected benchmark branch");
   const output = render(report, sha);
+  // /bench treats the completed check as proof that publication succeeded.
+  if (pr) publishComment(pr, sha, output.summary, github);
   github("check-runs", ["--method", "POST"], {
-    name: "Bencher Report (Limebase)",
+    name: checkName,
+    external_id: branch,
     head_sha: sha,
     status: "completed",
     conclusion: output.warningCount ? "neutral" : "success",
     output: { title: output.title, summary: output.summary },
   });
-  if (!pr) return output;
+  return output;
+}
 
+function publishComment(
+  pr: string,
+  sha: string,
+  summary: string,
+  github: typeof api,
+) {
   const path = `issues/${pr}/comments`;
   const ids = github(path, [
     "--paginate",
@@ -311,16 +391,17 @@ export function publish(
   ])
     .toString()
     .trim();
-  // A newer revision may have superseded this result.
-  if (github(`pulls/${pr}`, ["--jq", ".head.sha"]).toString().trim() !== sha)
-    return output;
+  const current = github(`pulls/${pr}`, [
+    "--jq",
+    'select(.state == "open" and .base.ref == "master") | .head.sha',
+  ]);
+  if (current.toString().trim() !== sha) return;
   const id = ids.split("\n")[0];
   github(
     id ? `issues/comments/${id}` : path,
     ["--method", id ? "PATCH" : "POST"],
-    { body: output.summary },
+    { body: summary },
   );
-  return output;
 }
 
 if (import.meta.main) {

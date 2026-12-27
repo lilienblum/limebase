@@ -16,3 +16,5 @@ Restrict the `bencher` GitHub environment to protected branches. Configure these
 CI assumes the organization stays on Bencher Cloud Free. Review runner pricing before changing plans.
 
 After setup, use **Actions → Build OLTP benchmarks → Run workflow** on `master` to seed the baseline. Look for the follow-up **Run OLTP benchmarks on Bencher** workflow and the report on the commit. PR comparisons need at least eight baseline samples for the configured thresholds.
+
+Benchmarks run automatically on `master`. For a PR targeting `master`, wait for **Build OLTP benchmarks** to succeed on the current revision. Anyone with write access can then comment exactly `/bench`. If publication fails, repeat the command. The publisher skips revisions that already have a report. Build artifacts expire after two days, so rerun the build first if needed.
