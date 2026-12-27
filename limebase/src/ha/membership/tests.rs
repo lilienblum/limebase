@@ -352,8 +352,11 @@ fn restart_in_joint_state_then_restart_past_trim_and_rebuild() -> Result<()> {
     })?;
 
     let path = cluster.config(1).directory.join("raft.sqlite");
-    let floor: u64 =
-        rusqlite::Connection::open(path)?.query_row("SELECT floor FROM state", [], |r| r.get(0))?;
+    let floor: u64 = crate::ha::journal_db::Connection::read(&path)?.query_row(
+        "SELECT floor FROM state",
+        [],
+        |r| r.get(0),
+    )?;
     assert!(floor > stable.revision);
     // Exercise a real guarded rebuild from a compacted journal. Quarantine
     // the former volume instead of modifying it.

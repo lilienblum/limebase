@@ -1,6 +1,7 @@
 //! A guarded voter keeps a tiny independent record of its disk generation
 //! and last vote. A blank volume never joins Raft until a fresh entry has
 //! committed on both surviving disks and its prefix has been installed.
+use super::journal_db::{Connection, params};
 use super::*;
 use crate::http::{authorized, unauthorized};
 use crate::local_publication::open_directory;
@@ -13,7 +14,6 @@ use axum::{
 use protobuf::Message as _;
 use raft::prelude::{Entry, HardState};
 use ring::hmac;
-use rusqlite::{Connection, params};
 use service::Node;
 use sha2::{Digest, Sha256};
 use std::{
@@ -146,8 +146,7 @@ impl Guard {
                 guard.generation = prior.generation;
                 // Journal::open can initialize a fresh schema. A surviving
                 // volume must already contain the matching identity.
-                let c =
-                    Connection::open_with_flags(&disk, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+                let c = Connection::read(&disk)?;
                 let found: Vec<u8> =
                     c.query_row("SELECT identity FROM state WHERE singleton=1", [], |r| {
                         r.get(0)
@@ -391,7 +390,7 @@ impl Read for Pipe {
     }
 }
 
-// Export one SQLite read snapshot. The writer connection and Raft actor
+// Export one journal read snapshot. The writer connection and Raft actor
 // remain free. Only committed entries, including retained checkpoint parts
 // below the trim floor, can appear in the stream.
 fn send(journal: &Journal, index: u64, term: u64, key: hmac::Key, mut w: impl Write) -> Result<()> {
@@ -412,9 +411,9 @@ fn send(journal: &Journal, index: u64, term: u64, key: hmac::Key, mut w: impl Wr
     let mut pages = c.prepare("SELECT name,page,data FROM checkpoint_pages ORDER BY name,page")?;
     let mut rows = pages.query([])?;
     while let Some(row) = rows.next()? {
-        let name = row.get_ref(0)?.as_str()?.as_bytes();
+        let name = row.text(0)?.as_bytes();
         let page: u32 = row.get(1)?;
-        let body = row.get_ref(2)?.as_blob()?;
+        let body = row.blob(2)?;
         ensure!(body.len() == 4096, "bad folded page");
         put(&u32::try_from(name.len())?.to_le_bytes())?;
         put(name)?;
@@ -423,9 +422,9 @@ fn send(journal: &Journal, index: u64, term: u64, key: hmac::Key, mut w: impl Wr
     }
     put(&0u32.to_le_bytes())?;
     let mut entries = c.prepare("SELECT entry FROM log WHERE i<=? ORDER BY i")?;
-    let mut rows = entries.query([h.commit])?;
+    let mut rows = entries.query(params![h.commit])?;
     while let Some(row) = rows.next()? {
-        let entry = row.get_ref(0)?.as_blob()?;
+        let entry = row.blob(0)?;
         put(&u32::try_from(entry.len())?.to_le_bytes())?;
         put(entry)?;
     }
@@ -445,14 +444,20 @@ fn receive(
     let path = stage.path().join("raft.sqlite");
     let mut c = Connection::open(&path)?;
     // The staging file is disposable. No WAL sidecar may follow the link.
-    c.execute_batch("PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA fullfsync=ON;")?;
+
     let prior = HardState {
         term: prior.0,
         vote: prior.1,
         ..Default::default()
     };
     let h = receive_into(&mut c, &prior, key, read)?;
+    c.fold_wal()?;
     drop(c);
+    ensure!(
+        std::fs::metadata(stage.path().join("raft.sqlite-wal"))
+            .map_or_else(|e| e.kind() == io::ErrorKind::NotFound, |m| m.len() == 0),
+        "uncheckpointed repair WAL"
+    );
     File::options()
         .read(true)
         .write(true)
@@ -507,7 +512,7 @@ pub(super) fn receive_into(
         take(&mut name)?;
         take(&mut size)?;
         take(&mut page)?;
-        tx.prepare_cached("INSERT INTO checkpoint_pages VALUES(?,?,?)")?
+        tx.prepare("INSERT INTO checkpoint_pages VALUES(?,?,?)")?
             .execute(params![
                 std::str::from_utf8(&name)?,
                 u32::from_le_bytes(size),

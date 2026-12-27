@@ -1,5 +1,11 @@
 import assert from "node:assert/strict";
-import { readdirSync, readFileSync } from "node:fs";
+import {
+  copyFileSync,
+  mkdtempSync,
+  rmSync,
+  readdirSync,
+  readFileSync,
+} from "node:fs";
 import { join, resolve } from "node:path";
 import { Database } from "bun:sqlite";
 import {
@@ -119,9 +125,18 @@ export async function raftFixture(
   const copy = voters + 1;
   const journalPath = join(root, "1", "raft.sqlite");
   function journal<T extends unknown[]>(sql: string) {
-    using db = new Database(journalPath, { readonly: true });
-    db.run("PRAGMA busy_timeout=5000");
-    return db.query(sql).values() as T[];
+    // Turso owns the live file exclusively. Inspect a private copy, including
+    // the WAL. SQLite ignores any unfinished transaction at the tail.
+    const scratch = mkdtempSync(join(root, "inspection-"));
+    try {
+      const path = join(scratch, "raft.sqlite");
+      copyFileSync(journalPath, path);
+      copyFileSync(journalPath + "-wal", path + "-wal");
+      using db = new Database(path);
+      return db.query(sql).values() as T[];
+    } finally {
+      rmSync(scratch, { recursive: true, force: true });
+    }
   }
   async function start(id: number, extra: string[] = [], restoreDir?: string) {
     assert(!nodes.has(id));

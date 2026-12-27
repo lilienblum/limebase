@@ -2,9 +2,9 @@
 //! encrypted base. Never ask a follower to independently checkpoint its log.
 //! Complete images between the trim floor and the committed tip are immutable
 //! Raft records. At trim, fold their pages into a single durable local base.
+use super::journal_db::{Connection, params};
 use super::*;
 use crate::native_archive::incremental::PAGE;
-use rusqlite::{Connection, params};
 use std::{
     fs::File,
     io::{Read, Seek, SeekFrom, Write},
@@ -157,7 +157,7 @@ pub(super) fn fold(
         c.prepare("INSERT OR REPLACE INTO checkpoint_pages(name,page,data) VALUES(?,?,?)")?;
     while let Some(row) = rows.next()? {
         let i: u64 = row.get(0)?;
-        let m: Meta = serde_json::from_slice(row.get_ref(1)?.as_blob()?)?;
+        let m: Meta = serde_json::from_slice(row.blob(1)?)?;
         let before = base(c, &m.name, i - 1)?;
         let pages = apply(c, before.as_ref().map(|(_, m)| m), &m, |id, bytes| {
             put.execute(params![m.name, id, bytes])?;
@@ -185,12 +185,12 @@ pub(super) fn materialize(
         let expected = m.checkpoint.context("missing folded checkpoint")?.pages;
         let mut q =
             c.prepare("SELECT page,data FROM checkpoint_pages WHERE name=? ORDER BY page")?;
-        let mut rows = q.query([name])?;
+        let mut rows = q.query(params![name])?;
         let mut next = 0u32;
         while let Some(row) = rows.next()? {
-            let bytes = row.get_ref(1)?.as_blob()?;
+            let bytes = row.blob(1)?;
             ensure!(
-                row.get::<_, u32>(0)? == next && bytes.len() == PAGE && next < expected,
+                row.get::<u32>(0)? == next && bytes.len() == PAGE && next < expected,
                 "corrupt folded checkpoint"
             );
             file.write_all(bytes)?;
@@ -203,7 +203,7 @@ pub(super) fn materialize(
     )?;
     let mut rows = q.query(params![name, floor, through])?;
     while let Some(row) = rows.next()? {
-        let m: Meta = serde_json::from_slice(row.get_ref(1)?.as_blob()?)?;
+        let m: Meta = serde_json::from_slice(row.blob(1)?)?;
         let mut pos = None;
         let pages = apply(c, previous.as_ref().map(|(_, m)| m), &m, |id, bytes| {
             if pos != Some(id) {

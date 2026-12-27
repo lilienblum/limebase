@@ -138,9 +138,9 @@ fn batch(journal: &Journal, status: Status, after: u64, key: hmac::Key) -> Resul
     }
     let mut bytes = header(status);
     let mut query = c.prepare("SELECT entry FROM log WHERE i>? AND i<=? ORDER BY i LIMIT 256")?;
-    let mut rows = query.query([after, status.committed])?;
+    let mut rows = query.query(journal_db::params![after, status.committed])?;
     while let Some(row) = rows.next()? {
-        let data = row.get_ref(0)?.as_blob()?;
+        let data = row.blob(0)?;
         if bytes.len() + 4 + data.len() + 32 > MAX_FRAME {
             break;
         }

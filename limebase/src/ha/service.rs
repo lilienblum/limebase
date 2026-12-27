@@ -245,10 +245,7 @@ impl LocalConfig {
                 disk.is_file(),
                 "missing member journal. Initialize only on the first boot of a new group"
             );
-            let c = rusqlite::Connection::open_with_flags(
-                disk,
-                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-            )?;
+            let c = crate::ha::journal_db::Connection::read(&disk)?;
             let found: Vec<u8> =
                 c.query_row("SELECT identity FROM state WHERE singleton=1", [], |r| {
                     r.get(0)

@@ -53,7 +53,8 @@ jobs:
       - name: Check voter recovery and durable writes
         if: github.event_name != 'push'
         run: |
-          bun e2e/manual/ha.ts stalledJournal rebuild
+          cargo build --release --locked -p limebase-server --example ha_faults
+          bun e2e/manual/ha.ts stalledJournal failedLocalCommit rebuild
           bun e2e/bench/ha.ts --concurrent --guarded --disk-io --with-archive --rtt-ms 12 --trials 3 --transactions 4096
       - uses: actions/upload-artifact@v7
         with:

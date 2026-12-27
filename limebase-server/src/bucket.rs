@@ -3,7 +3,7 @@ use std::{env, sync::Arc};
 
 use anyhow::{Context, Result, ensure};
 
-use crate::Backend;
+use super::Backend;
 
 fn bucket_name() -> Result<String> {
     let name = env::var("LIMEBASE_STORAGE_BUCKET")

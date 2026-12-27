@@ -7,12 +7,12 @@ pub(crate) struct Record {
     pub meta: Meta,
 }
 
+use super::journal_db::{Connection, params};
 use protobuf::Message as _;
 use raft::{
     GetEntriesContext, RaftState, Storage, StorageError,
     prelude::{Entry, EntryType, HardState, Snapshot},
 };
-use rusqlite::{Connection, OptionalExtension, params};
 use std::{fs::File, io::Write, sync::Mutex};
 
 #[derive(Clone)]
@@ -79,15 +79,14 @@ impl Journal {
         // Keep them out of both checkpoint and multipart lookup indexes so
         // their inserts do not dirty two extra index pages on every voter.
         // Keep image and final in the bases key even though they are fixed.
-        // Otherwise SQLite prefers names and walks every newer commit to
+        // Otherwise the planner can prefer names and walks every newer commit to
         // find the last checkpoint when there are no planner statistics.
-        sql.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA fullfsync=ON;
-            CREATE TABLE IF NOT EXISTS state(singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+        sql.execute_batch("CREATE TABLE IF NOT EXISTS state(singleton INTEGER PRIMARY KEY CHECK(singleton=1),
                 identity BLOB NOT NULL, hard BLOB NOT NULL, floor INTEGER NOT NULL DEFAULT 0, floor_term INTEGER NOT NULL DEFAULT 0);
             CREATE TABLE IF NOT EXISTS log(i INTEGER PRIMARY KEY, term INTEGER NOT NULL, entry BLOB NOT NULL,
                 name TEXT, stamp INTEGER, image INTEGER, final INTEGER, part INTEGER, batch BLOB, export INTEGER, trim_to INTEGER, meta BLOB, rev INTEGER);
             CREATE TABLE IF NOT EXISTS checkpoint_pages(name TEXT NOT NULL,page INTEGER NOT NULL,data BLOB NOT NULL,
-                PRIMARY KEY(name,page)) WITHOUT ROWID;
+                PRIMARY KEY(name,page));
             CREATE INDEX IF NOT EXISTS revisions ON log(name,final,rev,i);
             CREATE INDEX IF NOT EXISTS bases ON log(name,image,final,i) WHERE image=1 AND final=1;
             CREATE INDEX IF NOT EXISTS names ON log(name,final,i);
@@ -97,7 +96,7 @@ impl Journal {
         let tx = sql.transaction()?;
         tx.execute(
             "INSERT OR IGNORE INTO state(singleton,identity,hard) VALUES(1,?,x'')",
-            [identity],
+            params![identity],
         )?;
         let prior: Vec<u8> = tx.query_row("SELECT identity FROM state", [], |r| r.get(0))?;
         ensure!(
@@ -111,10 +110,7 @@ impl Journal {
             timing: Default::default(),
             points: Arc::new(Mutex::new(Points {
                 recent: None,
-                reader: Connection::open_with_flags(
-                    &path,
-                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-                )?,
+                reader: Connection::read(&path)?,
             })),
             path,
             voters,
@@ -138,10 +134,10 @@ impl Journal {
         };
         let c = self.reader()?;
         let committed = hard_state(&c)?.commit;
-        let last: Option<(u64,Vec<u8>)> = c.query_row(
+        let last: Option<(u64,Vec<u8>)> = c.query_opt(
             "SELECT i,meta FROM log WHERE name IS NULL AND meta IS NOT NULL AND i<=? ORDER BY i DESC LIMIT 1",
-            [committed], |r| Ok((r.get(0)?, r.get(1)?))
-        ).optional()?;
+            params![committed], |r| Ok((r.get(0)?, r.get(1)?))
+        )?;
         match last {
             None => Ok(Some(initial)),
             Some((i, bytes)) => VotingState::decode(i, &bytes, self.voters).map(Some),
@@ -170,9 +166,8 @@ impl Journal {
     }
 
     pub fn reader(&self) -> Result<Connection> {
-        let conn =
-            Connection::open_with_flags(&self.path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        conn.execute_batch("PRAGMA query_only=ON; BEGIN")?;
+        let conn = Connection::read(&self.path)?;
+        conn.execute_batch("BEGIN")?;
         Ok(conn)
     }
 
@@ -181,7 +176,7 @@ impl Journal {
     }
 
     // Run the leader's non-blocking dispatch only after taking the writer
-    // reservation and validating the entries. The hook must not access SQLite.
+    // reservation and validating the entries. The hook must not access the journal.
     pub(super) fn save_with(
         &self,
         entries: &[Entry],
@@ -194,16 +189,16 @@ impl Journal {
         let mut conn = self.sql.lock().unwrap();
         // Acquire the writer reservation before reading hard state. A
         // deferred read-to-write upgrade can fail immediately on contention,
-        // bypassing SQLite's busy timeout.
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        // bypassing the busy timeout.
+        let tx = conn.writer()?;
         let old = hard_state(&tx)?;
         if let Some(first) = entries.first() {
             ensure!(
                 first.index > old.commit,
                 "cannot overwrite committed Raft history"
             );
-            tx.prepare_cached("DELETE FROM log WHERE i>=?")?
-                .execute([first.index])?;
+            tx.prepare("DELETE FROM log WHERE i>=?")?
+                .execute(params![first.index])?;
             for e in entries {
                 insert_entry(&tx, e)?;
             }
@@ -213,21 +208,21 @@ impl Journal {
                 h.term >= old.term && h.commit >= old.commit,
                 "Raft hard state regressed"
             );
-            tx.prepare_cached("UPDATE state SET hard=?")?
-                .execute([h.write_to_bytes()?])?;
+            tx.prepare("UPDATE state SET hard=?")?
+                .execute(params![h.write_to_bytes()?])?;
             if h.commit > old.commit {
                 let floor: u64 = tx
-                    .prepare_cached("SELECT coalesce(max(trim_to),0) FROM log WHERE i>? AND i<=?")?
+                    .prepare("SELECT coalesce(max(trim_to),0) FROM log WHERE i>? AND i<=?")?
                     .query_row(params![old.commit, h.commit], |r| r.get(0))?;
                 let prior: u64 = tx
-                    .prepare_cached("SELECT floor FROM state")?
+                    .prepare("SELECT floor FROM state")?
                     .query_row([], |r| r.get(0))?;
                 if floor > prior {
                     ensure!(floor < h.commit, "unsafe journal boundary");
                     let heads = checkpoint::fold(&tx, prior, floor)?;
                     tx.execute(
                         "UPDATE state SET floor=?1, floor_term=(SELECT term FROM log WHERE i=?1)",
-                        [floor],
+                        params![floor],
                     )?;
                     // Only a newly folded image can retire an older prefix.
                     // Never rescan all retained databases on every trim.
@@ -241,10 +236,10 @@ impl Journal {
                     tx.execute(
                         "DELETE FROM log WHERE name IS NULL AND meta IS NOT NULL AND i < (
                          SELECT max(i) FROM log WHERE name IS NULL AND meta IS NOT NULL AND i<=?)",
-                        [floor],
+                        params![floor],
                     )?;
                     for (name, head) in heads {
-                        tx.prepare_cached("DELETE FROM log WHERE name=? AND i<?")?
+                        tx.prepare("DELETE FROM log WHERE name=? AND i<?")?
                             .execute(params![name, head])?;
                     }
                 }
@@ -276,7 +271,7 @@ impl Journal {
 
     pub fn timestamp(&self) -> Result<u64> {
         let c = self.reader()?;
-        Ok(c.query_row("SELECT coalesce(max(stamp),0) FROM log", [], |r| r.get(0))?)
+        c.query_row("SELECT coalesce(max(stamp),0) FROM log", [], |r| r.get(0))
     }
 
     // Each proposal may contain a group of SQL commits. Return the point
@@ -292,11 +287,11 @@ impl Journal {
             return Ok(Some(*stamp));
         }
         let c = points.reader.transaction()?;
-        let first: Option<(bool, u64,u64)> = c.prepare_cached(
+        let first: Option<(bool, u64,u64)> = c.prepare(
             "SELECT image,stamp,rev FROM log WHERE name=? AND final=1 AND rev>=? AND i<=? ORDER BY rev,i LIMIT 1"
-        )?.query_row(
+        )?.query_opt(
             params![name,revision,hard_state(&c)?.commit], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))
-        ).optional()?;
+        )?;
         drop(c);
         let Some((false, stamp, end)) = first else {
             return Ok(None);
@@ -318,7 +313,7 @@ impl Journal {
         let mut rows = q.query(params![after, through])?;
         let mut changes = Vec::new();
         while let Some(row) = rows.next()? {
-            changes.push(serde_json::from_slice(row.get_ref(0)?.as_blob()?)?);
+            changes.push(serde_json::from_slice(row.blob(0)?)?);
         }
         Ok(changes)
     }
@@ -344,14 +339,14 @@ impl Journal {
         while let Some(r) = rows.next()? {
             records.push(Record {
                 index: r.get(0)?,
-                meta: serde_json::from_slice(r.get_ref(1)?.as_blob()?)?,
+                meta: serde_json::from_slice(r.blob(1)?)?,
             });
         }
         Ok(records)
     }
 
     // Never reuse a writer's private files after a crash or election. Read
-    // one SQLite snapshot and materialize exactly its committed prefix.
+    // one journal snapshot and materialize exactly its committed prefix.
     pub fn materialize(
         &self,
         name: &str,
@@ -412,7 +407,7 @@ impl Journal {
         )?;
         let mut rows = statement.query(params![name, start, end])?;
         while let Some(row) = rows.next()? {
-            let entry = Entry::parse_from_bytes(row.get_ref(0)?.as_blob()?)?;
+            let entry = Entry::parse_from_bytes(row.blob(0)?)?;
             let (m, data) = split(&entry.data)?;
             ensure!(
                 m.owner == last.owner
@@ -452,7 +447,7 @@ pub(super) fn insert_entry(tx: &Connection, e: &Entry) -> Result<()> {
         )?;
     } else {
         let (m, _) = split(&e.data)?;
-        tx.prepare_cached("INSERT INTO log VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)")?
+        tx.prepare("INSERT INTO log VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)")?
             .execute(params![
                 e.index,
                 e.term,
@@ -474,7 +469,7 @@ pub(super) fn insert_entry(tx: &Connection, e: &Entry) -> Result<()> {
 
 pub(super) fn hard_state(c: &Connection) -> Result<HardState> {
     let bytes: Vec<u8> = c
-        .prepare_cached("SELECT hard FROM state")?
+        .prepare("SELECT hard FROM state")?
         .query_row([], |r| r.get(0))?;
     Ok(HardState::parse_from_bytes(&bytes)?)
 }
@@ -485,14 +480,12 @@ fn latest(c: &Connection, name: &str, end: u64) -> Result<Option<(u64, Meta)>> {
         params![name, end],
     )
 }
-pub(super) fn fetch(
+pub(super) fn fetch<const N: usize>(
     c: &Connection,
-    sql: &str,
-    args: impl rusqlite::Params,
+    sql: &'static str,
+    args: [&dyn journal_db::Bind; N],
 ) -> Result<Option<(u64, Meta)>> {
-    let result: Option<(u64, Vec<u8>)> = c
-        .query_row(sql, args, |r| Ok((r.get(0)?, r.get(1)?)))
-        .optional()?;
+    let result: Option<(u64, Vec<u8>)> = c.query_opt(sql, args, |r| Ok((r.get(0)?, r.get(1)?)))?;
     result
         .map(|(i, e)| Ok((i, serde_json::from_slice(&e)?)))
         .transpose()
@@ -511,7 +504,7 @@ pub(super) fn visit_batch(
     let mut rows = q.query(params![m.batch.as_bytes(), m.part])?;
     let mut part = 0;
     while let Some(row) = rows.next()? {
-        let entry = Entry::parse_from_bytes(row.get_ref(0)?.as_blob()?)?;
+        let entry = Entry::parse_from_bytes(row.blob(0)?)?;
         visit(checked_part(&entry, m, part)?)?;
         part += 1;
     }
@@ -566,11 +559,7 @@ impl Storage for Journal {
         let mut bytes = 0;
         let mut v = Vec::new();
         while let Some(row) = rows.next().map_err(storage)? {
-            let raw = row
-                .get_ref(0)
-                .map_err(storage)?
-                .as_blob()
-                .map_err(storage)?;
+            let raw = row.blob(0).map_err(storage)?;
             bytes += raw.len() as u64;
             if !v.is_empty() && bytes > limit {
                 break;
@@ -617,8 +606,7 @@ impl Storage for Journal {
         if i < floor {
             return Err(StorageError::Compacted.into());
         }
-        c.query_row("SELECT term FROM log WHERE i=?", [i], |r| r.get(0))
-            .optional()
+        c.query_opt("SELECT term FROM log WHERE i=?", params![i], |r| r.get(0))
             .map_err(storage)?
             .ok_or(StorageError::Unavailable.into())
     }
@@ -645,12 +633,14 @@ fn grouped_receipt_cache_stops_at_group_and_database_boundaries() -> Result<()> 
         )?;
         c.execute(
             "UPDATE state SET hard=?",
-            [HardState {
-                term: 1,
-                commit: 4,
-                ..Default::default()
-            }
-            .write_to_bytes()?],
+            params![
+                HardState {
+                    term: 1,
+                    commit: 4,
+                    ..Default::default()
+                }
+                .write_to_bytes()?
+            ],
         )?;
     }
     for (name, revision, expected) in [

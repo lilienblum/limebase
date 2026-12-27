@@ -456,7 +456,7 @@ skips the upload. Repeated leadership changes can postpone full backups.
 - **Large writes.** Raft splits a large transaction into entries of up to
   4 MiB of payload. Turso still buffers a complete transaction during export.
   Use bounded transactions for bulk work.
-- **Disk and archive health.** The journal uses SQLite with full synchronous
+- **Disk and archive health.** The journal uses Turso WAL with full synchronous
   durability. Database and log payloads use Turso encryption. Metadata such
   as database names, revisions and timestamps is visible on disk. Protect the
   entire volume. A missing voter or stalled archive holds back log cleanup.

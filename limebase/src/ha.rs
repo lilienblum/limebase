@@ -29,6 +29,7 @@ mod replica;
 mod service;
 mod status;
 pub use status::{NodeRole, NodeState, NodeStatus};
+mod journal_db;
 mod storage;
 mod topology;
 mod tracking;

@@ -1,6 +1,7 @@
+// Build with cargo build --release -p limebase-server --bin limebase --example ha_faults.
 // Release-only fault cases. Run all with bun e2e/manual/ha.ts or pass case names.
 import assert from "node:assert/strict";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import {
   existsSync,
   readFileSync,
@@ -9,7 +10,6 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
-import { Database } from "bun:sqlite";
 import { eventually } from "../helpers/workspace";
 import {
   raftFixture,
@@ -46,9 +46,18 @@ async function unknown(lab: RaftFixture, sql: string) {
   };
   assert.equal(results[0].error.code, "COMMIT_OUTCOME_UNKNOWN");
 }
-function applyTrigger(lab: RaftFixture, sql: string) {
-  using db = new Database(lab.journalPath);
-  db.exec("PRAGMA busy_timeout=5000;" + sql);
+function inject(lab: RaftFixture, sql: string) {
+  return lab.nodes.get(1)!.inject(sql);
+}
+async function holdWriter(lab: RaftFixture) {
+  await inject(lab, "BEGIN IMMEDIATE");
+  let held = true;
+  return async () => {
+    if (held) {
+      held = false;
+      await inject(lab, "ROLLBACK");
+    }
+  };
 }
 async function largeTransaction(lab: RaftFixture) {
   await lab.boot();
@@ -98,7 +107,7 @@ async function largeTransaction(lab: RaftFixture) {
   }
   console.log("35.25 MB recovered", { stamp, covered });
   // Reject the final piece after the other eight have reached quorum.
-  applyTrigger(
+  await inject(
     lab,
     "CREATE TRIGGER reject_final BEFORE INSERT ON log " +
       "WHEN new.name='/sql/shop' AND new.image=0 AND new.part>0 AND new.final=1 " +
@@ -114,7 +123,7 @@ async function largeTransaction(lab: RaftFixture) {
     ),
     Array.from({ length: 8 }, (_, i) => [i, 0]),
   );
-  applyTrigger(lab, "DROP TRIGGER reject_final");
+  await inject(lab, "DROP TRIGGER reject_final");
   await lab.kill(1);
   const leader = await lab.leader();
   assert.deepEqual(await contents(leader), after);
@@ -145,9 +154,8 @@ async function minority(lab: RaftFixture) {
     (file) => ({ file, size: statSync(file).size }),
   );
   assert(logs.length);
-  // Hold the SQLite writer until the private Turso log has advanced.
-  using db = new Database(lab.journalPath);
-  db.exec("PRAGMA busy_timeout=5000;BEGIN IMMEDIATE");
+  // Hold the journal writer until the private MVCC log has advanced.
+  const releaseWriter = await holdWriter(lab);
   const old = scalar(lab, latestIndex);
   const outcome = lab.sql(1, "INSERT INTO jobs VALUES(1,'private')").then(
     () => true,
@@ -162,11 +170,11 @@ async function minority(lab: RaftFixture) {
       3,
     );
     await lab.pause(2, 3);
-    db.exec("COMMIT");
+    await releaseWriter();
     await until(() => scalar(lab, latestIndex) > old, 3);
     await lab.kill(1);
   } finally {
-    if (db.inTransaction) db.exec("ROLLBACK");
+    await releaseWriter();
     lab.resume(2, 3);
   }
   assert.equal(await outcome, false);
@@ -190,8 +198,7 @@ async function stalledJournal(lab: RaftFixture) {
   await lab.sql(1, schema);
   assert((await lab.sql(1, "INSERT INTO jobs VALUES(1,NULL)")).stamp);
   await until(async () => (await lab.count(3, true)) === 1);
-  using disk = new Database(lab.journalPath);
-  disk.exec("PRAGMA busy_timeout=5000;BEGIN IMMEDIATE");
+  const releaseWriter = await holdWriter(lab);
   const pending = Promise.allSettled([
     unknown(lab, "INSERT INTO jobs VALUES(2,NULL)"),
   ]);
@@ -206,12 +213,12 @@ async function stalledJournal(lab: RaftFixture) {
     const before = (await lab.status(1)).routing!.election_redirects;
     const [result] = await Promise.all([
       lab.sql(1, "INSERT INTO jobs VALUES(4,NULL)"),
-      Bun.sleep(100).then(() => disk.exec("ROLLBACK")),
+      Bun.sleep(100).then(releaseWriter),
     ]);
     assert(result.stamp);
     assert.equal((await lab.status(1)).routing!.election_redirects, before + 1);
   } finally {
-    if (disk.inTransaction) disk.exec("ROLLBACK");
+    await releaseWriter();
     const [result] = await pending;
     if (result.status === "rejected") throw result.reason;
   }
@@ -224,7 +231,7 @@ async function failedLocalCommit(lab: RaftFixture) {
   await lab.sql(1, schema);
   assert((await lab.sql(1, "INSERT INTO jobs VALUES(1,NULL)")).stamp);
   await until(async () => (await lab.count(3, true)) === 1);
-  applyTrigger(
+  await inject(
     lab,
     "CREATE TABLE test_parent(id INTEGER PRIMARY KEY);" +
       "CREATE TABLE test_child(id INTEGER REFERENCES test_parent(id) DEFERRABLE INITIALLY DEFERRED);" +
@@ -235,7 +242,7 @@ async function failedLocalCommit(lab: RaftFixture) {
   await unknown(lab, "INSERT INTO jobs VALUES(2,NULL)");
   assert(!(await lab.status(1)).ready);
   assert.equal(scalar(lab, latestIndex), before);
-  applyTrigger(lab, "DROP TRIGGER reject_commit");
+  await inject(lab, "DROP TRIGGER reject_commit");
   await lab.kill(1);
   const live = await lab.leader();
   assert((await lab.sql(live, "INSERT INTO jobs VALUES(3,NULL)")).stamp);
@@ -697,7 +704,14 @@ for (const name of only)
 for (const [name, run] of Object.entries(cases)) {
   if (only.length && !only.includes(name)) continue;
   await using lab = await raftFixture(run === incremental ? 1 : 3, {
-    executable: release,
+    executable: [
+      stalledJournal,
+      minority,
+      failedLocalCommit,
+      largeTransaction,
+    ].includes(run)
+      ? resolve("target/release/examples/ha_faults")
+      : release,
     large: true,
     noArchive: run === failedLocalCommit || run === stalledJournal,
     guarded: run === rebuild || run === stalledJournal,

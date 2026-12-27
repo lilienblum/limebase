@@ -290,7 +290,7 @@ fn listen_address(listen: &str) -> Cow<'_, str> {
 }
 
 #[tokio::main]
-async fn main() -> Result<()> {
+pub(crate) async fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
         Some(Command::Backup { target }) => target.backup().await?,

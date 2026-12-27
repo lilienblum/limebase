@@ -1,5 +1,5 @@
 //! Offline database exchange for the CLI.
-use crate::{Backend, Connection, DatabaseTarget};
+use super::{Backend, Connection, DatabaseTarget};
 use anyhow::{Context, Result, bail};
 use limebase::Database;
 use std::fs;
@@ -60,9 +60,9 @@ pub(super) async fn dump(path: &Path, target: DatabaseTarget) -> Result<()> {
     Ok(())
 }
 
-pub(super) async fn import(path: &Path, target: crate::LocalTarget) -> Result<()> {
+pub(super) async fn import(path: &Path, target: super::LocalTarget) -> Result<()> {
     let path = transfer_path(path)?;
-    let key = crate::encryption_key()?;
+    let key = super::encryption_key()?;
     let root = target.root();
     Database::check_standalone_root(root)?;
     let directory = target
@@ -72,7 +72,7 @@ pub(super) async fn import(path: &Path, target: crate::LocalTarget) -> Result<()
         .replica_directory(root);
     const SOURCE_KEY: &str = "LIMEBASE_SOURCE_KEY";
     let source_key = match std::env::var(SOURCE_KEY) {
-        Ok(value) => Some(crate::decode_secret(SOURCE_KEY, &value)?),
+        Ok(value) => Some(super::decode_secret(SOURCE_KEY, &value)?),
         Err(std::env::VarError::NotPresent) => None,
         Err(std::env::VarError::NotUnicode(_)) => bail!("invalid LIMEBASE_SOURCE_KEY"),
     };

@@ -500,7 +500,7 @@ impl Worker {
                 continue;
             }
             // Sleep until the next tick or request. An idle voter should
-            // neither poll SQLite thousands of times a second nor impose
+            // neither poll the journal thousands of times a second nor impose
             // a polling delay on every quorum round-trip.
             let timeout = Duration::from_millis(50).saturating_sub(last.elapsed());
             match self.rx.recv_timeout(timeout) {
