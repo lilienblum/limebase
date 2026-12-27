@@ -23,13 +23,14 @@
 //! ```
 //!
 //! On native targets, use `Database::begin_concurrent` for overlapping writers.
-//! Enable `http` to serve SQL from a Hyper or Axum host, or `cluster` to use the
-//! cluster runtime with your own transport-facing API.
+//! Enable `http` to serve SQL from a Hyper or Axum host, or `ha` for Raft
+//! voters and non-voting read replicas.
 
 #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
 pub mod cluster;
-#[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
-pub use cluster::ClusterConfig;
+
+#[cfg(all(feature = "ha", not(target_arch = "wasm32")))]
+pub mod ha;
 #[cfg(all(feature = "http", not(target_arch = "wasm32")))]
 pub mod http;
 #[cfg(all(feature = "http", not(target_arch = "wasm32")))]
@@ -48,7 +49,9 @@ mod native_archive;
 #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
 mod native_snapshot;
 #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
-pub use native_archive::{ArchiveReplica, ArchiveRows, ArchiveSnapshot};
+pub use native_archive::ReceiptPruneReport;
+#[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
+pub use native_archive::{ArchiveReplica, ArchiveRows, ArchiveSnapshot, RetentionReport};
 mod checkpoint_blocks;
 mod checkpoint_index;
 mod cleanup;
@@ -131,6 +134,12 @@ pub enum Error {
     Io(#[from] std::io::Error),
     #[error("invalid recovery data: {0}")]
     Invalid(String),
+    #[error("receipt {0} is no longer available, its outcome cannot be inferred")]
+    ReceiptUnavailable(u64),
+    /// An in-flight transaction prevented the backup checkpoint. No new
+    /// confirmation was published. The caller can retry after a delay.
+    #[error("native checkpoint is busy")]
+    CheckpointBusy,
     #[error("another transaction committed revision {0}")]
     Conflict(u64),
     #[error("publication outcome unknown for {receipt:?}: {source}")]
@@ -167,6 +176,10 @@ struct PublicationProgress {
     #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
     native_archive_sequence: AtomicU64,
     #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
+    native_sql_sequence: AtomicU64,
+    #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
+    native_archive_checkpoint: AtomicU64,
+    #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
     native_archive_owner: tokio::sync::OnceCell<Uuid>,
 }
 
@@ -179,8 +192,6 @@ pub struct Database {
     #[cfg(all(feature = "http", not(target_arch = "wasm32")))]
     native_catalog_directory: Option<Arc<std::path::Path>>,
 
-    #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
-    fixed_disk_lock: Option<Arc<std::fs::File>>,
     prefix: Path,
     key: [u8; 32],
     direct_storage: Arc<tokio::sync::OnceCell<()>>,
@@ -240,6 +251,7 @@ impl Database {
         self
     }
 
+    #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
     #[track_caller]
     fn warn(&self, target: &'static str, message: std::fmt::Arguments<'_>) {
         if let Some(logger) = &self.logger {
@@ -293,8 +305,6 @@ impl Database {
             local_store: None,
             #[cfg(all(feature = "http", not(target_arch = "wasm32")))]
             native_catalog_directory: None,
-            #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
-            fixed_disk_lock: None,
             prefix,
             key,
             direct_storage: Default::default(),
@@ -323,6 +333,10 @@ impl Database {
                 attempted_revision: AtomicU64::new(0),
                 #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
                 native_archive_sequence: AtomicU64::new(0),
+                #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
+                native_sql_sequence: AtomicU64::new(0),
+                #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
+                native_archive_checkpoint: AtomicU64::new(0),
                 #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
                 native_archive_owner: Default::default(),
             }),

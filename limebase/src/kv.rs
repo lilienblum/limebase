@@ -114,11 +114,27 @@ impl Kv {
         Self { database, writer }
     }
 
-    /// Back up the store, including absolute expirations, to a native archive.
-    /// The archive must use the same encryption key as the store.
+    /// Publish a full checkpoint, including absolute expirations, if the store
+    /// changed. No log segments are uploaded. Use the same encryption key.
     #[cfg(feature = "cluster")]
     pub async fn backup(&self, archive: &Database) -> anyhow::Result<Option<crate::Receipt>> {
-        self.database.backup(archive).await
+        self.database.backup_full_if_changed(archive).await
+    }
+
+    /// Force a full KV checkpoint even when unchanged. See [Database::backup_full].
+    #[cfg(feature = "cluster")]
+    pub async fn backup_full(&self, archive: &Database) -> anyhow::Result<Option<crate::Receipt>> {
+        self.database.backup_full(archive).await
+    }
+
+    /// See [Database::prune_commit_receipts]. The older retained checkpoint sets the boundary.
+    #[cfg(feature = "cluster")]
+    pub async fn prune_commit_receipts(
+        &self,
+        archive: &Database,
+        apply: bool,
+    ) -> anyhow::Result<crate::ReceiptPruneReport> {
+        self.database.prune_commit_receipts(archive, apply).await
     }
 
     /// Fetch a live value. Missing and expired keys return `None`.
@@ -400,6 +416,61 @@ mod tests {
         assert_eq!(copy.get_at("temporary", 1_019).await?, Some(vec![0, 255]));
         assert_eq!(copy.get_at("temporary", 1_020).await?, None);
         assert_eq!(copy.get("permanent").await?, Some(vec![42]));
+
+        let next = kv.backup(&archive).await?;
+        assert!(next.unwrap().revision > receipt.unwrap().revision);
+        let remote =
+            crate::native_archive::NativeArchive::new(&archive, kv.database.native_source_id()?);
+        let tip = remote.tip().await?.unwrap();
+        assert!(tip.is_checkpoint());
+        assert_eq!(kv.backup(&archive).await?, next);
+        assert_eq!(remote.tip().await?, Some(tip.clone()));
+        let updated = root.path().join("updated");
+        drop(archive.restore(&updated).await?);
+        let updated = Kv::open(updated, key).await?;
+        assert_eq!(updated.get("permanent").await?, None);
+        kv.backup_full(&archive).await?;
+        assert_ne!(remote.tip().await?, Some(tip));
         Ok(())
     }
+}
+
+#[cfg(all(test, feature = "cluster"))]
+#[tokio::test]
+async fn kv_admission_retries_contention_without_evaluating_the_clock_twice() -> anyhow::Result<()>
+{
+    use std::{cell::Cell, time::Duration};
+    let dir = tempfile::tempdir()?;
+    let kv = Kv::open(dir.path(), crate::tests::test_key()).await?;
+    kv.set("job", vec![1], None).await?;
+    let initial = kv.database.latest_receipt().await?.unwrap();
+    let holder = kv.database.begin().await?;
+    let calls = Cell::new(0);
+    let mut waiting = Box::pin(kv.start_write(|| {
+        calls.set(calls.get() + 1);
+        Ok(500)
+    }));
+    assert!(futures_util::poll!(&mut waiting).is_pending());
+    assert_eq!(calls.get(), 0);
+    holder.rollback().await?;
+    let mut batch = tokio::time::timeout(Duration::from_secs(2), waiting).await??;
+    batch
+        .set("job", vec![2], Some(Duration::from_millis(10)))
+        .await?;
+    batch.commit().await?;
+    assert_eq!(calls.get(), 1);
+    assert_eq!(
+        kv.database.latest_receipt().await?.unwrap().revision,
+        initial.revision + 1
+    );
+    assert_eq!(kv.get_at("job", 509).await?, Some(vec![2]));
+    assert_eq!(kv.get_at("job", 510).await?, None);
+    // A persistent lock still reaches the caller as a definite rejection.
+    let held = kv.database.begin().await?;
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(2), kv.begin_write()).await?,
+        Err(crate::Error::Sql(turso::Error::Busy(_)))
+    ));
+    held.rollback().await?;
+    Ok(())
 }

@@ -17,7 +17,7 @@ pub(crate) struct WriterCache {
     pub(super) bucket: Arc<dyn ObjectStore>,
     pub(super) disk: Arc<dyn ObjectStore>,
     pub(super) seed: Arc<OnceLock<ReplicaBase>>,
-    // A fixed member restores whole objects on its journal disk while archive
+    // A reader restores whole objects on its journal disk while archive
     // SQL can already be faulting ranges into the separate disposable cache.
     pub(crate) restored: Option<Arc<RestoredImages>>,
 }

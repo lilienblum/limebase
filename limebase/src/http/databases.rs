@@ -1,10 +1,7 @@
 //! HTTP mounts for a node serving several named databases.
-use std::sync::Arc;
-
-use crate::{Database, cluster::Cluster};
+use crate::Database;
 use anyhow::{Result, ensure};
-use axum::{Router, extract::State, http::StatusCode, routing::get};
-use futures_util::{StreamExt, stream::FuturesUnordered};
+use axum::{Router, http::StatusCode, routing::get};
 pub(super) fn check_named_prefixes<'a>(
     databases: impl Iterator<Item = &'a Database>,
 ) -> Result<()> {
@@ -33,29 +30,11 @@ pub(super) fn check_named_prefixes<'a>(
     Ok(())
 }
 
-pub(super) fn with_readiness(router: Router, members: Vec<Cluster>, populated: bool) -> Router {
-    if members.is_empty() {
-        let status = if populated {
-            StatusCode::NO_CONTENT
-        } else {
-            StatusCode::SERVICE_UNAVAILABLE
-        };
-        router.route("/ready", get(move || async move { status }))
+pub(super) fn with_readiness(router: Router, populated: bool) -> Router {
+    let status = if populated {
+        StatusCode::NO_CONTENT
     } else {
-        router.route("/ready", get(pool_ready).with_state(Arc::new(members)))
-    }
-}
-
-async fn pool_ready(State(clusters): State<Arc<Vec<Cluster>>>) -> StatusCode {
-    // Keep healthy databases reachable when another database is unavailable.
-    let mut probes: FuturesUnordered<_> = clusters
-        .iter()
-        .map(|cluster| cluster.can_serve_sql())
-        .collect();
-    while let Some(ready) = probes.next().await {
-        if ready {
-            return StatusCode::NO_CONTENT;
-        }
-    }
-    StatusCode::SERVICE_UNAVAILABLE
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    router.route("/ready", get(move || async move { status }))
 }

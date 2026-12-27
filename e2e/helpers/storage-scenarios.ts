@@ -42,6 +42,7 @@ async function verifyEmbeddedStorage(fixture: Fixture) {
         virtual_hosted_style_request:
           env.LIMEBASE_STORAGE_VIRTUAL_HOSTED_STYLE_REQUEST === "true",
         prefix: scope.prefix + "embedded",
+        key: Array.from(crypto.getRandomValues(new Uint8Array(32))),
       }),
     ]),
     env: {

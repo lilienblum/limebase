@@ -52,12 +52,16 @@ export async function workspace(
       env?: NodeJS.ProcessEnv;
     } = {},
   ) {
+    const faults = executable.endsWith("/ha_faults");
     const child = Bun.spawn(
       [
         executable,
         "--listen",
         listen,
-        ...(prefix === null ? [] : ["--storage-prefix", prefix]),
+        ...(prefix === null ||
+        !flags.some((f) => f === "--bucket" || f === "--archive-dir")
+          ? []
+          : ["--storage-prefix", prefix]),
         ...flags,
       ],
       {
@@ -67,8 +71,8 @@ export async function workspace(
           LIMEBASE_AUTH_TOKEN: authToken,
           LIMEBASE_ENCRYPTION_KEY: encryptionKey,
         },
-        stdin: "ignore",
-        stdout: "ignore",
+        stdin: faults ? "pipe" : "ignore",
+        stdout: faults ? "pipe" : "ignore",
         stderr: "pipe",
       },
     );
@@ -120,6 +124,21 @@ export async function workspace(
     try {
       const origin = await ready.promise;
       return {
+        async inject(sql: string) {
+          if (!faults || !child.stdin || !child.stdout || sql.includes("\n"))
+            throw Error("Journal injection requires the ha_faults test driver");
+          child.stdin.write(sql + "\n");
+          await child.stdin.flush();
+          const reader = child.stdout.getReader();
+          try {
+            const reply = await reader.read();
+            if (new TextDecoder().decode(reply.value) !== "ok\n")
+              throw Error("Journal fault failed");
+          } finally {
+            reader.releaseLock();
+          }
+        },
+        pid: child.pid,
         origin,
         url: `${origin}/sql/${testDatabase}`,
         stop,

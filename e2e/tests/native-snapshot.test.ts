@@ -73,7 +73,7 @@ describe("database transfer", () => {
     ]);
   }, 60_000);
 
-  test("local snapshot import refuses a configured writer with missing data", async () => {
+  test("standalone tools refuse a voter disk even when its journal is missing", async () => {
     const { root, start } = await workspace("native-import-configured", null);
     const node = join(root, "node");
     const archive = join(root, "archive");
@@ -84,15 +84,20 @@ describe("database transfer", () => {
       execute(writer.url, "CREATE TABLE notes(body TEXT)"),
     );
     await writer.stop();
-    await Bun.$`${binary} dump ${snapshot} --dir ${node}`.env(env).quiet();
-    await rm(data, { recursive: true });
-
+    await expect(start(["--dir", node])).rejects.toThrow("Raft journal");
+    expect(
+      (await cli("dump", snapshot, "--dir", node).nothrow()).exitCode,
+    ).not.toBe(0);
+    const source = join(root, "source");
+    await cli("query", "CREATE TABLE note(n)", "--dir", source);
+    await cli("dump", snapshot, "--dir", source);
+    await rm(join(node, "raft.sqlite"));
     const result = await Bun.$`${binary} import ${snapshot} --dir ${node}`
       .env(env)
       .quiet()
       .nothrow();
     expect(result.exitCode).not.toBe(0);
-    expect(result.stderr.toString()).toContain("configured node");
+    expect(result.stderr.toString()).toContain("Raft journal");
     expect(await Bun.file(join(data, "main.db")).exists()).toBe(false);
   });
 

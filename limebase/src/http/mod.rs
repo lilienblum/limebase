@@ -1,13 +1,13 @@
 //! Open a [`Limebase`] service once and share it with the host's HTTP listener.
 //! Use [`Limebase::hyper_service`] to forward Hyper requests or
 //! [`Limebase::router`] to mount the service in an Axum application.
-mod cluster;
+
 mod cursor;
 mod databases;
-mod kv;
-mod peers;
+pub(crate) mod kv;
+
 mod service;
-pub use crate::cluster::ClusterConfig;
+
 pub use service::{DatabaseConfig, Limebase, LimebaseConfig};
 
 use std::{
@@ -38,6 +38,31 @@ use crate::sql::{Engine, Session};
 // A streaming autocommit read keeps its continuation live until the body ends.
 // Another request can consume that baton immediately, exactly once.
 type Sessions = Mutex<HashMap<String, (Option<Instant>, Session)>>;
+
+#[derive(Clone, Default)]
+pub(crate) struct SqlSessions {
+    sql: Arc<Sessions>,
+    replica: Arc<Sessions>,
+}
+
+#[cfg(feature = "ha")]
+impl SqlSessions {
+    pub(crate) fn refreshed(&self) -> Self {
+        // Continuous reader refreshes can replace each Server before its
+        // first periodic sweep. Do not keep abandoned snapshots alive.
+        self.replica
+            .lock()
+            .unwrap()
+            .retain(|_, (expiry, _)| live(*expiry));
+        self.clone()
+    }
+
+    pub(crate) fn idle(&self) -> bool {
+        [&self.sql, &self.replica]
+            .iter()
+            .all(|table| table.try_lock().is_ok_and(|sessions| sessions.is_empty()))
+    }
+}
 
 fn baton_expiry() -> Instant {
     Instant::now() + Duration::from_secs(30)
@@ -73,7 +98,7 @@ fn minimum_revision(headers: &HeaderMap) -> Result<Option<u64>, Failure> {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SqlEndpoint {
-    Primary,
+    Sql,
     Replica,
 }
 
@@ -83,18 +108,11 @@ impl<S: Send + Sync> FromRequestParts<S> for StandaloneMinimum {
     type Rejection = Failure;
 
     async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Failure> {
-        // Cluster routing already selected a source that satisfies this header.
         let Some(endpoint) = parts.extensions.get::<SqlEndpoint>() else {
             return Ok(Self(None));
         };
-        if parts.headers.contains_key(cluster::EXPECTED_ARCHIVE) {
-            return Err((
-                StatusCode::SERVICE_UNAVAILABLE,
-                "standalone SQL has no fixed archive identity".into(),
-            ));
-        }
         let minimum = minimum_revision(&parts.headers)?;
-        if minimum.is_some() && *endpoint == SqlEndpoint::Primary {
+        if minimum.is_some() && *endpoint == SqlEndpoint::Sql {
             return Err((
                 StatusCode::BAD_REQUEST,
                 "minimum revision requires a replica read".into(),
@@ -108,50 +126,31 @@ impl<S: Send + Sync> FromRequestParts<S> for StandaloneMinimum {
 pub(crate) struct MountedSql {
     sql: Router,
     replica: Router,
-    source: MountedDatabase,
-}
-
-#[derive(Clone)]
-enum MountedDatabase {
-    Standalone(App),
-    Cluster(crate::cluster::Cluster),
-}
-
-impl MountedDatabase {
-    fn cluster(&self) -> Option<&crate::cluster::Cluster> {
-        match self {
-            Self::Standalone(_) => None,
-            Self::Cluster(cluster) => Some(cluster),
-        }
-    }
+    source: App,
 }
 
 impl MountedSql {
     pub(crate) fn standalone(db: crate::Database) -> Self {
+        Self::with_sessions(db, SqlSessions::default())
+    }
+
+    pub(crate) fn with_sessions(db: crate::Database, sessions: SqlSessions) -> Self {
         let diagnostics_db = db.clone();
         let mut replica = db.clone();
         replica.read_only = true;
-        let primary = Server::new(db, String::new());
+        let app = Server::with_sessions(db, String::new(), sessions.sql);
+        let reader = Server::with_sessions(replica, "replica.".into(), sessions.replica);
         let replica = sql_routes()
             .layer(Extension(SqlEndpoint::Replica))
-            .layer(Extension(Server::new(replica, "replica.".into())));
+            .layer(Extension(reader));
         let sql = sql_routes()
-            .layer(Extension(SqlEndpoint::Primary))
-            .layer(Extension(primary.clone()))
+            .layer(Extension(SqlEndpoint::Sql))
+            .layer(Extension(app.clone()))
             .nest("/cluster/v1", direct_control_routes(diagnostics_db));
         Self {
             sql,
             replica,
-            source: MountedDatabase::Standalone(primary),
-        }
-    }
-
-    pub(crate) fn cluster(cluster: crate::cluster::Cluster) -> Self {
-        let (sql, replica) = cluster::cluster_routers(cluster.clone());
-        Self {
-            sql,
-            replica,
-            source: MountedDatabase::Cluster(cluster),
+            source: app,
         }
     }
 
@@ -173,7 +172,7 @@ impl MountedSql {
             .route("/v2", get(|| async { StatusCode::OK }))
             .route("/v3", get(|| async { StatusCode::OK }))
             .route("/health", get(|| async { StatusCode::OK }));
-        let mut sql = self
+        let sql = self
             .sql
             .clone()
             .merge(probes.clone())
@@ -183,10 +182,6 @@ impl MountedSql {
             .clone()
             .merge(probes)
             .route_layer(middleware::from_fn_with_state(token.clone(), authorize));
-        if let Some(cluster) = self.source.cluster() {
-            let standalone = cluster.single_node().then_some(token);
-            sql = sql.merge(peers::database_routes(cluster.clone(), standalone));
-        }
         Ok((sql, replica))
     }
 }
@@ -243,7 +238,7 @@ pub async fn authorize(
     }
 }
 
-fn authorized(headers: &HeaderMap, token: &str) -> bool {
+pub(crate) fn authorized(headers: &HeaderMap, token: &str) -> bool {
     let supplied = headers
         .get(header::AUTHORIZATION)
         .and_then(|h| h.to_str().ok())
@@ -252,7 +247,7 @@ fn authorized(headers: &HeaderMap, token: &str) -> bool {
     supplied.is_some_and(|(_, value)| bool::from(token.as_bytes().ct_eq(value.as_bytes())))
 }
 
-fn unauthorized() -> Response {
+pub(crate) fn unauthorized() -> Response {
     (
         StatusCode::UNAUTHORIZED,
         [(header::WWW_AUTHENTICATE, "Bearer")],
@@ -261,10 +256,15 @@ fn unauthorized() -> Response {
 }
 
 impl Server {
-    pub(crate) fn new(db: crate::Database, baton_prefix: String) -> App {
+    #[cfg(test)]
+    fn new(db: crate::Database, baton_prefix: String) -> App {
+        Self::with_sessions(db, baton_prefix, Default::default())
+    }
+
+    fn with_sessions(db: crate::Database, baton_prefix: String, sessions: Arc<Sessions>) -> App {
         let app = Arc::new(Self {
             engine: Engine::for_server(db),
-            sessions: Default::default(),
+            sessions,
             baton_prefix,
         });
         let weak = Arc::downgrade(&app);

@@ -4,7 +4,7 @@ use anyhow::{Result, bail, ensure};
 use libsql_hrana::proto as p;
 use serde_json::json;
 
-use crate::{DatabaseTarget, env_setting};
+use super::{DatabaseTarget, env_setting};
 
 pub(super) async fn query(
     sql: String,
@@ -13,23 +13,18 @@ pub(super) async fn query(
 ) -> Result<()> {
     let result = match url {
         Some(url) => {
-            let url = sql_url(url, target.database.as_ref())?;
+            let url = sql_url(url, target.local.database.as_ref())?;
             remote_query(url, sql).await?
         }
         None => {
             let connection = target.connect()?;
             match &connection.backend {
-                crate::Backend::Local(_) => {
-                    limebase::sql::query_once(
-                        connection
-                            .database(target.local_path(), Some(&target.name()))
-                            .await?,
-                        sql,
-                    )
-                    .await?
+                super::Backend::Local(_) => {
+                    limebase::sql::query_once(connection.database(target.local_path()).await?, sql)
+                        .await?
                 }
                 #[cfg(feature = "s3")]
-                crate::Backend::Bucket { .. } => {
+                super::Backend::Bucket { .. } => {
                     let temporary = tempfile::tempdir()?;
                     let replica = connection
                         .open(target.archive_path()?)

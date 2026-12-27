@@ -1,3 +1,13 @@
+// Bun can turn a proxied response stream into a chunked transfer. Buffer the
+// test response so ranged S3 reads retain the required Content-Length.
+export async function bucketResponse(request: Request, upstream: Response) {
+  if (!upstream.body || request.method === "HEAD") return upstream;
+  return new Response(await upstream.arrayBuffer(), {
+    status: upstream.status,
+    headers: upstream.headers,
+  });
+}
+
 // Gate the local test bucket and count verified archive publications.
 export function meteredBucket(endpoint: string) {
   const totals = { requests: 0, partPuts: 0, confirmationPuts: 0 };
@@ -29,17 +39,11 @@ export function meteredBucket(endpoint: string) {
         decompress: false,
       });
       if (upstream.ok && request.method === "PUT") {
-        if (/\/archive\/native-v1\/data\//.test(url.pathname))
-          totals.partPuts++;
-        if (/\/archive\/native-v1\/through\/\d{20}$/.test(url.pathname))
+        if (/\/archive\/v1\/data\//.test(url.pathname)) totals.partPuts++;
+        if (/\/archive\/v1\/through\/\d{20}$/.test(url.pathname))
           totals.confirmationPuts++;
       }
-      if (!upstream.body || request.method === "HEAD") return upstream;
-      // RustFS clients need Content-Length on ranged GETs through this Bun proxy.
-      return new Response(await upstream.arrayBuffer(), {
-        status: upstream.status,
-        headers: upstream.headers,
-      });
+      return bucketResponse(request, upstream);
     },
   });
   return {

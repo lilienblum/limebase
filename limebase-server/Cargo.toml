@@ -15,9 +15,7 @@ default = ["s3", "replication-tls"]
 replication-tls = [
   "reqwest/rustls",
   "limebase/replication-tls",
-  "dep:rustls",
   "dep:rustls-native-certs",
-  "dep:rustls-platform-verifier",
 ]
 s3 = ["limebase/s3", "object_store/aws", "replication-tls"]
 
@@ -28,14 +26,16 @@ axum = "0.8"
 turso_sdk_kit.workspace = true
 base64.workspace = true
 clap = { version = "4", features = ["derive", "env"] }
-limebase = { path = "../limebase", default-features = false, features = [
-  "http",
-] }
+limebase = { path = "../limebase", default-features = false, features = ["ha"] }
 reqwest = { version = "0.13", default-features = false, features = ["json"] }
 libsql-hrana = "0.10"
 object_store.workspace = true
 rustls-native-certs = { version = "0.8", optional = true }
+hmac.workspace = true
+sha2.workspace = true
+serde = { version = "1", features = ["derive"] }
 serde_json.workspace = true
+uuid = { workspace = true, features = ["v4"] }
 tokio = { workspace = true, features = [
   "macros",
   "rt-multi-thread",
@@ -44,9 +44,8 @@ tokio = { workspace = true, features = [
   "signal",
 ] }
 
-[target.'cfg(target_os = "macos")'.dependencies]
-rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"], optional = true }
-rustls-platform-verifier = { version = "0.7", optional = true }
-
 [dev-dependencies]
-serde = { version = "1", features = ["derive"] }
+turso.workspace = true
+turso_sqlite.workspace = true
+getrandom = "0.4"
+webpki-root-certs = "1"

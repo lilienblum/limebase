@@ -114,7 +114,7 @@ impl IO for ReplicaIo {
     }
 }
 
-pub(super) async fn open(
+pub(in crate::native_archive) async fn open(
     path: &Path,
     tip: &super::NativeTip,
     key: &[u8; 32],
@@ -134,7 +134,27 @@ pub(in crate::native_archive) async fn open_with_main(
     tip: &super::NativeTip,
     key: &[u8; 32],
 ) -> Result<turso::Database> {
-    let len = tip.manifest.end.offset;
+    let db = open_prefix(main, log, tip.manifest.end.offset, key).await?;
+    tip.verify_position(&db.connect()?)?;
+    Ok(db)
+}
+
+#[cfg(feature = "ha")]
+pub(crate) async fn open_voter(path: &Path, len: u64, key: &[u8; 32]) -> Result<turso::Database> {
+    let file = File::open(path.join(super::DATABASE_FILE))?;
+    let main = Arc::new(Prefix {
+        len: file.metadata()?.len(),
+        file,
+    });
+    open_prefix(main, File::open(path.join(super::LOG_FILE))?, len, key).await
+}
+
+async fn open_prefix(
+    main: Arc<dyn EngineFile>,
+    log: File,
+    len: u64,
+    key: &[u8; 32],
+) -> Result<turso::Database> {
     ensure!(
         log.metadata()?.len() >= len,
         "replica log is shorter than its verified cursor"
@@ -158,6 +178,5 @@ pub(in crate::native_archive) async fn open_with_main(
     )
     .await
     .context("opening replica generation")?;
-    tip.verify_position(&db.connect()?)?;
     Ok(db)
 }

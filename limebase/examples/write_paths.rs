@@ -230,9 +230,8 @@ async fn main() -> Result<()> {
         }
         _ => bail!("usage: write_paths MODE DIRECTORY [local|rustfs]"),
     };
-    let key = ring::rand::generate::<[u8; 32]>(&ring::rand::SystemRandom::new())
-        .map_err(|_| anyhow::anyhow!("generate benchmark encryption key"))?
-        .expose();
+    let mut key = [0; 32];
+    getrandom::fill(&mut key).map_err(|_| anyhow::anyhow!("generate benchmark encryption key"))?;
     if mode == "http" || storage.is_some() {
         let data = if storage.is_some() {
             dir.join("primary")
@@ -241,7 +240,7 @@ async fn main() -> Result<()> {
         };
         let db = Database::open(data, key).await?;
         let mut config = LimebaseConfig::new().with_client_token("shopping-test-only");
-        config.set_databases([DatabaseConfig::primary("shop", db.clone())])?;
+        config.set_databases([DatabaseConfig::new("shop", db.clone())])?;
         let service = Limebase::open(config).await?;
         let mut router = service.router();
         if let Some(storage) = storage {

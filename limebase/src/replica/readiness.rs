@@ -36,11 +36,6 @@ pub(crate) struct ReplicaReadiness {
 }
 
 impl ReplicaReadiness {
-    #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
-    pub(crate) fn native_storage_check(&self, healthy: bool) {
-        self.failures.lock().unwrap().metadata = !healthy;
-    }
-
     pub(crate) fn record_failure(&self) {
         let mut failures = self.failures.lock().unwrap();
         failures.generation += 1;
@@ -84,7 +79,6 @@ impl Database {
     pub async fn check_replica_storage(&self, position: Receipt) -> Result<()> {
         #[cfg(all(feature = "cluster", not(target_arch = "wasm32")))]
         if let Some(reader) = &self.native_reader {
-            reader.check_storage(self).await?;
             if reader.receipt_at(self, position.revision).await? != Some(position) {
                 return Err(Error::Invalid("native replica receipt differs".into()));
             }

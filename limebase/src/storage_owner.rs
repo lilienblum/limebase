@@ -1,6 +1,6 @@
 //! Direct databases and backup archives claim an immutable owner before their
 //! first mutation. A nil UUID identifies a direct database, a v4 UUID
-//! the backup archive of a fixed writer.
+//! the backup archive of a native writer.
 use bytes::Bytes;
 use hmac::{Hmac, KeyInit, Mac};
 use object_store::ObjectStoreExt;
@@ -27,8 +27,55 @@ pub(crate) const NAMED_KV: &str = "kv";
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) const CATALOG_DIRECTORIES: [&str; 2] = [NAMED_DATABASES, NAMED_KV];
 
+// The pre-release fixed-node marker used revision 1. The first stable
+// format authenticates the revision on the local disk and in the bucket.
+pub(crate) const FORMAT: u8 = 2;
+const HEADER: &[u8; 4] = &[b'L', b'B', 0, FORMAT];
 const ID_BYTES: usize = 16;
 const TAG_BYTES: usize = 32;
+const OWNER_LEN: usize = HEADER.len() + ID_BYTES + TAG_BYTES;
+
+// Check the container format before creating a node role or database lock.
+// The immutable claim under that lock still authenticates the entire marker.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn check_disk_format(directory: &std::path::Path) -> Result<()> {
+    use std::io::Read;
+    let owner = directory.join("storage-owner");
+    if !owner.try_exists()? {
+        for name in [
+            "main.db",
+            "main.db-log",
+            "main.db-wal",
+            "main.db-shm",
+            ".limebase-native-source",
+        ] {
+            if directory.join(name).try_exists()? {
+                // A racing initializer can have published the marker meanwhile.
+                if !owner.try_exists()? {
+                    return Err(Error::Invalid(
+                        "unversioned native database, use a new directory".into(),
+                    ));
+                }
+                break;
+            }
+        }
+        if !owner.try_exists()? {
+            return Ok(());
+        }
+    }
+    let mut file = std::fs::File::open(owner)?;
+    let mut header = [0u8; HEADER.len()];
+    if file.metadata()?.len() != OWNER_LEN as u64 {
+        return Err(Error::Invalid(
+            "unsupported storage format, use a new directory".into(),
+        ));
+    }
+    file.read_exact(&mut header)?;
+    if &header != HEADER {
+        return Err(Error::Invalid("unsupported storage format".into()));
+    }
+    Ok(())
+}
 
 impl Database {
     pub(crate) async fn offline_snapshot(&self) -> crate::Result<Cow<'_, Self>> {
@@ -73,8 +120,10 @@ impl Database {
         mac.update(b"limebase/storage-owner\0");
         mac.update(self.prefix.as_ref().as_bytes());
         mac.update(&[0]);
+        mac.update(HEADER);
         mac.update(owner.as_bytes());
-        let mut bytes = owner.as_bytes().to_vec();
+        let mut bytes = HEADER.to_vec();
+        bytes.extend_from_slice(owner.as_bytes());
         bytes.extend(mac.finalize().into_bytes());
         bytes.into()
     }
@@ -85,11 +134,15 @@ impl Database {
             Err(object_store::Error::NotFound { .. }) => return Ok(None),
             Err(error) => return Err(error.into()),
         };
-        if object.meta.size != (ID_BYTES + TAG_BYTES) as u64 {
-            return Err(Error::Invalid("invalid storage ownership marker".into()));
+        if object.meta.size != OWNER_LEN as u64 {
+            return Err(Error::Invalid(
+                "invalid storage ownership marker (unsupported storage format)".into(),
+            ));
         }
         let bytes = object.bytes().await?;
         let owner = bytes
+            .strip_prefix(HEADER.as_slice())
+            .ok_or_else(|| Error::Invalid("unsupported storage format".into()))?
             .get(..ID_BYTES)
             .and_then(|id| Uuid::from_slice(id).ok())
             .ok_or_else(|| Error::Invalid("invalid storage owner id".into()))?;
@@ -158,7 +211,7 @@ impl Database {
     }
 
     #[cfg(all(test, feature = "cluster", not(target_arch = "wasm32")))]
-    pub(crate) async fn claim_fixed_archive(&self) -> Result<Uuid> {
+    pub(crate) async fn claim_native_archive(&self) -> Result<Uuid> {
         let id = self.claim_owner(Uuid::new_v4()).await?;
         if id.get_version_num() != 4 {
             return Err(Error::Invalid("expected a native archive".into()));
@@ -188,10 +241,32 @@ mod tests {
     use std::sync::Arc;
 
     #[tokio::test]
+    async fn storage_format_is_required_and_authenticated() -> anyhow::Result<()> {
+        let store = Arc::new(InMemory::new());
+        let db = Database::new(store.clone(), "shop".into(), crate::tests::test_key());
+        let path = db.storage_owner_path();
+        let owner = Uuid::new_v4();
+        let signed = db.sign_owner(owner);
+        assert_eq!(&signed[..4], HEADER);
+        let mut future = signed.to_vec();
+        future[3] += 1;
+        let mut corrupt = signed.to_vec();
+        corrupt[4] ^= 1;
+        for bytes in [signed.slice(4..), future.into(), corrupt.into()] {
+            store.put(&path, bytes.clone().into()).await?;
+            assert!(db.claim_owner(owner).await.is_err());
+            assert_eq!(store.get(&path).await?.bytes().await?, bytes);
+        }
+        store.put(&path, signed.into()).await?;
+        assert_eq!(db.checked_owner().await?, Some(owner));
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn archive_rejects_direct_mutation_even_before_the_first_commit() -> anyhow::Result<()> {
         let store = Arc::new(InMemory::new());
         let open = || Database::new(store.clone(), "shop".into(), [37; 32]);
-        let id = open().claim_fixed_archive().await?;
+        let id = open().claim_native_archive().await?;
         assert!(
             open()
                 .execute("CREATE TABLE payments(id PRIMARY KEY)", ())
@@ -202,7 +277,7 @@ mod tests {
         assert!(open().cleanup_uploads(true).await.is_err());
         assert!(ReadReplica::open(open()).await.is_err());
         let mut config = LimebaseConfig::new().with_client_token("client");
-        config.set_databases([crate::http::DatabaseConfig::primary("reports", open())])?;
+        config.set_databases([crate::http::DatabaseConfig::new("reports", open())])?;
         assert!(Limebase::open(config).await.is_err());
         assert!(open().verify_archive_storage(Uuid::new_v4()).await.is_err());
         assert!(open().receipt_at(1).await.is_err());
@@ -224,14 +299,14 @@ mod tests {
             let direct = db();
             let backup = db();
             let (a, b) = if direct_winner_first {
-                tokio::join!(biased; direct.claim_direct_storage(), backup.claim_fixed_archive())
+                tokio::join!(biased; direct.claim_direct_storage(), backup.claim_native_archive())
             } else {
-                let (b, a) = tokio::join!(biased; backup.claim_fixed_archive(), direct.claim_direct_storage());
+                let (b, a) = tokio::join!(biased; backup.claim_native_archive(), direct.claim_direct_storage());
                 (a, b)
             };
             assert_ne!(a.is_ok(), b.is_ok());
             assert_eq!(db().claim_direct_storage().await.is_ok(), a.is_ok());
-            assert_eq!(db().claim_fixed_archive().await.ok(), b.ok());
+            assert_eq!(db().claim_native_archive().await.ok(), b.ok());
         }
         Ok(())
     }

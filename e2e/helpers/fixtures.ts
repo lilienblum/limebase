@@ -1,7 +1,6 @@
 import { beforeAll, onTestFinished } from "bun:test";
 import { repo, workspace as openWorkspace } from "./workspace";
 import { clusterWorkspace as openCluster } from "./cluster-scenarios";
-import { fixedFixture as openFixed } from "./fixed-fixture";
 
 export * from "./workspace";
 
@@ -17,7 +16,6 @@ function testFixture<Args extends unknown[], T extends AsyncDisposable>(
 
 export const workspace = testFixture(openWorkspace);
 export const clusterWorkspace = testFixture(openCluster);
-export const fixedFixture = testFixture(openFixed);
 
 let build: Promise<void> | undefined;
 async function buildFixture() {

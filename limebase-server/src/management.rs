@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use anyhow::{Result, bail};
-use limebase::cluster::{ArchiveCheckpoint, BackupResult, ClusterDiagnostics, DatabaseName};
+use limebase::cluster::{BackupResult, DatabaseName};
 use reqwest::{Method, Response, Url};
 
 #[derive(clap::Args)]
@@ -10,12 +10,12 @@ pub(crate) struct Target {
     #[arg(long, default_value = "http://127.0.0.1:8080/")]
     url: Url,
     #[command(flatten)]
-    store: crate::StoreSelector,
+    store: super::StoreSelector,
 }
 
 impl Target {
     fn endpoint(&self, action: &str) -> Result<Url> {
-        let url = crate::tools::endpoint(self.url.clone(), &[])?;
+        let url = super::tools::endpoint(self.url.clone(), &[])?;
         if let Some(name) = &self.store.kv {
             return name.control_url(&name.member_url(&url)?, action);
         }
@@ -26,15 +26,15 @@ impl Target {
                 return DatabaseName::kv(last)?.control_url(&url, action);
             }
         }
-        let base = crate::tools::sql_url(url, self.store.database.as_ref())?;
-        crate::tools::endpoint(base, &["cluster", "v1", action])
+        let base = super::tools::sql_url(url, self.store.database.as_ref())?;
+        super::tools::endpoint(base, &["cluster", "v1", action])
     }
 
     async fn request(&self, method: Method, action: &str, timeout: Duration) -> Result<Response> {
         let url = self.endpoint(action)?;
-        let response = crate::tools::http_client()?
+        let response = super::tools::http_client()?
             .request(method, url)
-            .bearer_auth(crate::env_setting("LIMEBASE_AUTH_TOKEN")?)
+            .bearer_auth(super::env_setting("LIMEBASE_AUTH_TOKEN")?)
             .timeout(timeout)
             .send()
             .await?;
@@ -64,60 +64,32 @@ impl Target {
             .await?;
         if json {
             println!("{}", serde_json::to_string_pretty(&report)?);
+        } else if report["storage_mode"] == "raft" {
+            let node = &report["raft"];
+            let address = node["address"].as_str().unwrap_or("unknown");
+            let role = match node["role"].as_str() {
+                Some("read-replica") => String::from("Read replica"),
+                Some("learner") => format!("Learner {address}"),
+                Some("voter") => format!("Voter {address}"),
+                _ => bail!("unknown Raft role"),
+            };
+            let state = node["state"].as_str().unwrap_or("unknown");
+            let leader = node["leader"].as_str().unwrap_or("unknown");
+            println!(
+                "{role} ({state})  Leader {leader}  Term {}  Committed index {}",
+                node["term"], node["committed"]
+            );
+            println!(
+                "Revision {}  Archived {}  Archive time (Unix µs) {}",
+                report["applied_revision"], report["archived_revision"], report["archived_micros"]
+            );
         } else if report["storage_mode"] == "direct" {
             println!("Writer  local (direct storage)");
             println!("Committed revision  {}", report["applied_revision"]);
             println!("Backup  no separate archive configured");
         } else {
-            print_cluster(serde_json::from_value(report)?);
+            bail!("unknown storage mode");
         }
         Ok(())
-    }
-}
-
-fn print_cluster(report: ClusterDiagnostics) {
-    println!("Current writer  {}", report.writer);
-    match report.archive {
-        ArchiveCheckpoint::Writer { revision } => {
-            println!("Backup  revision {revision} (last confirmed by writer)")
-        }
-        ArchiveCheckpoint::Archive { revision } => {
-            println!("Backup  revision {revision} (verified from archive)")
-        }
-        ArchiveCheckpoint::Unknown { reason } => println!("Backup  unknown ({reason})"),
-    }
-    for member in report.members {
-        let is_writer = member.node == report.writer;
-        let role = if is_writer { "Writer" } else { "Replica" };
-        match member.status {
-            Some(status) => {
-                let applied = status
-                    .applied_revision
-                    .map_or_else(|| "unknown".to_owned(), |r| r.to_string());
-                let readiness = if is_writer {
-                    if status.write_ready {
-                        "accepting writes"
-                    } else {
-                        "writes unavailable"
-                    }
-                } else if status.local_ready {
-                    "local reads ready"
-                } else {
-                    "local reads unavailable"
-                };
-                println!("{role}  {}  applied {applied}  {readiness}", member.node);
-                if let Some(revision) = status.archive_read_revision {
-                    println!("  Cached archive snapshot  {revision}");
-                }
-                if let Some(age) = status.oldest_unarchived_observed_ms.filter(|age| *age > 0) {
-                    println!("  Oldest observed unarchived work  {age} ms");
-                }
-            }
-            None => println!(
-                "{role}  {}  unknown ({})",
-                member.node,
-                member.error.as_deref().unwrap_or("no status")
-            ),
-        }
     }
 }

@@ -1,237 +1,174 @@
-![Limebase. Turso, backed by your object storage.](docs/brand/readme-header.webp)
+![Limebase beside a block of limestone with a lime-green mineral vein](docs/brand/readme-header.webp)
 
 # Limebase
 
-Limebase is a self-hosted SQL database built on top of [Turso](https://github.com/tursodatabase/turso). Each database has a single primary that commits writes to a persistent volume. Read replicas follow the primary, while Limebase continuously backs up committed history to your S3-compatible bucket.
+Limebase is a self-hosted SQL and key-value database built on [Turso MVCC](https://github.com/tursodatabase/turso). Run it as a server or embed it in Rust.
 
 ## Goals
 
-- **Automatic backups.** Limebase saves writes to disk and automatically streams committed changes to your bucket.
-- **Fast reads and writes.** Turso's row-level MVCC lets transactions update different rows at the same time. [Performance](#performance)
-- **Reads close to users.** Replicas keep serving their local copy even if the primary goes down.
-- **Many databases on one server.** Give each customer or project its own named database on demand.
-- **Easy to integrate.** Import a Turso database, connect with Turso or libSQL clients, or embed Limebase in Rust. [Rust embedding](#embed-limebase-in-rust)
+- Keep local reads fast with Turso MVCC, even during writes.
+- Reduce network latency by placing read replicas near your app.
+- Fail over automatically if one of three voters goes down.
+- Restore SQL databases to a point in time from S3-compatible storage.
+
+[Cluster setup](docs/ha.md) · [KV API](docs/kv.md) · [Storage and recovery](docs/storage-format.md) · [Q&A](#qa)
 
 ## Quickstart
 
-Install Limebase on both hosts.
+Build from this checkout. Generate the secrets once and keep them for restarts. Store the encryption key separately from your backups.
 
 ```sh
-curl --proto '=https' --tlsv1.2 -fsSL https://github.com/lilienblum/limebase/releases/latest/download/install.sh | sh
-```
-
-The installer uses `~/.local/bin` for the current user and `/usr/local/bin` when run as root. You can also download an archive or use the signed Packslip manifest from [GitHub Releases](https://github.com/lilienblum/limebase/releases).
-
-`--listen` chooses the local bind address. On a replica, `--primary-url` gives the reachable address of its primary, such as a private DNS name or WireGuard IP.
-
-```sh
-export LIMEBASE_STORAGE_BUCKET=your-bucket-name
-export LIMEBASE_STORAGE_REGION=us-east-1
+cargo build --locked --release -p limebase-server --bin limebase
+export PATH="$PWD/target/release:$PATH"
 export LIMEBASE_AUTH_TOKEN="$(openssl rand -base64 32)"
 export LIMEBASE_ENCRYPTION_KEY="$(openssl rand -base64 32)"
+export LIMEBASE_URL=http://127.0.0.1:8080
 
-# Optionally initialize a new bucket database from a Turso file
-limebase import ./existing.db --database main --bucket --dir /mnt/limebase
-
-# Export the confirmed revision to an unencrypted file. Keep it private.
-limebase dump ./snapshot.db --database main --bucket
-tursodb ./snapshot.db "SELECT name FROM sqlite_schema"
-
-# Replace the main database on a stopped standalone development node
-limebase import ./snapshot.db --database main --dir ./dev
-
-# Primary server
-limebase --listen :8080 --bucket --dir /mnt/limebase
-
-# Replica host. Reuse the primary's bucket settings, auth token and encryption key.
-limebase --listen :8080 --bucket --dir /mnt/limebase \
-  --primary-url http://db.internal:8080
+limebase --dir ./node &
 ```
 
-Connect your app to Limebase the same way you'd connect it to Turso Cloud.
+This starts a standalone server without backups. To [back up to S3](#s3-compatible-storage), replace the last command with the bucket setup below.
+
+Once the server is ready, run these commands in the same shell.
+
+```sh
+limebase query --url "$LIMEBASE_URL" "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)"
+limebase query --url "$LIMEBASE_URL" "INSERT INTO notes (body) VALUES ('hello')"
+limebase query --url "$LIMEBASE_URL" "SELECT * FROM notes"
+```
+
+For automatic failover, [run three voters](docs/ha.md#try-three-voters-on-one-machine) on separate hosts. Use [WireGuard](https://www.wireguard.com/) for a private, encrypted network between them.
+
+**Start v1 with fresh data directories and an empty archive location.** There is no in-place upgrade. [Moving data from an older release](docs/storage-format.md#starting-v1)
+
+## Connect an application
+
+Use `@tursodatabase/serverless` or `@libsql/client` with the server URL and bearer token. The CLI uses `main` as the default SQL database.
 
 ```ts
 import { connect } from "@tursodatabase/serverless";
 
-const url = `${process.env.LIMEBASE_URL}/sql/main`;
+const url = process.env.LIMEBASE_URL + "/sql/main";
 const authToken = process.env.LIMEBASE_AUTH_TOKEN;
-
 const db = connect({ url, authToken });
-const dbReplica = connect({ url: `${url}-replica`, authToken });
+console.log(await db.all("SELECT * FROM notes"));
+db.close();
 ```
 
-Set `LIMEBASE_URL` to a server URL without a trailing slash, such as `http://db.internal:8080`. Every database has a name. Use `/sql/<name>/` for primary access and `/sql/<name>-replica/` for read-only queries that can lag. Database names cannot end in `-replica`. Point `LIMEBASE_URL` at a replica host to read from its local copy; a replica forwards requests to `/sql/<name>/` to the configured primary.
+| Route                                       | Cluster behavior                                                   |
+| ------------------------------------------- | ------------------------------------------------------------------ |
+| `/sql/<name>`, `/kv/<name>`                 | Any node routes writes and consistent reads to the elected leader. |
+| `/sql/<name>-replica`, `/kv/<name>-replica` | Read-only access to a local copy that can lag behind the leader.   |
 
-Install `unstorage` and use its HTTP driver to write a session with a 60-second TTL. Use `/kv/sessions-replica/` for read-only access on a replica. [KV API](docs/kv.md)
+Use [Unstorage](https://unstorage.unjs.io/drivers/http) SDK for KV. This session expires after 60 seconds.
 
 ```ts
 import { createStorage } from "unstorage";
 import httpDriver from "unstorage/drivers/http";
 
-const base = `${process.env.LIMEBASE_URL}/kv/sessions`;
-const headers = { authorization: `Bearer ${process.env.LIMEBASE_AUTH_TOKEN}` };
+const sessions = createStorage({
+  driver: httpDriver({
+    base: process.env.LIMEBASE_URL + "/kv/sessions/",
+    headers: { Authorization: `Bearer ${process.env.LIMEBASE_AUTH_TOKEN}` },
+  }),
+});
 
-const kvSessions = createStorage({
-  driver: httpDriver({ base, headers }),
-});
-// Read-only; values may lag behind the primary.
-const kvSessionsReplica = createStorage({
-  driver: httpDriver({ base: `${base}-replica`, headers }),
-});
-await kvSessions.setItem("session:42", { user: "alice" }, { ttl: 60 });
-console.log(await kvSessions.getItem("session:42"));
+await sessions.setItem("42", { user: "alice" }, { ttl: 60 });
+console.log(await sessions.getItem("42")); // { user: "alice" }
 ```
 
-## What happens when a server goes down?
+## Backups and recovery
 
-A successful write to `/sql/<name>/` has reached the primary's persistent disk. Replication and backup run asynchronously. Each database has one operator-selected primary.
+The leader compresses and uploads backups asynchronously. Unchanged databases skip scheduled uploads.
 
-| Scenario                             | Writes                                                                                                 | Reads at `/sql/<name>-replica/`                                                                                                    |
-| ------------------------------------ | ------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------- |
-| Primary process stops, disk survives | Pause until the primary reopens the same disk. Its acknowledged writes survive.                        | A healthy replica serves its verified local position.                                                                              |
-| Replica stops                        | Continue after the primary flushes locally. A returning replica fetches missing history.               | Other healthy nodes, including the primary, serve reads.                                                                           |
-| Bucket goes offline                  | An activated primary keeps writing. A connected replica can still fetch new commits directly.          | An installed replica serves locally. A new replica can seed from the reachable primary.                                            |
-| Primary disk is lost                 | Fence the old primary, then explicitly restore a replacement. Writes resume at the recovered position. | A surviving replica can serve its installed position. While the bucket is also offline, its stopped disk can seed the replacement. |
+| Data | Recovery points                        | Default full backup for changed data |
+| ---- | -------------------------------------- | ------------------------------------ |
+| SQL  | Initial full image, then changed pages | Daily                                |
+| KV   | Full images only                       | Hourly                               |
 
-Writes newer than both the surviving replica and the last confirmed backup can be lost with the primary disk. A replica that receives a request at `/sql/<name>/` forwards it to the database's configured primary. [Recovery procedure](#recover-the-writer)
+SQL export runs roughly once a second and saves the final version of each changed page. KV recovery stops at the last confirmed full backup.
 
-## Performance
+### S3-compatible storage
 
-The benchmark used eight concurrent clients connected to the Limebase release server over loopback HTTP, with a live replica and a background filesystem backup. Read and write tests ran separately.
+Set `LIMEBASE_STORAGE_BUCKET` and `LIMEBASE_STORAGE_REGION` on every voter. For static credentials, set `LIMEBASE_STORAGE_ACCESS_KEY_ID` and `LIMEBASE_STORAGE_SECRET_ACCESS_KEY`. Temporary credentials also need `LIMEBASE_STORAGE_SESSION_TOKEN`. Set `LIMEBASE_STORAGE_ENDPOINT` for a custom provider.
 
-**Hot reads.** Each query fetched one customer's 16 latest orders. Read p95 includes receiving and checking all 16 rows.
-
-| Database       | Read client and method                              | Hot read rows/s | Read p95 |
-| -------------- | --------------------------------------------------- | --------------: | -------: |
-| Limebase       | `@libsql/client` · `execute()`                      |         392,363 |  0.44 ms |
-| Limebase       | `@tursodatabase/serverless` · `all()`               |         282,092 |  0.88 ms |
-| Limebase       | `@tursodatabase/serverless` · `batch()`, one SELECT |         450,118 |  0.39 ms |
-| Embedded Turso | Rust · prepared query                               |       1,274,609 |  0.12 ms |
-| libSQL         | `@libsql/client` · `execute()`                      |          74,733 |  2.39 ms |
-| PostgreSQL     | Bun SQL · native protocol                           |         858,728 |  0.21 ms |
-
-The SDK's HTTP path accounts for part of the read gap. Turso's `all()` streams rows through `/v3/cursor`. Its `batch()` returns the same 16 rows in one buffered `/v3/pipeline` response. Both use one HTTP request per customer. The cursor request also includes a check of the transaction state. Embedded Turso runs in-process with prepared statements.
-
-Limebase reuses up to eight idle read connections per primary for 60 seconds. Each reader can reuse compiled programs for repeated SELECTs of at most 4 KiB. Use bound parameters to reuse the same SQL text across requests. Each standalone read binds its own arguments and pins a fresh snapshot at the acknowledged commit boundary.
-
-**Writes.** Each transaction inserted 16 distinct indexed orders. Write p95 includes the wait for commit acknowledgment.
-
-| Database       | Write client     | Committed rows/s | Write p95 |
-| -------------- | ---------------- | ---------------: | --------: |
-| Limebase       | `@libsql/client` |           18,267 |  12.75 ms |
-| Embedded Turso | Rust             |           14,094 |  13.15 ms |
-| libSQL         | `@libsql/client` |            8,277 |  18.40 ms |
-| PostgreSQL     | Bun SQL          |            7,303 |  26.81 ms |
-
-Using the same libSQL client, Limebase served 5.3× as many hot read rows/s as libSQL. Limebase committed 30% more rows/s than embedded Turso on the write workload.
-
-<details>
-<summary>Benchmark setup and raw trials</summary>
-
-Each figure is the median of three trials on one Apple M1 Pro with 16 GiB of RAM. Each trial started with 16,384 orders across 1,024 customers. The read test warmed up with 2,048 queries, then timed 65,536 primary queries rotating through all customers. The client checked every returned row and its order. Embedded Turso reused one prepared query per connection.
-
-The write test warmed up with 512 transactions, then timed 4,096 transactions. Each transaction contained two eight-row inserts. Latency includes the wait for commit acknowledgment. Every write trial verified all 90,112 orders, including on each server's replica.
-
-The HTTP client versions were `@libsql/client` 0.18.0 and `@tursodatabase/serverless` 1.4.1. Both stock Turso SDK read methods ran against the same seeded Limebase primary, using eight connections and alternating which method ran first. The libSQL server was sqld 0.24.32. PostgreSQL 18.7 used its native protocol over loopback TCP. All three servers acknowledged writes after a local flush and replicated asynchronously. Embedded Turso used eight persistent Rust connections to the Turso 0.8.4 fork used by Limebase at the time of the benchmark, with native MVCC group commit enabled. Limebase groups ready transactions before flushing the engine log.
-
-Limebase and embedded Turso used database encryption and full device flushes. PostgreSQL used `synchronous_commit=on` and `wal_sync_method=fsync_writethrough`. libSQL used strong WAL durability with `synchronous=FULL` and the server's default `fullfsync=0`. The libSQL and PostgreSQL databases were unencrypted at the engine level.
-
-After the final Limebase write acknowledgment, the replica exposed the verified commit in 223–264 ms and the filesystem backup confirmed it in 2.75–2.82 s.
+Start a single voter with a fresh directory.
 
 ```sh
-bun e2e/bench/write-paths.ts --cluster  # also builds the release binaries used for reads
-bun e2e/bench/server-write-controls.ts /path/to/sqld /path/to/postgres/bin
-bun e2e/bench/reads.ts /path/to/sqld /path/to/postgres/bin
+limebase --dir ./voter --bucket &
 ```
 
-Rerun all three Limebase read benchmarks with `bun e2e/bench/reads.ts --limebase`. [Cursor profile](docs/benchmarks/cursor-reads.md) · [Hot-read trials](docs/benchmarks/hot-reads.csv) · [Turso SDK read trials](docs/benchmarks/limebase-turso-sdk-reads.csv) · [Limebase and Turso writes](docs/benchmarks/native-cluster-write-paths.csv) · [libSQL and PostgreSQL writes](docs/benchmarks/server-write-controls.csv)
+Limebase writes under `limebase/v1/` in the bucket. With `--storage-prefix prod`, backups for `main` go under `prod/limebase/v1/sql/main/`. Earlier unversioned objects stay untouched.
 
-</details>
+### Restore a SQL database
 
-## Recover the writer
-
-Fence the old primary first. If its disk survived, attach it to the replacement and restart with the same key and storage settings. If the disk is lost, restore to a fresh directory using the original bucket and encryption key.
+After running the SQL example on the voter, request a backup and check its confirmed position. Use the same bucket settings, storage prefix and encryption key for recovery.
 
 ```sh
-limebase recover --database main --dir /mnt/new-writer
+limebase backup --url "$LIMEBASE_URL" --database main
+limebase status --url "$LIMEBASE_URL" --database main --json
+limebase recover --database main --dir ./restored
+limebase query --dir ./restored "SELECT * FROM notes"
 ```
 
-For a filesystem archive, pass its original `--archive-dir` to `recover`. Use the original `--storage-prefix` and `--database` if they were set. Add `--from-replica-dir` if a stopped replica may have newer commits. When the bucket is unavailable, add `--offline` to explicitly recover only what the replica installed. Once the replacement is ready, repoint the primary DNS name or update each replica's `--primary-url`. [Storage format](docs/storage-format.md#commits-and-recovery)
+`recover` creates an independent standalone copy in a fresh directory. Use [`--at` for SQL](docs/ha.md#recover-a-sql-point) to select the last confirmed point at or before a time within retained history. Keep the copy separate from the original cluster and archive.
 
 ## Embed Limebase in Rust
 
-Open an encrypted Turso database with `Database::open(directory, key).await?`. Its Rust SQL methods and HTTP service share the primary's commit path. A configured cluster streams the same durable log to replicas and object storage. [Storage and backup](docs/storage-format.md#native-turso-commit-stream)
+Use `Database::open(directory, key).await?` for standalone SQL and [`Kv::open`](docs/kv.md#embed-kv-in-rust) for KV. To serve a cluster from a Tokio application, enable the `ha` feature.
 
-```sh
-cargo add limebase --features http
+```toml
+[dependencies]
+limebase = { path = "../limebase/limebase", features = ["ha"] }
 ```
 
-```rust
-use limebase::{DatabaseConfig, Limebase, LimebaseConfig};
+Use `ha::Config::initialize_voter(&topology)` once per member of a new unguarded three-voter cluster. Use `ha::Config::router()` to restart a voter or start a single voter and `ha::ReplicaConfig::router()` for readers. The embedded API can [reload addresses and leader preference](docs/ha.md#live-routing-in-embedded-rust) and [promote or demote eligible machines](docs/ha.md#changing-votes-in-embedded-rust) without restarting the application.
 
-let mut config = LimebaseConfig::new().with_client_token(client_token);
-config.set_databases([DatabaseConfig::primary("main", database)])?;
-let service = Limebase::open(config).await?;
-let app: axum::Router = axum::Router::new().nest("/db", service.router());
-```
+## Q&A
 
-### Prepared statement cache
+### Is a leader different from a voter?
 
-A primary reader remembers fingerprints of up to 128 recent candidates. The second successful prepare on that connection admits the program if it fits. A hit requires the exact SQL text and compatible connection settings. Each connection evicts its least recently used programs to stay within 64 entries and an estimated 512 KiB, including `BEGIN`, the snapshot query and `ROLLBACK`. Idle connections release their programs after 60 seconds.
+Voters elect one of their own to lead. A three-voter cluster has one leader and two other voters. [Check a node’s role and state](docs/ha.md#check-the-local-node-in-rust) in Rust or use `limebase status --json`.
 
-The server shares a 64 MiB budget across databases. Set `--statement-cache-bytes` or `LIMEBASE_STATEMENT_CACHE_BYTES` to change it. Zero disables retention. When the budget is full, a reader can replace its own entries or execute without caching. The estimate includes SQL text, program arrays and an allowance for nested allocations. Active queries, allocator overhead and other database memory can raise process memory above this setting.
+### Can I add or replace a server?
 
-Send `GET /v1/statement-cache` to the server with the service bearer token for process-wide `max_bytes`, `retained_bytes`, `hits`, `misses`, `evictions` and `compile_nanos` (cumulative time preparing successful misses). These counters include internal statements. The response contains no SQL, arguments or rows.
+Start a reader at any time with `--read-replica --join <voter-url>` and the cluster credentials. Other voters can also [discover the roster](docs/ha.md#discover-voters-from-a-seed) at startup. To move a voter, keep its disk and change its route. Rebuilding a lost disk requires its separate voter guard and a surviving quorum. See [adding or replacing a server](docs/ha.md#adding-or-replacing-a-server).
 
-Run `bun e2e/bench/statement-cache.ts target/release/limebase` to measure rotating and mixed queries against a release build. Supply a second binary path to compare builds on the same workloads.
+### What happens if the leader fails?
 
-### SQL limits and streaming
+With three voters, the other two can elect a leader and continue. Clients must reach a surviving node. Check the outcome of an interrupted write before retrying it. A lone survivor of a three-voter group cannot accept writes.
 
-**Upgrading from 0.3.x.** The SQL service and embedded `sql::Session` now default to a 30-second statement timeout and 64 MiB each for a value, a raw row and a buffered result. Configure `sql::QueryLimits` with `Database::with_query_limits`, `DatabaseConfig::with_query_limits` or a service-wide `LimebaseConfig::with_query_limits` override. These settings leave KV and low-level transactions unchanged.
+### Can I choose the leader?
 
-Before upgrading, check the largest values, rows and encoded responses your clients use. For example, to return a 100 MiB blob, allow room for the raw value, the row and the larger base64 response. The server accepts these overrides for both named and on-demand SQL databases. Flags take precedence over environment variables.
+Set `--preferred-leader` to the same voter URL on hosts that specify the roster. Nodes using `--join` inherit it. Once that voter is reachable and caught up, the group can transfer leadership back to it.
 
-| Server flag           | Environment variable         | Default    |
-| --------------------- | ---------------------------- | ---------- |
-| `--max-value-bytes`   | `LIMEBASE_MAX_VALUE_BYTES`   | 67108864   |
-| `--max-row-bytes`     | `LIMEBASE_MAX_ROW_BYTES`     | 67108864   |
-| `--max-result-bytes`  | `LIMEBASE_MAX_RESULT_BYTES`  | 67108864   |
-| `--statement-timeout` | `LIMEBASE_STATEMENT_TIMEOUT` | 30 seconds |
+### How do read replicas catch up?
 
-The timeout takes whole seconds. Zero disables the deadline. Live cursors and streaming sinks pause the deadline during row delivery. All fetches share the remaining time. Hosts should set a separate idle timeout for slow clients.
+[Read replicas](docs/ha.md#non-voting-read-replicas) follow committed changes from the leader. A reader that misses too much history installs a fresh copy. Readers never count toward quorum. Use the regular route when you need to see your last write.
 
-`Session::execute` collects rows. `Session::execute_to` awaits a `sql::ResultRows` consumer for each row. A streaming consumer can read a report larger than the buffer limit while keeping each row within the limit. [Run the example](limebase/examples/limited_sql.rs) with `cargo run --locked -p limebase --example limited_sql`. See [SQL execution limits](docs/storage-format.md#sql-execution-limits) for error codes, timing and memory accounting.
+### Does a write wait for the bucket?
 
-For explicit mounts, `DatabaseConfig::with_client_token` sets the only bearer token accepted on that database's primary and replica SQL routes. Mounts without an override use the service token. Supply a distinct token on every mount to isolate clients. On-demand catalogs share a service token.
+No. A successful write requires durable storage on a majority of voters. If the whole group is lost, writes newer than the last confirmed backup can be lost too. A bucket outage can block opening a new store and delay journal cleanup.
 
-## FAQ
+### How do I limit backup storage?
 
-**Does a write wait for the bucket?**
-No. The primary acknowledges a write after the local device flush, so normal SQL latency does not include object storage. A background worker uploads the committed log and publishes a signed confirmation. During a bucket outage the primary keeps writing and the worker retries. Writes newer than the last confirmed backup and any surviving replica can be lost if the primary disk also fails. Run `limebase backup` (or `Cluster::backup()` in Rust) to wait for a confirmation covering the current committed position; it times out after 120 seconds, and the archive keeps running.
+Set `--full-backup-interval` in seconds and add `--prune-backups` on every voter. The interval applies to both SQL and KV. Limebase keeps two verified full generations and their dependent changes. Without pruning, history keeps growing.
 
-**How do replicas receive new commits?**
-Each replica opens a stream to the primary. The primary sends new log entries as it commits, and the replica verifies, flushes and applies them locally. A replica that disconnects reconnects from its last installed position; when the primary is unreachable it can follow confirmed backups instead. Reads on `-replica` endpoints may lag, so use `/sql/<name>/` when you need read-your-writes.
+### How do I create another database?
 
-**How do I create a database? Can I run many?**
-The first SQL request to `/sql/<name>/` mounts that database on demand. Pass `--database <name>` to serve an explicit allowlist instead. Each database has its own primary state, replicas and archive prefix. The CLI shares one client token across databases. An embedded service can set a token per mount.
+Use a new name in the URL. Limebase opens databases on demand. Repeat `--database <name>` on each node to restrict access to a list. Every node stores all databases in the group.
 
-**How do I check whether backups are caught up?**
-`limebase status` prints the current writer, the last revision confirmed by the archive, each member's applied revision, and the oldest observed unarchived work. When the confirmed revision matches the writer's committed revision, the archive has caught up. Use `--json` for scripts or monitoring.
+### Where can I configure SQL limits?
 
-**Can I use my existing Turso or libSQL client?**
-Yes. Limebase serves Turso's HTTP API, so `@tursodatabase/serverless`, `@libsql/client`, and ORMs built on those drivers connect unchanged. Point the client at `/sql/<name>/`; no Turso account or cloud project is involved.
+See the [query limits](docs/storage-format.md#sql-execution-limits) and [statement cache](docs/storage-format.md#sql-statement-cache) settings.
 
-**Do I need S3?**
-No. Any S3-compatible bucket works, and `--archive-dir` gives a replicated deployment a filesystem archive instead. Without either, Limebase runs standalone and keeps data only on local disk, with no off-host backup. A replica needs the primary's URL, auth token and encryption key, and can keep following the primary during a bucket outage.
+### What does the encryption key protect?
 
-**Is my data encrypted?**
-Limebase encrypts the primary, replicas, commit logs and archive objects with `LIMEBASE_ENCRYPTION_KEY`. Keep the same key on every primary and replica and store a safe copy for recovery. **Files created by `limebase dump` are unencrypted.**
+It protects database pages, log payloads and backups. Database names appear in URLs, local paths, journal metadata and S3 object keys. Use opaque IDs for sensitive names. [Files exported with `limebase dump`](docs/storage-format.md#database-transfers) are unencrypted.
 
-**How do I import or export a database?**
-`limebase dump ./snapshot.db` writes a committed snapshot to a new, unencrypted Turso file. `limebase import ./snapshot.db --dir ./dev` replaces the selected standalone database, including its schema and rows. Stop the local server first. For an encrypted source, set `LIMEBASE_SOURCE_KEY` to the source's Base64 key. A database directory defaults to the destination key. [Database transfers](docs/storage-format.md#database-transfers)
+### Why is it called Limebase?
 
-**Why not Raft or another decentralized strategy?**
-Multi-writer consensus is slow: every commit waits for a quorum round trip instead of one local flush, and that cost sits directly on the write path. It also conflicts with the recovery model. Limebase keeps one ordered commit history per database; replicas and backups verify signed receipts against a single predecessor chain, and recovery refuses divergent histories. Conflict-free replication avoids consensus but does not preserve general SQL transaction semantics. One primary keeps commits local; replicas apply the same ordered log asynchronously.
+Limestone can seal its own cracks. Limebase can elect a new leader and rebuild a replica after an outage.
 
 ## License
 
