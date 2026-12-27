@@ -3,6 +3,7 @@ import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";
 import { delta } from "./results";
 
 const marker = "<!-- limebase-oltp -->";
+const checkName = "Bencher Report (Limebase)";
 
 const maxBuildBytes = 128 * 1024 * 1024;
 
@@ -107,13 +108,121 @@ export function bencherMetrics(
   );
 }
 
+type CommentEvent = {
+  issue: { number: number; pull_request?: object };
+  comment: { body: string; user: { login: string } };
+};
+
+type BuildRun = Run & { path: string; status: string; conclusion: string };
+type CheckRun = {
+  name: string;
+  app?: { slug: string };
+  status: string;
+  conclusion: string;
+  external_id?: string | null;
+};
+
+type CommentSelection =
+  | { run: BuildRun; target: { branch: string; base: string } }
+  | { reason: string };
+
+export function commentRun(
+  event: CommentEvent,
+  github = api,
+): CommentSelection {
+  const { issue, comment } = event;
+  if (!issue.pull_request || comment.body !== "/bench")
+    return { reason: "Not a benchmark request." };
+
+  // Check actual repository permissions; association alone can include readers.
+  const { permission } = JSON.parse(
+    github(
+      `collaborators/${encodeURIComponent(comment.user.login)}/permission`,
+    ).toString(),
+  );
+  if (!["admin", "maintain", "write"].includes(permission))
+    return { reason: "Only maintainers can request a benchmark." };
+
+  const pull: Pull & { state: string } = JSON.parse(
+    github(`pulls/${issue.number}`).toString(),
+  );
+  if (pull.state !== "open" || pull.base.ref !== "master" || !pull.head.repo)
+    return { reason: "Benchmarks require an open PR targeting master." };
+
+  const branch = `pr-${pull.number}`;
+  const sha = pull.head.sha;
+  const { check_runs }: { check_runs: CheckRun[] } = JSON.parse(
+    github(
+      `commits/${sha}/check-runs?check_name=${encodeURIComponent(checkName)}&filter=all&per_page=100`,
+    ).toString(),
+  );
+  if (
+    check_runs.some(
+      (check) =>
+        check.name === checkName &&
+        check.app?.slug === "github-actions" &&
+        check.status === "completed" &&
+        ["success", "neutral"].includes(check.conclusion) &&
+        (!check.external_id || check.external_id === branch),
+    )
+  )
+    return { reason: "This PR revision already has a benchmark report." };
+
+  const { workflow_runs }: { workflow_runs: BuildRun[] } = JSON.parse(
+    github(
+      `actions/workflows/benchmarks.yml/runs?event=pull_request&head_sha=${sha}&status=success&per_page=100`,
+    ).toString(),
+  );
+  const run = workflow_runs.find(
+    (run) =>
+      run.path === ".github/workflows/benchmarks.yml" &&
+      run.event === "pull_request" &&
+      run.status === "completed" &&
+      run.conclusion === "success" &&
+      run.head_sha === sha &&
+      run.head_branch === pull.head.ref &&
+      run.head_repository?.id === pull.head.repo!.id &&
+      (!run.pull_requests.length ||
+        run.pull_requests.some(({ number }) => number === pull.number)),
+  );
+  if (!run)
+    return {
+      reason:
+        "No successful OLTP build for the current PR head. Wait for the build, then request /bench again.",
+    };
+  const builtPull = run.pull_requests.find(
+    ({ number }) => number === pull.number,
+  );
+  return {
+    run,
+    target: {
+      branch,
+      base:
+        builtPull?.base.ref === "master" ? builtPull.base.sha : pull.base.sha,
+    },
+  };
+}
+
 async function prepare() {
-  const { workflow_run: run }: { workflow_run: Run } = await Bun.file(
-    Bun.env.GITHUB_EVENT_PATH!,
-  ).json();
-  const target = revision(run);
+  const event = await Bun.file(Bun.env.GITHUB_EVENT_PATH!).json();
+  let run: Run;
+  let target: ReturnType<typeof revision>;
+  if (Bun.env.GITHUB_EVENT_NAME === "issue_comment") {
+    const selection = commentRun(event);
+    if ("reason" in selection) {
+      console.log(selection.reason);
+      appendFileSync(Bun.env.GITHUB_STEP_SUMMARY!, selection.reason + "\n");
+      return;
+    }
+    ({ run, target } = selection);
+  } else {
+    run = event.workflow_run;
+    if (run.event !== "push" && run.event !== "workflow_dispatch")
+      throw new Error("Automatic benchmark publication is master-only");
+    target = revision(run);
+  }
   if (!target) {
-    console.log("No unique matching PR head. Skipping publication.");
+    console.log("No unique matching revision. Skipping publication.");
     return;
   }
 
@@ -124,6 +233,7 @@ async function prepare() {
   if (
     artifacts.length !== 1 ||
     artifacts[0].name !== name ||
+    artifacts[0].expired ||
     artifacts[0].size_in_bytes > maxBuildBytes
   )
     throw new Error("Unexpected benchmark artifact");
@@ -149,7 +259,7 @@ async function prepare() {
   }
   appendFileSync(
     Bun.env.GITHUB_OUTPUT!,
-    `branch=${target.branch}\nbase=${target.base}\n`,
+    `branch=${target.branch}\nbase=${target.base}\nsha=${run.head_sha}\n`,
   );
 }
 
@@ -295,7 +405,8 @@ export function publish(
     throw new Error("Unexpected benchmark branch");
   const output = render(report, sha);
   github("check-runs", ["--method", "POST"], {
-    name: "Bencher Report (Limebase)",
+    name: checkName,
+    external_id: branch,
     head_sha: sha,
     status: "completed",
     conclusion: output.warningCount ? "neutral" : "success",

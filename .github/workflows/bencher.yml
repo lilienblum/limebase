@@ -6,6 +6,8 @@ on:
   workflow_run:
     workflows: [Build OLTP benchmarks]
     types: [completed]
+  issue_comment:
+    types: [created]
 
 permissions:
   actions: read
@@ -17,12 +19,19 @@ jobs:
   publish:
     if: >-
       github.ref == 'refs/heads/master' &&
-      github.event.workflow_run.path == '.github/workflows/benchmarks.yml' &&
-      github.event.workflow_run.conclusion == 'success' &&
-      (github.event.workflow_run.event == 'pull_request' ||
-       (contains(fromJSON('["push","workflow_dispatch"]'), github.event.workflow_run.event) &&
+      ((github.event_name == 'workflow_run' &&
+        github.event.workflow_run.path == '.github/workflows/benchmarks.yml' &&
+        github.event.workflow_run.conclusion == 'success' &&
+        contains(fromJSON('["push","workflow_dispatch"]'), github.event.workflow_run.event) &&
         github.event.workflow_run.head_branch == 'master' &&
-        github.event.workflow_run.head_repository.id == github.event.repository.id))
+        github.event.workflow_run.head_repository.id == github.event.repository.id) ||
+       (github.event_name == 'issue_comment' &&
+        github.event.issue.pull_request &&
+        github.event.comment.body == '/bench' &&
+        contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association)))
+    concurrency:
+      group: ${{ github.event_name == 'issue_comment' && format('bencher-pr-{0}', github.event.issue.number) || format('bencher-master-{0}', github.run_id) }}
+      cancel-in-progress: false
     environment: bencher
     runs-on: ubuntu-26.04
     timeout-minutes: 30
@@ -59,14 +68,23 @@ jobs:
           docker build --network=none -f e2e/bench/Dockerfile -t limebase-oltp oltp
 
       - name: Run on the Intel runner
+        id: benchmark
         if: steps.results.outputs.branch
         env:
+          GH_TOKEN: ${{ github.token }}
           BENCHER_PROJECT: ${{ vars.BENCHER_PROJECT }}
           BENCHER_API_KEY: ${{ secrets.BENCHER_API_KEY }}
           BRANCH: ${{ steps.results.outputs.branch }}
           BASE_SHA: ${{ steps.results.outputs.base }}
-          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          HEAD_SHA: ${{ steps.results.outputs.sha }}
         run: |
+          if [[ "$BRANCH" == pr-* ]]; then
+            current_head="$(gh api "repos/$GITHUB_REPOSITORY/pulls/${BRANCH#pr-}" --jq '.head.sha')"
+            if [[ "$current_head" != "$HEAD_SHA" ]]; then
+              echo "PR head changed; skipping image upload." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+          fi
           : "${BENCHER_PROJECT:?Set the BENCHER_PROJECT variable in the bencher environment}"
           : "${BENCHER_API_KEY:?Set the BENCHER_API_KEY secret in the bencher environment}"
           image="$BENCHER_PROJECT:oltp-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
@@ -97,11 +115,12 @@ jobs:
           ./bencher run --branch "$BRANCH" --hash "$HEAD_SHA" --testbed oltp-intel-v1 \
             --image "$image" --spec intel-v1 --job-timeout 300 --artifact trials.csv \
             --adapter json --file bencher.json "${options[@]}" --format json --quiet > report.json
+          echo "completed=true" >> "$GITHUB_OUTPUT"
 
       - name: Publish advisory benchmark results
-        if: steps.results.outputs.branch
+        if: steps.benchmark.outputs.completed == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           BRANCH: ${{ steps.results.outputs.branch }}
-          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          HEAD_SHA: ${{ steps.results.outputs.sha }}
         run: mise exec bun -- bun e2e/bench/bencher.ts publish

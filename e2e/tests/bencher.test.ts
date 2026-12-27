@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "bun:test";
 import {
   bencherMetrics,
+  commentRun,
   publish,
   render,
   revision,
@@ -45,6 +46,140 @@ test("fork results require one exact PR head from GitHub", () => {
       branch: "master",
       base: "",
     });
+  }
+});
+
+const commentEvent = {
+  issue: { number: 42, pull_request: {} },
+  comment: { body: "/bench", user: { login: "maintainer" } },
+};
+const currentPull = {
+  number: 42,
+  state: "open",
+  head: { sha: "abc", ref: "feature", repo: { id: 5 } },
+  base: { sha: "def", ref: "master" },
+};
+const currentBuild = {
+  id: 123,
+  run_attempt: 1,
+  path: ".github/workflows/benchmarks.yml",
+  event: "pull_request",
+  status: "completed",
+  conclusion: "success",
+  head_sha: "abc",
+  head_branch: "feature",
+  head_repository: { id: 5 },
+  pull_requests: [] as (typeof currentPull)[],
+};
+const publishedCheck = {
+  name: "Bencher Report (Limebase)",
+  app: { slug: "github-actions" },
+  status: "completed",
+  conclusion: "neutral",
+  external_id: "pr-42",
+};
+
+function commentApi({
+  permission = "write",
+  pull = currentPull,
+  runs = [currentBuild],
+  checks = [] as (typeof publishedCheck)[],
+} = {}) {
+  const calls: string[] = [];
+  const api = (path: string) => {
+    calls.push(path);
+    const result =
+      path === "collaborators/maintainer/permission"
+        ? { permission }
+        : path === "pulls/42"
+          ? pull
+          : path.startsWith("commits/abc/check-runs?")
+            ? { check_runs: checks }
+            : path ===
+                "actions/workflows/benchmarks.yml/runs?event=pull_request&head_sha=abc&status=success&per_page=100"
+              ? { workflow_runs: runs }
+              : assert.fail(`Unexpected request: ${path}`);
+    return Buffer.from(JSON.stringify(result));
+  };
+  return { api, calls };
+}
+
+test("only an authorized exact PR comment selects a build", () => {
+  const { api, calls } = commentApi();
+  for (const body of ["/bench now", "/BENCH", "looks good"]) {
+    const value = commentRun(
+      { ...commentEvent, comment: { ...commentEvent.comment, body } },
+      api,
+    );
+    assert("reason" in value);
+  }
+  assert.equal(calls.length, 0);
+  assert(
+    "reason" in commentRun({ ...commentEvent, issue: { number: 42 } }, api),
+  );
+  assert.equal(calls.length, 0);
+  const reader = commentApi({ permission: "read" });
+  assert("reason" in commentRun(commentEvent, reader.api));
+  assert.deepEqual(reader.calls, ["collaborators/maintainer/permission"]);
+  assert.deepEqual(commentRun(commentEvent, api), {
+    run: currentBuild,
+    target: { branch: "pr-42", base: "def" },
+  });
+});
+
+test("comment uses only a successful matching current PR artifact", () => {
+  for (const changed of [
+    { event: "workflow_dispatch" },
+    { path: ".github/workflows/other.yml" },
+    { conclusion: "failure" },
+    { status: "in_progress" },
+    { head_sha: "old" },
+    { head_branch: "other" },
+    { head_repository: { id: 6 } },
+    { pull_requests: [{ ...currentPull, number: 7 }] },
+  ]) {
+    const { api } = commentApi({ runs: [{ ...currentBuild, ...changed }] });
+    assert("reason" in commentRun(commentEvent, api));
+  }
+  assert("reason" in commentRun(commentEvent, commentApi({ runs: [] }).api));
+  // GitHub's nested PR snapshot may predate the run's authoritative head SHA.
+  const linked = {
+    ...currentBuild,
+    pull_requests: [
+      {
+        ...currentPull,
+        head: { ...currentPull.head, sha: "older" },
+        base: { ...currentPull.base, sha: "built-base" },
+      },
+    ],
+  };
+  assert.deepEqual(
+    commentRun(commentEvent, commentApi({ runs: [linked] }).api),
+    {
+      run: linked,
+      target: { branch: "pr-42", base: "built-base" },
+    },
+  );
+  const closed = commentApi({ pull: { ...currentPull, state: "closed" } });
+  assert("reason" in commentRun(commentEvent, closed.api));
+});
+
+test("a completed report on the same PR head deduplicates comments", () => {
+  for (const conclusion of ["success", "neutral"]) {
+    const { api, calls } = commentApi({
+      checks: [{ ...publishedCheck, conclusion }],
+    });
+    assert("reason" in commentRun(commentEvent, api));
+    assert.equal(calls.length, 3);
+  }
+  for (const changed of [
+    { external_id: "pr-99" },
+    { conclusion: "failure" },
+    { status: "in_progress" },
+    { app: { slug: "other" } },
+  ]) {
+    const { api } = commentApi({ checks: [{ ...publishedCheck, ...changed }] });
+    assert("run" in commentRun(commentEvent, api));
   }
 });
 
@@ -221,6 +356,7 @@ test("only qualifying warnings appear in the neutral check and PR comment", () =
   assert(output.summary.includes("| 900 | -10.0% | 12.00 | +20.0% |"));
   assert.deepEqual(writes[0].data, {
     name: "Bencher Report (Limebase)",
+    external_id: "pr-42",
     head_sha: "abc",
     status: "completed",
     conclusion: "neutral",
