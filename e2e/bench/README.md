@@ -17,4 +17,4 @@ CI assumes the organization stays on Bencher Cloud Free. Review runner pricing b
 
 After setup, use **Actions → Build OLTP benchmarks → Run workflow** on `master` to seed the baseline. Look for the follow-up **Run OLTP benchmarks on Bencher** workflow and the report on the commit. PR comparisons need at least eight baseline samples for the configured thresholds.
 
-PRs build benchmark artifacts automatically, but only a maintainer comment containing exactly `/bench` runs the benchmark. Comment after **Build OLTP benchmarks** succeeds for the current PR revision; another comment is unnecessary once that revision has a report. If the artifact has expired, rerun its build before commenting again. Master benchmarks remain automatic.
+Benchmarks run automatically on `master`. For a PR targeting `master`, wait for **Build OLTP benchmarks** to succeed on the current revision. Anyone with write access can then comment exactly `/bench`. If publication fails, repeat the command. The publisher skips revisions that already have a report. Build artifacts expire after two days, so rerun the build first if needed.

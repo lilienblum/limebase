@@ -29,9 +29,7 @@ jobs:
         github.event.issue.pull_request &&
         github.event.comment.body == '/bench' &&
         contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association)))
-    concurrency:
-      group: ${{ github.event_name == 'issue_comment' && format('bencher-pr-{0}', github.event.issue.number) || format('bencher-master-{0}', github.run_id) }}
-      cancel-in-progress: false
+    concurrency: bencher-${{ github.event_name }}-${{ github.event.issue.number || github.run_id }}
     environment: bencher
     runs-on: ubuntu-26.04
     timeout-minutes: 30
@@ -79,9 +77,9 @@ jobs:
           HEAD_SHA: ${{ steps.results.outputs.sha }}
         run: |
           if [[ "$BRANCH" == pr-* ]]; then
-            current_head="$(gh api "repos/$GITHUB_REPOSITORY/pulls/${BRANCH#pr-}" --jq '.head.sha')"
+            current_head="$(gh api "repos/$GITHUB_REPOSITORY/pulls/${BRANCH#pr-}" --jq 'select(.state == "open" and .base.ref == "master") | .head.sha')"
             if [[ "$current_head" != "$HEAD_SHA" ]]; then
-              echo "PR head changed; skipping image upload." >> "$GITHUB_STEP_SUMMARY"
+              echo "PR changed or closed. Skipping image upload." >> "$GITHUB_STEP_SUMMARY"
               exit 0
             fi
           fi
