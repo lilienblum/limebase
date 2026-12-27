@@ -1,4 +1,4 @@
-![Limebase. Turso, backed by your object storage.](docs/brand/readme-header.webp)
+![Limebase logo and a block of limestone, each crossed by a lime-green mineral vein](docs/brand/readme-header.webp)
 
 # Limebase
 
@@ -140,6 +140,10 @@ See the [query limits](docs/storage-format.md#sql-execution-limits) and [stateme
 ### What does the encryption key protect?
 
 It protects database pages, log payloads and backups. Journal metadata such as database names and revisions remains visible on disk. [Files exported with `limebase dump`](docs/storage-format.md#database-transfers) are unencrypted.
+
+### Why is it called Limebase?
+
+The “lime” comes from limestone. Mineral-rich water can deposit calcite in a crack, sealing it and leaving a vein in the rock. The green seam in our logo is a nod to that kind of repair. In Limebase, a [read replica](#how-do-read-replicas-catch-up) can rebuild its local copy from the leader after a long outage.
 
 ## License
 
