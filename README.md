@@ -60,7 +60,7 @@ db.close();
 | `/sql/<name>`, `/kv/<name>`                 | Any node routes writes and consistent reads to the elected leader. |
 | `/sql/<name>-replica`, `/kv/<name>-replica` | Read-only access to a local copy that can lag behind the leader.   |
 
-Use [Unstorage](https://unstorage.unjs.io/drivers/http) for KV. This session expires after 60 seconds.
+Use [Unstorage](https://unstorage.unjs.io/drivers/http) SDK for KV. This session expires after 60 seconds.
 
 ```ts
 import { createStorage } from "unstorage";
