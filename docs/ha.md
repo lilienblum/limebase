@@ -448,8 +448,9 @@ private view of the committed Raft journal. Repeated overwrites contribute
 only the final contents of each changed page. The voter journal still keeps
 the native MVCC log for replication. Only recovery points go to the bucket.
 
-The exporter compresses changed pages against the preceding contents,
-encrypts them and signs a confirmation. Small changes fit in the confirmation.
+The exporter uses the previous page contents as a dictionary for Zstd
+level 3. It encrypts the changes and signs a confirmation. Small changes
+fit in the confirmation.
 Larger payloads use separate parts of up to 4 MiB. After uploading a batch
 that includes SQL interval changes, the exporter checks quorum again before
 marking that batch as archived.
@@ -468,6 +469,11 @@ points. `--full-backup-interval` overrides both defaults in seconds. After an
 election or restart, the leader scans committed records and starts a fresh
 timer for each store with pending changes. An idle, fully backed-up store
 skips the upload. Repeated leadership changes can postpone full backups.
+
+The exporter reads the private checkpoint in 64 KiB blocks, compresses each
+block with Zstd level 1 when that saves space, and encrypts it before upload.
+This leaves live reads, writes and Raft replication unchanged. Large full
+backups still use CPU and disk bandwidth and can delay other exports.
 
 ## Operating limits
 

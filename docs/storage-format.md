@@ -16,10 +16,26 @@ committed prefix, and persists a new generation before installing the journal.
 One-voter and three-voter SQL archives use signed, encrypted page changes
 between independent full backups. An interval preserves its final committed
 state. Intermediate commits within that interval have no separate restore point.
-Only independent images start new retention generations. SQL interval headers
-use `LBP3`, unsigned variable-length fields and a losslessly compressed Turso
-cursor. The signed predecessor tag commits to the preceding image. The
-encrypted `LBPOINT4` frames contain ordered variable-length page numbers.
+Only independent images start new retention generations.
+
+The signed `packed_v1` field on a voter full backup identifies the Zstd codec.
+Each part covers up to 4 MiB of the SQL or KV checkpoint. An authenticated
+offset table locates independently encrypted 64 KiB ranges. The exporter
+decrypts pages in memory and tries Zstd level 1. A range whose decrypted
+payload already has the expected length holds the original bytes. A shorter
+payload holds a compressed frame. Both use AES-256-GCM with a key derived
+for this backup. Object lengths reveal compressed sizes.
+
+The exporter preserves every decrypted page byte, including unused space.
+SQL intervals use those bytes as a compression dictionary. Recovery verifies
+the encrypted parts and a keyed digest of the reconstructed pages, then
+checks the final image after replay. A leader resuming from a local full
+checkpoint checks the same page digest before using it as a dictionary.
+
+SQL interval headers use `LBP3`, unsigned variable-length fields and a
+losslessly compressed Turso cursor. The signed predecessor tag commits
+to the preceding image. Encrypted `LBPOINT4` frames contain ordered
+variable-length page numbers.
 Before compression, a reversible filter packs uppercase hexadecimal receipt
 IDs on each page and its dictionary page. Recovery reverses the filter
 before encryption and verification. The database bytes and image hashes

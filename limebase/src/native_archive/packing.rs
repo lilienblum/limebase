@@ -1,10 +1,9 @@
 //! A checkpoint retains its exact page numbers, roots, freelist and file size.
 //! Each part holds an authenticated table of cumulative offsets followed by
-//! independently sealed LZ4 blocks. The table lets cold readers fetch one block.
+//! independently sealed blocks. The table lets cold readers fetch one block.
 //! Temporary files contain ciphertext only.
 use super::{
-    Manifest, NATIVE_RANGE, NativeArchive, PART_SIZE, Payload, TAG_SIZE, capture::CAPTURE_FILE,
-    part_size, signature_mac,
+    Manifest, NATIVE_RANGE, NativeArchive, PART_SIZE, Payload, TAG_SIZE, part_size, signature_mac,
 };
 use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
@@ -30,10 +29,25 @@ const MAX_FRAME: usize = OVERHEAD + block::get_maximum_output_size(NATIVE_RANGE)
 pub(super) const MAX_PART: usize = TAG_SIZE + SLOTS * (4 + MAX_FRAME);
 pub(crate) const MIN_IMAGE: u64 = 256 * 1024;
 
+pub(super) enum Source {
+    Embedded(Vec<u32>),
+    Voter,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Codec {
+    #[default]
+    Lz4,
+    Zstd,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Format {
     id: Uuid,
     page_size: u32,
+    #[serde(default)]
+    codec: Codec,
 }
 
 impl Format {
@@ -46,9 +60,10 @@ impl Format {
             .into()
     }
 
-    pub(super) fn validate(self) -> Result<()> {
+    pub(super) fn validate(self, voter: bool) -> Result<()> {
         ensure!(
             self.id.get_version_num() == 4
+                && (self.codec == Codec::Zstd) == voter
                 && (512..=65536).contains(&self.page_size)
                 && self.page_size.is_power_of_two(),
             "invalid packed checkpoint format"
@@ -134,7 +149,7 @@ pub(super) struct Uploaded {
 struct Encoder {
     input: File,
     size: u64,
-    layout: layout::Layout,
+    layout: Option<layout::Layout>,
     pages: EncryptionContext,
     frames: EncryptionContext,
     format: Format,
@@ -143,21 +158,38 @@ struct Encoder {
 }
 
 impl Encoder {
-    fn open(archive: &NativeArchive, mut input: File, roots: &[u32]) -> Result<Option<Self>> {
+    fn open(archive: &NativeArchive, mut input: File, source: Source) -> Result<Option<Self>> {
         let size = input.metadata()?.len();
-        if size < MIN_IMAGE {
+        if matches!(source, Source::Embedded(_)) && size < MIN_IMAGE {
             return Ok(None);
         }
         let mut header = [0; 100];
         input.read_exact(&mut header)?;
         let page_size = crate::page_header::page_size(&header)?;
+        ensure!(
+            size.is_multiple_of(page_size as u64),
+            "partial checkpoint page"
+        );
         let format = Format {
             id: Uuid::new_v4(),
             page_size: page_size as u32,
+            codec: match source {
+                Source::Embedded(_) => Codec::Lz4,
+                Source::Voter => Codec::Zstd,
+            },
         };
         let pages = format.pages(archive)?;
-        let Some(layout) = layout::Layout::inspect(&mut input, &pages, page_size, roots)? else {
-            return Ok(None);
+        let layout = match source {
+            // Every decrypted byte, even unused space, can be part of the
+            // dictionary used by the next SQL interval. Never scrub it here.
+            Source::Voter => None,
+            Source::Embedded(roots) => {
+                let Some(layout) = layout::Layout::inspect(&mut input, &pages, page_size, &roots)?
+                else {
+                    return Ok(None);
+                };
+                Some(layout)
+            }
         };
         input.rewind()?;
         Ok(Some(Self {
@@ -181,20 +213,35 @@ impl Encoder {
         let mut wire = Vec::with_capacity(header + expected);
         wire.resize(header, 0);
         let mut buf = vec![0; NATIVE_RANGE];
+        let mut zstd = match self.format.codec {
+            Codec::Zstd => Some(zstd::bulk::Compressor::new(1)?),
+            Codec::Lz4 => None,
+        };
         for slot in 0..count {
             let data = &mut buf[..(expected - slot * NATIVE_RANGE).min(NATIVE_RANGE)];
             self.input.read_exact(data)?;
             for chunk in data.chunks_exact_mut(page_size) {
                 let mut plain = self.pages.decrypt_page(chunk, page)?;
-                self.layout.clean(page, &mut plain)?;
+                if let Some(layout) = &self.layout {
+                    layout.clean(page, &mut plain)?;
+                }
                 chunk.copy_from_slice(&plain);
                 page += 1;
             }
             self.image.update(data);
             let range = index * SLOTS as u64 + slot as u64;
-            let (body, nonce) = self
-                .frames
-                .encrypt_chunk(&block::compress(data), &range.to_le_bytes())?;
+            let compressed = match &mut zstd {
+                Some(encoder) => encoder.compress(data)?,
+                None => block::compress(data),
+            };
+            // A full-length Zstd slot denotes an uncompressed, still sealed
+            // block. The authenticated directory fixes its exact length.
+            let payload = if zstd.is_some() && compressed.len() >= data.len() {
+                &data[..]
+            } else {
+                &compressed
+            };
+            let (body, nonce) = self.frames.encrypt_chunk(payload, &range.to_le_bytes())?;
             wire.extend_from_slice(&nonce);
             wire.extend_from_slice(&body);
             let end = u32::try_from(wire.len() - header)?;
@@ -221,18 +268,16 @@ pub(super) async fn upload(
     archive: &NativeArchive,
     sequence: u64,
     payload: &Payload,
-    roots: Vec<u32>,
+    source: Source,
 ) -> Result<Option<Uploaded>> {
     let Payload::Staged(stage) = payload else {
         return Ok(None);
     };
     let binding = archive.clone();
     let stage = stage.clone();
-    let Some(mut encoder) = tokio::task::spawn_blocking(move || {
-        let input = File::open(stage.directory.path().join(CAPTURE_FILE))?;
-        Encoder::open(&binding, input, &roots)
-    })
-    .await??
+    let Some(mut encoder) =
+        tokio::task::spawn_blocking(move || Encoder::open(&binding, stage.open()?, source))
+            .await??
     else {
         return Ok(None);
     };
@@ -291,7 +336,14 @@ impl Decoder {
         let compressed = self
             .frames
             .decrypt_chunk(body, nonce, &range.to_le_bytes())?;
-        let data = block::decompress(&compressed, expected)?;
+        let data = match self.format.codec {
+            Codec::Lz4 => block::decompress(&compressed, expected)?,
+            Codec::Zstd if compressed.len() == expected => compressed,
+            Codec::Zstd => {
+                ensure!(compressed.len() < expected, "oversized packed block");
+                zstd::bulk::decompress(&compressed, expected)?
+            }
+        };
         ensure!(data.len() == expected, "packed block size mismatch");
         self.image.update(&data);
         let size = self.format.page_size();

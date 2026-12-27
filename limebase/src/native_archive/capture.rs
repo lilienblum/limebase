@@ -38,14 +38,26 @@ pub(super) enum Payload {
 }
 
 pub(super) struct Staged {
-    pub(super) directory: TempDir,
+    directory: Arc<TempDir>,
+    filename: &'static str,
     digest: tokio::sync::OnceCell<(u64, [u8; 32])>,
+}
+
+impl Staged {
+    pub(super) fn open(&self) -> io::Result<File> {
+        File::open(self.directory.path().join(self.filename))
+    }
 }
 
 impl Payload {
     pub(super) fn staged(directory: TempDir) -> Self {
+        Self::from_directory(Arc::new(directory), CAPTURE_FILE)
+    }
+
+    pub(super) fn from_directory(directory: Arc<TempDir>, filename: &'static str) -> Self {
         Self::Staged(Arc::new(Staged {
             directory,
+            filename,
             digest: Default::default(),
         }))
     }
@@ -57,7 +69,7 @@ impl Payload {
                 let digest = stage
                     .digest
                     .get_or_try_init(|| async {
-                        let mut file = File::open(stage.directory.path().join(CAPTURE_FILE))?;
+                        let mut file = stage.open()?;
                         tokio::task::spawn_blocking(move || -> io::Result<_> {
                             let mut hash = IoWrapper(Sha256::new());
                             let size = io::copy(&mut file, &mut hash)?;
@@ -74,9 +86,7 @@ impl Payload {
     pub(super) fn into_reader(self) -> io::Result<Box<dyn tokio::io::AsyncRead + Unpin + Send>> {
         match self {
             Self::Bytes(bytes) => Ok(Box::new(io::Cursor::new(bytes))),
-            Self::Staged(stage) => Ok(Box::new(tokio::fs::File::from_std(File::open(
-                stage.directory.path().join(CAPTURE_FILE),
-            )?))),
+            Self::Staged(stage) => Ok(Box::new(tokio::fs::File::from_std(stage.open()?))),
         }
     }
 }

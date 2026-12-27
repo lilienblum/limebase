@@ -81,36 +81,16 @@ impl Image {
         Ok(b)
     }
 
-    pub(crate) fn raw_digest(&mut self) -> Result<[u8; 32]> {
-        use sha2::{Digest, Sha256};
+    /// The base is immutable. Pin it for verification or upload without
+    /// allocating a second database-sized scratch file.
+    pub(crate) fn full_directory(&self) -> Result<Arc<tempfile::TempDir>> {
         ensure!(
-            self.touched.is_empty(),
-            "projected point cannot be a full base"
-        );
-        self.base.rewind()?;
-        let mut h = Sha256::new();
-        let mut buf = vec![0; 128 * 1024];
-        loop {
-            let n = self.base.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            h.update(&buf[..n]);
-        }
-        Ok(h.finalize().into())
-    }
-
-    pub(super) fn full(&mut self, mut out: File) -> Result<()> {
-        ensure!(
-            self.touched.is_empty() && self.base_len == self.len,
+            self.touched.is_empty()
+                && self.base_len == self.len
+                && self.base.metadata()?.len() == self.len,
             "expected an independent Raft image"
         );
-        self.base.rewind()?;
-        ensure!(
-            io::copy(&mut self.base, &mut out)? == self.len,
-            "truncated full image"
-        );
-        Ok(())
+        Ok(self.shared.clone())
     }
 
     fn read(&mut self, mut pos: u64, out: &mut [u8]) -> io::Result<usize> {

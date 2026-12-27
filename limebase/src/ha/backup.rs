@@ -54,9 +54,10 @@ impl Node {
         .await
         {
             let expected = tip.clone();
+            let binding = archive.clone();
             let verified = tokio::task::spawn_blocking(move || {
                 Ok::<_, anyhow::Error>(
-                    encode::matches(&mut image, &key, &expected)?.then_some(image),
+                    encode::matches(&mut image, &binding, &expected)?.then_some(image),
                 )
             })
             .await??;
@@ -155,13 +156,13 @@ impl Node {
             )
             .await?;
             let (stage, image, delta) = tokio::task::spawn_blocking(move || {
-                let stage = tempfile::tempdir_in(scratch)?;
-                let output = std::fs::File::create_new(stage.path().join("payload"))?;
-                let delta = if let Some(mut prior) = old {
-                    Some(encode::patch(&mut prior, &mut image, &key, output)?)
+                let (stage, delta) = if let Some(mut prior) = old {
+                    let stage = tempfile::tempdir_in(scratch)?;
+                    let output = std::fs::File::create_new(stage.path().join("payload"))?;
+                    let delta = encode::patch(&mut prior, &mut image, &key, output)?;
+                    (Arc::new(stage), Some(delta))
                 } else {
-                    image.full(output)?;
-                    None
+                    (image.full_directory()?, None)
                 };
                 anyhow::Ok((stage, image, delta))
             })

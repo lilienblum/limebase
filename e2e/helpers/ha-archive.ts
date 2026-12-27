@@ -14,6 +14,7 @@ type Marker = {
   checkpoint: number;
   size: number;
   after?: unknown;
+  packed_v1?: { codec: string } | null;
   point: { index: number; micros: number; delta?: { len: number } };
 };
 

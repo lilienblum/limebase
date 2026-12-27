@@ -485,6 +485,53 @@ test("a warm exporter rejects a damaged owner or predecessor before publishing",
   }
 }, 90_000);
 
+test("a packed Raft checkpoint survives restart, interval replay and point-in-time recovery", async () => {
+  await using lab = await raftFixture(1);
+  await lab.boot(["--full-backup-interval", "1"]);
+  await lab.sql(
+    1,
+    "CREATE TABLE jobs AS SELECT 1 AS id, randomblob(150000) AS data, zeroblob(4194304) AS padding",
+  );
+  await lab.flush();
+  await until(() => {
+    const m = markers(lab).at(-1)!;
+    return m.checkpoint === m.sequence && m.size > 4194304;
+  }, 60);
+  const base = markers(lab).at(-1)!;
+  const first = base.point.micros;
+  assert.equal(base.packed_v1?.codec, "zstd");
+  const dir = join(archiveRoot(lab), "data");
+  const parts = readdirSync(dir)
+    .filter((file) => file.startsWith(key(base.sequence) + "-"))
+    .map((file) => join(dir, file));
+  assert.equal(parts.length, 2);
+  assert(
+    parts.reduce((sum, part) => sum + readFileSync(part).length, 0) <
+      base.size / 2,
+  );
+  const query = "SELECT id, hex(data), length(padding) FROM jobs";
+  const before = (await lab.sql(1, query)).rows;
+  await lab.kill(1);
+  await lab.boot();
+  await lab.sql(1, "UPDATE jobs SET id=2");
+  const last = await lab.point();
+  const delta = markers(lab).at(-1)!;
+  assert.equal(delta.checkpoint, base.sequence);
+  assert(delta.point.delta);
+  const after = (await lab.sql(1, query)).rows;
+  await lab.kill(1);
+  for (const [time, expected] of [
+    [first, before],
+    [last, after],
+  ] as const) {
+    await lab.restore(time);
+    assert.deepEqual((await lab.sql(lab.copy, query)).rows, expected);
+    await lab.kill(lab.copy);
+  }
+  writeFileSync(parts[0], flipped(readFileSync(parts[0])));
+  await lab.recover(last, false, /./);
+}, 120_000);
+
 test("restart schedules a full backup for an idle database with pending changes", async () => {
   await using lab = await raftFixture(1);
   await lab.boot();

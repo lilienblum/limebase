@@ -234,13 +234,13 @@ impl Manifest {
                 p.index > 0
                     && p.micros > 0
                     && self.after.is_none()
-                    && self.packed_v1.is_none()
+                    && (p.delta.is_none() || self.packed_v1.is_none())
                     && (p.sql || p.delta.is_none()),
                 "invalid voter archive point"
             );
         }
         if let Some(format) = self.packed_v1 {
-            format.validate()?;
+            format.validate(self.point.is_some())?;
             ensure!(
                 self.after.is_some() || self.size.is_multiple_of(format.page_size() as u64),
                 "invalid packed checkpoint"
@@ -595,10 +595,20 @@ impl NativeArchive {
         } else {
             1
         };
-        let packed = if capture.after.is_none() && !capture.roots.is_empty() {
-            packing::upload(self, sequence, &capture.payload, capture.roots).await?
-        } else {
-            None
+        let packed = match &point {
+            Some(p) if p.delta.is_none() => {
+                packing::upload(self, sequence, &capture.payload, packing::Source::Voter).await?
+            }
+            None if capture.after.is_none() && !capture.roots.is_empty() => {
+                packing::upload(
+                    self,
+                    sequence,
+                    &capture.payload,
+                    packing::Source::Embedded(capture.roots),
+                )
+                .await?
+            }
+            _ => None,
         };
         let (size, digest) = match &packed {
             Some(p) => (p.size, p.digest),
@@ -692,6 +702,25 @@ impl NativeArchive {
             self.receive_payload(&next.manifest, file).await?;
         }
         Ok(next)
+    }
+
+    // A restored packed checkpoint has fresh page nonces. Compare its
+    // authenticated page contents, just as when resuming a local projection.
+    fn verify_local_image(&self, tip: &NativeTip, image: &mut File) -> Result<()> {
+        let expected = tip.manifest.checkpoint_digest;
+        if tip.manifest.delta().is_some() {
+            return incremental::verify_file(image, &self.db.key, expected);
+        }
+        if let Some(format) = tip.manifest.packed_v1 {
+            return packing::Decoder::new(self, format)?.verify_file(image, &expected);
+        }
+        let mut digest = digest_io::IoWrapper(Sha256::new());
+        std::io::copy(image, &mut digest)?;
+        ensure!(
+            <[u8; 32]>::from(digest.0.finalize()) == expected,
+            "replica checkpoint digest differs from its signed manifest"
+        );
+        Ok(())
     }
 
     async fn receive_payload(&self, manifest: &Manifest, file: &mut tokio::fs::File) -> Result<()> {

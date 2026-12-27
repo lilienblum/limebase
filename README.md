@@ -64,7 +64,7 @@ curl -fsS "$LIMEBASE_URL/kv/sessions/42" -H "Authorization: Bearer $LIMEBASE_AUT
 
 ## Backups and recovery
 
-The leader uploads backups asynchronously. Idle databases skip scheduled uploads.
+The leader compresses and uploads backups asynchronously. Idle databases skip scheduled uploads.
 
 | Data | Recovery points                                                            | Default full backup for changed data |
 | ---- | -------------------------------------------------------------------------- | ------------------------------------ |

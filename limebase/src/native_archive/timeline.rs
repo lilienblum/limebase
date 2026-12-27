@@ -128,7 +128,7 @@ impl NativeArchive {
         &self,
         previous: Option<&NativeTip>,
         record: &Record,
-        stage: TempDir,
+        stage: std::sync::Arc<TempDir>,
         cursor: MvccLogCursor,
         delta: Option<Delta>,
         recent: &RecentPoints,
@@ -139,8 +139,13 @@ impl NativeArchive {
             m.owner == self.owner && (sql || (m.after.is_none() && delta.is_none())),
             "invalid archive point"
         );
+        let filename = if delta.is_some() {
+            capture::CAPTURE_FILE
+        } else {
+            DATABASE_FILE
+        };
         let capture = Capture {
-            payload: Payload::staged(stage),
+            payload: Payload::from_directory(stage, filename),
             roots: vec![],
             receipt: m.receipt,
             after: None,

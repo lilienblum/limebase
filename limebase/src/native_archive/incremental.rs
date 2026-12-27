@@ -269,11 +269,18 @@ pub(crate) mod encode {
 
     // After a restart the journal generally still holds the previous
     // committed prefix. Rebuild it locally only if its signed digest matches.
-    // Independent full backups bind ciphertext. Interval points bind pages.
-    pub(crate) fn matches(image: &mut Image, key: &[u8; 32], tip: &NativeTip) -> Result<bool> {
+    pub(crate) fn matches(
+        image: &mut Image,
+        archive: &NativeArchive,
+        tip: &NativeTip,
+    ) -> Result<bool> {
         if tip.is_checkpoint() {
-            return Ok(image.raw_digest()? == tip.image_digest());
+            let dir = image.full_directory()?;
+            let mut file = File::open(dir.path().join(DATABASE_FILE))?;
+            // If this projection cannot be verified, reload the archived base.
+            return Ok(archive.verify_local_image(tip, &mut file).is_ok());
         }
+        let key = &archive.db.key;
         let ctx = codec(key)?;
         let count = pages(image.len)?;
         let mut hashes = Vec::new();
