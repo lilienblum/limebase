@@ -258,7 +258,7 @@ mod tests {
         let entry = Entry {
             index: i,
             term: 1,
-            data: join(&m, &bytes)?.into(),
+            data: join(&m, &bytes)?,
             ..Default::default()
         };
         j.save(
@@ -301,7 +301,7 @@ mod tests {
             entries.push(Entry {
                 index: i,
                 term: 1,
-                data: join(&m, &[])?.into(),
+                data: join(&m, &[])?,
                 ..Default::default()
             });
         }

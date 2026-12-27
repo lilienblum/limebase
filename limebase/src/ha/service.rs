@@ -550,7 +550,7 @@ async fn step(State(node): State<Arc<Node>>, req: Request) -> Response {
     let Ok(message) = consensus::parse(&bytes, node.cfg.id, node.cfg.peers.len() as u64) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
-    match node.group.events.try_send(Event::Peer(message)) {
+    match node.group.events.try_send(Event::Peer(Box::new(message))) {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }

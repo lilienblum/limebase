@@ -5,7 +5,7 @@ use anyhow::{Result, ensure};
 use object_store::path::Path;
 use reqwest::Url;
 
-/// Root of the server's v1 S3 archives under a caller-supplied storage prefix.
+/// Root of the server's v1 archives in object storage under a caller-supplied prefix.
 /// Pass this root to the voter or on-demand catalog. For an individual store,
 /// pass it to [DatabaseName::storage_prefix] before opening the archive.
 /// Filesystem archives use their configured prefix directly.

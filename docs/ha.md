@@ -75,8 +75,8 @@ public traffic. Voters send protobuf over pooled HTTP/2 connections. A proxy
 must support HTTP/2 to the backend and large request bodies.
 
 Replace `--archive-dir ./shared-archive` with `--bucket --storage-prefix <parent>`
-on **every voter** and configure the same [object store](../README.md#s3-compatible-storage).
-S3 backups use `<parent>/limebase/v1/`. Omit `--storage-prefix` for
+on **every voter** and configure the same [object storage bucket](../README.md#object-storage).
+Limebase writes backups under `<parent>/limebase/v1/`. Omit `--storage-prefix` for
 `limebase/v1/` at the bucket root. An existing v0 bucket is fine if the v1
 subtree is unused. Filesystem archives keep their original layout.
 Three different host-local archive directories cannot serve as one archive.
@@ -84,7 +84,7 @@ All voters need access to the same namespace with consistent reads and listing.
 Only the elected leader runs the exporter. Omitting both archive options
 disables off-host backups. In that case omit the interval and pruning flags too.
 
-For one voter, set the client token, encryption key and [bucket settings](../README.md#s3-compatible-storage).
+For one voter, set the client token, encryption key and [bucket settings](../README.md#object-storage).
 No Raft token or peer URLs are needed.
 
 ```sh

@@ -8,7 +8,7 @@ pub(crate) struct Record {
 }
 
 use super::journal_db::{Connection, params};
-use protobuf::Message as _;
+use prost::Message as _;
 use raft::{
     GetEntriesContext, RaftState, Storage, StorageError,
     prelude::{Entry, EntryType, HardState, Snapshot},
@@ -209,7 +209,7 @@ impl Journal {
                 "Raft hard state regressed"
             );
             tx.prepare("UPDATE state SET hard=?")?
-                .execute(params![h.write_to_bytes()?])?;
+                .execute(params![h.encode_to_vec()])?;
             if h.commit > old.commit {
                 let floor: u64 = tx
                     .prepare("SELECT coalesce(max(trim_to),0) FROM log WHERE i>? AND i<=?")?
@@ -428,7 +428,7 @@ impl Journal {
         )?;
         let mut rows = statement.query(params![name, start, end])?;
         while let Some(row) = rows.next()? {
-            let entry = Entry::parse_from_bytes(row.blob(0)?)?;
+            let entry = Entry::decode(row.blob(0)?)?;
             let (m, data) = split(&entry.data)?;
             ensure!(
                 m.owner == last.owner
@@ -454,12 +454,12 @@ impl Journal {
 }
 
 pub(super) fn insert_entry(tx: &Connection, e: &Entry) -> Result<()> {
-    let raw = e.write_to_bytes()?;
+    let raw = e.encode_to_vec();
     if e.get_entry_type() == EntryType::EntryConfChangeV2 {
         ensure!(!e.context.is_empty(), "missing Raft configuration");
         tx.execute(
             "INSERT INTO log(i,term,entry,meta) VALUES(?,?,?,?)",
-            params![e.index, e.term, raw, e.context.as_ref()],
+            params![e.index, e.term, raw, e.context.as_slice()],
         )?;
     } else if e.data.is_empty() {
         tx.execute(
@@ -492,7 +492,7 @@ pub(super) fn hard_state(c: &Connection) -> Result<HardState> {
     let bytes: Vec<u8> = c
         .prepare("SELECT hard FROM state")?
         .query_row([], |r| r.get(0))?;
-    Ok(HardState::parse_from_bytes(&bytes)?)
+    Ok(HardState::decode(&bytes[..])?)
 }
 fn latest(c: &Connection, name: &str, end: u64) -> Result<Option<(u64, Meta)>> {
     fetch(
@@ -525,7 +525,7 @@ pub(super) fn visit_batch(
     let mut rows = q.query(params![m.batch.as_bytes(), m.part])?;
     let mut part = 0;
     while let Some(row) = rows.next()? {
-        let entry = Entry::parse_from_bytes(row.blob(0)?)?;
+        let entry = Entry::decode(row.blob(0)?)?;
         visit(checked_part(&entry, m, part)?)?;
         part += 1;
     }
@@ -585,7 +585,7 @@ impl Storage for Journal {
             if !v.is_empty() && bytes > limit {
                 break;
             }
-            let e = Entry::parse_from_bytes(raw).map_err(storage)?;
+            let e = Entry::decode(raw).map_err(storage)?;
             if e.index != low + v.len() as u64 {
                 return Err(StorageError::Unavailable.into());
             }
@@ -660,7 +660,7 @@ fn grouped_receipt_cache_stops_at_group_and_database_boundaries() -> Result<()> 
                     commit: 4,
                     ..Default::default()
                 }
-                .write_to_bytes()?
+                .encode_to_vec()
             ],
         )?;
     }

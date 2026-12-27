@@ -2,7 +2,7 @@
 //! Members outside the voting set remain Raft learners with their own durable logs.
 use super::*;
 use consensus::{Event, Group, Status};
-use protobuf::Message as _;
+use prost::Message as _;
 use raft::{
     Changer, RawNode,
     prelude::{
@@ -122,7 +122,7 @@ impl VotingState {
     }
 
     pub(super) fn decode(revision: u64, bytes: &[u8], n: u64) -> Result<Self> {
-        let actual = ConfState::parse_from_bytes(bytes)?;
+        let actual = ConfState::decode(bytes)?;
         let state = Self {
             revision,
             voters: Voters::new(&actual.voters, n)?,
@@ -328,20 +328,18 @@ impl Change {
         for &id in ids.iter().filter(|id| !current.voters().contains(id)) {
             cc.mut_changes().push(ConfChangeSingle {
                 node_id: id,
-                change_type: ConfChangeType::AddNode,
-                ..Default::default()
+                change_type: ConfChangeType::AddNode.into(),
             });
         }
         for &id in current.voters().iter().filter(|id| !ids.contains(id)) {
             cc.mut_changes().push(ConfChangeSingle {
                 node_id: id,
-                change_type: ConfChangeType::AddLearnerNode,
-                ..Default::default()
+                change_type: ConfChangeType::AddLearnerNode.into(),
             });
         }
         // raft-rs sets pending_conf_index *before* checking the byte limit.
         // Avoid leaving a phantom pending change if the leader is saturated.
-        if r.uncommitted_size() as u64 + u64::from(cc.compute_size()) > consensus::MAX_UNCOMMITTED {
+        if r.uncommitted_size() as u64 + cc.encoded_len() as u64 > consensus::MAX_UNCOMMITTED {
             return Ok(None);
         }
         propose(node, cc).map(Some)
@@ -359,7 +357,7 @@ fn propose(node: &mut RawNode<Journal>, cc: ConfChangeV2) -> Result<u64> {
     };
     // The outer context keeps LeaveJoint's data empty. raft-rs always
     // admits an empty entry, even under uncommitted write backpressure.
-    let context = normalized(conf.to_conf_state()).write_to_bytes()?;
+    let context = normalized(conf.to_conf_state()).encode_to_vec();
     let index = node.raft.raft_log.last_index() + 1;
     node.propose_conf_change(context, cc)?;
     ensure!(
@@ -370,7 +368,7 @@ fn propose(node: &mut RawNode<Journal>, cc: ConfChangeV2) -> Result<u64> {
 }
 
 pub(super) fn apply(node: &mut RawNode<Journal>, entry: &Entry, n: u64) -> Result<VotingState> {
-    let cc = ConfChangeV2::parse_from_bytes(&entry.data)?;
+    let cc = ConfChangeV2::decode(&entry.data[..])?;
     let state = VotingState::decode(entry.index, &entry.context, n)?;
     ensure!(
         normalized(node.apply_conf_change(&cc)?) == state.conf(n),

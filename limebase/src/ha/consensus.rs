@@ -1,7 +1,7 @@
 //! One Raft group multiplexes every SQL and KV database.
 use super::*;
 use futures_util::{StreamExt, stream::FuturesUnordered};
-use protobuf::Message as _;
+use prost::Message as _;
 use raft::{
     RawNode, StateRole, Storage,
     prelude::{Entry, EntryType, Message, MessageType},
@@ -14,7 +14,7 @@ pub(super) const MAX_PAYLOAD: usize = 4 * 1024 * 1024;
 
 pub(super) type Reply = oneshot::Sender<u64>;
 pub(super) enum Event {
-    Peer(Message),
+    Peer(Box<Message>),
     Change(membership::Change),
     Unreachable(u64),
     Retire(u64),
@@ -213,7 +213,7 @@ fn sender(
                 }
                 message = messages.recv(), if !sending_entries && pending.len() < 4 => {
                     let Some(message) = message else { break };
-                    let Ok(body) = message.write_to_bytes() else { break };
+                    let body = message.encode_to_vec();
                     sending_entries = !message.entries.is_empty();
                     let client = if append { &active.clients.append } else { &active.clients.control };
                     let request = client
@@ -339,7 +339,7 @@ impl Worker {
                         }
                         let (from, term, commit) = (m.from, m.term, m.commit);
                         let append = m.get_msg_type() == MessageType::MsgAppend;
-                        if self.raft.step(m).is_ok()
+                        if self.raft.step(*m).is_ok()
                             && append
                             && from == self.raft.raft.leader_id
                             && term == self.raft.raft.term
@@ -548,7 +548,7 @@ impl Worker {
 }
 
 pub(super) fn parse(body: &[u8], me: u64, n: u64) -> Result<Message> {
-    let m = Message::parse_from_bytes(body)?;
+    let m = Message::decode(body)?;
     ensure!(
         m.to == me && m.from != me && (1..=n).contains(&m.from),
         "invalid Raft endpoints"
