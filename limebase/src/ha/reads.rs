@@ -1,5 +1,6 @@
-//! One outstanding ReadIndex per group. Only requests that arrived before
-//! the round was sealed can rely on that round's quorum confirmation.
+//! Overlap up to two ReadIndex rounds. Readers arriving during a quorum
+//! round trip can start a second round while later arrivals batch up.
+//! Each confirmation applies only to requests sealed under its own key.
 use super::consensus::Reply;
 use uuid::Uuid;
 
@@ -8,7 +9,7 @@ pub(super) const MODE: raft::ReadOnlyOption = raft::ReadOnlyOption::Safe;
 #[derive(Default)]
 pub(super) struct Reads {
     waiting: Vec<Reply>,
-    active: Option<Round>,
+    active: Vec<Round>,
 }
 
 struct Round {
@@ -28,21 +29,19 @@ impl Reads {
 
     pub fn expire(&mut self) {
         self.waiting.retain(|tx| !tx.is_closed());
-        if let Some(round) = &mut self.active {
+        self.active.retain_mut(|round| {
             round.replies.retain(|tx| !tx.is_closed());
-            if round.replies.is_empty() {
-                self.active = None;
-            }
-        }
+            !round.replies.is_empty()
+        });
     }
 
     pub fn clear(&mut self) {
         self.waiting.clear();
-        self.active = None;
+        self.active.clear();
     }
 
     pub fn ready(&self) -> bool {
-        self.active.is_none() && !self.waiting.is_empty()
+        self.active.len() < 2 && !self.waiting.is_empty()
     }
 
     pub fn seal(&mut self, term: u64) -> Option<Vec<u8>> {
@@ -50,7 +49,7 @@ impl Reads {
             return None;
         }
         let key = Uuid::new_v4().as_bytes().to_vec();
-        self.active = Some(Round {
+        self.active.push(Round {
             key: key.clone(),
             term,
             replies: std::mem::take(&mut self.waiting),
@@ -59,8 +58,8 @@ impl Reads {
     }
 
     pub fn confirm(&mut self, key: &[u8], term: u64, index: u64) {
-        if self.active.as_ref().is_some_and(|r| r.key == key) {
-            let round = self.active.take().unwrap();
+        if let Some(i) = self.active.iter().position(|r| r.key == key) {
+            let round = self.active.swap_remove(i);
             if round.term == term {
                 for reply in round.replies {
                     let _ = reply.send(index);
@@ -137,16 +136,39 @@ mod tests {
         reads.enqueue(b);
         let key = reads.seal(7).unwrap();
         reads.enqueue(c);
-        assert!(reads.seal(7).is_none());
+        let next = reads.seal(7).unwrap();
         reads.confirm(&key, 7, 45);
         assert_eq!(first.try_recv(), Ok(45));
         assert_eq!(second.try_recv(), Ok(45));
         assert_eq!(late.try_recv(), Err(TryRecvError::Empty));
-        let next = reads.seal(7).unwrap();
         reads.confirm(&key, 7, 46);
         assert_eq!(late.try_recv(), Err(TryRecvError::Empty));
         reads.confirm(&next, 7, 48);
         assert_eq!(late.try_recv(), Ok(48));
+    }
+
+    #[test]
+    fn a_third_round_waits_for_either_confirmation() {
+        let mut reads = Reads::default();
+        let (a, mut first) = channel();
+        let (b, mut second) = channel();
+        let (c, mut last) = channel();
+        reads.enqueue(a);
+        let start = reads.seal(7).unwrap();
+        reads.enqueue(b);
+        let next = reads.seal(7).unwrap();
+        reads.enqueue(c);
+        assert!(reads.seal(7).is_none());
+        reads.confirm(&next, 7, 50);
+        assert_eq!(second.try_recv(), Ok(50));
+        assert_eq!(first.try_recv(), Err(TryRecvError::Empty));
+        assert_eq!(last.try_recv(), Err(TryRecvError::Empty));
+        let end = reads.seal(7).unwrap();
+        reads.confirm(&start, 7, 48);
+        assert_eq!(first.try_recv(), Ok(48));
+        assert_eq!(last.try_recv(), Err(TryRecvError::Empty));
+        reads.confirm(&end, 7, 51);
+        assert_eq!(last.try_recv(), Ok(51));
     }
 
     #[test]
@@ -157,18 +179,24 @@ mod tests {
         let old = reads.seal(1).unwrap();
         let (tx, mut b) = channel();
         reads.enqueue(tx);
+        let other = reads.seal(1).unwrap();
+        let (tx, mut waiting) = channel();
+        reads.enqueue(tx);
         reads.clear();
         assert_eq!(a.try_recv(), Err(TryRecvError::Closed));
         assert_eq!(b.try_recv(), Err(TryRecvError::Closed));
+        assert_eq!(waiting.try_recv(), Err(TryRecvError::Closed));
         let (tx, rx) = channel();
         reads.enqueue(tx);
         let canceled = reads.seal(2).unwrap();
-        drop(rx);
-        reads.expire();
         let (tx, mut current) = channel();
         reads.enqueue(tx);
         let key = reads.seal(2).unwrap();
+        drop(rx);
+        reads.expire();
+        assert_eq!(reads.active.len(), 1);
         reads.confirm(&old, 2, 10);
+        reads.confirm(&other, 2, 10);
         reads.confirm(&canceled, 2, 10);
         assert_eq!(current.try_recv(), Err(TryRecvError::Empty));
         reads.confirm(&key, 3, 11);
