@@ -4,7 +4,12 @@
 
 Limebase is a self-hosted SQL and key-value database built on [Turso MVCC](https://github.com/tursodatabase/turso). Run it as a server or embed it in Rust.
 
-Keep reads local, fail over automatically, and restore SQL to a point in time from S3.
+## Goals
+
+- Keep reads fast during writes with Turso MVCC.
+- Serve reads close to your app with local replicas.
+- Fail over automatically if one of three voters goes down.
+- Restore SQL databases to a point in time from S3-compatible storage.
 
 [Cluster setup](docs/ha.md) · [KV API](docs/kv.md) · [Storage and recovery](docs/storage-format.md) · [Q&A](#qa)
 
