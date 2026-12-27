@@ -2,8 +2,9 @@
 //! changed pages against the corresponding pages of the preceding point.
 //! All processing of plaintext is in memory. Scratch files stay encrypted.
 use super::*;
+use aes_gcm::{Aes256Gcm, KeyInit as _, aead::AeadInPlace};
+use hmac::{Hmac, KeyInit as _};
 use prost::encoding::{decode_varint, encode_varint};
-use ring::{aead, hmac as auth};
 use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use turso::core::{CipherMode, EncryptionContext, EncryptionKey};
 
@@ -170,28 +171,27 @@ fn codec(key: &[u8; 32]) -> Result<EncryptionContext> {
 }
 
 // Never reuse the native database page key for archive encryption.
-fn interval_key(key: &[u8; 32]) -> Result<aead::LessSafeKey> {
-    let derived = auth::sign(
-        &auth::Key::new(auth::HMAC_SHA256, key),
-        b"limebase/interval/v1/frames",
-    );
-    Ok(aead::LessSafeKey::new(
-        aead::UnboundKey::new(&aead::AES_256_GCM, derived.as_ref())
-            .map_err(|_| anyhow::anyhow!("invalid interval key"))?,
-    ))
+fn interval_key(key: &[u8; 32]) -> Aes256Gcm {
+    let derived: [u8; 32] = Hmac::<Sha256>::new_from_slice(key)
+        .expect("32-byte database key")
+        .chain_update(b"limebase/interval/v1/frames")
+        .finalize()
+        .into_bytes()
+        .into();
+    Aes256Gcm::new((&derived).into())
 }
 
 // Turso generates a fresh nonce when a page is installed. Commit to the
 // normalized image so restore can verify it after re-encryption. The small
 // group hashes are private, disposable and never used as recovery metadata.
 fn root(key: &[u8; 32], len: u64, hashes: &[[u8; 32]]) -> [u8; 32] {
-    let mut h = auth::Context::with_key(&auth::Key::new(auth::HMAC_SHA256, key));
+    let mut h = Hmac::<Sha256>::new_from_slice(key).expect("32-byte database key");
     h.update(b"limebase/interval/v1/image");
     h.update(&len.to_le_bytes());
     for digest in hashes {
         h.update(digest);
     }
-    h.sign().as_ref().try_into().unwrap()
+    h.finalize().into_bytes().into()
 }
 
 fn pages(len: u64) -> Result<usize> {
@@ -232,7 +232,6 @@ pub(super) fn verify_file(file: &mut File, key: &[u8; 32], expected: [u8; 32]) -
 pub(crate) mod encode {
     use super::*;
     use crate::ha::projection::Image;
-    use ring::rand::{SecureRandom, SystemRandom};
     use std::io::BufWriter;
 
     #[derive(Default)]
@@ -242,7 +241,7 @@ pub(crate) mod encode {
         data: Vec<u8>,
     }
     impl Frame {
-        fn flush(&mut self, out: &mut impl Write, key: &aead::LessSafeKey) -> Result<()> {
+        fn flush(&mut self, out: &mut impl Write, key: &Aes256Gcm) -> Result<()> {
             if self.ids.is_empty() {
                 return Ok(());
             }
@@ -253,15 +252,10 @@ pub(crate) mod encode {
             let mut compressor = zstd::bulk::Compressor::with_dictionary(3, &self.dict)?;
             wire.extend(compressor.compress(&self.data)?);
             let mut nonce = [0; 12];
-            SystemRandom::new()
-                .fill(&mut nonce)
+            getrandom::fill(&mut nonce)
                 .map_err(|_| anyhow::anyhow!("interval random source failed"))?;
-            key.seal_in_place_append_tag(
-                aead::Nonce::assume_unique_for_key(nonce),
-                aead::Aad::from(MAGIC),
-                &mut wire,
-            )
-            .map_err(|_| anyhow::anyhow!("interval encryption failed"))?;
+            key.encrypt_in_place((&nonce).into(), MAGIC, &mut wire)
+                .map_err(|_| anyhow::anyhow!("interval encryption failed"))?;
             ensure!(wire.len() <= FRAME_MAX, "oversized interval frame");
             out.write_all(&(wire.len() as u32).to_le_bytes())?;
             out.write_all(&nonce)?;
@@ -306,7 +300,7 @@ pub(crate) mod encode {
         let mut out = BufWriter::new(output);
         out.write_all(MAGIC)?;
         let ctx = codec(key)?;
-        let secret = interval_key(key)?;
+        let secret = interval_key(key);
         let prior = pages(old.len)?;
         let count = pages(new.len)?;
         let groups = count.div_ceil(GROUP);
@@ -369,7 +363,7 @@ fn apply_stream(
     let prior = pages(image.metadata()?.len())?;
     let count = pages(len)?;
     let ctx = codec(key)?;
-    let secret = interval_key(key)?;
+    let secret = interval_key(key);
     let mut word = [0; 8];
     input.read_exact(&mut word)?;
     let filtered = &word == MAGIC;
@@ -389,14 +383,11 @@ fn apply_stream(
         left = left
             .checked_sub(16 + n as u64)
             .context("truncated interval frame")?;
-        let mut buf = vec![0; n];
-        input.read_exact(&mut buf)?;
-        let frame = secret
-            .open_in_place(
-                aead::Nonce::assume_unique_for_key(header[4..].try_into()?),
-                aead::Aad::from(&word),
-                &mut buf,
-            )
+        let nonce: &[u8; 12] = header[4..].try_into()?;
+        let mut frame = vec![0; n];
+        input.read_exact(&mut frame)?;
+        secret
+            .decrypt_in_place(nonce.into(), &word, &mut frame)
             .map_err(|_| anyhow::anyhow!("interval authentication failed"))?;
         let k = frame[0] as usize;
         ensure!(
@@ -570,6 +561,25 @@ mod tests {
             .write(true)
             .open(dir.path().join(DATABASE_FILE))?)
     }
+    #[test]
+    fn restores_existing_interval_and_verifies_image() -> Result<()> {
+        // Pre-RustCrypto LBPOINT4 frame and image digest for fixture(2, None) -> fixture(2, Some(1)).
+        let patch = hex::decode(concat!(
+            "4c42504f494e54342a000000d4a5978724f9e83ca478c7991e2465b1fc71c874",
+            "40260d09e33c906ae503e658318ba1bb7153f15134d832ab0dddcd13a808b1ea7f3a",
+        ))?;
+        let mut digest = [0; 32];
+        hex::decode_to_slice(
+            "31b092252ee07c0d5f16688b8fa7ad495d963238968fd738534f3f3e7ed18a61",
+            &mut digest,
+        )?;
+        let source = fixture(2, None)?;
+        let mut image = mutable(&source)?;
+        let len = image.metadata()?.len();
+        apply_stream(&mut image, patch.as_slice(), patch.len() as u64, len, &KEY)?;
+        verify_file(&mut image, &KEY, digest)
+    }
+
     #[test]
     fn interval_roundtrip_covers_growth_reuse_and_shrink() -> Result<()> {
         let mut source = fixture(2, None)?;

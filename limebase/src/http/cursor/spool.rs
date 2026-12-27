@@ -3,11 +3,8 @@
 use std::{io, ops::Range};
 
 use axum::body::{Body, Bytes};
+use chacha20poly1305::{AeadInOut, ChaCha20Poly1305, Key, KeyInit, Nonce, Tag};
 use futures_util::{TryStreamExt, future, stream};
-use ring::{
-    aead::{self, Aad, LessSafeKey, Nonce, UnboundKey},
-    rand::{SystemRandom, generate},
-};
 use tokio::{
     fs::File,
     io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt},
@@ -17,7 +14,7 @@ use super::CHUNK_BYTES;
 
 pub(super) struct EncryptedSpool {
     file: File,
-    key: LessSafeKey,
+    key: ChaCha20Poly1305,
     length: u64,
 }
 
@@ -27,13 +24,12 @@ impl EncryptedSpool {
     }
 
     pub(super) fn new() -> io::Result<Self> {
-        let secret = generate::<[u8; 32]>(&SystemRandom::new())
+        let mut secret = Key::default();
+        getrandom::fill(&mut secret)
             .map_err(|_| io::Error::other("could not generate cursor spill key"))?;
-        let key = UnboundKey::new(&aead::CHACHA20_POLY1305, &secret.expose())
-            .expect("ChaCha20-Poly1305 uses a 32-byte key");
         Ok(Self {
             file: File::from_std(tempfile::tempfile()?),
-            key: LessSafeKey::new(key),
+            key: ChaCha20Poly1305::new(&secret),
             length: 0,
         })
     }
@@ -56,10 +52,10 @@ impl EncryptedSpool {
             .ok_or_else(|| io::Error::other("cursor spill exceeds maximum length"))?;
         let tag = self
             .key
-            .seal_in_place_separate_tag(nonce(self.length), Aad::empty(), plaintext)
+            .encrypt_inout_detached(&nonce(self.length), &[], (&mut *plaintext).into())
             .map_err(|_| io::Error::other("could not encrypt cursor spill"))?;
         self.file.write_all(plaintext).await?;
-        self.file.write_all(tag.as_ref()).await?;
+        self.file.write_all(&tag).await?;
         self.length = end;
         Ok(())
     }
@@ -78,15 +74,14 @@ impl EncryptedSpool {
                 if count == 0 {
                     return Ok(None);
                 }
-                let mut frame = vec![0; count + aead::CHACHA20_POLY1305.tag_len()];
+                let mut frame = vec![0; count + size_of::<Tag>()];
                 spool.file.read_exact(&mut frame).await?;
                 spool
                     .key
-                    .open_in_place(nonce(position), Aad::empty(), &mut frame)
+                    .decrypt_in_place(&nonce(position), &[], &mut frame)
                     .map_err(|_| {
                         io::Error::new(io::ErrorKind::InvalidData, "invalid cursor spill tag")
                     })?;
-                frame.truncate(count);
                 Ok::<_, io::Error>(Some((Bytes::from(frame), (spool, position + count as u64))))
             },
         )))
@@ -131,9 +126,9 @@ pub(super) fn exclude_failed_steps(body: Body, failed: Vec<Range<u64>>) -> Body 
 
 // A fresh key per file and a strictly increasing byte offset per frame.
 fn nonce(position: u64) -> Nonce {
-    let mut value = [0; aead::NONCE_LEN];
+    let mut value = Nonce::default();
     value[4..].copy_from_slice(&position.to_be_bytes());
-    Nonce::assume_unique_for_key(value)
+    value
 }
 
 #[cfg(test)]
@@ -154,10 +149,7 @@ mod tests {
             spool.file.rewind().await?;
             let mut on_disk = Vec::new();
             spool.file.read_to_end(&mut on_disk).await?;
-            assert_eq!(
-                on_disk.len(),
-                2 * (CHUNK_BYTES + aead::CHACHA20_POLY1305.tag_len())
-            );
+            assert_eq!(on_disk.len(), 2 * (CHUNK_BYTES + size_of::<Tag>()));
             assert!(!on_disk.windows(marker.len()).any(|window| window == marker));
             if damage == "none" {
                 first_ciphertext = on_disk;
@@ -168,7 +160,7 @@ mod tests {
             // second frame, so one authenticated frame can be read first.
             let mut disk = spool.file.try_clone().await?;
             let body = spool.into_body(tail).await?;
-            let second = (CHUNK_BYTES + aead::CHACHA20_POLY1305.tag_len()) as u64;
+            let second = (CHUNK_BYTES + size_of::<Tag>()) as u64;
             match damage {
                 "alter" => {
                     disk.seek(io::SeekFrom::Start(second)).await?;

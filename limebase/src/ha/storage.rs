@@ -156,7 +156,7 @@ impl Journal {
     // Readers never run RawNode. A replacement must not overwrite a voter.
     pub(super) fn replace_reader(
         &self,
-        key: ring::hmac::Key,
+        key: hmac::Hmac<sha2::Sha256>,
         stream: impl std::io::Read,
     ) -> Result<HardState> {
         ensure!(self.voters == 0, "refusing to replace a voter");

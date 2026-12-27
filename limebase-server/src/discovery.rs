@@ -2,8 +2,9 @@
 use super::{Serve, decode_secret, encryption_key, env_setting};
 use anyhow::{Context, Result, ensure};
 use axum::{Router, body::Bytes, http::StatusCode, routing::post};
+use hmac::{Hmac, KeyInit, Mac};
 use reqwest::Url;
-use ring::hmac;
+use sha2::Sha256;
 use std::{
     fs,
     io::{Read, Write},
@@ -25,24 +26,26 @@ struct Roster {
 
 // Only voters possess the Raft secret. A reader must never be able to
 // redirect a voter's privileged traffic by signing an alternative roster.
-fn credential(cluster: Uuid, reader: bool, secret: &[u8; 32]) -> hmac::Key {
-    let key = hmac::Key::new(hmac::HMAC_SHA256, secret);
-    let mut ctx = hmac::Context::with_key(&key);
+fn credential(cluster: Uuid, reader: bool, secret: &[u8; 32]) -> Hmac<Sha256> {
+    let mut ctx = Hmac::<Sha256>::new_from_slice(secret).expect("32-byte cluster secret");
     ctx.update(b"limebase/discovery/v1");
     ctx.update(cluster.as_bytes());
     ctx.update(&[u8::from(reader)]);
-    hmac::Key::new(hmac::HMAC_SHA256, ctx.sign().as_ref())
+    Hmac::new_from_slice(&ctx.finalize().into_bytes()).expect("32-byte discovery key")
 }
 
-fn sign(key: &hmac::Key, mut bytes: Vec<u8>) -> Vec<u8> {
-    let tag = hmac::sign(key, &bytes);
-    bytes.extend_from_slice(tag.as_ref());
+fn sign(key: &Hmac<Sha256>, mut bytes: Vec<u8>) -> Vec<u8> {
+    let tag = key.clone().chain_update(&bytes).finalize().into_bytes();
+    bytes.extend_from_slice(&tag);
     bytes
 }
 
-fn verify<'a>(key: &hmac::Key, frame: &'a [u8]) -> Result<&'a [u8]> {
+fn verify<'a>(key: &Hmac<Sha256>, frame: &'a [u8]) -> Result<&'a [u8]> {
     let (msg, tag) = frame.split_at(frame.len().saturating_sub(TAG));
-    hmac::verify(key, msg, tag).map_err(|_| anyhow::anyhow!("invalid discovery signature"))?;
+    key.clone()
+        .chain_update(msg)
+        .verify_slice(tag)
+        .map_err(|_| anyhow::anyhow!("invalid discovery signature"))?;
     Ok(msg)
 }
 
@@ -97,7 +100,7 @@ impl Cache {
     }
 }
 
-async fn fetch(client: &reqwest::Client, seed: &Url, key: &hmac::Key) -> Result<Vec<u8>> {
+async fn fetch(client: &reqwest::Client, seed: &Url, key: &Hmac<Sha256>) -> Result<Vec<u8>> {
     let nonce = Uuid::new_v4();
     let mut response = client
         .post(seed.join(PATH)?)

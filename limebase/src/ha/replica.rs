@@ -9,10 +9,11 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use consensus::Status;
+use hmac::{Hmac, KeyInit, Mac};
 use protobuf::Message as _;
 use raft::prelude::{Entry, HardState};
-use ring::hmac;
 use service::Node;
+use sha2::Sha256;
 use tokio::sync::watch;
 
 const SNAPSHOT: &str = "x-limebase-reseed";
@@ -23,8 +24,7 @@ const POLL: Duration = Duration::from_secs(8);
 // Readers have the database key but never need a Raft voting credential.
 // Bind the ordered set and allowlist so a misrouted reader fails closed.
 pub(super) fn credential(cfg: &LocalConfig) -> Result<String> {
-    let key = hmac::Key::new(hmac::HMAC_SHA256, &cfg.key);
-    let mut mac = hmac::Context::with_key(&key);
+    let mut mac = Hmac::<Sha256>::new_from_slice(&cfg.key)?;
     mac.update(b"limebase/read-replica/v2");
     mac.update(cfg.cluster_id.as_bytes());
     mac.update(&serde_json::to_vec(&(
@@ -34,7 +34,7 @@ pub(super) fn credential(cfg: &LocalConfig) -> Result<String> {
             .map(DatabaseName::as_str)
             .collect::<Vec<_>>(),
     ))?);
-    Ok(hex::encode(mac.sign().as_ref()))
+    Ok(hex::encode(mac.finalize().into_bytes()))
 }
 
 // Knowing the bearer token alone must not allow forging journal contents.
@@ -45,13 +45,14 @@ fn key(
     after: u64,
     nonce: Uuid,
     snapshot: bool,
-) -> hmac::Key {
-    let master = hmac::Key::new(hmac::HMAC_SHA256, secret);
+) -> Hmac<Sha256> {
     let label = format!("follow/v1:{auth}:{donor}:{after}:{nonce}:{snapshot}");
-    hmac::Key::new(
-        hmac::HMAC_SHA256,
-        hmac::sign(&master, label.as_bytes()).as_ref(),
-    )
+    let derived = Hmac::<Sha256>::new_from_slice(secret)
+        .expect("32-byte database key")
+        .chain_update(label.as_bytes())
+        .finalize()
+        .into_bytes();
+    Hmac::new_from_slice(&derived).expect("32-byte reader key")
 }
 
 fn header(status: Status) -> Vec<u8> {
@@ -60,8 +61,9 @@ fn header(status: Status) -> Vec<u8> {
     data
 }
 
-fn sign(mut bytes: Vec<u8>, key: &hmac::Key) -> Vec<u8> {
-    bytes.extend_from_slice(hmac::sign(key, &bytes).as_ref());
+fn sign(mut bytes: Vec<u8>, mac: Hmac<Sha256>) -> Vec<u8> {
+    let tag = mac.chain_update(&bytes).finalize().into_bytes();
+    bytes.extend_from_slice(&tag);
     bytes
 }
 
@@ -98,7 +100,7 @@ pub(super) async fn serve(
     let signing = auth(false);
     if probe || status.committed == after {
         // Advertise the leader immediately, even before a large bootstrap.
-        return sign(header(status), &signing).into_response();
+        return sign(header(status), signing).into_response();
     }
     let result = tokio::task::spawn_blocking(move || batch(&journal, status, after, signing)).await;
     match result {
@@ -125,7 +127,12 @@ pub(super) async fn serve(
     }
 }
 
-fn batch(journal: &Journal, status: Status, after: u64, key: hmac::Key) -> Result<Option<Vec<u8>>> {
+fn batch(
+    journal: &Journal,
+    status: Status,
+    after: u64,
+    key: Hmac<Sha256>,
+) -> Result<Option<Vec<u8>>> {
     let c = journal.reader()?;
     let hard = storage::hard_state(&c)?;
     ensure!(
@@ -148,13 +155,13 @@ fn batch(journal: &Journal, status: Status, after: u64, key: hmac::Key) -> Resul
         bytes.extend_from_slice(data);
     }
     ensure!(bytes.len() > 16, "missing committed entry");
-    Ok(Some(sign(bytes, &key)))
+    Ok(Some(sign(bytes, key)))
 }
 
 fn apply(
     journal: &Journal,
     prior: Status,
-    key: hmac::Key,
+    key: Hmac<Sha256>,
     frame: Bytes,
 ) -> Result<(HardState, u64)> {
     use bytes::Buf;
@@ -163,7 +170,9 @@ fn apply(
         "invalid reader frame"
     );
     let (body, tag) = frame.split_at(frame.len() - 32);
-    hmac::verify(&key, body, tag).map_err(|_| anyhow::anyhow!("invalid reader signature"))?;
+    key.chain_update(body)
+        .verify_slice(tag)
+        .map_err(|_| anyhow::anyhow!("invalid reader signature"))?;
     let mut body = body;
     let term = body.get_u64_le();
     let head = body.get_u64_le();

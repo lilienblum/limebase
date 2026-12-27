@@ -11,9 +11,9 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
+use hmac::{Hmac, KeyInit, Mac};
 use protobuf::Message as _;
 use raft::prelude::{Entry, HardState};
-use ring::hmac;
 use service::Node;
 use sha2::{Digest, Sha256};
 use std::{
@@ -50,17 +50,17 @@ impl Guard {
     pub(super) fn identity(&self) -> [u8; 32] {
         identity(&self.auth, self.id, Some(self.generation))
     }
-    fn key(&self) -> hmac::Key {
-        hmac::Key::new(
-            hmac::HMAC_SHA256,
-            format!("guard:{}:{}", self.id, self.auth).as_bytes(),
-        )
+    fn key(&self) -> Hmac<Sha256> {
+        Hmac::new_from_slice(format!("guard:{}:{}", self.id, self.auth).as_bytes())
+            .expect("HMAC accepts keys of any length")
     }
     fn load(&self) -> Result<Stamp> {
         let bytes = fs::read(self.dir.join("vote"))?;
         ensure!(bytes.len() > 32, "incomplete voter guard");
         let (tag, data) = bytes.split_at(32);
-        hmac::verify(&self.key(), data, tag)
+        self.key()
+            .chain_update(data)
+            .verify_slice(tag)
             .map_err(|_| anyhow::anyhow!("wrong or damaged voter guard"))?;
         let stamp: Stamp = serde_json::from_slice(data)?;
         ensure!(stamp.id == self.id, "wrong voter guard");
@@ -74,7 +74,7 @@ impl Guard {
             vote,
         })?;
         let mut f = tempfile::NamedTempFile::new_in(&self.dir)?;
-        f.write_all(hmac::sign(&self.key(), &bytes).as_ref())?;
+        f.write_all(&self.key().chain_update(&bytes).finalize().into_bytes())?;
         f.write_all(&bytes)?;
         f.as_file().sync_all()?;
         f.persist(self.dir.join("vote"))?;
@@ -266,11 +266,9 @@ pub(super) fn empty(root: &Path) -> Result<bool> {
     Ok(true)
 }
 
-fn stream_key(auth: &str, donor: u64, id: u64, nonce: Uuid) -> hmac::Key {
-    hmac::Key::new(
-        hmac::HMAC_SHA256,
-        format!("rebuild/v1:{auth}:{donor}:{id}:{nonce}").as_bytes(),
-    )
+fn stream_key(auth: &str, donor: u64, id: u64, nonce: Uuid) -> Hmac<Sha256> {
+    Hmac::new_from_slice(format!("rebuild/v1:{auth}:{donor}:{id}:{nonce}").as_bytes())
+        .expect("HMAC accepts keys of any length")
 }
 
 pub(super) async fn serve(
@@ -303,7 +301,7 @@ pub(super) fn stream(
     journal: Journal,
     index: u64,
     term: u64,
-    key: hmac::Key,
+    key: Hmac<Sha256>,
     permit: tokio::sync::OwnedSemaphorePermit,
 ) -> Response {
     let (tx, mut rx) = mpsc::channel::<Bytes>(4);
@@ -358,7 +356,7 @@ async fn pump(response: &mut reqwest::Response, tx: mpsc::Sender<Bytes>) -> Resu
 
 pub(super) async fn receive_replica(
     journal: Journal,
-    key: hmac::Key,
+    key: Hmac<Sha256>,
     mut response: reqwest::Response,
 ) -> Result<HardState> {
     let (tx, rx) = mpsc::channel(4);
@@ -393,14 +391,19 @@ impl Read for Pipe {
 // Export one journal read snapshot. The writer connection and Raft actor
 // remain free. Only committed entries, including retained checkpoint parts
 // below the trim floor, can appear in the stream.
-fn send(journal: &Journal, index: u64, term: u64, key: hmac::Key, mut w: impl Write) -> Result<()> {
+fn send(
+    journal: &Journal,
+    index: u64,
+    term: u64,
+    mut mac: Hmac<Sha256>,
+    mut w: impl Write,
+) -> Result<()> {
     let c = journal.reader()?;
     let h = storage::hard_state(&c)?;
     ensure!(h.term == term && h.commit >= index, "rebuild fence moved");
     let (floor, ft): (u64, u64) = c.query_row("SELECT floor,floor_term FROM state", [], |r| {
         Ok((r.get(0)?, r.get(1)?))
     })?;
-    let mut mac = hmac::Context::with_key(&key);
     let mut put = |b: &[u8]| -> Result<()> {
         mac.update(b);
         Ok(w.write_all(b)?)
@@ -429,7 +432,7 @@ fn send(journal: &Journal, index: u64, term: u64, key: hmac::Key, mut w: impl Wr
         put(entry)?;
     }
     put(&0u32.to_le_bytes())?;
-    w.write_all(mac.sign().as_ref())?;
+    w.write_all(&mac.finalize().into_bytes())?;
     Ok(())
 }
 
@@ -437,7 +440,7 @@ fn receive(
     stage: &tempfile::TempDir,
     identity: &[u8; 32],
     prior: (u64, u64),
-    key: hmac::Key,
+    key: Hmac<Sha256>,
     read: impl Read,
 ) -> Result<HardState> {
     drop(Journal::open(stage.path(), 3, identity)?);
@@ -469,11 +472,10 @@ fn receive(
 pub(super) fn receive_into(
     c: &mut Connection,
     prior: &HardState,
-    key: hmac::Key,
+    mut mac: Hmac<Sha256>,
     read: impl Read,
 ) -> Result<HardState> {
     let mut stream = BufReader::with_capacity(256 * 1024, read);
-    let mut mac = hmac::Context::with_key(&key);
     let mut take = |b: &mut [u8]| -> Result<()> {
         stream.read_exact(b)?;
         mac.update(b);
@@ -544,9 +546,8 @@ pub(super) fn receive_into(
     ensure!(previous.max(floor) == commit, "short recovery suffix");
     let mut tag = [0; 32];
     stream.read_exact(&mut tag)?;
-    use subtle::ConstantTimeEq;
     ensure!(
-        bool::from(mac.sign().as_ref().ct_eq(&tag)) && stream.read(&mut size)? == 0,
+        mac.verify_slice(&tag).is_ok() && stream.read(&mut size)? == 0,
         "invalid voter recovery signature"
     );
     tx.execute(
@@ -655,7 +656,7 @@ mod tests {
             assert_eq!(copy.hard()?, expected);
             assert_eq!(copy.last_index()?, 1);
         }
-        let reject = |bytes: &[u8], key: hmac::Key| -> Result<()> {
+        let reject = |bytes: &[u8], key: Hmac<Sha256>| -> Result<()> {
             let stage = tempfile::tempdir()?;
             assert!(receive(&stage, &[2; 32], (5, 2), key, bytes).is_err());
             if stage.path().join("raft.sqlite").exists() {

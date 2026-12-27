@@ -17,7 +17,7 @@ cluster = [
   "tokio/fs",
   "futures-util/io",
   "dep:zstd",
-  "dep:ring",
+  "dep:aes-gcm",
   "dep:digest-io",
   "dep:lz4_flex",
 ]
@@ -36,7 +36,8 @@ http = [
   "dep:axum",
   "dep:async-stream",
   "dep:hyper-util",
-  "dep:ring",
+  "dep:chacha20poly1305",
+  "dep:getrandom",
   "dep:subtle",
 ]
 replication-tls = ["cluster", "reqwest/rustls"]
@@ -46,7 +47,7 @@ anyhow = "1"
 bytes = "1"
 futures-util = "0.3"
 hex.workspace = true
-hmac = "0.13"
+hmac.workspace = true
 log = "0.4"
 object_store.workspace = true
 prost = "0.14"
@@ -81,7 +82,9 @@ futures-timer = "3"
 axum = { version = "0.8", features = ["http2"], optional = true }
 hyper-util = { version = "0.1", features = ["service"], optional = true }
 tower-service = { version = "0.3", optional = true }
-ring = { version = "0.17", optional = true }
+aes-gcm = { version = "0.10.3", default-features = false, features = ["aes", "alloc"], optional = true }
+chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc", "zeroize"], optional = true }
+getrandom = { version = "0.4", optional = true }
 subtle = { version = "2", optional = true }
 libsql-hrana = "0.10"
 same-file = "1"
