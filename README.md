@@ -101,6 +101,14 @@ limebase = { path = "../limebase/limebase", features = ["ha"] }
 
 ## Q&A
 
+### Is a leader different from a voter?
+
+Voters elect one of their own to lead. A three-voter cluster has one leader and two other voters. [Check a node’s role and state](docs/ha.md#check-the-local-node-in-rust) in Rust or use `limebase status --json`.
+
+### Can I add or replace a server?
+
+Start a new reader at any time. Moving a voter requires preserving its identity or explicitly changing the voting set. See [adding or replacing a server](docs/ha.md#adding-or-replacing-a-server).
+
 ### What happens if the leader fails?
 
 With three voters, the other two can elect a leader and continue. Clients must reach a surviving node. Check the outcome of an interrupted write before retrying it. A lone survivor of a three-voter group cannot accept writes.

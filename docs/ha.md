@@ -14,6 +14,20 @@ Add [read replicas](#non-voting-read-replicas) to either Raft deployment.
 The CLI uses a fixed voting set. The embedded Rust API also supports
 [live changes to voting membership](#changing-votes-in-embedded-rust).
 
+## Adding or replacing a server
+
+| Situation                              | Action                                                                                                                                                            |
+| -------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| One of three voters goes offline       | Let the other two elect a leader if needed. Restart the failed voter with its own disk and identity.                                                              |
+| You need more local reads              | [Start a read replica](#non-voting-read-replicas) on a fresh disk. The voting set stays the same.                                                                 |
+| You are moving a voter to new hardware | Stop and fence the old process. Move its disk and any separate guard together. Keep the ID and [update the address](#live-routing-in-embedded-rust) if needed.    |
+| A voter lost its disk                  | With the original guard and a surviving quorum, [rebuild the voter](#automatic-repair-after-one-voter-loses-its-disk).                                            |
+| A different machine should have a vote | In a managed Rust group, [submit the new voting set](#changing-votes-in-embedded-rust) on the elected leader. The replacement must already be an eligible member. |
+
+An outage never changes who can vote. An independent reader cannot become
+a voter automatically. A new voting identity outside the original roster
+requires a new group.
+
 ## Try three voters on one machine
 
 Build the server using the [quickstart](../README.md#quickstart). Generate these
@@ -108,6 +122,33 @@ freshness guarantee. Use the regular route for consistent reads.
 There is no configured reader count limit. Each reader stores all databases
 and consumes bandwidth and disk I/O on the leader. Only two full reader
 transfers run concurrently. Stagger large rollouts.
+
+## Check the local node in Rust
+
+Keep one `Topology` per node. Both `Config` and `ReplicaConfig` support this API.
+
+```rust
+let topology = config.topology()?;
+let router = config.router_with_topology(&topology)?;
+// Serve the router and keep a clone of topology for the application.
+let node = topology.status()?;
+println!("{:?} {:?} leader={}", node.role, node.state, node.is_leader);
+```
+
+`status()` reads local memory. It works without a network request, database
+query or bucket access. Call it after the router constructor returns. It
+returns an error if the handle has no attached node or covers several nodes.
+For groups with live membership, `membership.status()` gives the same view.
+
+- **Role** is `Voter`, `Learner` or `ReadReplica`. A voter remains a voter
+  when elected. `is_leader` becomes true after it commits in its new term.
+- **State** starts at `Loading` on a fresh node. This also covers catching
+  up to an advertised commit. `Operating` means the node has history and
+  knows a leader. `WaitingForLeader` means history exists but the leader is
+  unknown. `Stopped` means the replication worker has exited.
+
+The snapshot can become stale immediately. Use a regular request for a
+consistent read. Raft checks quorum and catch-up independently for promotions.
 
 ## Live routing in embedded Rust
 
@@ -261,9 +302,10 @@ limebase backup --url http://127.0.0.1:8102 --database shop
 limebase backup --url http://127.0.0.1:8102 --kv jobs
 ```
 
-The Raft status endpoint reports the local ID, role, term, known leader and
-committed index. A leader with a committed entry in its term reports `ready`.
-Use a regular request to check current quorum availability.
+The Raft status endpoint reports the local ID, role, state, term, known leader
+and committed index. The elected voter reports `role: "voter"` and `ready: true`
+after committing in its term. A healthy follower can report `state: "operating"`
+with `ready: false`. The HTTP field `ready` corresponds to Rust's `is_leader`.
 
 On the leader, `voter_lag_entries` reports lag in voter ID order.
 `archive_lag_entries` counts journal entries the exporter has yet to process.

@@ -25,6 +25,8 @@ mod reads;
 mod repair;
 mod replica;
 mod service;
+mod status;
+pub use status::{NodeRole, NodeState, NodeStatus};
 mod storage;
 mod topology;
 mod tracking;

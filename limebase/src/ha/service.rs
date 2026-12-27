@@ -394,6 +394,7 @@ impl Config {
                 );
         }
         let membership = Membership::new(&node.group, n);
+        topology.attach(&node);
         Ok((router.with_state(node), membership))
     }
 }
@@ -404,11 +405,10 @@ async fn status(State(node): State<Arc<Node>>, req: Request) -> Response {
     }
     #[derive(serde::Serialize)]
     struct Diagnostics<'a> {
-        role: &'static str,
         latency: &'a Timing,
         routing: &'a Routing,
         #[serde(flatten)]
-        status: consensus::Status,
+        status: NodeStatus,
         voter_lag_entries: Option<Vec<u64>>,
         archive_lag_entries: Option<u64>,
         journal_bytes: Option<u64>,
@@ -423,20 +423,11 @@ async fn status(State(node): State<Arc<Node>>, req: Request) -> Response {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(0),
         Err(_) => None,
     };
-    let status = *node.group.status.borrow();
+    let status = consensus::Status::observe(&node.group.status);
     Json(Diagnostics {
-        role: if node.cfg.id == 0 {
-            "read-replica"
-        } else if status.membership.is_some_and(|m| !m.is_voter(node.cfg.id)) {
-            "learner"
-        } else if status.ready {
-            "leader"
-        } else {
-            "voter"
-        },
         latency: &node.group.journal.timing,
         routing: &node.routing,
-        status,
+        status: status.into(),
         voter_lag_entries: status.ready.then(|| {
             let count = status
                 .membership

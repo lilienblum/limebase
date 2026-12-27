@@ -24,6 +24,7 @@ async function caughtUp(lab: RaftFixture, reader: number, leader = 1) {
   });
   const s = await lab.status(reader);
   assert.equal(s.role, "read-replica");
+  assert.equal(s.state, "operating");
   assert.equal(s.id, 0);
   assert.equal(s.ready, false);
   assert.equal(s.voter_lag_entries, null);
@@ -43,6 +44,7 @@ test("one voter serves independent SQL and KV readers without giving them a vote
   await Promise.all(ids.map((id) => caughtUp(lab, id)));
   assert.equal((await lab.status(1)).voter_lag_entries?.length, 1);
   await lab.kill(1);
+  await until(async () => (await lab.status(2)).state === "waiting-for-leader");
   for (const id of ids) {
     assert.equal(await lab.count(id, true), 1);
     assert.equal(

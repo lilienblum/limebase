@@ -2,7 +2,7 @@
 use anyhow::Result;
 use limebase::{
     Database,
-    ha::{Config, ReplicaConfig},
+    ha::{Config, NodeRole, NodeState, ReplicaConfig},
 };
 use object_store::local::LocalFileSystem;
 use std::{path::Path, sync::Arc};
@@ -45,8 +45,14 @@ async fn reader_disks_are_exclusive_and_roles_are_immutable() -> Result<()> {
         client_token: cfg.client_token,
         limits: cfg.limits,
         databases: cfg.databases,
-    }
-    .router()?;
+    };
+    let routes = reader.topology()?;
+    assert!(routes.status().is_err());
+    let reader = reader.router_with_topology(&routes)?;
+    let starting = routes.status()?;
+    assert_eq!(starting.role, NodeRole::ReadReplica);
+    assert_eq!(starting.state, NodeState::Loading);
+    assert!(!starting.is_leader);
     assert!(
         voter(dir.path(), key)
             .router()
@@ -55,6 +61,7 @@ async fn reader_disks_are_exclusive_and_roles_are_immutable() -> Result<()> {
             .contains("already in use")
     );
     drop(reader);
+    assert!(routes.status().is_err());
     tokio::time::timeout(std::time::Duration::from_secs(3), async {
         loop {
             let err = voter(dir.path(), key).router().unwrap_err().to_string();
@@ -66,6 +73,30 @@ async fn reader_disks_are_exclusive_and_roles_are_immutable() -> Result<()> {
         }
     })
     .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn shared_routes_never_report_a_different_nodes_status() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let key = test_key();
+    let cfg = voter(&dir.path().join("member"), key);
+    let routes = cfg.topology()?;
+    let reader = ReplicaConfig {
+        cluster_id: cfg.cluster_id,
+        peers: cfg.peers.clone(),
+        directory: dir.path().join("reader"),
+        key,
+        client_token: cfg.client_token.clone(),
+        limits: Default::default(),
+        databases: vec![],
+    };
+    let _voter = cfg.router_with_topology(&routes)?;
+    let clone = routes.clone();
+    let router = reader.router_with_topology(&clone)?;
+    assert!(routes.status().is_err());
+    drop(router);
+    assert_eq!(clone.status()?.role, NodeRole::Voter);
     Ok(())
 }
 
@@ -293,6 +324,16 @@ async fn running_routers_follow_address_changes_and_transfer_leadership() -> Res
         .build()?;
     wait_for(&client, &old[0], 1, 1).await?;
     wait_for(&client, &reader, 1, 1).await?;
+    let leader = handles[0].status()?;
+    assert_eq!(
+        (leader.role, leader.state),
+        (NodeRole::Voter, NodeState::Operating)
+    );
+    assert!(leader.is_leader);
+    let follower = handles[3].status()?;
+    assert_eq!(follower.role, NodeRole::ReadReplica);
+    assert_eq!(follower.state, NodeState::Operating);
+    assert!(!follower.is_leader);
     let put = |base: &Url, data: &'static str| {
         client
             .put(base.join("kv/jobs/item").unwrap())
@@ -332,6 +373,11 @@ async fn running_routers_follow_address_changes_and_transfer_leadership() -> Res
     put(&new[2], "after").await?.error_for_status()?;
     let latest = wait_for(&client, &new[1], 2, commit + 1).await?;
     wait_for(&client, &reader, 2, latest).await?;
+    assert_eq!(handles[0].status()?.role, NodeRole::Voter);
+    assert!(!handles[0].status()?.is_leader);
+    assert_eq!(handles[1].status()?.role, NodeRole::Voter);
+    assert!(handles[1].status()?.is_leader);
+    assert_eq!(handles[3].status()?.leader, 2);
     let response = client
         .get(reader.join("kv/jobs-replica/item")?)
         .bearer_auth("clients")

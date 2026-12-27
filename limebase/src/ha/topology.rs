@@ -104,6 +104,9 @@ pub(super) struct Active {
 pub struct Topology {
     tx: watch::Sender<Arc<Active>>,
     next: Arc<AtomicUsize>,
+    // A routing handle can be shared. Never pick an arbitrary node or keep
+    // a router (and therefore its database lock) alive just for observation.
+    nodes: Arc<std::sync::Mutex<Vec<std::sync::Weak<service::Node>>>>,
 }
 
 impl Topology {
@@ -115,6 +118,7 @@ impl Topology {
         Ok(Self {
             tx,
             next: Default::default(),
+            nodes: Default::default(),
         })
     }
 
@@ -163,6 +167,26 @@ impl Topology {
     /// Take a consistent snapshot of the currently published configuration.
     pub fn current(&self) -> Endpoints {
         self.active().endpoints.clone()
+    }
+
+    /// Observe one running local node without contacting a peer or opening a database.
+    /// Use one topology per node. Returns an error before a router is attached,
+    /// after shutdown or if this handle controls multiple local nodes.
+    pub fn status(&self) -> Result<NodeStatus> {
+        let nodes = self.nodes.lock().unwrap();
+        let mut live = nodes.iter().filter_map(std::sync::Weak::upgrade);
+        let node = live.next().context("no local node attached")?;
+        ensure!(
+            live.next().is_none(),
+            "multiple local nodes share this topology"
+        );
+        Ok(consensus::Status::observe(&node.group.status).into())
+    }
+
+    pub(super) fn attach(&self, node: &Arc<service::Node>) {
+        let mut nodes = self.nodes.lock().unwrap();
+        nodes.retain(|n| n.strong_count() > 0);
+        nodes.push(Arc::downgrade(node));
     }
 
     /// Round-robin selection for explicit, potentially stale `-replica` reads.

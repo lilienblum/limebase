@@ -14,7 +14,8 @@ type Member = Awaited<
   ReturnType<Awaited<ReturnType<typeof workspace>>["start"]>
 >;
 type Status = {
-  role: "voter" | "leader" | "read-replica";
+  role: "voter" | "learner" | "read-replica";
+  state: "loading" | "operating" | "waiting-for-leader" | "stopped";
   id: number;
   committed: number;
   replica_lag_entries?: number;

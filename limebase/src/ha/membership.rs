@@ -136,16 +136,20 @@ impl Membership {
         }
     }
 
+    /// Observe this machine through the same local snapshot as [Topology::status].
+    pub fn status(&self) -> NodeStatus {
+        Status::observe(&self.status).into()
+    }
+
     /// Local observation. Use the elected leader to submit a change.
     pub fn current(&self) -> Result<MembershipState> {
-        self.status
-            .borrow()
-            .membership
-            .context("membership worker stopped")
+        let s = Status::observe(&self.status);
+        ensure!(!s.stopped, "membership worker stopped");
+        s.membership.context("membership worker stopped")
     }
 
     pub fn leader(&self) -> Option<u64> {
-        let id = self.status.borrow().leader;
+        let id = self.status().leader;
         (id != 0).then_some(id)
     }
 
@@ -203,9 +207,10 @@ impl Membership {
         let mut state = self.status.clone();
         let committed = state
             .wait_for(|s| {
-                s.membership.is_none_or(|m| {
-                    m.revision >= index && (m.outgoing.is_none() || m.voters != target)
-                })
+                s.stopped
+                    || s.membership.is_none_or(|m| {
+                        m.revision >= index && (m.outgoing.is_none() || m.voters != target)
+                    })
             })
             .await
             .context("membership worker stopped")?

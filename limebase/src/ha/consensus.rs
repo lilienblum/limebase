@@ -22,18 +22,17 @@ pub(super) enum Event {
     Read(u64, Reply),
     Fence(u64, Reply),
 }
-#[derive(Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Status {
     pub id: u64,
     pub leader: u64,
     pub term: u64,
     pub committed: u64,
     pub ready: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stopped: bool,
+    pub catching_up: bool,
     pub membership: Option<MembershipState>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub replica_lag_entries: Option<u64>,
-    #[serde(skip)]
     pub matched: [u64; 3],
 }
 #[derive(Clone)]
@@ -54,6 +53,7 @@ impl Group {
         let events = Arc::new(events);
         let membership = journal.membership()?;
         let (state, status) = watch::channel(Status {
+            id: cfg.id,
             membership,
             ..Status::default()
         });
@@ -112,7 +112,7 @@ impl Group {
                 if let Err(e) = worker.run() {
                     eprintln!("Raft voter stopped: {e:#}");
                 }
-                worker.state.send_replace(Status::default());
+                worker.state.send_modify(Status::stop);
             })?;
         Ok(Self {
             events,
@@ -266,6 +266,9 @@ impl Worker {
         let mut handoff = start;
         let mut pending = Vec::new();
         let mut clock_term = 0;
+        // Diagnostics only. Append carries the leader's commit even when
+        // the entries need several round trips to reach this member.
+        let mut advertised_commit = 0;
         let mut queued = None;
         loop {
             let now = Instant::now();
@@ -334,7 +337,15 @@ impl Worker {
                             recent = Instant::now();
                             contact.get_or_insert(recent);
                         }
-                        let _ = self.raft.step(m);
+                        let (from, term, commit) = (m.from, m.term, m.commit);
+                        let append = m.get_msg_type() == MessageType::MsgAppend;
+                        if self.raft.step(m).is_ok()
+                            && append
+                            && from == self.raft.raft.leader_id
+                            && term == self.raft.raft.term
+                        {
+                            advertised_commit = advertised_commit.max(commit);
+                        }
                     }
                     Event::Unreachable(id) => self.raft.report_unreachable(id),
                     Event::Retire(term) if term == self.raft.raft.term && self.leader() => {
@@ -449,6 +460,8 @@ impl Worker {
                 term: r.term,
                 committed: r.raft_log.committed,
                 ready: self.ready(),
+                stopped: false,
+                catching_up: r.raft_log.committed < advertised_commit,
                 membership: self.membership,
                 replica_lag_entries: None,
                 matched: std::array::from_fn(|i| {

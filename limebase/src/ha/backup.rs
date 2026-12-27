@@ -263,7 +263,7 @@ impl Node {
     }
 
     pub(super) async fn diagnostics(&self, name: &DatabaseName) -> Result<Response> {
-        let status = *self.group.status.borrow();
+        let status = NodeStatus::from(consensus::Status::observe(&self.group.status));
         let local = self.group.journal.latest(&name.mount_path())?;
         let revision = local
             .as_ref()

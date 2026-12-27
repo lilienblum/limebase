@@ -194,6 +194,9 @@ async fn promote_swap_demote_and_enforce_quorums() -> Result<()> {
     let cluster = Cluster::new(4)?;
     let members = cluster.start(&[1], true).await?;
     assert_eq!(settled(&members, &[1]).await, 1);
+    assert_eq!(members[0].status().role, NodeRole::Voter);
+    assert!(members[0].status().is_leader);
+    assert_eq!(members[1].status().role, NodeRole::Learner);
     cluster.put(4, "first").await?;
     for invalid in [&[1, 2][..], &[2, 1, 2], &[2, 3, 5], &[], &[0]] {
         assert!(members[0].reload(0, invalid).await.is_err());
@@ -211,6 +214,10 @@ async fn promote_swap_demote_and_enforce_quorums() -> Result<()> {
     let first = members[0].reload(0, &[1, 2, 3]).await?;
     assert_eq!(settled(&members, &[1, 2, 3]).await, 1);
     assert_eq!(members[0].learners()?, [4]);
+    let follower = members[1].status();
+    assert_eq!(follower.role, NodeRole::Voter);
+    assert_eq!(follower.state, NodeState::Operating);
+    assert!(!follower.is_leader);
     assert!(members[0].reload(0, &[1]).await.is_err());
     // A learner plus one surviving voter cannot authorize a downgrade.
     cluster
@@ -229,6 +236,8 @@ async fn promote_swap_demote_and_enforce_quorums() -> Result<()> {
     let leader = settled(&members, &[2, 3, 4]).await;
     assert_ne!(leader, 1);
     assert_eq!(members[0].learners()?, [1]);
+    assert_eq!(members[0].status().role, NodeRole::Learner);
+    assert!(!members[0].status().is_leader);
     cluster.put(1, "demoted").await?;
     let target = if leader == 4 { 2 } else { 4 };
     members[leader - 1].reload(next.revision, &[target]).await?;

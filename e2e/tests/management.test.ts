@@ -159,6 +159,8 @@ describe("Database management", () => {
           );
         });
         const status = await cli("status", "--json").json();
+        assert.equal(status.raft.role, "voter");
+        assert.equal(status.raft.state, "operating");
         assert.equal(status.raft.ready, true);
         assert.equal(status.applied_revision, Number(payment.revision));
         assert.equal(status.archived_revision, null);
