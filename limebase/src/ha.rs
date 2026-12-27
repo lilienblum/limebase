@@ -198,6 +198,8 @@ pub(crate) struct Feed {
     name: String,
     owner: Uuid,
     dirty: std::sync::atomic::AtomicBool,
+    // A queued commit or detached checkpoint can outlive its HTTP request.
+    pub(crate) pending: Arc<()>,
     cursor: std::sync::Mutex<Option<MvccLogCursor>>,
     // Keep all private files until the last statement drops its engine.
     _temp: Arc<tempfile::TempDir>,
@@ -385,6 +387,7 @@ async fn multipart_commits_are_invisible_until_complete() -> Result<()> {
         name: "/sql/jobs".into(),
         owner: Uuid::new_v4(),
         dirty: false.into(),
+        pending: Default::default(),
         cursor: Default::default(),
         _temp: dir.clone(),
     };

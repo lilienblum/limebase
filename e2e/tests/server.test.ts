@@ -711,17 +711,18 @@ describe.serial("Standalone database recovery", () => {
 
     const writer = await room.start(["--dir", disk, "--archive-dir", archive]);
     // Observe storage directly. Touching the tenant API could mount the database.
-    const first = join(
+    // Confirmation 1 is the empty seed. The next point includes the DDL.
+    const committed = join(
       archive,
       "sql",
       name,
       "archive",
       "v1",
       "through",
-      "00000000000000000001",
+      "00000000000000000002",
     );
     await eventually(async () =>
-      expect(await Bun.file(first).exists()).toBe(true),
+      expect(await Bun.file(committed).exists()).toBe(true),
     );
     await writer.stop("SIGKILL");
     const recovered = join(room.root, "restored");

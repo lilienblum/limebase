@@ -9,6 +9,7 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import { buildTestServer } from "../helpers/fixtures";
+import { execute } from "../helpers/cluster-scenarios";
 import { withRustFS } from "../helpers/rustfs-container";
 import { bucketResponse } from "../helpers/storage-gateway";
 import { backupPath, raftFixture, until } from "../helpers/ha";
@@ -42,8 +43,28 @@ test("one seed bootstraps voters and readers, then the surviving pair can restar
   await lab.reader(4, seed);
   await until(async () => (await lab.count(4, true)) === 1);
   await Promise.all([1, 2, 3, 4].map((id) => lab.kill(id)));
-  await lab.start(2, seed);
-  await lab.start(3, seed);
+  // A failed seed might sit behind a live gateway, or disappear mid-request.
+  const gateway = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch: () => new Response(null, { status: 503 }),
+  });
+  const interrupted = Bun.listen({
+    hostname: "127.0.0.1",
+    port: 0,
+    socket: {
+      data(socket) {
+        socket.end();
+      },
+    },
+  });
+  try {
+    await lab.start(2, ["--join", gateway.url.origin, ...seed]);
+    await lab.start(3, ["--join", "http://127.0.0.1:" + interrupted.port]);
+  } finally {
+    gateway.stop(true);
+    interrupted.stop(true);
+  }
   const next = await lab.leader([2, 3]);
   await lab.reader(4, seed);
   await lab.sql(next, "INSERT INTO jobs VALUES(2,'survived')");
@@ -73,6 +94,34 @@ test("one seed bootstraps voters and readers, then the surviving pair can restar
   await lab.reader(4, ["--join", lab.peers[next - 1]]);
   await until(async () => (await lab.count(4, true)) === 2);
 }, 90_000);
+
+test("mount pressure preserves live transactions and reopens idle stores from Raft", async () => {
+  await using lab = await raftFixture(1, { noArchive: true });
+  await lab.boot();
+  const shop = lab.peers[0] + "/sql/shop";
+  await lab.sql(1, table);
+  const tx = await execute(shop, "BEGIN CONCURRENT");
+  assert(tx.baton);
+  const write = await execute(shop, "INSERT INTO jobs VALUES (1, 'live')", {
+    baton: tx.baton,
+  });
+  assert(write.baton);
+  await lab.sql(1, table, false, "idle");
+  await lab.sql(1, "INSERT INTO jobs VALUES (1, 'cold')", false, "idle");
+  const scratch = join(lab.root, "1", "working");
+  const initial = readdirSync(scratch);
+  for (let i = 0; i < 48; ++i) {
+    await lab.sql(1, "SELECT 1", false, "tenant" + i);
+  }
+  const remaining = readdirSync(scratch);
+  assert(remaining.length <= 32);
+  assert.equal(initial.filter((dir) => remaining.includes(dir)).length, 1);
+  await execute(shop, "COMMIT", { baton: write.baton });
+  assert.equal(await lab.count(1), 1);
+  const cold = await lab.sql(1, "SELECT data FROM jobs", false, "idle");
+  assert.deepEqual(cold.rows, [["cold"]]);
+  await lab.sql(1, "INSERT INTO jobs VALUES (2, 'warm')", false, "idle");
+}, 60_000);
 
 test("a guarded follower recovers without a backup and can form a new majority", async () => {
   await using lab = await raftFixture(3, { noArchive: true, guarded: true });
@@ -486,6 +535,40 @@ test("retention expires old history and skips idle SQL and KV databases", async 
   await lab.restore(markers(lab).at(-1)!.point.micros);
   assert.equal(await lab.count(lab.copy), 4);
 }, 120_000);
+
+test("retention prunes receipts after the writer closes during an archive outage", async () => {
+  await using lab = await raftFixture(1);
+  await lab.boot(retentionFlags);
+  await lab.sql(1, table);
+  await lab.sql(1, "INSERT INTO jobs VALUES(1,'first')");
+  await lab.flush();
+  await until(
+    () => markers(lab).filter((m) => m.sequence === m.checkpoint).length >= 2,
+  );
+  const owner = join(lab.archive, "sql/shop/storage-owner");
+  const saved = readFileSync(owner);
+  try {
+    writeFileSync(owner, flipped(saved, 4));
+    await lab.sql(1, "INSERT INTO jobs VALUES(2,'second')");
+    await until(
+      () =>
+        lab.journal<[number]>(
+          "SELECT i FROM log WHERE name='/sql/shop' AND image=1 AND final=1 AND rev=3",
+        ).length > 0,
+    );
+    for (let i = 0; i < 40; i++)
+      await lab.sql(1, "SELECT 1", false, "tenant" + i);
+  } finally {
+    writeFileSync(owner, saved);
+  }
+  // Revision 4 is the replicated maintenance commit for receipts before 2.
+  await until(
+    async () => (await lab.diagnostics(1)).archived_revision === 4,
+    60,
+  );
+  await lab.restore();
+  assert.equal(await lab.count(lab.copy), 2);
+}, 90_000);
 
 test("warm backups bound reads and recheck leadership after storage acknowledges", async () => {
   await withRustFS(async (env, endpoint) => {

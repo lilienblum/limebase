@@ -39,6 +39,31 @@ use crate::sql::{Engine, Session};
 // Another request can consume that baton immediately, exactly once.
 type Sessions = Mutex<HashMap<String, (Option<Instant>, Session)>>;
 
+#[derive(Clone, Default)]
+pub(crate) struct SqlSessions {
+    sql: Arc<Sessions>,
+    replica: Arc<Sessions>,
+}
+
+#[cfg(feature = "ha")]
+impl SqlSessions {
+    pub(crate) fn refreshed(&self) -> Self {
+        // Continuous reader refreshes can replace each Server before its
+        // first periodic sweep. Do not keep abandoned snapshots alive.
+        self.replica
+            .lock()
+            .unwrap()
+            .retain(|_, (expiry, _)| live(*expiry));
+        self.clone()
+    }
+
+    pub(crate) fn idle(&self) -> bool {
+        [&self.sql, &self.replica]
+            .iter()
+            .all(|table| table.try_lock().is_ok_and(|sessions| sessions.is_empty()))
+    }
+}
+
 fn baton_expiry() -> Instant {
     Instant::now() + Duration::from_secs(30)
 }
@@ -106,13 +131,18 @@ pub(crate) struct MountedSql {
 
 impl MountedSql {
     pub(crate) fn standalone(db: crate::Database) -> Self {
+        Self::with_sessions(db, SqlSessions::default())
+    }
+
+    pub(crate) fn with_sessions(db: crate::Database, sessions: SqlSessions) -> Self {
         let diagnostics_db = db.clone();
         let mut replica = db.clone();
         replica.read_only = true;
-        let app = Server::new(db, String::new());
+        let app = Server::with_sessions(db, String::new(), sessions.sql);
+        let reader = Server::with_sessions(replica, "replica.".into(), sessions.replica);
         let replica = sql_routes()
             .layer(Extension(SqlEndpoint::Replica))
-            .layer(Extension(Server::new(replica, "replica.".into())));
+            .layer(Extension(reader));
         let sql = sql_routes()
             .layer(Extension(SqlEndpoint::Sql))
             .layer(Extension(app.clone()))
@@ -226,10 +256,15 @@ pub(crate) fn unauthorized() -> Response {
 }
 
 impl Server {
-    pub(crate) fn new(db: crate::Database, baton_prefix: String) -> App {
+    #[cfg(test)]
+    fn new(db: crate::Database, baton_prefix: String) -> App {
+        Self::with_sessions(db, baton_prefix, Default::default())
+    }
+
+    fn with_sessions(db: crate::Database, baton_prefix: String, sessions: Arc<Sessions>) -> App {
         let app = Arc::new(Self {
             engine: Engine::for_server(db),
-            sessions: Default::default(),
+            sessions,
             baton_prefix,
         });
         let weak = Arc::downgrade(&app);

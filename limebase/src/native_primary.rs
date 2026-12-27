@@ -100,6 +100,8 @@ type CommitReply = (oneshot::Sender<Result<Receipt>>, Result<Receipt>);
 
 struct Request {
     db: Database,
+    #[cfg(feature = "ha")]
+    pending: Option<Arc<()>>,
     conn: Connection,
     id: Uuid,
     revision: Arc<AtomicU64>,
@@ -482,6 +484,9 @@ impl NativePrimary {
             let mut replies = Vec::new();
             while let Some(first) = queue.recv().await {
                 let primary = first.db.native_primary.clone().expect("native request");
+                // finish can release every caller before rotating the log.
+                #[cfg(feature = "ha")]
+                let _pending = first.pending.clone();
                 let limit = GROUP_SIZE;
                 #[cfg(feature = "ha")]
                 let limit = if primary.quorum.get().is_some() {
@@ -727,6 +732,8 @@ impl NativePrimary {
         let revision = Arc::new(AtomicU64::new(0));
         let request = Request {
             db: tx.db.clone(),
+            #[cfg(feature = "ha")]
+            pending: self.quorum.get().map(|feed| feed.pending.clone()),
             conn: tx.connection.clone(),
             id: tx.receipt.id,
             revision: revision.clone(),
@@ -910,7 +917,12 @@ impl NativePrimary {
     pub(crate) async fn publish_image(self: &Arc<Self>, export: bool) -> anyhow::Result<u64> {
         // Completion belongs to the writer even if the HTTP caller goes away.
         let primary = self.clone();
-        tokio::spawn(async move { primary.publish_image_inner(export).await }).await?
+        let pending = self.quorum.get().expect("Raft writer").pending.clone();
+        tokio::spawn(async move {
+            let _pending = pending;
+            primary.publish_image_inner(export).await
+        })
+        .await?
     }
     #[cfg(feature = "ha")]
     async fn publish_image_inner(&self, export: bool) -> anyhow::Result<u64> {

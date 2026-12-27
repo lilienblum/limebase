@@ -2,6 +2,7 @@ import { test } from "bun:test";
 import { relayPeers } from "../helpers/ha-relay";
 import assert from "node:assert/strict";
 import { buildTestServer } from "../helpers/fixtures";
+import { execute } from "../helpers/cluster-scenarios";
 import {
   raftFixture,
   until,
@@ -62,6 +63,29 @@ test("one voter serves independent SQL and KV readers without giving them a vote
   await caughtUp(lab, 3);
   assert.equal(await lab.count(3), 1);
 }, 60_000);
+
+test("a reader refresh preserves an open transaction's snapshot", async () => {
+  await using lab = await raftFixture(1, { noArchive: true });
+  await lab.boot();
+  await lab.sql(1, "CREATE TABLE jobs(id INTEGER PRIMARY KEY)");
+  await lab.sql(1, "INSERT INTO jobs VALUES(1)");
+  await lab.reader(2);
+  await caughtUp(lab, 2);
+  const shop = lab.nodes.get(2)!.origin + "/sql/shop";
+  const read = (sql: string, baton?: string) =>
+    execute(shop, sql, { read: "replica", baton });
+  const begin = await read("BEGIN");
+  assert(begin.baton);
+  const first = await read("SELECT count(*) FROM jobs", begin.baton);
+  assert(first.baton);
+  await lab.sql(1, "INSERT INTO jobs VALUES(2)");
+  await caughtUp(lab, 2);
+  assert.equal(await lab.count(2, true), 2);
+  const next = await read("SELECT count(*) FROM jobs", first.baton);
+  assert.equal(next.result.rows[0][0].value, "1");
+  assert(next.baton);
+  await read("ROLLBACK", next.baton);
+}, 30_000);
 
 test("a reader behind the trim floor installs a committed snapshot, then resumes following", async () => {
   await using lab = await raftFixture(1, { noArchive: true });

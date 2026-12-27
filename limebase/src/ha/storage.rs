@@ -320,8 +320,9 @@ impl Journal {
 
     // Read only the newest committed position per store and intervening
     // images. A high commit rate must not turn one tick into many uploads.
-    // The limit bounds the metadata window when many stores are active.
+    // The last returned index acknowledges every store through that point.
     pub fn exports(&self, after: u64, through: u64) -> Result<Vec<Record>> {
+        const LIMIT: u64 = 512;
         let c = self.reader()?;
         ensure!(
             through <= hard_state(&c)?.commit,
@@ -332,17 +333,37 @@ impl Journal {
                 SELECT max(i) FROM log WHERE i>?1 AND i<=?2 AND export=1 GROUP BY name
                 UNION
                 SELECT i FROM log WHERE i>?1 AND i<=?2 AND export=1 AND image=1
-             ) ORDER BY i LIMIT 512",
+             ) ORDER BY i LIMIT ?3",
         )?;
-        let mut rows = statement.query(params![after, through])?;
-        let mut records = Vec::new();
-        while let Some(r) = rows.next()? {
-            records.push(Record {
-                index: r.get(0)?,
-                meta: serde_json::from_slice(r.blob(1)?)?,
-            });
+        let mut collect = |end| -> Result<Vec<Record>> {
+            let mut rows = statement.query(params![after, end, LIMIT + 1])?;
+            let mut records = Vec::new();
+            while let Some(r) = rows.next()? {
+                records.push(Record {
+                    index: r.get(0)?,
+                    meta: serde_json::from_slice(r.blob(1)?)?,
+                });
+            }
+            Ok(records)
+        };
+        let records = collect(through)?;
+        if records.len() <= LIMIT as usize {
+            return Ok(records);
         }
-        Ok(records)
+        // Truncating *after* grouping can skip A in A, B1..B512, A.
+        // On overflow reserve a slot for every image and one for each
+        // store's first interval. Repeated writes consume no extra slots.
+        // Then coalesce only within that prefix, in the same snapshot.
+        let end: u64 = c.query_row(
+            "SELECT i FROM (
+                SELECT min(i) AS i FROM log WHERE i>?1 AND i<=?2 AND export=1 AND image=0 GROUP BY name
+                UNION ALL
+                SELECT i FROM log WHERE i>?1 AND i<=?2 AND export=1 AND image=1
+             ) ORDER BY i LIMIT 1 OFFSET ?3",
+            params![after, through, LIMIT - 1],
+            |r| r.get(0),
+        )?;
+        collect(end)
     }
 
     // Never reuse a writer's private files after a crash or election. Read

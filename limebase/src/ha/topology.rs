@@ -231,6 +231,11 @@ impl Topology {
     /// Use one topology per node. Returns an error before a router is attached,
     /// after shutdown or if this handle controls multiple local nodes.
     pub fn status(&self) -> Result<NodeStatus> {
+        let node = self.local_node()?;
+        Ok(self.describe(consensus::Status::observe(&node.group.status)))
+    }
+
+    pub(super) fn local_node(&self) -> Result<Arc<service::Node>> {
         let nodes = self.nodes.lock().unwrap();
         let mut live = nodes.iter().filter_map(std::sync::Weak::upgrade);
         let node = live.next().context("no local node attached")?;
@@ -238,7 +243,7 @@ impl Topology {
             live.next().is_none(),
             "multiple local nodes share this topology"
         );
-        Ok(self.describe(consensus::Status::observe(&node.group.status)))
+        Ok(node)
     }
 
     pub(super) fn attach(&self, node: &Arc<service::Node>) {

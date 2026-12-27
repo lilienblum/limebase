@@ -285,6 +285,46 @@ mod tests {
     }
 
     #[test]
+    fn export_limit_cannot_skip_a_store_with_a_later_update() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let j = Journal::open(dir.path(), 1, b"test")?;
+        // Repeated writes to shop surround 512 other stores' initial images.
+        let mut entries = Vec::new();
+        for i in 1..=1540 {
+            let mut m = image(i.into(), None, 1, 0);
+            if (515..=1026).contains(&i) {
+                m.name = format!("/sql/other{i}");
+            } else {
+                m.after = Some(vec![]);
+                m.checkpoint = None;
+            }
+            entries.push(Entry {
+                index: i,
+                term: 1,
+                data: join(&m, &[])?.into(),
+                ..Default::default()
+            });
+        }
+        j.save(
+            &entries,
+            Some(&HardState {
+                term: 1,
+                commit: 1540,
+                ..Default::default()
+            }),
+        )?;
+        let first = j.exports(0, 1540)?;
+        assert_eq!(first.len(), 512);
+        assert_eq!(first[0].index, 514);
+        assert_eq!(first.last().unwrap().index, 1025);
+        // The remaining 514 writes to one hot store still coalesce.
+        let tail = j.exports(1025, 1540)?;
+        assert_eq!(tail.len(), 2);
+        assert_eq!((tail[0].index, tail[1].index), (1026, 1540));
+        Ok(())
+    }
+
+    #[test]
     fn trim_inside_a_batch_keeps_the_old_base_until_the_final_part() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let open = || Journal::open(dir.path(), 3, b"test");

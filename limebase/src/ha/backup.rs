@@ -70,7 +70,12 @@ impl Node {
         projection::Image::open(Arc::new(dir))
     }
 
-    async fn export(&self, records: Vec<Record>, term: u64, cache: &mut Cache) -> Result<()> {
+    async fn export(
+        self: &Arc<Self>,
+        records: Vec<Record>,
+        term: u64,
+        cache: &mut Cache,
+    ) -> Result<()> {
         let first = &records[0].meta;
         let owner = first.owner;
         let name = first.name.clone();
@@ -97,6 +102,7 @@ impl Node {
             }
         };
         let mut prune = false;
+        let mut advanced_floor = false;
         // Retain scheduled full images. Only the final committed state in
         // this window needs an interval object, even across local rotations.
         let last = records.last().unwrap().index;
@@ -175,6 +181,9 @@ impl Node {
                     &self.recent,
                 )
                 .await?;
+            // Only a new full image with two earlier generations can
+            // move the receipt floor past the initial empty database.
+            advanced_floor |= full && previous.as_ref().is_some_and(NativeTip::has_fallback);
             if name.starts_with("/sql/") {
                 if cache.len() >= 16
                     && let Some(stale) = cache
@@ -199,8 +208,15 @@ impl Node {
         // Retry pruning on a lost response after a full image, including
         // when this leader inherits an already published outbox prefix.
         if self.cfg.prune && prune {
-            if let Some(writer) = self.active_writer(&name).await {
-                writer.prune_scheduled_backups(&db).await?;
+            // The writer may have been evicted while its upload waited.
+            // Do not reopen every parked store when replaying old images.
+            let writer = if advanced_floor {
+                Some(self.mount(&name_of(&name)?, false, term).await?)
+            } else {
+                self.active_writer(&name).await
+            };
+            if let Some(writer) = writer {
+                writer.db.prune_scheduled_backups(&db).await?;
             } else {
                 db.prune_backups(&self.scratch(), true).await?;
             }
@@ -209,7 +225,7 @@ impl Node {
     }
 
     async fn export_window(
-        &self,
+        self: &Arc<Self>,
         after: u64,
         through: u64,
         term: u64,

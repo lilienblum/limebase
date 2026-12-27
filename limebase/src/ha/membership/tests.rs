@@ -40,6 +40,37 @@ async fn gate(network: Arc<Network>, request: Request, next: Next) -> Response {
     next.run(Request::from_parts(parts, Body::from(buf))).await
 }
 
+#[tokio::test]
+async fn delayed_backup_cannot_replace_the_writer_after_an_election() -> Result<()> {
+    let cluster = Cluster::new(1)?;
+    let mut cfg = cluster.config(1);
+    cfg.peer_secret = None;
+    let topology = cfg.topology()?;
+    let _router = cfg.router_with_topology(&topology)?;
+    let node = topology.local_node()?;
+    let mut status = node.group.status.clone();
+    let old = timeout(Duration::from_secs(10), status.wait_for(|s| s.ready))
+        .await??
+        .term;
+    node.group.events.try_send(Event::Retire(old)).unwrap();
+    let term = timeout(
+        Duration::from_secs(10),
+        status.wait_for(|s| s.ready && s.term > old),
+    )
+    .await??
+    .term;
+    let name = "shop".parse()?;
+    let current = node.mount(&name, false, term).await?;
+    // The scheduler captured its term before iterating the due stores.
+    assert!(node.mount(&name, false, old).await.is_err());
+    let next = node.mount(&name, false, term).await?;
+    assert!(Arc::ptr_eq(
+        current.db.native_primary.as_ref().unwrap(),
+        next.db.native_primary.as_ref().unwrap()
+    ));
+    Ok(())
+}
+
 struct Cluster {
     dir: tempfile::TempDir,
     sockets: Vec<TcpListener>,

@@ -675,6 +675,8 @@ async fn final_commit_notification_releases_the_writer_for_immediate_reopen() ->
         .commit_sender()?
         .try_send(Request {
             db: tx.db,
+            #[cfg(feature = "ha")]
+            pending: None,
             conn: tx.connection,
             id: tx.receipt.id,
             revision: Arc::new(AtomicU64::new(0)),

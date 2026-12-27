@@ -1,5 +1,5 @@
 use super::*;
-use crate::http::{MountedSql, authorized, unauthorized};
+use crate::http::{MountedSql, SqlSessions, authorized, unauthorized};
 use axum::{
     Json, Router,
     body::Body,
@@ -10,11 +10,40 @@ use axum::{
 };
 use consensus::Event;
 use hmac::{Hmac, KeyInit, Mac};
-use std::collections::HashMap;
+use std::{collections::HashMap, time::Instant};
 use tokio::sync::Mutex;
 use tower::ServiceExt;
 
-type Slot = Arc<Mutex<Option<Mount>>>;
+// Keep a small working set. Busy databases may exceed the target until
+// their requests, sessions and Raft publications have all completed.
+const WARM_MOUNTS: usize = 32;
+const IDLE: Duration = Duration::from_secs(60);
+
+struct Slot {
+    used: Instant,
+    cell: Arc<Mutex<Option<Mount>>>,
+}
+
+impl Slot {
+    fn idle(&mut self) -> bool {
+        // Exclusive access under the map lock rules out queued callers
+        // and an installation that outlived its initiating request.
+        let Some(cell) = Arc::get_mut(&mut self.cell) else {
+            return false;
+        };
+        let Some(mount) = cell.get_mut() else {
+            return true;
+        };
+        Arc::get_mut(&mut mount.lease).is_some()
+            && mount.sessions.as_ref().is_none_or(SqlSessions::idle)
+            && mount
+                .db
+                .native_primary
+                .as_ref()
+                .and_then(|primary| primary.quorum.get())
+                .is_none_or(|feed| Arc::strong_count(&feed.pending) == 1)
+    }
+}
 
 #[derive(Default, Serialize)]
 struct Routing {
@@ -53,6 +82,8 @@ pub(super) struct View {
 pub(super) struct Mount {
     term: u64,
     pub db: Database,
+    lease: Arc<()>,
+    sessions: Option<SqlSessions>,
     router: Router,
     view: Option<View>,
 }
@@ -422,6 +453,19 @@ impl LocalConfig {
         if node.cfg.archive.is_some() {
             backup::start(&node);
         }
+        let weak = Arc::downgrade(&node);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                let Some(node) = weak.upgrade() else { break };
+                let mut slots = node.slots.lock().await;
+                let retired: Vec<_> = slots
+                    .extract_if(|_, slot| slot.used.elapsed() >= IDLE && slot.idle())
+                    .collect();
+                drop(slots);
+                drop(retired);
+            }
+        });
         let mut router = Router::new()
             .route("/cluster/v1/raft/status", get(status))
             .fallback(route);
@@ -523,14 +567,40 @@ impl Node {
         term: u64,
     ) -> Result<Mount> {
         let key = name.mount_path();
-        let cell = self
-            .slots
-            .lock()
-            .await
-            .entry((key.clone(), reader))
-            .or_default()
-            .clone();
+        let id = (key.clone(), reader);
+        let mut slots = self.slots.lock().await;
+        let mut retired = None;
+        let cell = if let Some(slot) = slots.get_mut(&id) {
+            slot.used = Instant::now();
+            slot.cell.clone()
+        } else {
+            if slots.len() >= WARM_MOUNTS
+                && let Some(oldest) = slots
+                    .iter_mut()
+                    .filter_map(|(key, slot)| slot.idle().then_some((key, slot.used)))
+                    .min_by_key(|(_, used)| *used)
+                    .map(|(key, _)| key.clone())
+            {
+                retired = slots.remove(&oldest);
+            }
+            let slot = Slot {
+                used: Instant::now(),
+                cell: Default::default(),
+            };
+            let cell = slot.cell.clone();
+            slots.insert(id, slot);
+            cell
+        };
+        drop(slots);
+        // Closing an engine and removing its scratch directory can do I/O.
+        drop(retired);
         let mut slot = cell.lock_owned().await;
+        // Admission and scheduled backups can span elections. Check under
+        // the slot lock so an old request cannot displace a newer writer.
+        if !reader {
+            let status = *self.group.status.borrow();
+            ensure!(status.ready && status.term == term, "leadership changed");
+        }
         if let Some(m) = slot.as_mut() {
             if !reader && m.term == term {
                 return Ok(m.clone());
@@ -644,6 +714,7 @@ impl Node {
                 owner,
                 term,
                 dirty: record.as_ref().is_some_and(|(_, m)| m.dirty).into(),
+                pending: Default::default(),
                 cursor: Default::default(),
                 _temp: dir,
             };
@@ -665,17 +736,33 @@ impl Node {
             (db, None)
         };
         let db = db.with_query_limits(self.cfg.limits);
-        let router = if name.primitive == crate::cluster::Primitive::Kv {
+        // In-flight requests on the previous view may still create batons.
+        let previous = slot.as_ref().filter(|_| reader);
+        let (router, sessions) = if name.primitive == crate::cluster::Primitive::Kv {
             let (rw, ro) = crate::http::kv::routers(db.clone());
-            Router::new()
+            let routes = Router::new()
                 .nest(&key, rw)
-                .nest(&format!("{key}-replica"), ro)
+                .nest(&format!("{key}-replica"), ro);
+            (routes, None)
         } else {
-            MountedSql::standalone(db.clone()).named_router(&name, self.cfg.client_token.clone())?
+            // A reader refresh changes the default snapshot. Transactions
+            // already in progress keep their original snapshot and baton.
+            // Never carry a writer session across a change of term.
+            let sessions = previous
+                .and_then(|m| m.sessions.as_ref())
+                .map(SqlSessions::refreshed)
+                .unwrap_or_default();
+            let sql = MountedSql::with_sessions(db.clone(), sessions.clone());
+            (
+                sql.named_router(&name, self.cfg.client_token.clone())?,
+                Some(sessions),
+            )
         };
         let mount = Mount {
             term,
             db,
+            lease: previous.map(|m| m.lease.clone()).unwrap_or_default(),
+            sessions,
             router,
             view,
         };
@@ -683,18 +770,19 @@ impl Node {
         Ok(mount)
     }
 
-    pub(super) async fn active_writer(&self, key: &str) -> Option<Database> {
+    pub(super) async fn active_writer(&self, key: &str) -> Option<Mount> {
         let cell = self
             .slots
             .lock()
             .await
             .get(&(key.to_owned(), false))?
+            .cell
             .clone();
         let slot = cell.lock().await;
         let status = *self.group.status.borrow();
         slot.as_ref()
             .filter(|m| status.ready && m.term == status.term)
-            .map(|m| m.db.clone())
+            .cloned()
     }
     // The request still belongs to this voter. Neither a handler nor a
     // forwarding connection has seen its body. Only this step can be retried.

@@ -111,8 +111,9 @@ Discovery cannot admit a new voter or replace a lost journal.
 
 Repeat `--join` to try multiple seeds in order. If all are unreachable,
 a previously joined node can restart using its last authenticated roster
-in `working/discovery`. A rejected request or invalid signature prevents
-fallback to the cache. A fresh disk needs a reachable seed or the explicit
+in `working/discovery`. This includes connection failures, interrupted
+transfers and HTTP 502, 503 or 504. An authentication rejection or invalid
+signature prevents fallback. A fresh disk needs a reachable seed or the explicit
 roster. Use a trusted network or TLS. The signatures authenticate the
 roster but do not hide the addresses.
 
@@ -476,6 +477,10 @@ skips the upload. Repeated leadership changes can postpone full backups.
   history keeps growing. The window depends on the timing of full images
   and has no guaranteed length in days. Restore time grows with the number
   and volume of changes since the selected full image.
+- **Idle databases.** Each node keeps up to 32 recently used mounts warm.
+  Active requests, SQL sessions and pending writes can temporarily exceed
+  that target. A sweep closes idle mounts after about a minute. The next
+  request rebuilds the local view from the Raft journal and can take longer.
 - **Large databases.** A checkpoint can delay requests to that database.
   A broad rewrite can send most pages through Raft. A cold exporter may
   need to scan a full local image. Allow temporary disk space and I/O for

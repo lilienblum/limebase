@@ -120,6 +120,22 @@ async fn fetch(client: &reqwest::Client, seed: &Url, key: &hmac::Key) -> Result<
     Ok(frame)
 }
 
+fn unavailable(error: &reqwest::Error) -> bool {
+    // fetch only reads raw chunks. A decode error here means the HTTP body
+    // was interrupted. Signature and roster checks use separate errors.
+    error.is_request()
+        || error.is_timeout()
+        || error.is_decode()
+        || matches!(
+            error.status(),
+            Some(
+                StatusCode::BAD_GATEWAY
+                    | StatusCode::SERVICE_UNAVAILABLE
+                    | StatusCode::GATEWAY_TIMEOUT
+            )
+        )
+}
+
 pub async fn resolve(args: &mut Serve) -> Result<Option<Cache>> {
     if args.join.is_empty() {
         return Ok(None);
@@ -170,10 +186,7 @@ pub async fn resolve(args: &mut Serve) -> Result<Option<Cache>> {
                 online = Some(bytes);
                 break;
             }
-            Err(e)
-                if e.downcast_ref::<reqwest::Error>()
-                    .is_some_and(|cause| cause.is_connect() || cause.is_timeout()) =>
-            {
+            Err(e) if e.downcast_ref::<reqwest::Error>().is_some_and(unavailable) => {
                 unreachable = Some(e);
             }
             Err(e) => rejected = Some(e),
