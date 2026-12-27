@@ -323,12 +323,13 @@ async fn fetch(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::test_key;
     use raft::Storage;
 
     #[test]
     fn only_accept_the_signed_contiguous_committed_prefix() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let voter = Journal::open(root.path(), 3, &[1; 32])?;
+        let voter = Journal::open(root.path(), 3, &test_key())?;
         let entries = [1, 2, 3].map(|index| Entry {
             index,
             term: 2,
@@ -348,16 +349,23 @@ mod tests {
             ..Default::default()
         };
         let reader_dir = tempfile::tempdir()?;
-        let reader = Journal::open(reader_dir.path(), 0, &[2; 32])?;
+        let reader = Journal::open(reader_dir.path(), 0, &test_key())?;
+        let secret = test_key();
+        let auth = hex::encode(test_key());
         let nonce = Uuid::new_v4();
-        let signing = || key(&[7; 32], "auth", 1, 0, nonce, false);
+        let signing = || key(&secret, &auth, 1, 0, nonce, false);
         let data = batch(&voter, source, 0, signing())?.unwrap();
         let mut damaged = data.clone();
         damaged[16] ^= 1;
         let prior = Status::default();
         assert!(apply(&reader, prior, signing(), damaged.into()).is_err());
-        let wrong = key(&[7; 32], "auth", 1, 0, Uuid::new_v4(), false);
-        assert!(apply(&reader, prior, wrong, data.clone().into()).is_err());
+        for wrong in [
+            key(&secret, &auth, 1, 0, Uuid::new_v4(), false),
+            key(&test_key(), &auth, 1, 0, nonce, false),
+            key(&secret, &hex::encode(test_key()), 1, 0, nonce, false),
+        ] {
+            assert!(apply(&reader, prior, wrong, data.clone().into()).is_err());
+        }
         let gap = batch(&voter, source, 1, signing())?.unwrap();
         assert!(apply(&reader, prior, signing(), gap.into()).is_err());
         assert_eq!(reader.last_index()?, 0);

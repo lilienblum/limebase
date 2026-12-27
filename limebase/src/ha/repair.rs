@@ -561,6 +561,7 @@ pub(super) fn receive_into(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::test_key;
     use raft::Storage;
 
     fn state(term: u64, vote: u64) -> HardState {
@@ -575,12 +576,14 @@ mod tests {
     #[test]
     fn vote_is_monotone_and_bound_to_disk_and_cluster() -> Result<()> {
         let dir = tempfile::tempdir()?;
+        let auth = hex::encode(test_key());
+        let generation = Uuid::new_v4();
         let mut g = Guard {
             _lock: tempfile::tempfile()?,
             dir: dir.path().into(),
             id: 2,
-            generation: Uuid::new_v4(),
-            auth: "cluster".into(),
+            generation,
+            auth: auth.clone(),
         };
         g.persist(4, 0)?;
         g.observe(&state(4, 1))?;
@@ -591,12 +594,14 @@ mod tests {
         g.observe(&state(5, 2))?;
         g.generation = Uuid::new_v4();
         assert!(g.observe(&state(6, 2)).is_err());
+        g.generation = generation;
         g.id = 1;
         assert!(g.load().is_err());
         g.id = 2;
-        g.auth = "another".into();
+        g.auth = hex::encode(test_key());
         assert!(g.load().is_err());
-        g.auth = "cluster".into();
+        g.auth = auth;
+        g.load()?;
         let file = dir.path().join("vote");
         let mut bytes = fs::read(&file)?;
         bytes[0] ^= 1;
@@ -608,7 +613,7 @@ mod tests {
     #[test]
     fn recovery_transfers_committed_history_but_never_a_donors_vote() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let journal = Journal::open(root.path(), 3, &[1; 32])?;
+        let journal = Journal::open(root.path(), 3, &test_key())?;
         let entries = [1, 2].map(|index| Entry {
             index,
             term: 5,
@@ -616,13 +621,14 @@ mod tests {
         });
         journal.save(&entries, Some(&state(5, 1)))?;
         let nonce = Uuid::new_v4();
-        let key = || stream_key("auth", 1, 3, nonce);
+        let auth = hex::encode(test_key());
+        let key = || stream_key(&auth, 1, 3, nonce);
         let mut buf = Vec::new();
         assert!(send(&journal, 2, 5, key(), io::sink()).is_err());
         assert!(send(&journal, 1, 4, key(), io::sink()).is_err());
         send(&journal, 1, 5, key(), &mut buf)?;
         let disk = tempfile::tempdir()?;
-        let reader = Journal::open(disk.path(), 0, &[4; 32])?;
+        let reader = Journal::open(disk.path(), 0, &test_key())?;
         let old = state(4, 0);
         reader.save(
             &[Entry {
@@ -633,11 +639,8 @@ mod tests {
             Some(&old),
         )?;
         assert!(reader.replace_reader(key(), &buf[..buf.len() - 1]).is_err());
-        assert!(
-            reader
-                .replace_reader(stream_key("bad", 1, 3, nonce), buf.as_slice())
-                .is_err()
-        );
+        let wrong_key = stream_key(&hex::encode(test_key()), 1, 3, nonce);
+        assert!(reader.replace_reader(wrong_key, buf.as_slice()).is_err());
         assert_eq!(reader.hard()?, old);
         assert_eq!(reader.term(1)?, 4);
         assert!(journal.replace_reader(key(), buf.as_slice()).is_err());
@@ -650,17 +653,19 @@ mod tests {
             ((6, 3), state(6, 3)),
         ] {
             let stage = tempfile::tempdir()?;
-            let h = receive(&stage, &[2; 32], prior, key(), buf.as_slice())?;
+            let identity = test_key();
+            let h = receive(&stage, &identity, prior, key(), buf.as_slice())?;
             assert_eq!(h, expected);
-            let copy = Journal::open(stage.path(), 3, &[2; 32])?;
+            let copy = Journal::open(stage.path(), 3, &identity)?;
             assert_eq!(copy.hard()?, expected);
             assert_eq!(copy.last_index()?, 1);
         }
         let reject = |bytes: &[u8], key: Hmac<Sha256>| -> Result<()> {
             let stage = tempfile::tempdir()?;
-            assert!(receive(&stage, &[2; 32], (5, 2), key, bytes).is_err());
+            let identity = test_key();
+            assert!(receive(&stage, &identity, (5, 2), key, bytes).is_err());
             if stage.path().join("raft.sqlite").exists() {
-                let copy = Journal::open(stage.path(), 3, &[2; 32])?;
+                let copy = Journal::open(stage.path(), 3, &identity)?;
                 assert_eq!(copy.hard()?.commit, 0);
                 assert_eq!(copy.last_index()?, 0);
             }
@@ -669,8 +674,8 @@ mod tests {
         for cut in [0, 31, 36, buf.len() - 1] {
             reject(&buf[..cut], key())?;
         }
-        reject(&buf, stream_key("auth", 1, 3, Uuid::new_v4()))?;
-        reject(&buf, stream_key("auth", 1, 2, nonce))?;
+        reject(&buf, stream_key(&auth, 1, 3, Uuid::new_v4()))?;
+        reject(&buf, stream_key(&auth, 1, 2, nonce))?;
         buf.push(0);
         reject(&buf, key())?;
         buf.pop();
