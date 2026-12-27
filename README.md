@@ -6,8 +6,8 @@ Limebase is a self-hosted SQL and key-value database built on [Turso MVCC](https
 
 ## Goals
 
-- Keep reads fast during writes with Turso MVCC.
-- Serve reads close to your app with local replicas.
+- Keep local reads fast with Turso MVCC, even during writes.
+- Reduce network latency by placing read replicas near your app.
 - Fail over automatically if one of three voters goes down.
 - Restore SQL databases to a point in time from S3-compatible storage.
 
