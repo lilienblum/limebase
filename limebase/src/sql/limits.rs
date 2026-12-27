@@ -79,14 +79,11 @@ pub(super) fn classify(error: anyhow::Error) -> anyhow::Error {
 
 impl QueryLimits {
     pub(crate) fn apply(self, connection: &turso::Connection) -> turso::Result<()> {
-        // The pinned VM treats u64::MAX as permission to skip the statement
-        // journal. Keep a finite RETURNING cap even for an unlimited result
-        // budget. An INSERT ... SELECT can hit a value limit mid-write.
-        connection.set_sql_limits(
-            self.max_value_bytes,
-            self.max_row_bytes.min(self.max_result_bytes),
-            self.max_result_bytes.min(usize::MAX - 1),
-        )?;
+        connection.set_sql_limits(turso::SqlLimits {
+            max_value_bytes: Some(self.max_value_bytes),
+            max_row_bytes: Some(self.max_row_bytes.min(self.max_result_bytes)),
+            max_returning_bytes: Some(self.max_result_bytes),
+        })?;
         let timeout = match self.statement_timeout {
             Duration::ZERO => Duration::ZERO,
             d => d.max(Duration::from_millis(1)),
@@ -120,7 +117,7 @@ pub(super) struct Reset<'a>(pub &'a turso::Connection);
 impl Drop for Reset<'_> {
     fn drop(&mut self) {
         let _ = self.0.set_query_timeout(Duration::ZERO);
-        let _ = self.0.set_sql_limits(usize::MAX, usize::MAX, usize::MAX);
+        let _ = self.0.set_sql_limits(turso::SqlLimits::default());
     }
 }
 
