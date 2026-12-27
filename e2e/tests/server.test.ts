@@ -51,6 +51,7 @@ describe("Server configuration", () => {
       "--read-replica",
       "--voter",
       "--address",
+      "--join",
       "--init-voter",
       "--voter-route",
       "--cluster-id",

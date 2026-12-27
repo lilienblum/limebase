@@ -1722,11 +1722,13 @@ dependencies = [
  "limebase-turso-sqlite",
  "object_store",
  "reqwest",
+ "ring",
  "rustls-native-certs",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
+ "uuid",
  "webpki-root-certs",
 ]
 

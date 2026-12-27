@@ -1,5 +1,6 @@
 #[cfg(feature = "s3")]
 mod bucket;
+mod discovery;
 mod management;
 mod shutdown;
 mod tools;
@@ -130,30 +131,34 @@ impl StoreSelector {
 
 #[derive(clap::Args)]
 struct Serve {
-    /// Bootstrap origin. Supply the same set of one or three voters on every node.
-    #[arg(long, requires = "cluster_id")]
+    /// Bootstrap origin. Supply one or three voters here, or use --join.
+    #[arg(long, group = "bootstrap", requires = "cluster_id")]
     voter: Vec<reqwest::Url>,
+    /// Discover the existing roster from a voter. Repeat for fallback seeds.
+    #[arg(long, group = "bootstrap", requires = "cluster_id", value_name = "URL",
+        conflicts_with_all = ["preferred_leader", "voter_route"])]
+    join: Vec<reqwest::Url>,
     /// Follow the elected leader without joining the voting group.
-    #[arg(long, requires="voter", conflicts_with_all=["address", "init_voter", "preferred_leader", "voter_guard", "archive_dir", "storage_prefix", "full_backup_interval"])]
+    #[arg(long, requires="bootstrap", conflicts_with_all=["address", "init_voter", "preferred_leader", "voter_guard", "archive_dir", "storage_prefix", "full_backup_interval"])]
     #[cfg_attr(feature = "s3", arg(conflicts_with = "bucket"))]
     read_replica: bool,
     /// This machine's bootstrap URL. Required with three voters.
-    #[arg(long, requires = "voter", value_name = "URL")]
+    #[arg(long, requires = "bootstrap", value_name = "URL")]
     address: Option<reqwest::Url>,
     /// Initialize a fresh unguarded voter once. Never use after disk loss.
-    #[arg(long, requires = "voter", conflicts_with = "voter_guard")]
+    #[arg(long, requires = "bootstrap", conflicts_with = "voter_guard")]
     init_voter: bool,
     /// Move a bootstrap origin to a different address without changing its identity.
     #[arg(long, requires = "voter", value_name = "FROM=TO")]
     voter_route: Vec<String>,
     /// Unique UUID shared by all voters and read replicas.
-    #[arg(long, requires = "voter")]
+    #[arg(long, requires = "bootstrap")]
     cluster_id: Option<String>,
     /// Preferred voter URL. Defaults to the first origin in canonical order.
     #[arg(long, requires = "voter")]
     preferred_leader: Option<reqwest::Url>,
     /// Independent durable directory for automatic repair of a lost voter volume.
-    #[arg(long, requires = "voter")]
+    #[arg(long, requires = "bootstrap")]
     voter_guard: Option<PathBuf>,
     /// Provision a new guard on first boot only. Never use this to replace a disk.
     #[arg(long, requires = "voter_guard")]
@@ -428,6 +433,7 @@ impl Serve {
                 .route("/v1/statement-cache", diagnostics));
         }
         if archived || !self.voter.is_empty() {
+            let advertise = !self.voter.is_empty();
             let peers = if self.voter.is_empty() {
                 vec!["http://localhost/".parse()?]
             } else {
@@ -481,6 +487,9 @@ impl Serve {
                 limits,
                 databases: self.databases,
             };
+            let discovery = advertise
+                .then(|| discovery::advertise(&raft, &self.voter_route))
+                .transpose()?;
             let topology = raft.topology()?;
             apply_routes(&topology, &self.voter_route)?;
             let raft = match self.voter_guard {
@@ -490,6 +499,10 @@ impl Serve {
                 }
                 None if self.init_voter => raft.initialize_voter(&topology)?,
                 None => raft.router_with_topology(&topology)?,
+            };
+            let raft = match discovery {
+                Some(router) => raft.merge(router),
+                None => raft,
             };
             return Ok(raft.route("/v1/statement-cache", diagnostics));
         }
@@ -538,7 +551,7 @@ async fn statement_cache_stats() -> axum::Json<serde_json::Value> {
     }))
 }
 
-async fn serve(args: Serve) -> Result<()> {
+async fn serve(mut args: Serve) -> Result<()> {
     ensure!(
         statement_cache::configure(args.statement_cache_bytes),
         "statement cache already initialized"
@@ -550,8 +563,12 @@ async fn serve(args: Serve) -> Result<()> {
             .with_context(|| format!("bind --listen {address}"))?;
         listeners.push((listener.local_addr()?, listener));
     }
+    let cache = discovery::resolve(&mut args).await?;
     let has_peers = !args.voter.is_empty();
     let routes = args.router().await?;
+    if let Some(cache) = cache {
+        cache.persist()?;
+    }
     let stop = shutdown::signal()?;
     let mut servers = JoinSet::new();
     for (bound, listener) in listeners {
@@ -784,6 +801,24 @@ mod cli_tests {
             "http://localhost:8080/",
         ];
         assert!(Cli::try_parse_from(reader).unwrap().server.read_replica);
+        let mut joined = reader;
+        joined[4] = "--join";
+        assert!(Cli::try_parse_from(joined).unwrap().server.read_replica);
+        assert!(Cli::try_parse_from(["limebase", "--join", reader[5]]).is_err());
+        for flag in ["--voter", "--preferred-leader", "--voter-route"] {
+            let extra = [flag, reader[5]];
+            assert!(
+                Cli::try_parse_from(joined.into_iter().chain(extra)).is_err(),
+                "{flag}"
+            );
+            let mut voter = joined.to_vec();
+            voter.remove(1);
+            voter.extend(["--address", reader[5]]);
+            assert!(
+                Cli::try_parse_from(voter.into_iter().chain(extra)).is_err(),
+                "{flag}"
+            );
+        }
         assert!(Cli::try_parse_from(["limebase", "--read-replica"]).is_err());
         for other in [
             "--address",

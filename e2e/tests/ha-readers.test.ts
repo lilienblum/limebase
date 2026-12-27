@@ -35,7 +35,7 @@ test("one voter serves independent SQL and KV readers without giving them a vote
   await using lab = await raftFixture(1);
   await lab.boot();
   const ids = [2, 3, 4, 5, 6, 7];
-  await Promise.all(ids.map((id) => lab.reader(id)));
+  await Promise.all(ids.map((id) => lab.reader(id, ["--join", lab.peers[0]])));
   await caughtUp(lab, 2);
   await lab.sql(2, "CREATE TABLE jobs(id INTEGER PRIMARY KEY)");
   await lab.sql(3, "INSERT INTO jobs VALUES (1)");
@@ -56,7 +56,7 @@ test("one voter serves independent SQL and KV readers without giving them a vote
   await lab.request(2, "/kv/jobs-replica/item", "bad", "PUT", 405);
   await lab.request(3, pipelinePath, pipeline("DELETE FROM jobs"), "POST", 503);
   await lab.kill(3);
-  await lab.reader(3);
+  await lab.reader(3, ["--join", lab.peers[0]]);
   assert.equal(await lab.count(3, true), 1);
   await lab.start(1);
   await caughtUp(lab, 3);

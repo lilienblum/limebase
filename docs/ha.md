@@ -91,18 +91,44 @@ limebase --dir ./solo --archive-dir ./solo-archive \
   --full-backup-interval 86400 --prune-backups
 ```
 
+## Discover voters from a seed
+
+The server can fetch the voter URLs, route overrides and preferred leader
+from any configured voter, even before the first election. Start the first
+voter with the complete roster. Once it is listening, a second voter can
+use the following command **instead of** `start_voter 2 --init-voter` above.
+
+```sh
+limebase --dir ./node-8102 --listen 127.0.0.1:8102 --address http://127.0.0.1:8102 \
+  --cluster-id "$CLUSTER_ID" --join http://127.0.0.1:8101 --init-voter \
+  --archive-dir ./shared-archive --full-backup-interval 86400 --prune-backups
+```
+
+Use the same pattern for the third voter. Omit `--init-voter` on restart.
+The seed supplies addresses only. Each voter must already be on the roster
+and have the same cluster credentials, database allowlist and backup settings.
+Discovery cannot admit a new voter or replace a lost journal.
+
+Repeat `--join` to try multiple seeds in order. If all are unreachable,
+a previously joined node can restart using its last authenticated roster
+in `working/discovery`. A rejected request or invalid signature prevents
+fallback to the cache. A fresh disk needs a reachable seed or the explicit
+roster. Use a trusted network or TLS. The signatures authenticate the
+roster but do not hide the addresses.
+
+Discovery runs at startup in the server. The embedded Rust API continues
+to use the endpoints supplied by the application.
+
 ## Non-voting read replicas
 
 Start a reader alongside the three voters above. Give each reader a unique
-disk and listen address. Pass the same set of voter origins, cluster UUID,
+disk and listen address. Pass a seed or the full roster, the same cluster UUID,
 encryption key, client token and ordered database allowlist.
 Readers never need the Raft token, `--address`, a guard or bucket credentials.
 
 ```sh
 limebase --read-replica --dir ./reader-a --listen 127.0.0.1:8110 \
-  --cluster-id "$CLUSTER_ID" \
-  --voter http://127.0.0.1:8101 --voter http://127.0.0.1:8102 \
-  --voter http://127.0.0.1:8103
+  --cluster-id "$CLUSTER_ID" --join http://127.0.0.1:8101 --join http://127.0.0.1:8102
 ```
 
 For one voter with readers, configure its reachable origin explicitly
@@ -139,7 +165,8 @@ transfers run concurrently. Stagger large rollouts.
 
 Use stable DNS names when possible. If the URL changes, keep the original
 `--voter`, `--address` and `--preferred-leader` URLs. Supply the new route on
-**every voter and reader**, including the moved node, on each restart.
+every host configured with `--voter`, including any seed. Restart nodes
+using `--join` against an updated seed so they refresh their cached routes.
 
 ```sh
 --voter-route https://sfo.example.com=https://new-sfo.example.com

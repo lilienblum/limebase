@@ -107,7 +107,7 @@ Voters elect one of their own to lead. A three-voter cluster has one leader and 
 
 ### Can I add or replace a server?
 
-Start a reader at any time. Configure voters by URL in any order. To move a voter, keep its disk and change its route. Rebuilding a lost disk requires its separate voter guard and a surviving quorum. See [adding or replacing a server](docs/ha.md#adding-or-replacing-a-server).
+Start a reader at any time with `--read-replica --join <voter-url>` and the cluster credentials. Other voters can also [discover the roster](docs/ha.md#discover-voters-from-a-seed) at startup. To move a voter, keep its disk and change its route. Rebuilding a lost disk requires its separate voter guard and a surviving quorum. See [adding or replacing a server](docs/ha.md#adding-or-replacing-a-server).
 
 ### What happens if the leader fails?
 
@@ -115,7 +115,7 @@ With three voters, the other two can elect a leader and continue. Clients must r
 
 ### Can I choose the leader?
 
-Set `--preferred-leader` to the same voter URL on each host. Once that voter is reachable and caught up, the group can transfer leadership back to it.
+Set `--preferred-leader` to the same voter URL on hosts that specify the roster. Nodes using `--join` inherit it. Once that voter is reachable and caught up, the group can transfer leadership back to it.
 
 ### How do read replicas catch up?
 

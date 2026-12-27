@@ -150,12 +150,13 @@ export async function raftFixture(
           cluster,
           "--address",
           peers[id - 1],
-          "--preferred-leader",
-          peers[0],
+          ...(extra.includes("--join") ? [] : ["--preferred-leader", peers[0]]),
           ...(options.guarded
             ? ["--voter-guard", join(root, "guard-" + id)]
             : []),
-          ...peers.flatMap((p) => ["--voter", p]),
+          ...(extra.includes("--join")
+            ? []
+            : peers.flatMap((p) => ["--voter", p])),
           ...extra,
         ];
     nodes.set(
@@ -183,7 +184,9 @@ export async function raftFixture(
           "--read-replica",
           "--cluster-id",
           group,
-          ...peers.flatMap((p) => ["--voter", p]),
+          ...(extra.includes("--join")
+            ? []
+            : peers.flatMap((p) => ["--voter", p])),
           ...extra,
         ],
         { env: readerEnv },

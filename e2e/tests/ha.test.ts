@@ -24,6 +24,56 @@ import {
 buildTestServer();
 const table = "CREATE TABLE jobs (id INTEGER PRIMARY KEY, data TEXT)";
 
+test("one seed bootstraps voters and readers, then the surviving pair can restart without it", async () => {
+  await using lab = await raftFixture(3, { noArchive: true });
+  await lab.start(1, ["--init-voter"]);
+  const seed = ["--join", lab.peers[0]];
+  assert.equal((await lab.status(1)).ready, false);
+  await assert.rejects(
+    lab.reader(5, seed, crypto.randomUUID()),
+    /discover cluster/,
+  );
+  await assert.rejects(lab.start(2, seed), /missing member journal/);
+  await lab.start(2, [...seed, "--init-voter"]);
+  await lab.start(3, [...seed, "--init-voter"]);
+  await lab.preferred();
+  await lab.sql(1, table);
+  await lab.sql(1, "INSERT INTO jobs VALUES(1,'original')");
+  await lab.reader(4, seed);
+  await until(async () => (await lab.count(4, true)) === 1);
+  await Promise.all([1, 2, 3, 4].map((id) => lab.kill(id)));
+  await lab.start(2, seed);
+  await lab.start(3, seed);
+  const next = await lab.leader([2, 3]);
+  await lab.reader(4, seed);
+  await lab.sql(next, "INSERT INTO jobs VALUES(2,'survived')");
+  await until(async () => (await lab.count(4, true)) === 2);
+  // The first seed is down. A follower can introduce a fresh reader.
+  await lab.reader(5, [...seed, "--join", lab.peers[next === 2 ? 2 : 1]]);
+  await until(async () => (await lab.count(5, true)) === 2);
+  await lab.kill(4);
+  const refused = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch: () => new Response(null, { status: 401 }),
+  });
+  try {
+    await assert.rejects(
+      lab.reader(4, ["--join", refused.url.origin, ...seed]),
+      /discover cluster/,
+    );
+  } finally {
+    refused.stop(true);
+  }
+  const cache = join(lab.root, "4", "working", "discovery");
+  const corrupt = readFileSync(cache);
+  corrupt[20] ^= 1;
+  writeFileSync(cache, corrupt);
+  await assert.rejects(lab.reader(4, seed), /invalid discovery signature/);
+  await lab.reader(4, ["--join", lab.peers[next - 1]]);
+  await until(async () => (await lab.count(4, true)) === 2);
+}, 90_000);
+
 test("a guarded follower recovers without a backup and can form a new majority", async () => {
   await using lab = await raftFixture(3, { noArchive: true, guarded: true });
   await lab.boot();
@@ -90,7 +140,7 @@ test("a guarded replacement at a new URL rejoins and can form a quorum", async (
   await lab.start(1, moved);
   await lab.start(2, moved);
   await lab.leader();
-  await lab.start(3, moved);
+  await lab.start(3, ["--join", lab.peers[1]]);
   await lab.preferred();
   await until(async () => (await lab.count(3, true)) === 1);
   assert.equal((await lab.status(3)).address, new URL(url).href);
