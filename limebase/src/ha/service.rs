@@ -10,8 +10,9 @@ use axum::{
 };
 use consensus::Event;
 use hmac::{Hmac, KeyInit, Mac};
+use std::sync::Mutex;
 use std::{collections::HashMap, time::Instant};
-use tokio::sync::Mutex;
+use tokio::sync::RwLock;
 use tower::ServiceExt;
 
 // Keep a small working set. Busy databases may exceed the target until
@@ -21,7 +22,7 @@ const IDLE: Duration = Duration::from_secs(60);
 
 struct Slot {
     used: Instant,
-    cell: Arc<Mutex<Option<Mount>>>,
+    cell: Arc<RwLock<Option<Mount>>>,
 }
 
 impl Slot {
@@ -84,6 +85,7 @@ pub(super) struct Mount {
     pub db: Database,
     lease: Arc<()>,
     sessions: Option<SqlSessions>,
+    pub(super) sql: Option<crate::http::App>,
     router: Router,
     view: Option<View>,
 }
@@ -458,7 +460,7 @@ impl LocalConfig {
             loop {
                 tokio::time::sleep(Duration::from_secs(10)).await;
                 let Some(node) = weak.upgrade() else { break };
-                let mut slots = node.slots.lock().await;
+                let mut slots = node.slots.lock().unwrap();
                 let retired: Vec<_> = slots
                     .extract_if(|_, slot| slot.used.elapsed() >= IDLE && slot.idle())
                     .collect();
@@ -557,6 +559,15 @@ async fn step(State(node): State<Arc<Node>>, req: Request) -> Response {
 }
 
 impl Node {
+    pub(super) fn allows(&self, name: &DatabaseName) -> bool {
+        self.cfg.databases.is_empty()
+            || self
+                .cfg
+                .databases
+                .iter()
+                .any(|db| db.as_str() == name.as_str())
+    }
+
     pub fn scratch(&self) -> PathBuf {
         self.cfg.directory.join("working")
     }
@@ -568,33 +579,55 @@ impl Node {
     ) -> Result<Mount> {
         let key = name.mount_path();
         let id = (key.clone(), reader);
-        let mut slots = self.slots.lock().await;
-        let mut retired = None;
-        let cell = if let Some(slot) = slots.get_mut(&id) {
-            slot.used = Instant::now();
-            slot.cell.clone()
-        } else {
-            if slots.len() >= WARM_MOUNTS
-                && let Some(oldest) = slots
-                    .iter_mut()
-                    .filter_map(|(key, slot)| slot.idle().then_some((key, slot.used)))
-                    .min_by_key(|(_, used)| *used)
-                    .map(|(key, _)| key.clone())
-            {
-                retired = slots.remove(&oldest);
-            }
-            let slot = Slot {
-                used: Instant::now(),
-                cell: Default::default(),
+        // The map only protects bookkeeping. Never wait for a database,
+        // perform I/O or close an evicted mount while holding this lock.
+        let (cell, retired) = {
+            let mut slots = self.slots.lock().unwrap();
+            let mut retired = None;
+            let cell = if let Some(slot) = slots.get_mut(&id) {
+                slot.used = Instant::now();
+                slot.cell.clone()
+            } else {
+                if slots.len() >= WARM_MOUNTS
+                    && let Some(oldest) = slots
+                        .iter_mut()
+                        .filter_map(|(key, slot)| slot.idle().then_some((key, slot.used)))
+                        .min_by_key(|(_, used)| *used)
+                        .map(|(key, _)| key.clone())
+                {
+                    retired = slots.remove(&oldest);
+                }
+                let slot = Slot {
+                    used: Instant::now(),
+                    cell: Default::default(),
+                };
+                let cell = slot.cell.clone();
+                slots.insert(id, slot);
+                cell
             };
-            let cell = slot.cell.clone();
-            slots.insert(id, slot);
-            cell
+            (cell, retired)
         };
-        drop(slots);
         // Closing an engine and removing its scratch directory can do I/O.
         drop(retired);
-        let mut slot = cell.lock_owned().await;
+        // Concurrent reads of an unchanged mount need no exclusive lock.
+        // Keep the whole installation under the write lock and recheck
+        // after acquiring it in case another caller refreshed the view.
+        if let Some(m) = cell.read().await.as_ref() {
+            let status = *self.group.status.borrow();
+            if !reader {
+                ensure!(status.ready && status.term == term, "leadership changed");
+                if m.term == term {
+                    return Ok(m.clone());
+                }
+            } else if m
+                .view
+                .as_ref()
+                .is_some_and(|v| status.committed <= v.checked_through)
+            {
+                return Ok(m.clone());
+            }
+        }
+        let mut slot = cell.write_owned().await;
         // Admission and scheduled backups can span elections. Check under
         // the slot lock so an old request cannot displace a newer writer.
         if !reader {
@@ -614,8 +647,7 @@ impl Node {
                     || self
                         .group
                         .journal
-                        .latest(&key)?
-                        .is_some_and(|(i, _)| i == view.index)
+                        .view_is_current(&key, view.index, through)?
                 {
                     view.checked_through = through;
                     return Ok(m.clone());
@@ -635,7 +667,7 @@ impl Node {
         reader: bool,
         term: u64,
         key: String,
-        mut slot: tokio::sync::OwnedMutexGuard<Option<Mount>>,
+        mut slot: tokio::sync::OwnedRwLockWriteGuard<Option<Mount>>,
     ) -> Result<Mount> {
         let scratch = self.scratch();
         let journal = self.group.journal.clone();
@@ -646,7 +678,7 @@ impl Node {
                 .await??;
         let expected = record.as_ref().and_then(|(_, m)| m.receipt);
         let (db, view) = if reader {
-            let (index, meta) = record.context("replica has no committed image")?;
+            let (index, meta) = record.ok_or(crate::Error::ReplicaWarming)?;
             let cursor = meta.cursor()?;
             let engine = crate::native_archive::replica::io::open_voter(
                 dir.path(),
@@ -673,7 +705,9 @@ impl Node {
                 self.cfg.key,
             );
             db.read_only = true;
-            db.native_reader = Some(Arc::new(crate::cluster::NativeRead::cold(engine, expected)));
+            db.native_reader = Some(Arc::new(crate::cluster::NativeRead::installed(
+                engine, expected,
+            )));
             (
                 db,
                 Some(View {
@@ -738,12 +772,12 @@ impl Node {
         let db = db.with_query_limits(self.cfg.limits);
         // In-flight requests on the previous view may still create batons.
         let previous = slot.as_ref().filter(|_| reader);
-        let (router, sessions) = if name.primitive == crate::cluster::Primitive::Kv {
+        let (router, sessions, sql) = if name.primitive == crate::cluster::Primitive::Kv {
             let (rw, ro) = crate::http::kv::routers(db.clone());
             let routes = Router::new()
                 .nest(&key, rw)
                 .nest(&format!("{key}-replica"), ro);
-            (routes, None)
+            (routes, None, None)
         } else {
             // A reader refresh changes the default snapshot. Transactions
             // already in progress keep their original snapshot and baton.
@@ -756,6 +790,7 @@ impl Node {
             (
                 sql.named_router(&name, self.cfg.client_token.clone())?,
                 Some(sessions),
+                Some(sql.source),
             )
         };
         let mount = Mount {
@@ -763,6 +798,7 @@ impl Node {
             db,
             lease: previous.map(|m| m.lease.clone()).unwrap_or_default(),
             sessions,
+            sql,
             router,
             view,
         };
@@ -774,11 +810,11 @@ impl Node {
         let cell = self
             .slots
             .lock()
-            .await
+            .unwrap()
             .get(&(key.to_owned(), false))?
             .cell
             .clone();
-        let slot = cell.lock().await;
+        let slot = cell.read().await;
         let status = *self.group.status.borrow();
         slot.as_ref()
             .filter(|m| status.ready && m.term == status.term)
@@ -892,13 +928,7 @@ async fn dispatch(node: Arc<Node>, request: Request) -> Result<Response> {
         "/{kind}/{}",
         raw.strip_suffix("-replica").unwrap_or(raw)
     ))?;
-    if !node.cfg.databases.is_empty()
-        && !node
-            .cfg
-            .databases
-            .iter()
-            .any(|db| db.as_str() == name.as_str())
-    {
+    if !node.allows(&name) {
         return Ok(StatusCode::NOT_FOUND.into_response());
     }
     let control = if control {
@@ -933,21 +963,26 @@ async fn dispatch(node: Arc<Node>, request: Request) -> Result<Response> {
         }
         return Ok(StatusCode::NOT_FOUND.into_response());
     }
-    let local = replica && !status.ready;
-    let opened = match node.mount(&name, local, status.term).await {
-        Ok(mount) => mount,
-        Err(_) if replica && status.id == 0 && status.leader != 0 => {
-            // Before the first committed image of a newly opened database,
-            // no local handler has consumed the request. Preserve -replica.
-            return node.forward(request, status.leader).await;
-        }
-        Err(err) => return Err(err),
-    };
+    if replica && !status.ready {
+        // Refreshing a changed view can replay a long local log. Keep both
+        // opening the snapshot and executing the query off the Raft runtime.
+        return crate::cluster::NativeRead::run(async move {
+            match node.mount(&name, true, status.term).await {
+                Ok(mount) => Ok(mount.router.oneshot(request).await?),
+                Err(_) if status.id == 0 && status.leader != 0 => {
+                    // No local handler has consumed the request. Preserve the
+                    // read-only suffix until a first image has been committed.
+                    node.forward(request, status.leader).await
+                }
+                Err(err) => Err(err),
+            }
+        })
+        .await?;
+    }
+    let opened = node.mount(&name, false, status.term).await?;
+    let current = *node.group.status.borrow();
     ensure!(
-        local || {
-            let s = *node.group.status.borrow();
-            s.ready && s.term == status.term
-        },
+        current.ready && current.term == status.term,
         "leadership changed"
     );
     let mut response = opened.router.oneshot(request).await?;

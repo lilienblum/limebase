@@ -106,7 +106,7 @@ impl Kv {
         if tx.receipt().revision != 1 {
             validate_schema(&tx).await?;
         }
-        tx.finish_primary_read(false).await?;
+        tx.finish_native_read(false).await?;
         Ok(kv)
     }
 
@@ -271,7 +271,7 @@ impl KvSnapshot {
 
     /// Release this read snapshot and recycle its native reader where possible.
     pub async fn finish(self) -> crate::Result<()> {
-        self.tx.finish_primary_read(false).await
+        self.tx.finish_native_read(false).await
     }
 }
 

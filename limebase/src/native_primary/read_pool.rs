@@ -9,24 +9,52 @@ use turso::Connection;
 pub(super) const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 pub(super) const MAX_IDLE: usize = 8;
 
-pub(super) struct ReadPool {
+pub(crate) struct ReadPool {
     idle: Arc<Mutex<Idle>>,
     runtime: tokio::runtime::Handle,
 }
 
 #[derive(Default)]
 struct Idle {
+    last_select: Option<Box<str>>,
     // Ordered by return time. Reuse the hottest handle first.
     connections: Vec<(Instant, Connection)>,
     reaper_running: bool,
 }
 
 impl ReadPool {
-    pub(super) fn new() -> Self {
+    /// Cache just the classification of one exact, previously validated SELECT.
+    /// Statements, bindings, snapshot visibility and VM limits stay connection-local.
+    pub(crate) fn check_read(&self, tx: &crate::Transaction, sql: &str) -> crate::Result<bool> {
+        if sql.len() > 4096 {
+            return tx.check_native_statement(sql, true);
+        }
+        let hit = self.idle.lock().unwrap().last_select.as_deref() == Some(sql);
+        if hit && tx.is_active()? {
+            return Ok(true);
+        }
+        let select = tx.check_native_statement(sql, true)?;
+        if select {
+            self.idle.lock().unwrap().last_select = Some(sql.into());
+        }
+        Ok(select)
+    }
+
+    pub(crate) fn new() -> Self {
         Self {
             idle: Arc::default(),
             runtime: tokio::runtime::Handle::current(),
         }
+    }
+
+    /// Only fully reset connections from this engine can be idle.
+    pub(crate) async fn checkout(&self, engine: &turso::Database) -> crate::Result<Connection> {
+        if let Some(conn) = self.take() {
+            return Ok(conn);
+        }
+        let conn = super::connect_native_sql(engine).await?;
+        super::pragma(&conn, "PRAGMA query_only=1").await?;
+        Ok(conn)
     }
 
     pub(super) fn take(&self) -> Option<Connection> {
@@ -61,6 +89,7 @@ impl ReadPool {
                 if let Some((expires, _)) = idle.connections.first() {
                     next = *expires;
                 } else {
+                    idle.last_select = None;
                     idle.reaper_running = false;
                     break;
                 }

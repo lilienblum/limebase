@@ -111,3 +111,7 @@ required-features = ["http"]
 [[example]]
 name = "replica_reads"
 required-features = ["cluster"]
+
+[[example]]
+name = "cluster_reads"
+required-features = ["ha"]

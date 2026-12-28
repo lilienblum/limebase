@@ -22,12 +22,14 @@ use uuid::Uuid;
 mod read_pool;
 #[cfg(feature = "cluster")]
 mod receipts;
-use read_pool::ReadPool;
+pub(crate) use read_pool::ReadPool;
 
 const NATIVE_OWNER: Uuid = Uuid::from_u128(0x4c696d65_6261_5365_8000_000000000001);
 const GROUP_SIZE: usize = 16;
 #[cfg(feature = "ha")]
-pub(crate) const RAFT_GROUP_SIZE: usize = 32;
+// Upper bound, never a fill target. Quiet writers flush immediately. Under
+// contention only writers already admitted to this database can join.
+pub(crate) const RAFT_GROUP_SIZE: usize = 512;
 const GROUP_LINGER: Duration = Duration::from_millis(3);
 const RECENT_CONTENTION: Duration = Duration::from_millis(40);
 const CHECKPOINT_BYTES: u64 = 16 * 1024 * 1024;
@@ -122,7 +124,7 @@ fn uncertain(receipt: Receipt, message: impl ToString) -> Error {
     }
 }
 
-async fn pragma(conn: &Connection, sql: &str) -> Result<()> {
+pub(crate) async fn pragma(conn: &Connection, sql: &str) -> Result<()> {
     let mut rows = conn.query(sql, ()).await?;
     while rows.next().await?.is_some() {}
     Ok(())
@@ -420,6 +422,15 @@ impl Database {
             std::fs::remove_dir_all(stale)?;
         }
         crate::local_publication::open_directory(&directory)?.sync_all()?;
+        let queue_size = 64;
+        // Only voter databases use the tracking VFS. Keep the standalone
+        // queue small, including when the ha feature is compiled in.
+        #[cfg(feature = "ha")]
+        let queue_size = if io.is_some() {
+            2 * RAFT_GROUP_SIZE
+        } else {
+            queue_size
+        };
         let primary = Arc::new(NativePrimary {
             engine,
             flush,
@@ -439,7 +450,10 @@ impl Database {
                 available: true,
             }),
             writer_starts: AtomicUsize::new(0),
-            commits: Mutex::new(NativePrimary::start_commit_worker(&Handle::current())),
+            commits: Mutex::new(NativePrimary::start_commit_worker(
+                &Handle::current(),
+                queue_size,
+            )),
             directory,
             #[cfg(feature = "cluster")]
             backup_source: Default::default(),
@@ -477,8 +491,8 @@ fn raft_commit_group<T>(
 }
 
 impl NativePrimary {
-    fn start_commit_worker(runtime: &Handle) -> mpsc::Sender<Request> {
-        let (commits, mut queue) = mpsc::channel::<Request>(64);
+    fn start_commit_worker(runtime: &Handle, queue_size: usize) -> mpsc::Sender<Request> {
+        let (commits, mut queue) = mpsc::channel::<Request>(queue_size);
         runtime.spawn(async move {
             let mut previous_wave = None::<(Instant, usize)>;
             let mut replies = Vec::new();
@@ -542,17 +556,27 @@ impl NativePrimary {
         let mut commits = self.commits.lock().unwrap();
         if commits.is_closed() {
             let runtime = Handle::try_current().map_err(|_| unavailable())?;
-            *commits = Self::start_commit_worker(&runtime);
+            *commits = Self::start_commit_worker(&runtime, commits.max_capacity());
         }
         Ok(commits.clone())
+    }
+}
+
+impl Database {
+    pub(super) fn native_read_pool(&self) -> Option<&ReadPool> {
+        #[cfg(feature = "cluster")]
+        if let Some(reader) = &self.native_reader {
+            return Some(&reader.readers);
+        }
+        self.native_primary.as_ref().map(|p| &p.readers)
     }
 }
 
 impl Transaction {
     /// Called only after a successful standalone SELECT on a native read handle.
     /// Cancellation or an unsuccessful reset drops the connection.
-    pub(super) async fn finish_primary_read(self, foreign_keys: bool) -> Result<()> {
-        if let Some(primary) = &self.db.native_primary {
+    pub(super) async fn finish_native_read(self, foreign_keys: bool) -> Result<()> {
+        if let Some(pool) = self.db.native_read_pool() {
             debug_assert!(self.db.is_read_only());
             self.connection
                 .prepare_cached("ROLLBACK")
@@ -563,7 +587,7 @@ impl Transaction {
                 if foreign_keys {
                     pragma(&self.connection, "PRAGMA foreign_keys=OFF").await?;
                 }
-                primary.readers.put(self.connection);
+                pool.put(self.connection);
             }
         }
         Ok(())
@@ -670,21 +694,12 @@ impl NativePrimary {
         }
         // Connection setup executes SQL too. In particular, its PRAGMAs
         // must not race the exclusive checkpoint or a maintenance reservation.
-        let idle = if matches!(mode, Begin::Read) {
-            self.readers.take()
-        } else {
-            None
-        };
-        let conn = if let Some(conn) = idle {
-            conn
+        let conn = if handle.is_read_only() {
+            self.readers.checkout(&self.engine).await?
         } else {
             let conn = connect_native_sql(&self.engine).await?;
-            if handle.is_read_only() {
-                pragma(&conn, "PRAGMA query_only=1").await?;
-            } else {
-                pragma(&conn, "PRAGMA fullfsync=1").await?;
-                pragma(&conn, "PRAGMA synchronous=OFF").await?;
-            }
+            pragma(&conn, "PRAGMA fullfsync=1").await?;
+            pragma(&conn, "PRAGMA synchronous=OFF").await?;
             conn
         };
         if foreign_keys {

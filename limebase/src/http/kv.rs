@@ -139,7 +139,7 @@ async fn read_item(
     headers: &HeaderMap,
 ) -> anyhow::Result<Response> {
     let item = kv::read(&tx, key, method == Method::GET, kv::now_ms()?).await?;
-    tx.finish_primary_read(false).await?;
+    tx.finish_native_read(false).await?;
     let Some(item) = item else {
         return Ok((StatusCode::NOT_FOUND, [(header::CACHE_CONTROL, "no-store")]).into_response());
     };

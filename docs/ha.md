@@ -207,6 +207,56 @@ For groups with live membership, `membership.status()` gives the same view.
 The snapshot can become stale immediately. Use a regular request for a
 consistent read. Raft checks quorum and catch-up independently for promotions.
 
+The CLI enables `TCP_NODELAY` on voter connections. When serving the router
+yourself, enable it on accepted sockets too. Delayed HTTP/2 replies can
+hold up the next Raft append, even when clients use the native Rust API.
+
+```rust
+use axum::serve::ListenerExt;
+
+let listener = listener.tap_io(|socket| {
+    let _ = socket.set_nodelay(true);
+});
+axum::serve(listener, router).await?;
+```
+
+## Query a cluster from Rust
+
+Use the same `Topology` you attached to the router. Keep the router running
+for peer traffic. Native calls are for trusted code in the same process.
+They respect the database allowlist and VM limits without using a client token.
+
+```rust
+let db = topology.database("main")?;
+let mut rows = db.query_local("SELECT name FROM users WHERE id = ?1", (42,)).await?;
+if let Some(row) = rows.next().await? {
+    println!("{}", row.get::<String>(0)?);
+}
+```
+
+- `query_local` reads a committed snapshot on this node. It can be stale.
+  The first read after a change may need to rebuild the local view.
+- `query_local_at_least(receipt.revision, sql, params)` checks the revision
+  of the pinned snapshot from that database. A stale view returns
+  `ha::ReplicaBehind`. A missing or rebuilding view can return
+  `limebase::Error::ReplicaWarming`. The caller decides whether to retry or
+  route to the leader.
+- `query` confirms quorum on the leader. `execute` commits one write statement
+  through Raft and returns a receipt. Both require a ready local leader.
+  Check `err.downcast_ref::<ha::NotLeader>()` for a routing hint. Leadership
+  can change during a request. Reconcile an `OutcomeUnknown` write before
+  retrying it.
+
+Native and HTTP writers share the same admission limits. Ordinary inserts,
+updates and deletes run under Turso's optimistic MVCC. Concurrent updates
+to the same row can conflict. Check a rejected write before retrying it.
+Schema changes require exclusive access.
+
+Handles can be cloned and reused across elections. Each query pins one
+snapshot until the cursor is exhausted or dropped. `rows.receipt()` reports
+its commit. Native queries run on the caller's executor. Run long scans
+away from the workers serving Raft traffic.
+
 ## Live routing in embedded Rust
 
 With the `ha` feature, attach a handle when constructing your Axum router.
@@ -340,7 +390,12 @@ addresses so it can reach a survivor when a host goes down.
 - **Writes.** The leader executes SQL once and replicates the encrypted Turso
   log, including generated values and receipts. It waits for a local flush
   and durable quorum commitment. During a failure, the surviving pair sets
-  the replication latency.
+  the replication latency. Under load up to 512 transactions on one database
+  can share a flush and a proposal. Each successful transaction keeps its own
+  receipt. The leader uses recent demand to size the group and waits at most
+  3 ms to collect more commits. Queueing, storage and replication add time.
+  A larger number of concurrent writers uses more memory and can increase
+  tail latency. Limit application concurrency when writing large values.
 - **Elections.** A request can wait up to two seconds for leadership to settle.
   The preferred voter can regain leadership after it catches up. Sessions,
   transactions and cursors can break during either handoff. Limebase never
