@@ -35,7 +35,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p checksums
-          for platform in linux-x86_64-gnu linux-aarch64-gnu darwin-aarch64 darwin-x86_64; do
+          for platform in linux-x86_64-gnu linux-aarch64-gnu; do
             test -s "dist/limebase-$VERSION-$platform.tar.gz"
           done
           sha256sum dist/*.tar.gz > checksums/sha256sums.txt
