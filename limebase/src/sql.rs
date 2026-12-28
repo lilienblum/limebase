@@ -273,6 +273,27 @@ impl Engine {
         }
     }
 
+    /// The native and HTTP entry points share one writer window per mount.
+    /// Only ordinary DML is eligible for optimistic MVCC writes.
+    #[cfg(feature = "ha")]
+    pub(crate) async fn execute_cluster(
+        &self,
+        sql: &str,
+        params: impl turso::IntoParams,
+    ) -> Result<crate::Receipt> {
+        let access = statement_access(&parse_one(sql)?)?;
+        ensure!(
+            matches!(access, Access::Concurrent | Access::Exclusive),
+            "expected a write statement, use query for reads"
+        );
+        let (_permit, tx) = self.begin(access, false, true).await?;
+        self.query_limits().apply(&tx.connection)?;
+        tx.execute(sql, params).await?;
+        // Keep user limits off the internal receipt and publication work.
+        QueryLimits::reset(&tx.connection)?;
+        Ok(tx.commit().await?)
+    }
+
     fn reserve(&self, access: Access) -> Result<WriterPermit> {
         if self.db.is_read_only() {
             return Err(crate::Error::ReadOnly.into());
@@ -393,8 +414,6 @@ impl PragmaInspection<'_> {
             }
             Ok(Some((columns, rows)))
         };
-        #[cfg(feature = "cluster")]
-        let inspect = self.tx.db.read_sql(inspect);
         inspect.await
     }
 }
@@ -693,7 +712,7 @@ impl Session {
         if write {
             self.record_commit(tx.commit().await?);
         } else if matches!(cmd, Cmd::Stmt(Stmt::Select(_))) {
-            tx.finish_primary_read(self.foreign_keys).await?;
+            tx.finish_native_read(self.foreign_keys).await?;
         }
         drop(permit);
         Ok(result)

@@ -19,6 +19,7 @@ use std::{fs::File, io::Write, sync::Mutex};
 pub(super) struct Journal {
     sql: Arc<Mutex<Connection>>,
     points: Arc<Mutex<Points>>,
+    materializer: Arc<Mutex<Option<Connection>>>,
     pub timing: Arc<Timing>,
     path: PathBuf,
     voters: u64,
@@ -108,6 +109,7 @@ impl Journal {
         let this = Self {
             sql: Arc::new(Mutex::new(sql)),
             timing: Default::default(),
+            materializer: Default::default(),
             points: Arc::new(Mutex::new(Points {
                 recent: None,
                 reader: Connection::read(&path)?,
@@ -269,6 +271,19 @@ impl Journal {
         latest(&c, name, hard_state(&c)?.commit)
     }
 
+    // The status watch advances only after persistence. Limit the lookup to
+    // that committed prefix, even if a newer entry has already been staged.
+    // Use the existing read-only journal connection and its statement cache.
+    pub(super) fn view_is_current(&self, name: &str, index: u64, committed: u64) -> Result<bool> {
+        let points = self.points.lock().unwrap();
+        let latest: Option<u64> = points.reader.query_opt(
+            "SELECT i FROM log WHERE name=? AND final=1 AND i<=? ORDER BY i DESC LIMIT 1",
+            params![name, committed],
+            |row| row.get(0),
+        )?;
+        Ok(latest == Some(index))
+    }
+
     pub fn timestamp(&self) -> Result<u64> {
         let c = self.reader()?;
         c.query_row("SELECT coalesce(max(stamp),0) FROM log", [], |r| r.get(0))
@@ -384,13 +399,34 @@ impl Journal {
         cache: Option<service::View>,
         through: u64,
     ) -> Result<Materialized> {
+        // Keep one idle connection with its prepared statements, never a
+        // snapshot. Concurrent refreshes need not wait behind file copies.
+        let idle = self.materializer.lock().unwrap().take();
+        let mut conn = match idle {
+            Some(conn) => conn,
+            None => Connection::read(&self.path)?,
+        };
+        let tx = conn.transaction()?;
+        let result = Self::copy_snapshot(&tx, name, scratch, cache, through)?;
+        tx.commit()?;
+        let previous = self.materializer.lock().unwrap().replace(conn);
+        drop(previous);
+        Ok(result)
+    }
+
+    fn copy_snapshot(
+        c: &Connection,
+        name: &str,
+        scratch: &Path,
+        cache: Option<service::View>,
+        through: u64,
+    ) -> Result<Materialized> {
         use std::io::{Seek, SeekFrom};
         let fresh = || tempfile::tempdir_in(scratch).map(Arc::new);
-        let c = self.reader()?;
-        let Some((end, last)) = latest(&c, name, hard_state(&c)?.commit.min(through))? else {
+        let Some((end, last)) = latest(c, name, hard_state(c)?.commit.min(through))? else {
             return Ok((fresh()?, None));
         };
-        let (start,base)=fetch(&c,"SELECT i,meta FROM log WHERE name=? AND i<=? AND final=1 AND image=1 ORDER BY i DESC LIMIT 1",params![name,end])?.context("missing committed base")?;
+        let (start,base)=fetch(c,"SELECT i,meta FROM log WHERE name=? AND i<=? AND final=1 AND image=1 ORDER BY i DESC LIMIT 1",params![name,end])?.context("missing committed base")?;
         // An older reader pins an immutable prefix. It can share both
         // inodes across refreshes until a new base replaces this generation.
         let (dir, start, mut log, mut cursor) = if let Some(old) = cache
@@ -412,7 +448,7 @@ impl Journal {
         } else {
             let dir = fresh()?;
             let installed = checkpoint::materialize(
-                &c,
+                c,
                 name,
                 start,
                 File::create_new(dir.path().join("main.db"))?,
@@ -439,7 +475,7 @@ impl Journal {
             if m.part == 0 {
                 log.write_all(data)?;
             } else {
-                visit_batch(&c, &m, |bytes| Ok(log.write_all(bytes)?))?;
+                visit_batch(c, &m, |bytes| Ok(log.write_all(bytes)?))?;
             }
             cursor = m.cursor()?;
         }
@@ -676,5 +712,30 @@ fn grouped_receipt_cache_stops_at_group_and_database_boundaries() -> Result<()> 
     ] {
         assert_eq!(journal.point(name, revision)?, expected);
     }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn view_freshness_is_specific_to_committed_complete_records_for_one_database() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let journal = Journal::open(dir.path(), 3, b"view")?;
+    let name = "/sql/notes";
+    assert!(!journal.view_is_current(name, 1, 1)?);
+    journal.sql.lock().unwrap().execute_batch(
+        "INSERT INTO log(i,term,entry,name,final) VALUES
+          (1,1,x'','/sql/notes',1),
+          (2,1,x'','/sql/other',1),
+          (3,1,x'','/sql/notes',0),
+          (4,1,x'','/sql/notes',1);",
+    )?;
+    // An unrelated record and a partial batch cannot change the view.
+    // Nor can the already-persisted final record until it is committed.
+    for committed in 1..=3 {
+        assert!(journal.view_is_current(name, 1, committed)?);
+    }
+    assert!(!journal.view_is_current(name, 1, 4)?);
+    assert!(journal.view_is_current(name, 4, 4)?);
+    assert!(journal.view_is_current("/sql/other", 2, 4)?);
     Ok(())
 }

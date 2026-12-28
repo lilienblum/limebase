@@ -122,7 +122,7 @@ Use `Database::open(directory, key).await?` for standalone SQL and [`Kv::open`](
 limebase = { path = "../limebase/limebase", features = ["ha"] }
 ```
 
-Use `ha::Config::initialize_voter(&topology)` once per member of a new unguarded three-voter cluster. Use `ha::Config::router()` to restart a voter or start a single voter and `ha::ReplicaConfig::router()` for readers. The embedded API can [reload addresses and leader preference](docs/ha.md#live-routing-in-embedded-rust) and [promote or demote eligible machines](docs/ha.md#changing-votes-in-embedded-rust) without restarting the application.
+Use `ha::Config::initialize_voter(&topology)` once per member of a new unguarded three-voter cluster. Use `ha::Config::router()` to restart a voter or start a single voter and `ha::ReplicaConfig::router()` for readers. The embedded API can [query the cluster directly](docs/ha.md#query-a-cluster-from-rust), [reload addresses and leader preference](docs/ha.md#live-routing-in-embedded-rust), and [promote or demote eligible machines](docs/ha.md#changing-votes-in-embedded-rust) without restarting the application.
 
 ## Q&A
 

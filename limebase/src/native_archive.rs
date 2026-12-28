@@ -46,7 +46,6 @@ mod packing;
 #[cfg(feature = "http")]
 pub(crate) use embedded::install_staged;
 pub(crate) use packing::MIN_IMAGE;
-pub(crate) use reader::cold_sql;
 
 #[derive(Debug, thiserror::Error)]
 #[error("different native receipt history")]

@@ -13,13 +13,16 @@ pub(super) const MAX_UNCOMMITTED: u64 = 128 * 1024 * 1024;
 pub(super) const MAX_PAYLOAD: usize = 4 * 1024 * 1024;
 
 pub(super) type Reply = oneshot::Sender<u64>;
+// The inbox carries only a wakeup for a burst of ReadIndex requests.
+// Each caller retains its original term and independent response channel.
+type PendingReads = Arc<std::sync::Mutex<Vec<(u64, Reply)>>>;
 pub(super) enum Event {
     Peer(Box<Message>),
     Change(membership::Change),
     Unreachable(u64),
     Retire(u64),
     Propose(u64, Box<Meta>, Bytes, Reply),
-    Read(u64, Reply),
+    Read(PendingReads),
     Fence(u64, Reply),
 }
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -38,6 +41,7 @@ pub(super) struct Status {
 #[derive(Clone)]
 pub(super) struct Group {
     pub events: Arc<inbox::SyncSender<Event>>,
+    pub(super) pending_reads: PendingReads,
     pub status: watch::Receiver<Status>,
     pub journal: Journal,
     pub archived: Arc<AtomicU64>,
@@ -115,6 +119,7 @@ impl Group {
                 worker.state.send_modify(Status::stop);
             })?;
         Ok(Self {
+            pending_reads: Default::default(),
             events,
             status,
             journal,
@@ -126,6 +131,10 @@ impl Group {
         self.events
             .try_send(make(tx))
             .map_err(|_| anyhow::anyhow!("Raft unavailable or overloaded"))?;
+        Self::response(rx).await
+    }
+
+    async fn response(rx: oneshot::Receiver<u64>) -> Result<u64> {
         tokio::time::timeout(Duration::from_secs(12), rx)
             .await
             .context("quorum timeout")?
@@ -133,7 +142,20 @@ impl Group {
     }
     pub async fn barrier(&self, term: u64) -> Result<u64> {
         let start = Instant::now();
-        let result = self.request(|tx| Event::Read(term, tx)).await;
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut queue = self.pending_reads.lock().unwrap();
+            ensure!(queue.len() < reads::MAX_WAITERS, "Raft read queue full");
+            if queue.is_empty() {
+                // Enqueue while holding the lock so a rejected wakeup never
+                // strands a caller. This send is nonblocking.
+                self.events
+                    .try_send(Event::Read(self.pending_reads.clone()))
+                    .map_err(|_| anyhow::anyhow!("Raft unavailable or overloaded"))?;
+            }
+            queue.push((term, tx));
+        }
+        let result = Self::response(rx).await;
         self.journal.timing.read_index.record(start);
         result
     }
@@ -351,8 +373,17 @@ impl Worker {
                     Event::Retire(term) if term == self.raft.raft.term && self.leader() => {
                         self.raft.raft.become_follower(term, 0)
                     }
-                    Event::Read(term, reply) if self.ready() && self.raft.raft.term == term => {
-                        self.reads.enqueue(reply);
+                    Event::Read(waiters) => {
+                        // Detach before sealing. Later requests need another
+                        // wakeup and can never join a round already sent.
+                        let batch = std::mem::take(&mut *waiters.lock().unwrap());
+                        if self.ready() {
+                            for (term, reply) in batch {
+                                if self.raft.raft.term == term {
+                                    self.reads.enqueue(reply);
+                                }
+                            }
+                        }
                     }
                     Event::Fence(term, reply) if self.ready() && self.raft.raft.term == term => {
                         let key = Uuid::new_v4().as_bytes().to_vec();
@@ -493,16 +524,20 @@ impl Worker {
                     }
                 }
             }
-            if self.reads.ready()
-                || (self.membership.is_some_and(|m| m.outgoing().is_some())
-                    && self.raft.has_ready())
-            {
+            if self.membership.is_some_and(|m| m.outgoing().is_some()) && self.raft.has_ready() {
                 continue;
             }
             // Sleep until the next tick or request. An idle voter should
             // neither poll the journal thousands of times a second nor impose
             // a polling delay on every quorum round-trip.
             let timeout = Duration::from_millis(50).saturating_sub(last.elapsed());
+            let timeout = self
+                .reads
+                .next_round()
+                .map_or(timeout, |delay| delay.min(timeout));
+            if timeout.is_zero() {
+                continue;
+            }
             match self.rx.recv_timeout(timeout) {
                 Ok(e) => queued = Some(e),
                 Err(inbox::RecvTimeoutError::Timeout) => {}
@@ -569,4 +604,52 @@ pub(super) fn parse(body: &[u8], me: u64, n: u64) -> Result<Message> {
         "unexpected Raft request"
     );
     Ok(m)
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn read_bursts_leave_peer_capacity_and_detach_before_confirmation() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (events, inbox) = inbox::sync_channel(2);
+    let (_, status) = watch::channel(Status::default());
+    let group = Group {
+        events: Arc::new(events),
+        pending_reads: Default::default(),
+        status,
+        journal: Journal::open(dir.path(), 3, b"read-burst")?,
+        archived: Default::default(),
+    };
+    let mut first = Box::pin(group.barrier(7));
+    let mut second = Box::pin(group.barrier(7));
+    assert!(futures_util::poll!(&mut first).is_pending());
+    assert!(futures_util::poll!(&mut second).is_pending());
+    // One event leaves room for a peer even in a two-slot inbox.
+    assert!(group.events.try_send(Event::Unreachable(2)).is_ok());
+    drop(first);
+    let Event::Read(queue) = inbox.try_recv()? else {
+        panic!("missing read wakeup")
+    };
+    let batch = std::mem::take(&mut *queue.lock().unwrap());
+    assert_eq!(batch.len(), 2);
+    let mut late = Box::pin(group.barrier(8));
+    assert!(futures_util::poll!(&mut late).is_pending());
+    for (term, reply) in batch {
+        assert_eq!(term, 7);
+        let _ = reply.send(42);
+    }
+    assert_eq!(second.await?, 42);
+    assert!(futures_util::poll!(&mut late).is_pending());
+    assert!(matches!(inbox.try_recv()?, Event::Unreachable(2)));
+    let Event::Read(queue) = inbox.try_recv()? else {
+        panic!("missing second wakeup")
+    };
+    let batch = std::mem::take(&mut *queue.lock().unwrap());
+    assert_eq!(batch.len(), 1);
+    assert_eq!(batch[0].0, 8);
+    drop(batch);
+    assert!(late.await.is_err());
+    drop(inbox);
+    assert!(group.barrier(9).await.is_err());
+    assert!(group.pending_reads.lock().unwrap().is_empty());
+    Ok(())
 }

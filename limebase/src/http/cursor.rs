@@ -55,13 +55,28 @@ pub(super) async fn cursor(
             id: id.clone(),
             sessions: app.sessions.clone(),
         });
-        let producer = stream::once(async move {
+        #[cfg(feature = "ha")]
+        let local = app.engine.db.native_reader.is_some();
+        let produce = async move {
             let _lease = lease;
             let mut writer = CursorWriter::new(Destination::Live(tx));
             writer.execute(batch, &app, &mut reader, budget).await?;
             writer.flush().await
-        })
-        .filter_map(|result| async move { result.err().map(Err) });
+        };
+        // The response body is polled on the network runtime, after the
+        // handler returns. Keep live replica SQL on the read workers too.
+        #[cfg(feature = "ha")]
+        let produce = async move {
+            if local {
+                crate::cluster::NativeRead::run(produce)
+                    .await
+                    .map_err(io::Error::other)?
+            } else {
+                produce.await
+            }
+        };
+        let producer =
+            stream::once(produce).filter_map(|result| async move { result.err().map(Err) });
         // Poll SQL before the receiver so a chunk it just queued is ready in
         // this same poll. Returning Pending here can flush a tiny HTTP frame
         // and leave the rest of the response waiting for a delayed TCP ACK.

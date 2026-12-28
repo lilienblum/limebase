@@ -2,7 +2,12 @@
 //! round trip can start a second round while later arrivals batch up.
 //! Each confirmation applies only to requests sealed under its own key.
 use super::consensus::Reply;
+use std::time::{Duration, Instant};
 use uuid::Uuid;
+
+// Up to two full write groups may need to establish authority together.
+// A stalled quorum still has bounded queues and at most two sealed rounds.
+pub(super) const MAX_WAITERS: usize = 2 * crate::native_primary::RAFT_GROUP_SIZE;
 
 pub(super) const MODE: raft::ReadOnlyOption = raft::ReadOnlyOption::Safe;
 
@@ -10,11 +15,14 @@ pub(super) const MODE: raft::ReadOnlyOption = raft::ReadOnlyOption::Safe;
 pub(super) struct Reads {
     waiting: Vec<Reply>,
     active: Vec<Round>,
+    window: Duration,
+    deadline: Option<Instant>,
 }
 
 struct Round {
     key: Vec<u8>,
     term: u64,
+    sent: Instant,
     replies: Vec<Reply>,
 }
 
@@ -22,7 +30,10 @@ impl Reads {
     pub fn enqueue(&mut self, reply: Reply) {
         // Bound the backlog even when peers are unreachable. Dropping the
         // sender rejects the request in Group::request, just like a stepdown.
-        if self.waiting.len() < 128 && !reply.is_closed() {
+        if self.waiting.len() < MAX_WAITERS && !reply.is_closed() {
+            if self.waiting.is_empty() {
+                self.deadline = (!self.window.is_zero()).then(|| Instant::now() + self.window);
+            }
             self.waiting.push(reply);
         }
     }
@@ -38,20 +49,30 @@ impl Reads {
     pub fn clear(&mut self) {
         self.waiting.clear();
         self.active.clear();
+        self.window = Duration::ZERO;
+        self.deadline = None;
     }
 
-    pub fn ready(&self) -> bool {
-        self.active.len() < 2 && !self.waiting.is_empty()
+    // No timer while both slots are occupied. A confirmation, a term change
+    // or the regular tick will let the worker check for capacity again.
+    pub fn next_round(&self) -> Option<Duration> {
+        if self.active.len() >= 2 || self.waiting.is_empty() {
+            return None;
+        }
+        Some(self.deadline.map_or(Duration::ZERO, |at| {
+            at.saturating_duration_since(Instant::now())
+        }))
     }
 
     pub fn seal(&mut self, term: u64) -> Option<Vec<u8>> {
-        if !self.ready() {
+        if self.next_round() != Some(Duration::ZERO) {
             return None;
         }
         let key = Uuid::new_v4().as_bytes().to_vec();
         self.active.push(Round {
             key: key.clone(),
             term,
+            sent: Instant::now(),
             replies: std::mem::take(&mut self.waiting),
         });
         Some(key)
@@ -61,6 +82,17 @@ impl Reads {
         if let Some(i) = self.active.iter().position(|r| r.key == key) {
             let round = self.active.swap_remove(i);
             if round.term == term {
+                // When callers arrive in bursts, avoid spending both in-flight
+                // slots on the first few arrivals. Only delay a future round,
+                // and never extend its deadline when more requests join.
+                // Skip fast local rounds. Otherwise budget about 4% of the
+                // last quorum round, capped at half a millisecond.
+                let elapsed = round.sent.elapsed();
+                self.window = if round.replies.len() > 1 && elapsed >= Duration::from_millis(2) {
+                    (elapsed / 24).min(Duration::from_micros(500))
+                } else {
+                    Duration::ZERO
+                };
                 for reply in round.replies {
                     let _ = reply.send(index);
                 }
@@ -124,6 +156,63 @@ mod tests {
         }
         assert!(immediate_answer(ReadOnlyOption::LeaseBased));
         assert!(!immediate_answer(MODE));
+    }
+
+    #[test]
+    fn a_burst_has_one_fixed_deadline_and_still_needs_its_own_quorum() {
+        let mut reads = Reads::default();
+        let (a, mut first) = channel();
+        let (b, mut second) = channel();
+        reads.enqueue(a);
+        reads.enqueue(b);
+        let old = reads.seal(7).unwrap();
+        reads.active[0].sent -= Duration::from_secs(1);
+        reads.confirm(&old, 7, 41);
+        assert_eq!(first.try_recv(), Ok(41));
+        assert_eq!(second.try_recv(), Ok(41));
+        assert_eq!(reads.window, Duration::from_micros(500));
+
+        // Use a long artificial window so the assertions don't depend on
+        // the scheduler. Expire the deadline by hand instead of sleeping.
+        reads.window = Duration::from_secs(30);
+        let (tx, mut late) = channel();
+        reads.enqueue(tx);
+        let deadline = reads.deadline;
+        let (tx, mut another) = channel();
+        reads.enqueue(tx);
+        assert_eq!(reads.deadline, deadline);
+        assert!(reads.next_round().unwrap() > Duration::ZERO);
+        assert!(reads.seal(7).is_none());
+        reads.deadline = Some(Instant::now());
+        let new = reads.seal(7).unwrap();
+        reads.confirm(&old, 7, 41);
+        assert_eq!(late.try_recv(), Err(TryRecvError::Empty));
+        assert_eq!(another.try_recv(), Err(TryRecvError::Empty));
+        reads.confirm(&new, 7, 42);
+        assert_eq!(late.try_recv(), Ok(42));
+        assert_eq!(another.try_recv(), Ok(42));
+    }
+
+    #[test]
+    fn a_lone_confirmation_and_stepdown_both_reset_the_window() {
+        let mut reads = Reads::default();
+        let (tx, mut first) = channel();
+        reads.enqueue(tx);
+        let key = reads.seal(7).unwrap();
+        reads.active[0].sent -= Duration::from_secs(1);
+        reads.confirm(&key, 7, 23);
+        assert_eq!(first.try_recv(), Ok(23));
+        assert_eq!(reads.window, Duration::ZERO);
+
+        reads.window = Duration::from_secs(30);
+        let (tx, mut pending) = channel();
+        reads.enqueue(tx);
+        reads.clear();
+        assert_eq!(pending.try_recv(), Err(TryRecvError::Closed));
+        assert!(reads.next_round().is_none());
+        let (tx, _rx) = channel();
+        reads.enqueue(tx);
+        assert!(reads.seal(8).is_some());
     }
 
     #[test]

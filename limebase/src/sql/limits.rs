@@ -78,6 +78,11 @@ pub(super) fn classify(error: anyhow::Error) -> anyhow::Error {
 }
 
 impl QueryLimits {
+    pub(crate) fn reset(connection: &turso::Connection) -> turso::Result<()> {
+        connection.set_query_timeout(Duration::ZERO)?;
+        connection.set_sql_limits(turso::SqlLimits::default())
+    }
+
     pub(crate) fn apply(self, connection: &turso::Connection) -> turso::Result<()> {
         connection.set_sql_limits(turso::SqlLimits {
             max_value_bytes: Some(self.max_value_bytes),
@@ -116,8 +121,7 @@ pub(super) struct Reset<'a>(pub &'a turso::Connection);
 
 impl Drop for Reset<'_> {
     fn drop(&mut self) {
-        let _ = self.0.set_query_timeout(Duration::ZERO);
-        let _ = self.0.set_sql_limits(turso::SqlLimits::default());
+        let _ = QueryLimits::reset(self.0);
     }
 }
 

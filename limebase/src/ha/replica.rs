@@ -267,6 +267,7 @@ pub(super) fn follow(
     // There is no Raft worker, proposal receiver, or archive exporter here.
     let (events, _) = std::sync::mpsc::sync_channel(0);
     Ok(Group {
+        pending_reads: Default::default(),
         events: Arc::new(events),
         status,
         journal,

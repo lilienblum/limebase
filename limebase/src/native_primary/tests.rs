@@ -1198,3 +1198,70 @@ fn raft_group_accepts_late_commits_without_waiting_or_exceeding_its_limit() {
     assert_eq!(rx.try_recv().unwrap(), RAFT_GROUP_SIZE);
     assert!(raft_commit_group(vec![0], &mut rx, true).eq([0]));
 }
+
+#[cfg(feature = "cluster")]
+#[tokio::test]
+async fn installed_views_never_share_readers_or_recycle_incomplete_reads() -> anyhow::Result<()> {
+    async fn view(dir: &Path, value: i64) -> anyhow::Result<(Database, Database)> {
+        let source = Database::open(dir, test_key()).await?;
+        source
+            .execute("CREATE TABLE ledger(id INTEGER PRIMARY KEY)", ())
+            .await?;
+        let head = source
+            .execute("INSERT INTO ledger VALUES (?)", [value])
+            .await?;
+        let mut reader = source.clone();
+        let engine = reader.native_primary.take().unwrap().engine.clone();
+        reader.native_reader = Some(Arc::new(crate::cluster::NativeRead::installed(
+            engine,
+            Some(head),
+        )));
+        reader.read_only = true;
+        Ok((source, reader))
+    }
+
+    let first = tempdir()?;
+    let second = tempdir()?;
+    let (_source1, old) = view(first.path(), 11).await?;
+    let (_source2, current) = view(second.path(), 22).await?;
+    let previous = &old.native_reader.as_ref().unwrap().readers;
+    let active = &current.native_reader.as_ref().unwrap().readers;
+    assert_eq!(ledger(&old).await?, [11]);
+    assert_eq!(previous.len(), 1);
+    let mut pinned = old.query("SELECT id FROM ledger ORDER BY id", ()).await?;
+    assert_eq!(previous.len(), 0);
+    assert_eq!(ledger(&current).await?, [22]);
+    assert_eq!(pinned.next().await?.unwrap().get::<i64>(0)?, 11);
+    assert!(pinned.next().await?.is_none());
+    assert_eq!(previous.len(), 1);
+    assert_eq!(active.len(), 1);
+    assert_eq!(ledger(&current).await?, [22]);
+    drop(current.query("SELECT id FROM ledger", ()).await?);
+    assert_eq!(active.len(), 0);
+    assert_eq!(ledger(&current).await?, [22]);
+    assert!(
+        current
+            .query("SELECT missing FROM ledger", ())
+            .await
+            .is_err()
+    );
+    assert_eq!(active.len(), 0);
+
+    let tx = current.open_with_cache(None, true).await?;
+    tx.finish_native_read(true).await?;
+    let conn = active.take().unwrap();
+    assert!(conn.is_autocommit()?);
+    for (sql, expected) in [("PRAGMA query_only", 1), ("PRAGMA foreign_keys", 0)] {
+        assert_eq!(
+            conn.query(sql, ())
+                .await?
+                .next()
+                .await?
+                .unwrap()
+                .get::<i64>(0)?,
+            expected
+        );
+    }
+    assert!(conn.execute("DELETE FROM ledger", ()).await.is_err());
+    Ok(())
+}

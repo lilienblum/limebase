@@ -72,7 +72,7 @@ fn live(expiry: Option<Instant>) -> bool {
     expiry.is_none_or(|deadline| deadline > Instant::now())
 }
 pub(crate) struct Server {
-    engine: Engine,
+    pub(crate) engine: Engine,
     sessions: Arc<Sessions>,
     baton_prefix: String,
 }
@@ -126,7 +126,7 @@ impl<S: Send + Sync> FromRequestParts<S> for StandaloneMinimum {
 pub(crate) struct MountedSql {
     sql: Router,
     replica: Router,
-    source: App,
+    pub(crate) source: App,
 }
 
 impl MountedSql {

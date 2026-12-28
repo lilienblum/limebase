@@ -87,6 +87,61 @@ test("a reader refresh preserves an open transaction's snapshot", async () => {
   await read("ROLLBACK", next.baton);
 }, 30_000);
 
+test("a reader discards cached statements when its local view changes", async () => {
+  await using lab = await raftFixture(1, { noArchive: true });
+  await lab.boot();
+  await lab.sql(1, "CREATE TABLE jobs(id INTEGER PRIMARY KEY)");
+  await lab.sql(1, "INSERT INTO jobs VALUES(1)");
+  await lab.reader(2);
+  await caughtUp(lab, 2);
+  const read = async () => (await lab.sql(2, "SELECT * FROM jobs", true)).rows;
+  assert.deepEqual(await read(), [["1"]]);
+  await lab.sql(1, "CREATE TABLE other(id INTEGER)", false, "other");
+  await caughtUp(lab, 2);
+  assert.deepEqual(await read(), [["1"]]);
+
+  await lab.sql(1, "ALTER TABLE jobs ADD COLUMN state TEXT");
+  await lab.sql(1, "UPDATE jobs SET state='done'");
+  await caughtUp(lab, 2);
+  // Requests racing the first refresh must all see the new schema.
+  const results = await Promise.all(Array.from({ length: 16 }, read));
+  for (const rows of results) assert.deepEqual(rows, [["1", "done"]]);
+  await assert.rejects(lab.sql(2, "DELETE FROM jobs", true));
+  assert.deepEqual(await read(), [["1", "done"]]);
+}, 30_000);
+
+test("replica cursors stream multiple chunks and survive an abandoned request", async () => {
+  await using lab = await raftFixture(1, { noArchive: true });
+  await lab.boot();
+  await lab.sql(1, "CREATE TABLE jobs(id INTEGER PRIMARY KEY)");
+  await lab.sql(1, "INSERT INTO jobs VALUES(1)");
+  await lab.reader(2);
+  await caughtUp(lab, 2);
+  const cursor = (count: number) =>
+    lab.request(2, "/sql/shop-replica/v1/cursor", {
+      batch: {
+        steps: [
+          {
+            stmt: {
+              sql: `WITH RECURSIVE n(i) AS (SELECT id FROM jobs UNION ALL SELECT i+1 FROM n WHERE i<${count}) SELECT i, zeroblob(1024) FROM n`,
+              want_rows: true,
+            },
+          },
+        ],
+      },
+    });
+  const stream = (await cursor(8192)).body!.getReader();
+  assert.equal((await stream.read()).done, false);
+  await stream.cancel();
+  const entries = (await (await cursor(100)).text())
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line));
+  assert.equal(entries.filter((entry) => entry.type === "row").length, 100);
+  assert.equal(entries.at(-1).type, "step_end");
+  assert.equal(await lab.count(2, true), 1);
+}, 30_000);
+
 test("a reader behind the trim floor installs a committed snapshot, then resumes following", async () => {
   await using lab = await raftFixture(1, { noArchive: true });
   await using relay = await relayPeers(lab);
