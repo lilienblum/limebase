@@ -11,7 +11,7 @@ use limebase::{
 use std::time::Duration;
 use tokio::time::{sleep, timeout};
 use uuid::Uuid;
-use voters::{KEY, TOKEN, Voters};
+use voters::Voters;
 
 const READ: &str = "SELECT val FROM items WHERE id=?1";
 
@@ -60,8 +60,8 @@ async fn reads_follow_commits_and_handles_follow_elections() -> Result<()> {
         cluster_id: id,
         peers: group.peers.clone(),
         directory: root.path().join("reader"),
-        key: KEY,
-        client_token: TOKEN.into(),
+        key: group.key,
+        client_token: group.token.clone(),
         limits: limebase::sql::QueryLimits {
             max_value_bytes: 256,
             statement_timeout: Duration::from_millis(200),
