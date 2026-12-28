@@ -14,7 +14,7 @@ use std::{
 };
 use tokio::{runtime::Handle, sync::Barrier, task::JoinSet, time::sleep};
 use uuid::Uuid;
-use voters::{KEY, TOKEN, Voters};
+use voters::Voters;
 
 const SQL: &str = "SELECT id, rev, value FROM items WHERE id=?1";
 const KEYS: usize = 256;
@@ -25,7 +25,7 @@ enum Source {
     Turso(turso::Database, bool),
     Standalone(Arc<Database>),
     Cluster(ClusterDatabase, bool),
-    Http(Url),
+    Http(Url, String),
 }
 
 fn verify(row: turso::Row, id: i64, value: &str) -> Result<()> {
@@ -50,7 +50,7 @@ async fn open(
     } else {
         None
     };
-    let http = if let Source::Http(_) = &source {
+    let http = if let Source::Http(..) = &source {
         Some(Client::builder().no_proxy().http1_only().build()?)
     } else {
         None
@@ -87,7 +87,7 @@ async fn open(
                 verify(rows.next().await?.context("missing row")?, id, expected)?;
                 ensure!(rows.next().await?.is_none());
             }
-            Source::Http(url) => {
+            Source::Http(url, token) => {
                 let body = json!({"requests":[
                     {"type":"execute","stmt":{"sql":SQL,"want_rows":true,
                         "args":[{"type":"integer","value":id.to_string()}]}},
@@ -97,7 +97,7 @@ async fn open(
                     .as_ref()
                     .unwrap()
                     .post(url.clone())
-                    .bearer_auth(TOKEN)
+                    .bearer_auth(token)
                     .json(&body)
                     .send()
                     .await?
@@ -181,14 +181,14 @@ async fn main() -> Result<()> {
     let leader = voters.nodes[0].database("bench")?;
     let follower = voters.nodes[1].database("bench")?;
     let url = voters.peers[1].join("/sql/bench-replica/v3/pipeline")?;
-    let standalone = Database::open(root.path().join("standalone"), KEY).await?;
+    let standalone = Database::open(root.path().join("standalone"), voters.key).await?;
     let path = root.path().join("raw.db");
     let raw = turso::local::open_for_replication(
         turso::Builder::new_local(path.to_str().context("invalid path")?)
             .experimental_encryption(true)
             .with_encryption(turso::EncryptionOpts {
                 cipher: "aes256gcm".into(),
-                hexkey: hex::encode(KEY),
+                hexkey: hex::encode(voters.key),
             }),
     )
     .await?;
@@ -229,7 +229,7 @@ async fn main() -> Result<()> {
         ("turso_tx", Source::Turso(raw, true)),
         ("standalone", Source::Standalone(Arc::new(standalone))),
         ("native_follower", Source::Cluster(follower, false)),
-        ("http_follower", Source::Http(url)),
+        ("http_follower", Source::Http(url, voters.token.clone())),
         ("native_leader", Source::Cluster(leader.clone(), false)),
         ("native_quorum", Source::Cluster(leader, true)),
     ];

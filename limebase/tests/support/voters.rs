@@ -7,16 +7,21 @@ use std::{path::Path, time::Duration};
 use tokio::{net::TcpListener, task::JoinSet, time::sleep};
 use uuid::Uuid;
 
-pub const KEY: [u8; 32] = [7; 32];
-pub const TOKEN: &str = "local-test";
 pub struct Voters {
     pub nodes: Vec<Topology>,
     pub peers: Vec<Url>,
+    pub key: [u8; 32],
+    pub token: String,
     _servers: JoinSet<std::io::Result<()>>,
 }
 
 impl Voters {
     pub async fn start(dir: &Path, cluster_id: Uuid) -> Result<Self> {
+        let mut key = [0; 32];
+        let mut peer_secret = [0; 32];
+        getrandom::fill(&mut key)?;
+        getrandom::fill(&mut peer_secret)?;
+        let token = Uuid::new_v4().to_string();
         let mut listeners = Vec::new();
         let mut peers = Vec::new();
         for _ in 0..3 {
@@ -33,9 +38,9 @@ impl Voters {
                 preferred: peers[0].clone(),
                 peers: peers.clone(),
                 directory: dir.join(format!("voter-{i}")),
-                key: KEY,
-                peer_secret: Some([9; 32]),
-                client_token: TOKEN.into(),
+                key,
+                peer_secret: Some(peer_secret),
+                client_token: token.clone(),
                 archive: None,
                 interval: None,
                 prune: false,
@@ -54,6 +59,8 @@ impl Voters {
         let cluster = Self {
             nodes,
             peers,
+            key,
+            token,
             _servers: servers,
         };
         cluster.wait_for_leader(0).await?;
