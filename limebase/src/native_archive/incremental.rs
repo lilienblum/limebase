@@ -497,8 +497,8 @@ impl NativeArchive {
 mod tests {
     use super::*;
     use crate::ha::projection::Image;
+    use crate::tests::test_key;
     use std::sync::Arc;
-    const KEY: [u8; 32] = [42; 32];
 
     #[test]
     fn receipt_filter_is_an_involution_even_on_user_data() {
@@ -534,10 +534,10 @@ mod tests {
         }
     }
 
-    fn fixture(count: usize, edit: Option<usize>) -> Result<Arc<TempDir>> {
+    fn fixture(count: usize, edit: Option<usize>, key: &[u8; 32]) -> Result<Arc<TempDir>> {
         let dir = Arc::new(tempfile::tempdir()?);
         let mut file = File::create(dir.path().join(DATABASE_FILE))?;
-        let ctx = codec(&KEY)?;
+        let ctx = codec(key)?;
         for i in 0..count {
             let mut bytes = [0; PAGE];
             if i == 0 {
@@ -551,12 +551,12 @@ mod tests {
         }
         Ok(dir)
     }
-    fn transition(from: &Arc<TempDir>, to: &Arc<TempDir>) -> Result<(File, Delta)> {
+    fn transition(from: &Arc<TempDir>, to: &Arc<TempDir>, key: &[u8; 32]) -> Result<(File, Delta)> {
         let mut f = tempfile::tempfile()?;
         let delta = encode::patch(
             &mut Image::open(from.clone())?,
             &mut Image::open(to.clone())?,
-            &KEY,
+            key,
             f.try_clone()?,
         )?;
         f.rewind()?;
@@ -570,7 +570,9 @@ mod tests {
     }
     #[test]
     fn restores_existing_interval_and_verifies_image() -> Result<()> {
-        // Pre-RustCrypto LBPOINT4 frame and image digest for fixture(2, None) -> fixture(2, Some(1)).
+        // The pre-RustCrypto LBPOINT4 compatibility vector was generated with
+        // this public test key. Keep it fixed so the test opens the original frame.
+        let key = [42; 32];
         let patch = hex::decode(concat!(
             "4c42504f494e54342a000000d4a5978724f9e83ca478c7991e2465b1fc71c874",
             "40260d09e33c906ae503e658318ba1bb7153f15134d832ab0dddcd13a808b1ea7f3a",
@@ -580,44 +582,46 @@ mod tests {
             "31b092252ee07c0d5f16688b8fa7ad495d963238968fd738534f3f3e7ed18a61",
             &mut digest,
         )?;
-        let source = fixture(2, None)?;
+        let source = fixture(2, None, &key)?;
         let mut image = mutable(&source)?;
         let len = image.metadata()?.len();
-        apply_stream(&mut image, patch.as_slice(), patch.len() as u64, len, &KEY)?;
-        verify_file(&mut image, &KEY, digest)
+        apply_stream(&mut image, patch.as_slice(), patch.len() as u64, len, &key)?;
+        verify_file(&mut image, &key, digest)
     }
 
     #[test]
     fn interval_roundtrip_covers_growth_reuse_and_shrink() -> Result<()> {
-        let mut source = fixture(2, None)?;
+        let key = test_key();
+        let mut source = fixture(2, None, &key)?;
         for (n, i) in [(68, 0), (68, 34), (2, 1)] {
-            let next = fixture(n, Some(i))?;
-            let (patch, d) = transition(&source, &next)?;
+            let next = fixture(n, Some(i), &key)?;
+            let (patch, d) = transition(&source, &next, &key)?;
             let mut file = mutable(&source)?;
-            apply(&mut file, patch, d.len, &KEY)?;
-            verify_file(&mut file, &KEY, d.image)?;
-            verify_file(&mut mutable(&next)?, &KEY, d.image)?;
+            apply(&mut file, patch, d.len, &key)?;
+            verify_file(&mut file, &key, d.image)?;
+            verify_file(&mut mutable(&next)?, &key, d.image)?;
             source = next;
         }
         Ok(())
     }
     #[test]
     fn interval_rejects_corruption_wrong_keys_and_partial_frames() -> Result<()> {
-        let orig = fixture(2, None)?;
-        let next = fixture(3, Some(1))?;
-        let (mut patch, d) = transition(&orig, &next)?;
+        let key = test_key();
+        let orig = fixture(2, None, &key)?;
+        let next = fixture(3, Some(1), &key)?;
+        let (mut patch, d) = transition(&orig, &next, &key)?;
         let mut file = mutable(&orig)?;
-        assert!(apply(&mut file, patch.try_clone()?, d.len, &[1; 32]).is_err());
+        assert!(apply(&mut file, patch.try_clone()?, d.len, &test_key()).is_err());
         patch.seek(SeekFrom::End(-1))?;
         let mut last = [0];
         patch.read_exact(&mut last)?;
         patch.seek(SeekFrom::End(-1))?;
         patch.write_all(&[last[0] ^ 1])?;
         patch.rewind()?;
-        assert!(apply(&mut file, patch.try_clone()?, d.len, &KEY).is_err());
+        assert!(apply(&mut file, patch.try_clone()?, d.len, &key).is_err());
         patch.set_len(12)?;
         patch.rewind()?;
-        assert!(apply(&mut file, patch, d.len, &KEY).is_err());
+        assert!(apply(&mut file, patch, d.len, &key).is_err());
         Ok(())
     }
 }

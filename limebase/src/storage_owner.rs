@@ -265,7 +265,8 @@ mod tests {
     #[tokio::test]
     async fn archive_rejects_direct_mutation_even_before_the_first_commit() -> anyhow::Result<()> {
         let store = Arc::new(InMemory::new());
-        let open = || Database::new(store.clone(), "shop".into(), [37; 32]);
+        let key = crate::tests::test_key();
+        let open = || Database::new(store.clone(), "shop".into(), key);
         let id = open().claim_native_archive().await?;
         assert!(
             open()
@@ -295,7 +296,8 @@ mod tests {
                 ..Default::default()
             };
             let store = Arc::new(ThrottledStore::new(InMemory::new(), throttle));
-            let db = || Database::new(store.clone(), "root".into(), [7; 32]);
+            let key = crate::tests::test_key();
+            let db = || Database::new(store.clone(), "root".into(), key);
             let direct = db();
             let backup = db();
             let (a, b) = if direct_winner_first {

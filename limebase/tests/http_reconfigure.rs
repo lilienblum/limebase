@@ -36,8 +36,10 @@ async fn one_mounted_router_rotates_tokens_preserves_transactions_and_reopens_lo
     let root = tempfile::tempdir()?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let host: Url = format!("http://{}/host/", listener.local_addr()?).parse()?;
-    let orders = Database::open(root.path().join("orders"), [6; 32]).await?;
-    let ledger = Database::open(root.path().join("ledger"), [6; 32]).await?;
+    let mut key = [0; 32];
+    getrandom::fill(&mut key)?;
+    let orders = Database::open(root.path().join("orders"), key).await?;
+    let ledger = Database::open(root.path().join("ledger"), key).await?;
     let config = |token: &str, mounts: Vec<(&str, &Database)>| -> Result<LimebaseConfig> {
         let mut config = LimebaseConfig::new().with_client_token(token);
         config.set_databases(
@@ -150,7 +152,7 @@ async fn one_mounted_router_rotates_tokens_preserves_transactions_and_reopens_lo
         StatusCode::NOT_FOUND
     );
     drop(ledger);
-    let reopened = Database::open(root.path().join("ledger"), [6; 32]).await?;
+    let reopened = Database::open(root.path().join("ledger"), key).await?;
     service
         .reconfigure(config("second", vec![("ledger", &reopened)])?)
         .await?;
