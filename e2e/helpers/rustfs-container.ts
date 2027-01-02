@@ -1,7 +1,3 @@
-import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { eventually } from "./workspace";
 import { GenericContainer, Wait } from "testcontainers";
 
 import { CreateBucketCommand, type S3Client } from "@aws-sdk/client-s3";
@@ -37,42 +33,12 @@ async function startContainer(settings: Record<string, string>) {
   };
 }
 
-// A bare-metal job has its own isolated VM and no Docker daemon.
-async function startProcess(binary: string, settings: Record<string, string>) {
-  const dir = await mkdtemp(join(tmpdir(), "rustfs-"));
-  const address = "127.0.0.1:9000";
-  const endpoint = `http://${address}`;
-  const child = Bun.spawn([binary, "server", "--address", address, dir], {
-    env: { ...settings, RUSTFS_OBS_LOGGER_LEVEL: "warn" },
-    stdout: "ignore",
-    stderr: "inherit",
-  });
-  const stop = async () => {
-    child.kill("SIGKILL");
-    await child.exited;
-    await rm(dir, { recursive: true, force: true });
-  };
-  try {
-    await eventually(async () => {
-      const response = await fetch(endpoint + "/health/ready", {
-        signal: AbortSignal.timeout(1000),
-      });
-      if (!response.ok) throw new Error("RustFS is not ready");
-    });
-    return { endpoint, [Symbol.asyncDispose]: stop };
-  } catch (error) {
-    await stop();
-    throw error;
-  }
-}
-
 export async function withRustFS(
   run: (
     env: NodeJS.ProcessEnv,
     endpoint: string,
     client: S3Client,
   ) => Promise<void>,
-  binary?: string,
 ) {
   const accessKeyId = crypto.randomUUID().replaceAll("-", "").slice(0, 20);
   const secretAccessKey = crypto.randomUUID().replaceAll("-", "");
@@ -81,9 +47,7 @@ export async function withRustFS(
     RUSTFS_SECRET_KEY: secretAccessKey,
     RUSTFS_CONSOLE_ENABLE: "false",
   };
-  await using server = binary
-    ? await startProcess(binary, settings)
-    : await startContainer(settings);
+  await using server = await startContainer(settings);
   const { endpoint } = server;
   const bucket = "limebase-integration";
   const { env, client } = storageConnection({
